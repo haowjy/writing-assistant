@@ -1,12 +1,17 @@
-import { Info, LockKeyhole } from "lucide-react"
+import { Brain, ChevronRight, Info, LockKeyhole, Wrench } from "lucide-react"
 import { Popover } from "radix-ui"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
+import { Bubble, BubbleContent } from "@/components/ui/bubble"
+import { Message as ChatMessage, MessageContent, MessageHeader } from "@/components/ui/message"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
 import type { Episode, EventView, Judgment, Turn } from "@/lib/api"
 import { readable } from "@/lib/view"
 import { CallView, Prose } from "@/screens/task"
+
+const listeners = new Intl.ListFormat("en")
 
 function findingLabel(finding: Judgment) {
   return readable(finding.criterion ?? finding.metric)
@@ -82,6 +87,34 @@ function TurnFindings({ findings, turn, onVerdict }: { findings: Judgment[]; tur
   )
 }
 
+function TurnTrace({ turn }: { turn: Turn }) {
+  const thought = turn.calls.some((call) => call.reasoning)
+  const tools = turn.calls.reduce((sum, call) => sum + call.tool_calls.length, 0)
+  if (!thought && !tools) return null
+  const toolLabel = `${tools} tool ${tools === 1 ? "call" : "calls"}`
+  const label = thought ? "Thought" : toolLabel
+  return (
+    <Trace>
+      <Popover.Root>
+        <Popover.Trigger className="min-h-7 px-1" aria-label={`${label}, turn ${(turn.turn_idx ?? 0) + 1}`}>
+          <TraceLine>
+            <TraceIcon>{thought ? <Brain /> : <Wrench />}</TraceIcon>
+            <TraceTitle>{label}</TraceTitle>
+            {thought && tools > 0 && <TraceDescription>· {toolLabel}</TraceDescription>}
+            <TraceIcon><ChevronRight /></TraceIcon>
+          </TraceLine>
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content aria-label={`Thought and tools for turn ${(turn.turn_idx ?? 0) + 1}`} align="start" sideOffset={5} collisionPadding={12}
+            className="z-50 max-h-[min(28rem,var(--radix-popover-content-available-height))] w-[min(34rem,var(--radix-popover-content-available-width))] space-y-4 overflow-y-auto overscroll-contain rounded-lg border bg-popover p-4 text-popover-foreground shadow-md">
+            {turn.calls.map((call, i) => <CallView key={i} call={call} n={i + 1} inPopover />)}
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    </Trace>
+  )
+}
+
 type Message = { id: number; actor: string; events: EventView[]; turn?: Turn }
 
 function messages(ep: Episode) {
@@ -109,54 +142,51 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
   if (!thread.length) return <p className="py-6 text-sm text-muted-foreground">No conversation was recorded.</p>
   const seats = Object.keys(ep.actors)
   return (
-    <ol aria-label="Conversation transcript" className="space-y-5">
+    <ol aria-label="Conversation transcript" className="space-y-4">
       {thread.map(({ id, actor, events, turn }) => {
-        const subject = ep.actors[actor] === "subject"
         const idx = turn?.turn_idx
         const findings = idx == null ? [] : (ep.judgments ?? []).filter((finding) =>
           (!finding.seat || finding.seat === actor) &&
           ((typeof finding.covers === "object" && finding.covers.turn === idx) || finding.turn_cites?.some((cite) => cite.turn === idx)))
         const unsent = events.some((event) => event.kind === "say") ? undefined : turn?.calls.at(-1)?.response
         const hasPrivate = events.some((event) => event.kind === "say" && seats.some((seat) => seat !== actor && !event.seen_by.includes(seat)))
-        return (
-          <li key={id} className={`flex min-w-0 ${subject ? "justify-end" : ""}`}>
-            <div className="min-w-0 w-fit max-w-full sm:max-w-[88%]">
-              <header className="mb-1 flex min-h-7 flex-wrap items-center gap-x-2 text-sm">
-                <span className="font-semibold">{readable(actor)}</span>
-                {idx != null && <span className="text-xs text-muted-foreground">Turn {idx + 1}</span>}
-                {idx != null && findings.length > 0 && <TurnFindings findings={findings} turn={idx} onVerdict={onVerdict} />}
-              </header>
-              <div className={`space-y-3 break-words rounded-xl border px-4 py-3 ${subject ? "border-transparent bg-muted" : "bg-card"}`}>
-                {events.map((event) => {
-                  const audience = seats.filter((seat) => seat !== actor && event.seen_by.includes(seat))
-                  const addressed = event.kind === "say" && audience.length < seats.length - 1
-                  return (
-                    <div key={event.idx}>
-                      {addressed && <p className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-                        <LockKeyhole className="size-3" aria-hidden="true" /> Private to {audience.length ? audience.map(readable).join(", ") : readable(actor)}
-                      </p>}
-                      {hasPrivate && event.kind === "say" && !addressed && <p className="mb-1 text-xs text-muted-foreground">Public reply</p>}
-                      {event.kind === "say" ? <Prose text={event.text} small /> : <p className="text-sm text-muted-foreground">{event.text}</p>}
-                    </div>
-                  )
-                })}
-                {unsent && (
-                  <div>
-                    <p className="mb-1 text-xs text-muted-foreground">Unsent reply</p>
-                    <Prose text={unsent} small />
-                  </div>
-                )}
-                {!events.length && !unsent && <p className="text-sm text-muted-foreground">No reply recorded</p>}
+        const reply = (
+          <div className="space-y-2 wrap-break-word" data-slot="message-reply">
+            {events.map((event) => {
+              const audience = seats.filter((seat) => seat !== actor && event.seen_by.includes(seat))
+              const addressed = event.kind === "say" && audience.length < seats.length - 1
+              return (
+                <div key={event.idx}>
+                  {addressed && <p className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <LockKeyhole className="size-3 shrink-0" aria-hidden="true" /> Heard only by {audience.length ? listeners.format(audience.map(readable)) : readable(actor)}
+                  </p>}
+                  {hasPrivate && event.kind === "say" && !addressed && <p className="mb-1 text-xs text-muted-foreground">Public reply</p>}
+                  {event.kind === "say" ? <Prose text={event.text} small /> : <p className="text-sm text-muted-foreground">{event.text}</p>}
+                </div>
+              )
+            })}
+            {unsent && (
+              <div>
+                <p className="mb-1 text-xs text-muted-foreground">Unsent reply</p>
+                <Prose text={unsent} small />
               </div>
-              {!!turn?.calls.length && (
-                <details className="mt-1">
-                  <summary className="w-fit cursor-pointer rounded px-1 py-1 text-xs text-muted-foreground hover:text-foreground">Model activity</summary>
-                  <div className="mt-2 space-y-3 break-words">
-                    {turn.calls.map((call, i) => <CallView key={i} call={call} n={i + 1} />)}
-                  </div>
-                </details>
-              )}
-            </div>
+            )}
+            {!events.length && !unsent && <p className="text-sm text-muted-foreground">No reply recorded</p>}
+          </div>
+        )
+        return (
+          <li key={id}>
+            <ChatMessage align={turn ? "start" : "end"}>
+              <MessageContent className="gap-1">
+                <MessageHeader className={`flex-wrap gap-x-2 ${turn ? "min-h-7 px-0" : ""}`}>
+                  <span className="font-semibold text-foreground">{readable(actor)}</span>
+                  {idx != null && <span>Turn {idx + 1}</span>}
+                  {idx != null && findings.length > 0 && <TurnFindings findings={findings} turn={idx} onVerdict={onVerdict} />}
+                </MessageHeader>
+                {turn && <TurnTrace turn={turn} />}
+                {turn ? reply : <Bubble align="end" variant="muted" className="max-w-full sm:max-w-[80%]"><BubbleContent>{reply}</BubbleContent></Bubble>}
+              </MessageContent>
+            </ChatMessage>
           </li>
         )
       })}

@@ -3,7 +3,7 @@
 // (`?compare=1`); a verdict opens in a sheet (`?verdict=<id>`).
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
-import { ChevronDown, ChevronLeft, ChevronRight, Columns2 } from "lucide-react"
+import { Brain, ChevronDown, ChevronLeft, ChevronRight, Columns2, Wrench } from "lucide-react"
 import { useEffect, type ReactNode } from "react"
 
 import { PageHeader } from "@/components/frame"
@@ -16,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
 import {
   compareQuery,
   familyQuery,
@@ -27,7 +28,7 @@ import {
   type Judgment,
 } from "@/lib/api"
 import { taskRows, useKindEpisodes } from "@/lib/tasks"
-import { answerText, fmt, isProfile, shortTask, useScopeRuns } from "@/lib/view"
+import { answerText, fmt, isProfile, readable, shortTask, useScopeRuns } from "@/lib/view"
 import type { TaskSearch } from "@/router"
 
 const FROM = "/$suite/$split/task/$task/$arm" as const
@@ -444,40 +445,49 @@ function Calls({ ep }: { ep: Episode }) {
   )
 }
 
-export function CallView({ call, n }: { call: Call; n: number }) {
+export function CallView({ call, n, inPopover = false }: { call: Call; n: number; inPopover?: boolean }) {
   return (
-    <div className="space-y-2 border-l-2 pl-4">
+    <Trace>
       <div className="text-xs text-muted-foreground tabular-nums">
         Call {n} · {call.actor} · stopped: {call.finish_reason ?? "not recorded"}
         {call.usage && ` · ${call.usage.input_tokens ?? "?"} in, ${call.usage.output_tokens ?? "?"} out`}
       </div>
       {call.reasoning && (
-        <Collapsible className="group/r">
-          <CollapsibleTrigger className="flex items-center gap-1 text-xs font-medium hover:underline">
-            <ChevronDown className="size-3 -rotate-90 transition-transform group-data-[state=open]/r:rotate-0" />
-            Reasoning · {call.reasoning.split(/\s+/).length.toLocaleString("en")} words
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <pre className="mt-2 max-h-96 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">{call.reasoning}</pre>
-          </CollapsibleContent>
-        </Collapsible>
+        <TraceCollapsible defaultOpen={inPopover}>
+          <TraceCollapsibleTrigger>
+            <TraceLine><TraceIcon><Brain /></TraceIcon><TraceTitle>Thought</TraceTitle></TraceLine>
+          </TraceCollapsibleTrigger>
+          <TraceCollapsibleContent className={`text-sm whitespace-pre-wrap ${inPopover ? "" : "max-h-56 overflow-auto overscroll-contain"}`}>
+            {call.reasoning}
+          </TraceCollapsibleContent>
+        </TraceCollapsible>
       )}
-      {call.tool_calls.map((tc, i) => (
-        <div key={i} className="text-xs">
-          <code className="font-mono">
-            {tc.name}({typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments)})
-          </code>
-          {tc.result ? (
-            <pre className="mt-1 max-h-48 overflow-auto rounded-md bg-muted/40 p-2 font-mono whitespace-pre-wrap">
-              {tc.result.summary}
-              {tc.result.text && `\n\n${tc.result.text}`}
-            </pre>
-          ) : (
-            <span className="ml-2 text-muted-foreground">result not recorded</span>
-          )}
-        </div>
-      ))}
-    </div>
+      {call.tool_calls.map((tc, i) => {
+        const args = tc.arguments
+        const path = args && typeof args === "object" && "path" in args && typeof args.path === "string" ? args.path : ""
+        return (
+          <TraceCollapsible key={i}>
+            <TraceCollapsibleTrigger>
+              <TraceLine>
+                <TraceIcon><Wrench /></TraceIcon>
+                <TraceTitle>{readable(tc.name.replace(/^episode_/, ""))}{path && ` ${path}`}</TraceTitle>
+              </TraceLine>
+            </TraceCollapsibleTrigger>
+            <TraceCollapsibleContent className="space-y-1 text-xs wrap-anywhere">
+              <code>{tc.name}({typeof args === "string" ? args : JSON.stringify(args)})</code>
+              {tc.result ? (
+                <pre className={`rounded-md bg-muted/40 p-2 whitespace-pre-wrap ${inPopover ? "" : "max-h-48 overflow-auto overscroll-contain"}`}>
+                  {tc.result.summary}
+                  {tc.result.text && `\n\n${tc.result.text}`}
+                </pre>
+              ) : (
+                <p className="text-muted-foreground">No result recorded.</p>
+              )}
+            </TraceCollapsibleContent>
+          </TraceCollapsible>
+        )
+      })}
+    </Trace>
   )
 }
 
