@@ -116,12 +116,30 @@ export const taskArmRoute = createRoute({
   component: TaskView,
 })
 
-// A library world: its situations and their rollouts; `?ep=` opens one rollout, `?verdict=` a finding.
-export type WorldSearch = { ep?: string; verdict?: string }
+// A library world: overview matrix, rollout workbench (`?ep=`), and side-by-side compare (`?ep=&compare=`).
+export type WorldMode = "inspect" | "read"
+export type WorldTab = "files" | "judging" | "call"
+
+export type WorldSearch = {
+  ep?: string
+  compare?: string
+  seat?: string
+  mode?: WorldMode
+  tab?: WorldTab
+  verdict?: string
+}
+
 export const worldRoute = createRoute({
   getParentRoute: () => root,
   path: "world/$world",
-  validateSearch: (s: Record<string, unknown>): WorldSearch => ({ ep: str(s.ep), verdict: str(s.verdict) }),
+  validateSearch: (s: Record<string, unknown>): WorldSearch => ({
+    ep: str(s.ep),
+    compare: str(s.compare),
+    seat: str(s.seat),
+    mode: s.mode === "inspect" || s.mode === "read" ? s.mode : undefined,
+    tab: s.tab === "files" || s.tab === "judging" || s.tab === "call" ? s.tab : undefined,
+    verdict: str(s.verdict),
+  }),
   component: WorldScreen,
 })
 

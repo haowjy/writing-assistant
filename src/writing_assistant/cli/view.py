@@ -49,10 +49,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
-from writing_assistant.episode import CallRecord, Episode, strings
+from writing_assistant.episode import CallRecord, Episode, rollout_evidence, strings
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
+from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS, render as render_judge_record
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run import ERRORS_FILE, row_meta
 from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
@@ -208,7 +209,7 @@ def _tool_result(content: Any) -> dict[str, Any] | None:
 
 def _turns(ep: Episode) -> list[dict[str, Any]]:
     """Each delivery with the calls that served it; calls outside a delivery come last."""
-    def call_view(c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
+    def call_view(call_idx: int, c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
         # Tool call IDs can repeat. Read the events from this call's own span, or
         # the results appended to its messages before the next call by this seat.
         end = following.at_event if following is not None else len(ep.events)
@@ -224,11 +225,13 @@ def _turns(ep: Episode) -> list[dict[str, Any]]:
                 recorded = event.data.get("result")
             result = _tool_result(recorded if recorded is not None else replies.get(t.get("id")))
             tools.append({"name": t.get("name"), "arguments": t.get("arguments"), "result": result})
-        return {"actor": c.actor, "endpoint": c.endpoint, "finish_reason": c.finish_reason, "usage": c.usage,
-                "reasoning": c.reasoning, "response": c.response, "tool_calls": tools,
-                "served": c.ext.get("served")}
+        return {"call_idx": call_idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
+                "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning, "response": c.response,
+                "tool_calls": tools, "served": c.ext.get("served"), "error": c.ext.get("error"),
+                "message_count": len(c.messages), "reasoning_chars": len(c.reasoning or ""),
+                "response_chars": len(c.response or "")}
 
-    calls = [call_view(c, ep.calls[i + 1] if i + 1 < len(ep.calls) else None) for i, c in enumerate(ep.calls)]
+    calls = [call_view(i, c, ep.calls[i + 1] if i + 1 < len(ep.calls) else None) for i, c in enumerate(ep.calls)]
     out = []
     for e in ep.events:
         if e.kind == "deliver":
@@ -411,7 +414,11 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
                                                                     ("temperature", "max_tokens", "code", "harness")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
          "events": [{"idx": e.idx, "actor": e.actor, "kind": e.kind, "text": _event_text(e),
-                     "seen_by": sorted(e.visible_to)} | ({"turn_idx": e.data["turn_idx"]} if e.kind == "deliver" else {})
+                     "seen_by": sorted(e.visible_to)}
+                    | ({"turn_idx": e.data["turn_idx"]} if e.kind == "deliver" else {})
+                    | ({"to": e.data["to"]} if e.kind == "say" and "to" in e.data else {})
+                    | ({"path": e.data.get("path"), "rev": e.data.get("rev")} if e.kind == "file_write" else {})
+                    | ({"tool_name": e.data.get("name")} if e.kind == "tool" else {})
                     for e in ep.events],
          "score": score, "judgments": judgments, "shown": _shown(ep, against)}
     if scene:
@@ -513,6 +520,9 @@ class World:
                 self._cache[key] = read(store)
         return self._cache[key]
 
+    def starts(self) -> dict[str, Episode]:
+        return self._read("starts", lambda store: {name: store.load(name) for name in store.starts()})
+
     def situations(self) -> dict[str, Episode]:
         return self._read("situations", lambda store: {name: store.load(name) for name in store.situations()})
 
@@ -540,22 +550,84 @@ class World:
 
     def summary(self) -> dict[str, Any]:
         split = next((ep.split for ep in self.situations().values()), None)
+        if split is None:
+            split = next((ep.split for ep in self.starts().values()), None)
         return {"name": self.name, "split": split, "situations": len(self.situations()), "rollouts": len(self.rollouts()),
                 "profiles": self.profiles()}
 
 
 def _rubric_scores(world: World, profile: str, ep_id: str) -> dict[str, dict[str, Any]]:
     """rubric -> the episode's row under it as the page shows it, for the rubrics it has a row under."""
-    return {rubric or "(unnamed)": _score_view(row) for rubric in world.rubrics(profile)
-            if (row := world.scores(judging(profile, rubric)).get(ep_id)) is not None}
+    out = {}
+    for rubric in world.rubrics(profile):
+        row = world.scores(judging(profile, rubric)).get(ep_id)
+        if row is not None:
+            key = rubric or "(unnamed)"
+            out[key] = _score_view(row) | {
+                "judges": row.get("judges") or [],
+                "scored_at": row.get("scored_at"),
+                "code": row.get("code"),
+                "error": "error" in row,
+            }
+    return out
+
+
+def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compact diagnostic summary of one rollout for group triage and variance inspection."""
+    finishes: dict[str, int] = defaultdict(int)
+    in_tok = out_tok = tool_calls = tool_errors = 0
+    for c in ep.calls:
+        if c.finish_reason:
+            finishes[c.finish_reason] += 1
+        in_tok += int((c.usage or {}).get("input_tokens", 0))
+        out_tok += int((c.usage or {}).get("output_tokens", 0))
+        tool_calls += len(c.tool_calls)
+        if c.finish_reason == "unparseable_tool_call" or c.ext.get("error"):
+            tool_errors += 1
+    for e in ep.events:
+        if e.kind == "tool":
+            res = e.data.get("result")
+            if isinstance(res, dict) and res.get("ok") is False:
+                tool_errors += 1
+    models = model_actors(ep)
+    files_changed = list(dict.fromkeys(e.data["path"] for e in ep.events if e.kind == "file_write" and e.actor in models))
+    return {
+        "ep_id": ep.ep_id,
+        "status": ep.status,
+        "failure": ep.failure_reason,
+        "ended_by": (ep.state.get("converse") or {}).get("ended"),
+        "words": sum(len(w["text"].split()) for w in written(ep)),
+        "turns": sum(1 for e in ep.events if e.kind == "deliver"),
+        "calls": len(ep.calls),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "finish_reasons": dict(finishes),
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "files_changed": files_changed,
+        "has_thinking": any(bool(c.reasoning) for c in ep.calls),
+        "scores": {
+            rubric: {
+                "metrics": sc.get("metrics", {}),
+                "not_scored": sc.get("not_scored"),
+                "judged": bool(sc.get("judges")),
+                "error": bool(sc.get("error")),
+            }
+            for rubric, sc in scores.items()
+        },
+    }
 
 
 def world_view(world: World, asked: str | None) -> dict[str, Any]:
-    """A world's situations, each with its groups of rollouts and what each rollout scored
+    """A world's situations, each with its groups of rollouts and diagnostic/score summaries
     under every rubric the profile has rows for."""
     profile = world.profile(asked)
+    starts = world.starts()
+    rollouts = world.rollouts()
+    seg_to_id = {ep.seg: ep.ep_id for ep in (*starts.values(), *rollouts.values())}
+    root = next((ep for ep in starts.values() if ep.parent is None), None)
     by_source: dict[str, dict[str, list[Episode]]] = defaultdict(lambda: defaultdict(list))
-    for ep in world.rollouts().values():
+    for ep in rollouts.values():
         if ep.rollout_of and ep.group:
             by_source[ep.rollout_of[0]][ep.group].append(ep)
     out = []
@@ -563,43 +635,149 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
         task = sit.state.get("task", {})
         groups = []
         for group, eps in by_source.get(name, {}).items():
-            first = eps[0]
-            groups.append({"group": group, "size": first.meta.get("group_size"), "round": first.meta.get("round"),
-                           "endpoint": first.meta.get("endpoint"), "model": first.meta.get("model"), "run": first.meta.get("run"),
-                           "rollouts": [{"ep_id": ep.ep_id, "status": ep.status, "failure": ep.failure_reason,
-                                         "words": sum(len(w["text"].split()) for w in written(ep)),
-                                         "scores": {rubric: {"metrics": sc.get("metrics", {}), "not_scored": sc.get("not_scored")}
-                                                    for rubric, sc in _rubric_scores(world, profile, ep.ep_id).items()}}
-                                        for ep in sorted(eps, key=lambda ep: ep.ep_id)]})
+            ordered = sorted(eps, key=lambda ep: ep.ep_id)
+            first = ordered[0]
+            r_items = [_rollout_summary(ep, _rubric_scores(world, profile, ep.ep_id)) for ep in ordered]
+            metric_vals: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+            judge_errors = 0
+            for r in r_items:
+                for rub, sc in r["scores"].items():
+                    if sc["error"]:
+                        judge_errors += 1
+                    for m, val in sc["metrics"].items():
+                        if isinstance(val, int | float):
+                            metric_vals[rub][m].append(float(val))
+            metric_stats = {
+                rub: {m: {"mean": sum(vs) / len(vs), "min": min(vs), "max": max(vs), "n": len(vs)}
+                      for m, vs in metrics.items()}
+                for rub, metrics in metric_vals.items()
+            }
+            groups.append({
+                "group": group,
+                "size": first.meta.get("group_size"),
+                "round": first.meta.get("round"),
+                "endpoint": first.meta.get("endpoint"),
+                "model": first.meta.get("model"),
+                "run": first.meta.get("run"),
+                "cast": first.meta.get("cast") or {},
+                "stats": {
+                    "completed": sum(1 for r in r_items if r["status"] == "completed"),
+                    "truncated": sum(1 for r in r_items if r["status"] == "truncated"),
+                    "failed": sum(1 for r in r_items if r["status"] == "failed"),
+                    "calls": sum(r["calls"] for r in r_items),
+                    "input_tokens": sum(r["input_tokens"] for r in r_items),
+                    "output_tokens": sum(r["output_tokens"] for r in r_items),
+                    "tool_errors": sum(r["tool_errors"] for r in r_items),
+                    "judge_errors": judge_errors,
+                },
+                "metric_stats": metric_stats,
+                "rollouts": r_items,
+            })
         payload = task.get("payload", {})
-        out.append({"name": name, "suite": sit.suite, "kind": task.get("kind") or _kind(sit),
-                    "title": payload.get("title"), "description": payload.get("description"),
-                    "request": payload.get("request"), "seats": sit.actors,
-                    "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
-                    "files": sorted(sit.files), "groups": groups})
-    return world.summary() | {"profile": profile, "rubrics": world.rubrics(profile), "situations": out}
+        parent_seg = sit.parent[0] if sit.parent else None
+        out.append({
+            "name": name,
+            "suite": sit.suite,
+            "kind": task.get("kind") or _kind(sit),
+            "title": payload.get("title"),
+            "description": payload.get("description"),
+            "request": payload.get("request"),
+            "parent_ep": seg_to_id.get(parent_seg) if parent_seg else None,
+            "seats": sit.actors,
+            "actor_names": sit.state.get("seat_names", {}),
+            "file_acl": sit.state.get("file_acl", {}),
+            "max_turns": payload.get("max_turns"),
+            "sampling": sit.state.get("sampling", {}),
+            "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
+            "files": sorted(sit.files),
+            "groups": groups,
+        })
+    return world.summary() | {
+        "profile": profile,
+        "rubrics": world.rubrics(profile),
+        "root": {"ep_id": root.ep_id, "files": sorted(root.files), "split": root.split} if root else None,
+        "situations": out,
+    }
+
+
+def _workspace(ep: Episode) -> dict[str, Any]:
+    """Initial files, final files, every write diff and file read stamped with event/turn index,
+    and per-seat file readability so the viewer can scrub workspace state per turn."""
+    initial = dict(ep.files)
+    for e in reversed(ep.events):
+        if e.kind == "file_write":
+            path = e.data["path"]
+            if e.data.get("before") is None:
+                initial.pop(path, None)
+            else:
+                initial[path] = e.data["before"]
+    writes: list[dict[str, Any]] = []
+    reads: list[dict[str, Any]] = []
+    cur_turn: int | None = None
+    for e in ep.events:
+        if e.kind == "deliver":
+            cur_turn = e.data.get("turn_idx")
+        elif e.kind == "file_write":
+            before = e.data.get("before")
+            after = e.data.get("after", "")
+            writes.append({
+                "event_idx": e.idx,
+                "turn_idx": cur_turn,
+                "actor": e.actor,
+                "path": e.data["path"],
+                "rev": e.data.get("rev"),
+                "created": before is None,
+                "before": before,
+                "after": after,
+                "diff": diff_lines(before or "", after, context=3),
+            })
+        elif e.kind == "tool":
+            tname = str(e.data.get("name") or "")
+            args = e.data.get("args") if isinstance(e.data.get("args"), dict) else {}
+            res = e.data.get("result") if isinstance(e.data.get("result"), dict) else {}
+            if "read" in tname and isinstance(args.get("path"), str):
+                reads.append({
+                    "event_idx": e.idx,
+                    "turn_idx": cur_turn,
+                    "actor": e.actor,
+                    "path": args["path"],
+                    "ok": res.get("ok"),
+                })
+    all_paths = sorted(set(initial) | set(ep.files))
+    readable_by = {p: sorted(a for a in ep.actors if ep.readable(a, p)) for p in all_paths}
+    return {
+        "initial_files": initial,
+        "final_files": dict(ep.files),
+        "writes": writes,
+        "reads": reads,
+        "file_acl": ep.state.get("file_acl", {}),
+        "readable_by": readable_by,
+    }
 
 
 def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
     """A stored judge item as the episode screen's verdict: a finding of a rubric-reading
     judge (a value on a criterion, with the turns it cites) or a question a judge answered."""
-    v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge", "replies")} | {"about": j.get("ep_id")}
+    v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge", "replies")} | {
+        "about": j.get("ep_id"),
+        "rubric": rubric,
+    }
     if "criterion" in j:
         covers = j.get("covers")
         where = f"turn {covers['turn'] + 1}" if isinstance(covers, dict) and "turn" in covers else "the whole task"
         v |= {"id": f"{rubric}:{j['id']}", "model": j.get("value"), "metric": f"{rubric}: {j.get('metric')}",  # as the score names it
               "question": f"{j['criterion']}, of {where}" + (f", seat {j['seat']}" if j.get("seat") else ""),
-              "criterion": j["criterion"], "covers": covers, "seat": j.get("seat"),
+              "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "seat": j.get("seat"),
               "turn_cites": j.get("cites", []),
+              "evidence_refs": [e for e in j.get("evidence", []) if isinstance(e, dict)],
               "cites": [f"turn {c['turn'] + 1}: {c.get('note', '')}" for c in j.get("cites", [])]
                        + [f"file {e.get('path')} (revision {e.get('revision')})" for e in j.get("evidence", []) if isinstance(e, dict)]}
     return v
 
 
 def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any] | None:
-    """One rollout of a world in the episode screen's shape (`episode_family`'s): its
-    metrics of every rubric the profile has a row under, named `<rubric>: <metric>`, and
-    every judge's findings."""
+    """One rollout of a world with full trajectory, workspace history, metadata, rubric scores,
+    and every judge's findings."""
     ep = world.rollouts().get(ep_id)
     if ep is None:
         return None
@@ -608,7 +786,7 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     score: dict[str, Any] = {"metrics": {}, "prose": {}, "counts": {}}
     for rubric, sc in scores.items():
         # What no judge scored (the counts) is folded with the other measures, below the findings' metrics.
-        judged = bool(world.scores(judging(profile, "" if rubric == "(unnamed)" else rubric))[ep_id].get("judges"))
+        judged = bool(sc.get("judges"))
         for part in ("metrics", "prose", "counts"):
             score[part if judged or part != "metrics" else "prose"] |= {f"{rubric}: {k}": v for k, v in sc.get(part, {}).items()}
         if sc.get("not_scored"):
@@ -618,10 +796,85 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     judgments = [_finding(j, rubric or "(unnamed)") for rubric in world.rubrics(profile)
                  for j in world.judgments(judging(profile, rubric), ep_id)]
     payload = ep.state.get("task", {}).get("payload", {})
-    return {"run": {"name": world.name}, "task_id": ep.task_id, "kind": _kind(ep), "row": _row_fields(ep), "split": ep.split,
-            "title": payload.get("title"), "description": payload.get("description"), "request": payload.get("request"),
-            "episodes": [_episode_view(ep, None, score, judgments, None)], "elsewhere": [],
-            "profile": profile, "profiles": world.profiles()}
+    rubrics = listed_rubrics(SUITES[ep.suite], ep) if ep.suite in SUITES else []
+    return {
+        "run": {"name": world.name},
+        "task_id": ep.task_id,
+        "kind": _kind(ep),
+        "row": _row_fields(ep),
+        "split": ep.split,
+        "title": payload.get("title"),
+        "description": payload.get("description"),
+        "request": payload.get("request"),
+        "episodes": [_episode_view(ep, None, score, judgments, None)],
+        "elsewhere": [],
+        "profile": profile,
+        "profiles": world.profiles(),
+        "rubrics": rubrics,
+        "rubric_scores": scores,
+        "workspace": _workspace(ep),
+        "world_meta": {
+            "group": ep.group,
+            "group_size": ep.meta.get("group_size"),
+            "round": ep.meta.get("round"),
+            "endpoint": ep.meta.get("endpoint"),
+            "model": ep.meta.get("model"),
+            "run": ep.meta.get("run"),
+            "cast": ep.meta.get("cast") or {},
+            "sampling": ep.state.get("sampling") or {},
+            "ended_by": (ep.state.get("converse") or {}).get("ended"),
+            "max_turns": (ep.state.get("converse") or {}).get("max_turns"),
+            "rollout_of": list(ep.rollout_of) if ep.rollout_of else None,
+            "heard_by": ep.state.get("heard_by") or {},
+            "file_acl": ep.state.get("file_acl") or {},
+        },
+    }
+
+
+def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None:
+    """Exact recorded model request/response for one call index (fetched on demand)."""
+    ep = world.rollouts().get(ep_id)
+    if ep is None or call_idx < 0 or call_idx >= len(ep.calls):
+        return None
+    c = ep.calls[call_idx]
+    return {
+        "ep_id": ep.ep_id,
+        "call_idx": call_idx,
+        "actor": c.actor,
+        "turn_idx": c.turn_idx,
+        "at_event": c.at_event,
+        "endpoint": c.endpoint,
+        "finish_reason": c.finish_reason,
+        "usage": c.usage,
+        "tools_advertised": c.tools_advertised,
+        "messages": c.messages,
+        "reasoning": c.reasoning,
+        "response": c.response,
+        "tool_calls": c.tool_calls,
+        "ext": c.ext,
+    }
+
+
+def world_judge_record(world: World, ep_id: str, seat: str, turn: int | None, rubric: str | None) -> dict[str, Any] | None:
+    """Re-render the exact input record a rollout-reading judge receives for one seat (and optional turn)."""
+    ep = world.rollouts().get(ep_id)
+    if ep is None or seat not in ep.actors:
+        return None
+    ev = rollout_evidence(ep, seat)
+    record = render_judge_record(ev, turn=turn)
+    prompt = RUBRIC_PROMPTS.get(rubric) if rubric else None
+    total_chars = len(record) + (len(prompt) if prompt else 0)
+    return {
+        "ep_id": ep.ep_id,
+        "seat": seat,
+        "turn": turn,
+        "rubric": rubric,
+        "prompt": prompt,
+        "record": record,
+        "chars": len(record),
+        "total_chars": total_chars,
+        "approx_tokens": round(total_chars / 4),
+    }
 
 
 # -- task rows, with no run --------------------------------------------------------------------
@@ -877,6 +1130,22 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                 if url.path == "/api/episode":
                     fam = world_episode(world, q.get("ep", ""), q.get("judges"))
                     return self._json(fam) if fam else self._send(404, b"no such rollout", "text/plain")
+                if url.path == "/api/call":
+                    try:
+                        idx = int(q.get("call", "-1"))
+                    except ValueError:
+                        return self._send(400, b"bad call index", "text/plain")
+                    rec = world_call(world, q.get("ep", ""), idx)
+                    return self._json(rec) if rec else self._send(404, b"no such call", "text/plain")
+                if url.path == "/api/judge-record":
+                    turn = None
+                    if "turn" in q and q["turn"] != "":
+                        try:
+                            turn = int(q["turn"])
+                        except ValueError:
+                            return self._send(400, b"bad turn", "text/plain")
+                    rec = world_judge_record(world, q.get("ep", ""), q.get("seat", ""), turn, q.get("rubric"))
+                    return self._json(rec) if rec else self._send(404, b"no such seat or rollout", "text/plain")
                 return self._send(404, b"not found", "text/plain")
             if url.path == "/api/kinds":
                 suite = q.get("suite", "")
