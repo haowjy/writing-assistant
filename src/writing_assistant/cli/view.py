@@ -411,7 +411,8 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
                                                                     ("temperature", "max_tokens", "code", "harness")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
          "events": [{"idx": e.idx, "actor": e.actor, "kind": e.kind, "text": _event_text(e),
-                     "seen_by": sorted(e.visible_to)} for e in ep.events],
+                     "seen_by": sorted(e.visible_to)} | ({"turn_idx": e.data["turn_idx"]} if e.kind == "deliver" else {})
+                    for e in ep.events],
          "score": score, "judgments": judgments, "shown": _shown(ep, against)}
     if scene:
         v["scene"] = {k: scene[k] for k in ("mode", "k", "exemplars", "y_star", "beat_sheet") if k in scene}
@@ -570,8 +571,10 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
                                          "scores": {rubric: {"metrics": sc.get("metrics", {}), "not_scored": sc.get("not_scored")}
                                                     for rubric, sc in _rubric_scores(world, profile, ep.ep_id).items()}}
                                         for ep in sorted(eps, key=lambda ep: ep.ep_id)]})
+        payload = task.get("payload", {})
         out.append({"name": name, "suite": sit.suite, "kind": task.get("kind") or _kind(sit),
-                    "request": task.get("payload", {}).get("request"), "seats": sit.actors,
+                    "title": payload.get("title"), "description": payload.get("description"),
+                    "request": payload.get("request"), "seats": sit.actors,
                     "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
                     "files": sorted(sit.files), "groups": groups})
     return world.summary() | {"profile": profile, "rubrics": world.rubrics(profile), "situations": out}
@@ -583,10 +586,12 @@ def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
     v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge", "replies")} | {"about": j.get("ep_id")}
     if "criterion" in j:
         covers = j.get("covers")
-        where = f"turn {covers['turn']}" if isinstance(covers, dict) and "turn" in covers else "the whole task"
+        where = f"turn {covers['turn'] + 1}" if isinstance(covers, dict) and "turn" in covers else "the whole task"
         v |= {"id": f"{rubric}:{j['id']}", "model": j.get("value"), "metric": f"{rubric}: {j.get('metric')}",  # as the score names it
               "question": f"{j['criterion']}, of {where}" + (f", seat {j['seat']}" if j.get("seat") else ""),
-              "cites": [f"turn {c.get('turn')}: {c.get('note', '')}" for c in j.get("cites", [])]
+              "criterion": j["criterion"], "covers": covers, "seat": j.get("seat"),
+              "turn_cites": j.get("cites", []),
+              "cites": [f"turn {c['turn'] + 1}: {c.get('note', '')}" for c in j.get("cites", [])]
                        + [f"file {e.get('path')} (revision {e.get('revision')})" for e in j.get("evidence", []) if isinstance(e, dict)]}
     return v
 
@@ -612,7 +617,9 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
         score = {"not_scored": f"no score row under the judge profile {profile!r}" if profile else "not scored yet"}
     judgments = [_finding(j, rubric or "(unnamed)") for rubric in world.rubrics(profile)
                  for j in world.judgments(judging(profile, rubric), ep_id)]
+    payload = ep.state.get("task", {}).get("payload", {})
     return {"run": {"name": world.name}, "task_id": ep.task_id, "kind": _kind(ep), "row": _row_fields(ep), "split": ep.split,
+            "title": payload.get("title"), "description": payload.get("description"), "request": payload.get("request"),
             "episodes": [_episode_view(ep, None, score, judgments, None)], "elsewhere": [],
             "profile": profile, "profiles": world.profiles()}
 

@@ -444,7 +444,7 @@ function Calls({ ep }: { ep: Episode }) {
   )
 }
 
-function CallView({ call, n }: { call: Call; n: number }) {
+export function CallView({ call, n }: { call: Call; n: number }) {
   return (
     <div className="space-y-2 border-l-2 pl-4">
       <div className="text-xs text-muted-foreground tabular-nums">

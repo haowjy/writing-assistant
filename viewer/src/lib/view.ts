@@ -32,6 +32,11 @@ export function useHidden(): Set<string> {
 export const shortTask = (taskId: string, suite: string, kind: string) =>
   taskId.replace(`${suite}:${kind}:`, "").replace(`${suite}:`, "")
 
+export function readable(value: string) {
+  const text = value.replace(/[_-]+/g, " ")
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
 // Metrics folded behind "All metrics": the same for every kind, so they would bury the outcome.
 export const isProfile = (m: string) =>
   m.startsWith("readability_") || m.startsWith("overlap_") || m === "output_words"

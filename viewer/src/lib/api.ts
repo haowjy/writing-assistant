@@ -88,6 +88,10 @@ export type Judgment = {
   b_is?: string | null
   /** a finding of a judge that read the whole rollout: the turns and files it cites */
   cites?: string[]
+  criterion?: string
+  covers?: "task" | { turn: number }
+  seat?: string | null
+  turn_cites?: { turn: number; note: string }[]
 }
 
 export type ToolCall = {
@@ -109,7 +113,7 @@ export type Call = {
 
 export type Turn = { actor: string; turn_idx: number | null; message: string | null; calls: Call[] }
 
-export type EventView = { idx: number; actor: string; kind: string; text: string; seen_by: string[] }
+export type EventView = { idx: number; actor: string; kind: string; text: string; seen_by: string[]; turn_idx?: number }
 
 export type Score = {
   not_scored?: string
@@ -148,6 +152,9 @@ export type Episode = {
 }
 
 export type Family = {
+  title?: string | null
+  description?: string | null
+  request?: string | null
   run: RunSummary
   profile: string
   profiles: string[]
@@ -292,6 +299,8 @@ export type WorldGroup = {
 
 export type WorldSituation = {
   name: string
+  title?: string | null
+  description?: string | null
   suite: string
   kind: string
   request: string | null
