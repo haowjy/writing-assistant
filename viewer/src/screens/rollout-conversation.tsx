@@ -1,4 +1,4 @@
-import { Brain, ChevronRight, Info, LockKeyhole, Wrench } from "lucide-react"
+import { Brain, ChevronRight, CircleAlert, Info, LockKeyhole, Wrench } from "lucide-react"
 import { Popover } from "radix-ui"
 import { useState } from "react"
 
@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/button"
 import { Bubble, BubbleContent } from "@/components/ui/bubble"
 import { Message as ChatMessage, MessageContent, MessageHeader } from "@/components/ui/message"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
+import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
 import type { Episode, EventView, Judgment, Turn } from "@/lib/api"
-import { readable } from "@/lib/view"
+import { readable, toolLabel } from "@/lib/view"
 import { CallView, Prose } from "@/screens/task"
 
 const listeners = new Intl.ListFormat("en")
@@ -89,10 +89,12 @@ function TurnFindings({ findings, turn, onVerdict }: { findings: Judgment[]; tur
 
 function TurnTrace({ turn }: { turn: Turn }) {
   const thought = turn.calls.some((call) => call.reasoning)
-  const tools = turn.calls.reduce((sum, call) => sum + call.tool_calls.length, 0)
-  if (!thought && !tools) return null
-  const toolLabel = `${tools} tool ${tools === 1 ? "call" : "calls"}`
-  const label = thought ? "Thought" : toolLabel
+  const tools = turn.calls.flatMap((call) => call.tool_calls)
+  const failed = tools.filter((tool) => tool.result?.ok === false).length
+  const available = turn.available_tools ?? []
+  if (!thought && !tools.length && !available.length) return null
+  const count = `${tools.length} tool ${tools.length === 1 ? "call" : "calls"}`
+  const label = thought ? "Thought" : tools.length ? count : "Available tools"
   return (
     <Trace>
       <Popover.Root>
@@ -100,13 +102,28 @@ function TurnTrace({ turn }: { turn: Turn }) {
           <TraceLine>
             <TraceIcon>{thought ? <Brain /> : <Wrench />}</TraceIcon>
             <TraceTitle>{label}</TraceTitle>
-            {thought && tools > 0 && <TraceDescription>· {toolLabel}</TraceDescription>}
+            {thought && tools.length > 0 && <TraceDescription>· {count}</TraceDescription>}
+            {failed > 0 && <TraceDescription className="text-destructive">· {failed} failed</TraceDescription>}
             <TraceIcon><ChevronRight /></TraceIcon>
           </TraceLine>
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Content aria-label={`Thought and tools for turn ${(turn.turn_idx ?? 0) + 1}`} align="start" sideOffset={5} collisionPadding={12}
             className="z-50 max-h-[min(28rem,var(--radix-popover-content-available-height))] w-[min(34rem,var(--radix-popover-content-available-width))] space-y-4 overflow-y-auto overscroll-contain rounded-lg border bg-popover p-4 text-popover-foreground shadow-md">
+            {!!available.length && (
+              <Trace>
+                <TraceCollapsible>
+                  <TraceCollapsibleTrigger>
+                    <TraceLine><TraceIcon><Wrench /></TraceIcon><TraceTitle>Available tools ({available.length})</TraceTitle></TraceLine>
+                  </TraceCollapsibleTrigger>
+                  <TraceCollapsibleContent>
+                    <ul className="space-y-1 text-sm">
+                      {available.map((tool) => <li key={tool}>{toolLabel(tool)} <code className="text-xs">({tool})</code></li>)}
+                    </ul>
+                  </TraceCollapsibleContent>
+                </TraceCollapsible>
+              </Trace>
+            )}
             {turn.calls.map((call, i) => <CallView key={i} call={call} n={i + 1} inPopover />)}
           </Popover.Content>
         </Popover.Portal>
@@ -141,6 +158,7 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
   const thread = messages(ep)
   if (!thread.length) return <p className="py-6 text-sm text-muted-foreground">No conversation was recorded.</p>
   const seats = Object.keys(ep.actors)
+  const name = (actor: string) => ep.actor_names?.[actor] ?? readable(actor)
   return (
     <ol aria-label="Conversation transcript" className="space-y-4">
       {thread.map(({ id, actor, events, turn }) => {
@@ -150,6 +168,9 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
           ((typeof finding.covers === "object" && finding.covers.turn === idx) || finding.turn_cites?.some((cite) => cite.turn === idx)))
         const unsent = events.some((event) => event.kind === "say") ? undefined : turn?.calls.at(-1)?.response
         const hasPrivate = events.some((event) => event.kind === "say" && seats.some((seat) => seat !== actor && !event.seen_by.includes(seat)))
+        const lastCall = turn?.calls.at(-1)
+        const stopped = lastCall?.finish_reason === "length" ? "Token limit reached"
+          : lastCall?.finish_reason === "unparseable_tool_call" ? "Tool arguments were invalid JSON" : null
         const reply = (
           <div className="space-y-2 wrap-break-word" data-slot="message-reply">
             {events.map((event) => {
@@ -158,7 +179,7 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
               return (
                 <div key={event.idx}>
                   {addressed && <p className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <LockKeyhole className="size-3 shrink-0" aria-hidden="true" /> Heard only by {audience.length ? listeners.format(audience.map(readable)) : readable(actor)}
+                    <LockKeyhole className="size-3 shrink-0" aria-hidden="true" /> Heard only by {audience.length ? listeners.format(audience.map(name)) : name(actor)}
                   </p>}
                   {hasPrivate && event.kind === "say" && !addressed && <p className="mb-1 text-xs text-muted-foreground">Public reply</p>}
                   {event.kind === "say" ? <Prose text={event.text} small /> : <p className="text-sm text-muted-foreground">{event.text}</p>}
@@ -171,7 +192,10 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
                 <Prose text={unsent} small />
               </div>
             )}
-            {!events.length && !unsent && <p className="text-sm text-muted-foreground">No reply recorded</p>}
+            {stopped && <p className="flex items-center gap-1.5 text-sm text-destructive"><CircleAlert className="size-4 shrink-0" aria-hidden="true" />
+              {stopped}{lastCall?.finish_reason === "length" && lastCall.usage?.output_tokens != null && ` · ${lastCall.usage.output_tokens} output tokens`}
+            </p>}
+            {!events.length && !unsent && !stopped && <p className="text-sm text-muted-foreground">No reply recorded</p>}
           </div>
         )
         return (
@@ -179,7 +203,7 @@ export function RolloutConversation({ ep, onVerdict }: { ep: Episode; onVerdict:
             <ChatMessage align={turn ? "start" : "end"}>
               <MessageContent className="gap-1">
                 <MessageHeader className={`flex-wrap gap-x-2 ${turn ? "min-h-7 px-0" : ""}`}>
-                  <span className="font-semibold text-foreground">{readable(actor)}</span>
+                  <span className="font-semibold text-foreground">{name(actor)}</span>
                   {idx != null && <span>Turn {idx + 1}</span>}
                   {idx != null && findings.length > 0 && <TurnFindings findings={findings} turn={idx} onVerdict={onVerdict} />}
                 </MessageHeader>

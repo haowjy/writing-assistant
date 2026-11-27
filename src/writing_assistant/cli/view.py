@@ -49,7 +49,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
-from writing_assistant.episode import Episode, strings
+from writing_assistant.episode import CallRecord, Episode, strings
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
@@ -188,58 +188,57 @@ def written(ep: Episode) -> list[dict[str, str]]:
     return out
 
 
-def _tool_result(content: Any) -> dict[str, Any]:
-    """A tool result as {summary, text}: a read's file text apart from the rest of the JSON."""
+def _tool_result(content: Any) -> dict[str, Any] | None:
+    """Expose the recorded outcome and keep a read's file text separate from the JSON."""
+    if content is None:
+        return None
     try:
         data = json.loads(content) if isinstance(content, str) else content
     except json.JSONDecodeError:
-        return {"summary": "", "text": content}
-    if isinstance(data, dict) and isinstance(data.get("text"), str):
-        rest = {k: v for k, v in data.items() if k != "text"}
-        return {"summary": json.dumps(rest, ensure_ascii=False), "text": data["text"]}
-    return {"summary": json.dumps(data, ensure_ascii=False, indent=1), "text": ""}
+        return {"ok": None, "error": None, "summary": "", "text": content}
+    fields = data if isinstance(data, dict) else {}
+    ok = fields.get("ok")
+    error = fields.get("error")
+    body = fields.get("text")
+    if isinstance(body, str):
+        data = {k: v for k, v in fields.items() if k != "text"}
+    return {"ok": ok if isinstance(ok, bool) else None, "error": error if isinstance(error, str) else None,
+            "summary": json.dumps(data, ensure_ascii=False, indent=2), "text": body if isinstance(body, str) else ""}
 
 
 def _turns(ep: Episode) -> list[dict[str, Any]]:
     """Each delivery with the calls that served it; calls outside a delivery come last."""
-    # A seat's tool events are its results in the order it called (`rollout_evidence` pairs them
-    # so too). A call id says nothing across seats, or across one seat's turns: hosts repeat them.
-    # A record with an event missing falls back to the results the seat's next call was sent.
-    by_id = {(c.actor, m.get("tool_call_id")): m.get("content") for c in ep.calls for m in c.messages if m.get("role") == "tool"}
-    events = defaultdict(list)
-    for e in ep.events:
-        if e.kind == "tool":
-            events[e.actor].append(e.data.get("result"))
-    made = defaultdict(int)
-    for c in ep.calls:
-        made[c.actor] += len(c.tool_calls)
-    seen: dict[str, int] = defaultdict(int)
-
-    def call_view(c: Any) -> dict[str, Any]:
+    def call_view(c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
+        # Tool call IDs can repeat. Read the events from this call's own span, or
+        # the results appended to its messages before the next call by this seat.
+        end = following.at_event if following is not None else len(ep.events)
+        events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
+        replies = {}
+        if following is not None and following.actor == c.actor and following.messages[:len(c.messages)] == c.messages:
+            replies = {m.get("tool_call_id"): m.get("content") for m in following.messages[len(c.messages):] if m.get("role") == "tool"}
         tools = []
-        for t in c.tool_calls:
-            k = seen[c.actor]
-            seen[c.actor] += 1
-            if made[c.actor] == len(events[c.actor]):
-                result = _tool_result(events[c.actor][k])
-            elif (c.actor, t.get("id")) in by_id:
-                result = _tool_result(by_id[c.actor, t["id"]])
-            else:
-                result = None
+        for i, t in enumerate(c.tool_calls):
+            event = events[i] if i < len(events) else None
+            recorded = None
+            if event and event.data.get("name") == t.get("name") and event.data.get("args") == t.get("arguments"):
+                recorded = event.data.get("result")
+            result = _tool_result(recorded if recorded is not None else replies.get(t.get("id")))
             tools.append({"name": t.get("name"), "arguments": t.get("arguments"), "result": result})
         return {"actor": c.actor, "endpoint": c.endpoint, "finish_reason": c.finish_reason, "usage": c.usage,
                 "reasoning": c.reasoning, "response": c.response, "tool_calls": tools,
                 "served": c.ext.get("served")}
 
-    calls = [call_view(c) for c in ep.calls]
+    calls = [call_view(c, ep.calls[i + 1] if i + 1 < len(ep.calls) else None) for i, c in enumerate(ep.calls)]
     out = []
     for e in ep.events:
         if e.kind == "deliver":
             idx = e.data["turn_idx"]
+            mine = [(c, item) for c, item in zip(ep.calls, calls, strict=True) if c.actor == e.actor and c.turn_idx == idx]
+            available = list(dict.fromkeys(name for c, _ in mine for name in c.tools_advertised))
             out.append({"actor": e.actor, "turn_idx": idx, "message": e.data["message"],
-                        "calls": [v for c, v in zip(ep.calls, calls, strict=True) if c.actor == e.actor and c.turn_idx == idx]})
+                        "available_tools": available, "calls": [item for _, item in mine]})
     if loose := [v for c, v in zip(ep.calls, calls, strict=True) if c.turn_idx is None]:
-        out.append({"actor": "", "turn_idx": None, "message": None, "calls": loose})
+        out.append({"actor": "", "turn_idx": None, "message": None, "available_tools": [], "calls": loose})
     return out
 
 
@@ -407,7 +406,8 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
     (turns and calls), its files, its scores and the judge items behind them."""
     scene = ep.state.get("scene", {}) if isinstance(ep.state.get("scene"), dict) else {}
     v = {"ep_id": ep.ep_id, "condition": ep.condition, "twin_of": twin_of, "status": ep.status,
-         "failure": ep.failure_reason, "actors": ep.actors, "meta": {k: ep.meta.get(k) for k in
+         "failure": ep.failure_reason, "actors": ep.actors, "actor_names": ep.state.get("seat_names", {}),
+         "meta": {k: ep.meta.get(k) for k in
                                                                     ("temperature", "max_tokens", "code", "harness")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
          "events": [{"idx": e.idx, "actor": e.actor, "kind": e.kind, "text": _event_text(e),

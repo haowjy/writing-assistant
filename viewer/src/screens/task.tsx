@@ -3,7 +3,7 @@
 // (`?compare=1`); a verdict opens in a sheet (`?verdict=<id>`).
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
-import { Brain, ChevronDown, ChevronLeft, ChevronRight, Columns2, Wrench } from "lucide-react"
+import { Brain, ChevronDown, ChevronLeft, ChevronRight, Columns2 } from "lucide-react"
 import { useEffect, type ReactNode } from "react"
 
 import { PageHeader } from "@/components/frame"
@@ -28,7 +28,8 @@ import {
   type Judgment,
 } from "@/lib/api"
 import { taskRows, useKindEpisodes } from "@/lib/tasks"
-import { answerText, fmt, isProfile, readable, shortTask, useScopeRuns } from "@/lib/view"
+import { answerText, fmt, isProfile, shortTask, useScopeRuns } from "@/lib/view"
+import { ToolCallView } from "@/screens/tool-call"
 import type { TaskSearch } from "@/router"
 
 const FROM = "/$suite/$split/task/$task/$arm" as const
@@ -462,31 +463,7 @@ export function CallView({ call, n, inPopover = false }: { call: Call; n: number
           </TraceCollapsibleContent>
         </TraceCollapsible>
       )}
-      {call.tool_calls.map((tc, i) => {
-        const args = tc.arguments
-        const path = args && typeof args === "object" && "path" in args && typeof args.path === "string" ? args.path : ""
-        return (
-          <TraceCollapsible key={i}>
-            <TraceCollapsibleTrigger>
-              <TraceLine>
-                <TraceIcon><Wrench /></TraceIcon>
-                <TraceTitle>{readable(tc.name.replace(/^episode_/, ""))}{path && ` ${path}`}</TraceTitle>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent className="space-y-1 text-xs wrap-anywhere">
-              <code>{tc.name}({typeof args === "string" ? args : JSON.stringify(args)})</code>
-              {tc.result ? (
-                <pre className={`rounded-md bg-muted/40 p-2 whitespace-pre-wrap ${inPopover ? "" : "max-h-48 overflow-auto overscroll-contain"}`}>
-                  {tc.result.summary}
-                  {tc.result.text && `\n\n${tc.result.text}`}
-                </pre>
-              ) : (
-                <p className="text-muted-foreground">No result recorded.</p>
-              )}
-            </TraceCollapsibleContent>
-          </TraceCollapsible>
-        )
-      })}
+      {call.tool_calls.map((tool, i) => <ToolCallView key={i} tool={tool} inPopover={inPopover} />)}
     </Trace>
   )
 }

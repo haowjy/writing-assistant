@@ -7,6 +7,7 @@ from itertools import count
 
 import pytest
 
+from writing_assistant.cli.view import _turns
 from writing_assistant.episode import Episode, rollout_evidence
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import Task
@@ -118,6 +119,32 @@ async def test_an_addressed_line_reaches_its_listeners_and_its_speaker_and_nobod
     errors = [e.data["result"].get("error") for e in ep.events if e.kind == "tool"]
     assert errors == ["no seat named zed; the seats are gm, ana, bo, cy", "a seat cannot address itself", "it is addressed to nobody", None]
     assert (ep.state["converse"]["turns"], ep.state["converse"]["ended"]) == (6, "turn_budget")
+
+
+async def test_named_private_replies_route_to_the_right_character_and_show_their_outcomes(fake_turn):
+    seats = {
+        "gm": {"cast": "scripted", "name": "Eda Bell"},
+        "clerk": {"cast": SUBJECT, "name": "Mara Sen"},
+        "dockhand": {"cast": "counterpart", "name": "Tom Rook"},
+        "runner": {"cast": "counterpart", "name": "Tom"},
+    }
+    replies = [
+        {"tool_calls": [say_to(["Tom"], "Wrong Tom.")]},
+        {"tool_calls": [say_to([" TOM  ROOK ", "Tom Rook"], "Hold the rope."), say_to(["Eda"], "Watch the gate.")]},
+        "We cross at dawn.",
+    ]
+    turn = fake_turn({"subject-endpoint": replies, "other-endpoint": ["Agreed.", "I'll wait."]}, converse.TOOLS, CAST)
+    ep = await played(talk(seats, 4), turn)
+    heard = dict(deliveries(ep))
+    assert heard["clerk"] == "Eda Bell: Plan the crossing."
+    assert "Mara Sen (to Tom Rook): Hold the rope." in heard["dockhand"]
+    assert "Hold the rope." not in heard["runner"]
+    assert "Wrong Tom." not in {e.data["text"] for e in ep.events if e.kind == "say"}
+    calls = _turns(ep)[0]
+    assert "say_to" in calls["available_tools"]
+    results = [tool["result"] for call in calls["calls"] for tool in call["tool_calls"]]
+    assert [result["ok"] for result in results] == [False, True, True]
+    assert "Which Tom?" in results[0]["error"]
 
 
 async def test_two_seats_that_only_whisper_to_each_other_stop_at_the_turn_budget(fake_turn):

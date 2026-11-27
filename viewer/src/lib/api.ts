@@ -97,7 +97,7 @@ export type Judgment = {
 export type ToolCall = {
   name: string
   arguments: unknown
-  result: { summary: string; text: string } | null
+  result: { ok: boolean | null; error: string | null; summary: string; text: string } | null
 }
 
 export type Call = {
@@ -111,7 +111,7 @@ export type Call = {
   served: string | null
 }
 
-export type Turn = { actor: string; turn_idx: number | null; message: string | null; calls: Call[] }
+export type Turn = { actor: string; turn_idx: number | null; message: string | null; available_tools: string[]; calls: Call[] }
 
 export type EventView = { idx: number; actor: string; kind: string; text: string; seen_by: string[]; turn_idx?: number }
 
@@ -138,6 +138,7 @@ export type Episode = {
   status: string
   failure: string | null
   actors: Record<string, string>
+  actor_names: Record<string, string>
   meta: Record<string, unknown>
   system: Record<string, string>
   written: { label: string; text: string }[]

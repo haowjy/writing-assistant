@@ -123,8 +123,15 @@ def _heard(ep: Episode, seat: str) -> str:
     """What `seat` is delivered: the lines of others it was shown since its last delivery."""
     events = ep.view(seat).events
     since = max((e.idx for e in events if e.kind == "deliver" and e.actor == seat), default=-1)
-    return "\n\n".join(f"{e.actor}{' (to ' + ', '.join(e.data['to']) + ')' if 'to' in e.data else ''}: {e.data['text']}"
-                       for e in events[since + 1:] if e.kind == "say" and e.actor != seat)
+    names = ep.state.get("seat_names", {})
+    lines = []
+    for e in events[since + 1:]:
+        if e.kind != "say" or e.actor == seat:
+            continue
+        speaker = names.get(e.actor, e.actor)
+        addressed = ", ".join(names.get(actor, actor) for actor in e.data.get("to", []))
+        lines.append(f"{speaker}{f' (to {addressed})' if addressed else ''}: {e.data['text']}")
+    return "\n\n".join(lines)
 
 
 def _end(ep: Episode, actor: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -135,7 +142,18 @@ def _end(ep: Episode, actor: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _say_to(ep: Episode, actor: str, args: dict[str, Any]) -> dict[str, Any]:
-    to = list(dict.fromkeys(args["seats"]))
+    recipients = args["seats"]
+    if names := ep.state.get("seat_names"):
+        recipients = []
+        for requested in args["seats"]:
+            name = " ".join(requested.split()).casefold()
+            matches = [seat for seat, full in names.items() if name in (full.casefold(), full.split()[0].casefold())]
+            if len(matches) != 1:
+                problem = f"Which {requested}? Use the full name" if matches else f"No character named {requested}"
+                choices = ", ".join(names[seat] for seat in matches) if matches else ", ".join(names.values())
+                return {"ok": False, "error": f"{problem}. Names: {choices}."}
+            recipients.append(matches[0])
+    to = list(dict.fromkeys(recipients))
     if refused := _refused(ep.state["converse"]["seats"], actor, to):
         return {"ok": False, "error": refused}
     _say(ep, actor, args["text"], to)
@@ -154,10 +172,9 @@ TOOLS: ToolTable = {
     ),
     "say_to": (
         schema("say_to",
-               "Say a line that only the seats you name hear; they are told it was addressed to them. Your reply "
-               "at the end of your turn is still what you say to everyone who hears you: leave it empty to say nothing more. "
-               "Name at least one seat at the table, and not yourself.",
-               {"seats": {"type": "array", "items": {"type": "string"}, "description": "The seats that hear the line."},
+               "Say something privately to one or more characters by name. Your final reply is public. "
+               "Leave it empty if the private line is all you want to say.",
+               {"seats": {"type": "array", "items": {"type": "string"}, "description": "Names of the characters who should hear the line."},
                 "text": {"type": "string", "minLength": 1, "description": "The line."}},
                ["seats", "text"]),
         _say_to,

@@ -18,6 +18,7 @@ are `<dimension>.<criterion>` on 0 to 1, per seat (`.<seat>`) when the subject h
         "max_turns": int,               # lines spoken by all seats together, the request included
         "seats": {seat: {               # in table order, which is speaking order
             "cast": "scripted" | "subject" | another cast name,
+            "name": str,                # optional character name shown in the conversation and used by say_to
             "brief": str,               # a model seat's system prompt
             "heard_by": [seat, ...],    # who hears this seat's lines (default: everyone)
             "reads": [path, ...],       # restricted files of the position this seat may read
@@ -102,7 +103,12 @@ class Situations:
         ep.actors = {seat: s["cast"] for seat, s in seats.items()}
         models = {seat: s for seat, s in seats.items() if s["cast"] != "scripted"}
         ep.actor_tools = {seat: s.get("tools", [*WORKSPACE_TOOLS, *converse.TOOLS]) for seat, s in models.items()}
-        ep.state["system_prompts"] = {seat: s["brief"] for seat, s in models.items()}
+        names = {}
+        if any(s.get("name") for s in seats.values()):
+            names = {seat: " ".join((s.get("name") or seat).split()) or seat for seat, s in seats.items()}
+        ep.state["seat_names"] = names
+        roster = f"\nPeople here: {', '.join(names.values())}." if names else ""
+        ep.state["system_prompts"] = {seat: s["brief"] + roster for seat, s in models.items()}
         ep.state["sampling"] = {seat: s["sampling"] for seat, s in models.items() if "sampling" in s}
         ep.state["heard_by"] = {seat: s["heard_by"] for seat, s in seats.items() if "heard_by" in s}
         restricted = ep.state.get("file_acl", {})
