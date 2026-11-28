@@ -45,6 +45,7 @@ import {
   situationHeadline,
   statusBadgeClass,
   statusDotClass,
+  statusLabel,
   taskTitle,
 } from "@/screens/world/utils"
 import { WorldTopBar } from "@/screens/world/world-topbar"
@@ -92,7 +93,7 @@ export function WorldCompare({
     situation && isRoleplay(situation) ? "conversation" : "kb"
   const [userTab, setUserTab] = useState<"kb" | "conversation" | "judging" | null>(null)
   const tab = userTab ?? defaultTab
-  const [fileMode, setFileMode] = useState<FileMode>("diff")
+  const [userFileMode, setUserFileMode] = useState<FileMode | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [showThinking, setShowThinking] = useState(false)
 
@@ -130,6 +131,14 @@ export function WorldCompare({
   }, [famA, famB])
 
   const activePath = selectedPath && allPaths.includes(selectedPath) ? selectedPath : (allPaths[0] ?? null)
+  // Default to readable prose when comparing new files or manuscript drafts; diff for edited notes/outlines.
+  const defaultFileMode: FileMode =
+    activePath &&
+    (activePath.startsWith("manuscript/") ||
+      (!famA?.workspace?.initial_files[activePath] && !famB?.workspace?.initial_files[activePath]))
+      ? "read"
+      : "diff"
+  const fileMode = userFileMode ?? defaultFileMode
 
   const statsA = episodeA && famA ? compactRolloutChip(episodeA, famA) : null
   const statsB = episodeB && famB ? compactRolloutChip(episodeB, famB) : null
@@ -164,7 +173,7 @@ export function WorldCompare({
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
                         <span>A: {rolloutLabel(r.ep_id, i)}</span>
-                        <span className="text-muted-foreground">{r.status}</span>
+                        <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>
                   ))}
@@ -191,7 +200,7 @@ export function WorldCompare({
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
                         <span>B: {rolloutLabel(r.ep_id, i)}</span>
-                        <span className="text-muted-foreground">{r.status}</span>
+                        <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>
                   ))}
@@ -248,14 +257,14 @@ export function WorldCompare({
 
             <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeA.status)}`}>
-                A {labelA}: {episodeA.status} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
+                A {labelA}: {statusLabel(episodeA.status)} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
                 {statsA && statsA.judgeErr > 0
                   ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge error" : "judge errors"}`
                   : ""}
               </Badge>
               <span className="text-muted-foreground">vs</span>
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeB.status)}`}>
-                B {labelB}: {episodeB.status} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
+                B {labelB}: {statusLabel(episodeB.status)} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
                 {statsB && statsB.judgeErr > 0
                   ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge error" : "judge errors"}`
                   : ""}
@@ -283,7 +292,7 @@ export function WorldCompare({
                     size="sm"
                     spacing={0}
                     value={fileMode}
-                    onValueChange={(v) => v && setFileMode(v as FileMode)}
+                    onValueChange={(v) => v && setUserFileMode(v as FileMode)}
                     aria-label="Compare file view"
                   >
                     <ToggleGroupItem value="diff" className="h-7 px-2 text-xs">

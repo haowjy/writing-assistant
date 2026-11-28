@@ -35,7 +35,7 @@ function firstSentence(text: string): { head: string; rest: string } {
 /** Distinct situation headline & labeled prompt/opening line (never duplicates Task Type or chops mid-sentence). */
 export function situationHeadline(
   situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
-  maxLen = 68,
+  maxLen = 96,
 ): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
   const typeInfo = taskTypeInfo(situation)
   const typeLabel = typeInfo.label.toLowerCase()
@@ -238,6 +238,13 @@ export function humanEndedBy(endedBy?: string | null): string {
     failed: "Error",
   }
   return map[endedBy] ?? readable(endedBy)
+}
+
+export function statusLabel(status: string): string {
+  if (status === "completed") return "Completed"
+  if (status === "truncated") return "Cut off"
+  if (status === "failed") return "Failed"
+  return readable(status)
 }
 
 export function statusDotClass(status: string): string {

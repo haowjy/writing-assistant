@@ -327,18 +327,18 @@ export function WorldOverview({
                   </span>
                 )}
 
-                <Button
-                  variant={railOpen ? "secondary" : "outline"}
-                  size="xs"
-                  className="h-7 gap-1.5 px-2 text-xs tabular-nums"
-                  onClick={() => setRailOpen((o) => !o)}
-                  aria-expanded={railOpen}
-                >
-                  <GitBranch className="size-3" aria-hidden="true" />
-                  <span>
-                    {states.length} {states.length === 1 ? "state" : "states"}
-                  </span>
-                </Button>
+                {states.length > 1 && (
+                  <Button
+                    variant={railOpen ? "secondary" : "outline"}
+                    size="xs"
+                    className="h-7 gap-1.5 px-2 text-xs tabular-nums"
+                    onClick={() => setRailOpen((o) => !o)}
+                    aria-expanded={railOpen}
+                  >
+                    <GitBranch className="size-3" aria-hidden="true" />
+                    <span>{states.length} states</span>
+                  </Button>
+                )}
               </>
             )}
           </>
@@ -592,18 +592,19 @@ function SituationBlock({
           {title && <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>}
 
           {extraCount > 0 && (
-            <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] font-normal">
+            <Button
+              variant="secondary"
+              size="xs"
+              className="h-5 gap-1 px-1.5 font-mono text-[10px] font-normal"
+              onClick={onOpenStartKb}
+              title="Inspect the extra starting files added for this situation"
+            >
               +{extraCount} {extraCount === 1 ? "file" : "files"}
-            </Badge>
+            </Button>
           )}
 
           <div className="ml-auto flex flex-wrap items-center gap-2.5">
             {singleGroup && <GroupSummaryMeta group={singleGroup} showRound={multipleRounds} />}
-            {extraCount > 0 && (
-              <Button variant="outline" size="xs" className="h-6 text-xs" onClick={onOpenStartKb}>
-                Start KB
-              </Button>
-            )}
             {allRollouts.length >= 2 && (
               <Button
                 variant="outline"
@@ -931,15 +932,20 @@ function GroupTable({
                   const total = group.rollouts.length
                   const partial = stat.n < total
                   const hasSpread = Math.abs(stat.max - stat.min) > 1e-6
+                  const saturated = total >= 2 && stat.n === total && !hasSpread && stat.mean >= 1
                   return (
                     <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <div className="ml-auto inline-flex cursor-help flex-col items-end leading-tight">
                             <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
-                            {(hasSpread || partial) && (
+                            {(hasSpread || partial || saturated) && (
                               <span className="text-[10px] text-muted-foreground">
-                                {hasSpread ? `${fmt(stat.min, 2)}–${fmt(stat.max, 2)}` : `n=${stat.n}/${total}`}
+                                {hasSpread
+                                  ? `${fmt(stat.min, 2)}–${fmt(stat.max, 2)}`
+                                  : partial
+                                    ? `n=${stat.n}/${total}`
+                                    : "no variance"}
                               </span>
                             )}
                           </div>
@@ -992,7 +998,12 @@ function OutputSummary({ rollout: r, roleplay }: { rollout: WorldRollout; rolepl
   return (
     <span className="text-foreground tabular-nums">
       {turns}
-      {r.private_lines ? <span className="text-muted-foreground"> · {r.private_lines} private</span> : null}
+      {r.private_lines ? (
+        <span className="text-muted-foreground">
+          {" "}
+          · {r.private_lines} {r.private_lines === 1 ? "private line" : "private lines"}
+        </span>
+      ) : null}
     </span>
   )
 }
@@ -1039,7 +1050,7 @@ function ScoreCard({
           search={toJudging}
           onClick={(e) => e.stopPropagation()}
           className={`rounded-sm hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
-            value !== undefined ? (muted ? "font-normal text-muted-foreground" : metricValueClass(value)) : ""
+            value !== undefined ? (muted ? "font-normal text-foreground/75" : metricValueClass(value)) : ""
           }`}
         >
           {sc.error || value === undefined ? (

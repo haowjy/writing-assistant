@@ -25,6 +25,7 @@ import {
   formatCharsCompact,
   formatErrorValue,
   normalizeRecipients,
+  statusLabel,
 } from "@/screens/world/utils"
 
 type TimelineItem =
@@ -142,18 +143,11 @@ export function TrajectoryTimeline({
   const findingsByTurn = useMemo(() => {
     const map = new Map<number, Judgment[]>()
     for (const f of episode.judgments ?? []) {
-      const turns = new Set<number>()
-      if (f.covers && typeof f.covers === "object" && "turn" in f.covers) {
-        turns.add(f.covers.turn)
-      }
-      for (const cite of f.turn_cites ?? []) {
-        turns.add(cite.turn)
-      }
-      for (const t of turns) {
-        const list = map.get(t) ?? []
-        list.push(f)
-        map.set(t, list)
-      }
+      // Only attach turn-scoped rubrics to individual turns; whole-task rubrics belong once in Judging.
+      if (!(f.covers && typeof f.covers === "object" && "turn" in f.covers)) continue
+      const list = map.get(f.covers.turn) ?? []
+      list.push(f)
+      map.set(f.covers.turn, list)
     }
     return map
   }, [episode.judgments])
@@ -170,7 +164,7 @@ export function TrajectoryTimeline({
           className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/35 bg-destructive/8 px-3 py-1.5 text-xs text-destructive"
         >
           <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="font-semibold capitalize">{episode.status}:</span>
+          <span className="font-semibold">{statusLabel(episode.status)}:</span>
           <span className="min-w-0 flex-1 truncate">
             {episode.failure || "Rollout did not complete."}
           </span>
@@ -421,8 +415,6 @@ function ActorTurnMessage({
   if (summary.listed && summary.readPaths.length === 0) activityBits.push("Listed files")
   if (summary.readPaths.length === 1) activityBits.push(`Read ${basename(summary.readPaths[0])}`)
   else if (summary.readPaths.length > 1) activityBits.push(`Read ${summary.readPaths.length} files`)
-  if (summary.editedPaths.length === 1) activityBits.push(`Edited ${basename(summary.editedPaths[0])}`)
-  else if (summary.editedPaths.length > 1) activityBits.push(`Edited ${summary.editedPaths.length} files`)
   if (summary.otherTools.length > 0) {
     activityBits.push(
       summary.otherTools.length === 1
@@ -431,7 +423,9 @@ function ActorTurnMessage({
     )
   }
 
-  const hasActivity = activityBits.length > 0
+  // Under an actor POV lens, hide other actors' internal thoughts and tool calls they couldn't observe.
+  const showInternals = !actorLens || isLensSelf
+  const hasActivity = showInternals && (activityBits.length > 0 || summary.editedPaths.length > 0)
 
   return (
     <li
@@ -477,31 +471,38 @@ function ActorTurnMessage({
         )}
       </div>
 
-      {/* Quiet folded activity line (Thought · Read N files · Edited M files) */}
+      {/* Quiet folded activity line (Thought · Read N files + clickable edited file chips) */}
       {hasActivity && (
         <Collapsible open={activityOpen} onOpenChange={setActivityOpen}>
           <div className="flex flex-wrap items-center gap-2">
-            <CollapsibleTrigger className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
-              <ChevronDown
-                className={`size-3 shrink-0 transition-transform ${activityOpen ? "rotate-0" : "-rotate-90"}`}
-                aria-hidden="true"
-              />
-              <span>{activityBits.join(" · ")}</span>
-            </CollapsibleTrigger>
+            {activityBits.length > 0 && (
+              <CollapsibleTrigger className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
+                <ChevronDown
+                  className={`size-3 shrink-0 transition-transform ${activityOpen ? "rotate-0" : "-rotate-90"}`}
+                  aria-hidden="true"
+                />
+                <span>{activityBits.join(" · ")}</span>
+              </CollapsibleTrigger>
+            )}
 
             {/* Quick clickable chips for edited files */}
-            {summary.editedPaths.map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => onSelectFile?.(p)}
-                className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
-                title={`Open ${p} in Final KB`}
-              >
-                <FilePenLine className="size-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                <span>{basename(p)}</span>
-              </button>
-            ))}
+            {summary.editedPaths.length > 0 && (
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-muted-foreground">Edited</span>
+                {summary.editedPaths.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => onSelectFile?.(p)}
+                    className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
+                    title={`Open ${p} in Final KB`}
+                  >
+                    <FilePenLine className="size-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                    <span>{basename(p)}</span>
+                  </button>
+                ))}
+              </span>
+            )}
           </div>
 
           <CollapsibleContent className="mt-2 space-y-2 rounded-md border border-dashed bg-muted/20 p-2.5 text-xs">
@@ -550,7 +551,7 @@ function ActorTurnMessage({
       )}
 
       {/* Global Thinking toggle: show thoughts cleanly inline when toggled on */}
-      {showThinking && summary.thoughts.length > 0 && (
+      {showInternals && showThinking && summary.thoughts.length > 0 && (
         <div className="space-y-2 rounded-md border border-dashed bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
           <div className="flex items-center gap-1.5 text-[11px] font-medium">
             <Brain className="size-3" aria-hidden="true" />
@@ -567,8 +568,8 @@ function ActorTurnMessage({
         </div>
       )}
 
-      {/* Failed tools & call errors ALWAYS stay visible inline */}
-      {summary.failedTools.map(({ callIdx, tool }, i) => {
+      {/* Failed tools & call errors ALWAYS stay visible inline (for the viewed actor or All actors) */}
+      {showInternals && summary.failedTools.map(({ callIdx, tool }, i) => {
         const args = tool.arguments && typeof tool.arguments === "object" ? (tool.arguments as Record<string, unknown>) : {}
         const rawRecipients = args.actors ?? args.seats
         const target =
@@ -601,7 +602,7 @@ function ActorTurnMessage({
         )
       })}
 
-      {summary.callAlerts.map((al, i) => (
+      {showInternals && summary.callAlerts.map((al, i) => (
         <div
           key={`ca-${i}`}
           className="flex flex-wrap items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-300"

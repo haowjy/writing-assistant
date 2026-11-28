@@ -336,7 +336,7 @@ export function MarkdownView({
             return (
               <pre
                 key={i}
-                className="overflow-x-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-5 text-foreground"
+                className="overflow-x-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground wrap-break-word"
               >
                 <code>{block.code}</code>
               </pre>

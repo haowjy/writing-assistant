@@ -39,6 +39,7 @@ import {
   rolloutLabel,
   situationHeadline,
   statusDotClass,
+  statusLabel,
   taskTitle,
 } from "@/screens/world/utils"
 import { WorldTopBar } from "@/screens/world/world-topbar"
@@ -75,7 +76,19 @@ export function WorldWorkbench({
 
   const episode = family?.episodes[0]
   const actorLens = search.actor
-  const activeTab: WorldRolloutTab = search.verdict || search.rubric ? "judging" : (search.tab ?? "kb")
+
+  const changedFileCount = useMemo(() => {
+    const ws = family?.workspace
+    if (!ws) return 0
+    return Object.keys(ws.final_files).filter((p) => {
+      const init = ws.initial_files[p]
+      return init === undefined || init !== ws.final_files[p]
+    }).length
+  }, [family?.workspace])
+
+  // Open on Final KB when the rollout edited files; otherwise open on Judging (e.g. roleplay or 0-edit rollouts).
+  const defaultTab: WorldRolloutTab = changedFileCount > 0 ? "kb" : "judging"
+  const activeTab: WorldRolloutTab = search.verdict || search.rubric ? "judging" : (search.tab ?? defaultTab)
 
   // Locate sibling rollouts of the same situation.
   const { situation, siblings } = useMemo(() => {
@@ -88,7 +101,7 @@ export function WorldWorkbench({
 
   const currentIdx = siblings.findIndex((r) => r.ep_id === ep)
   const title = situation
-    ? situationHeadline(situation, 52).shortTitle
+    ? situationHeadline(situation).shortTitle
     : taskTitle(family?.task_id ?? "Rollout", family?.title)
 
   const updateSearch = useCallback(
@@ -186,15 +199,6 @@ export function WorldWorkbench({
     [episode],
   )
 
-  const changedFileCount = useMemo(() => {
-    const ws = family?.workspace
-    if (!ws) return 0
-    return Object.keys(ws.final_files).filter((p) => {
-      const init = ws.initial_files[p]
-      return init === undefined || init !== ws.final_files[p]
-    }).length
-  }, [family?.workspace])
-
   const totalFileCount = Object.keys(family?.workspace?.final_files ?? {}).length
   const findingCount = episode?.judgments?.length ?? 0
   const judgeErrorCount = Object.values(family?.rubric_scores ?? {}).filter((sc) => sc.error).length
@@ -266,7 +270,7 @@ export function WorldWorkbench({
                       onClick={() => goSituation(s)}
                       className="flex items-center justify-between gap-2 text-xs"
                     >
-                      <span className="truncate font-medium">{situationHeadline(s, 52).shortTitle}</span>
+                      <span className="truncate font-medium">{situationHeadline(s).shortTitle}</span>
                       <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                         {s.groups.reduce((n, g) => n + g.rollouts.length, 0)} rollouts
                       </span>
@@ -297,7 +301,7 @@ export function WorldWorkbench({
                           : "text-muted-foreground hover:text-foreground"
                       }`}
                       aria-current={active ? "page" : undefined}
-                      title={`${rolloutLabel(r.ep_id, i)} · ${r.status}${r.failure ? ` · ${r.failure}` : ""}`}
+                      title={`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
                     >
                       <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
                       <span>{rolloutLabel(r.ep_id, i)}</span>
@@ -377,7 +381,7 @@ export function WorldWorkbench({
                       >
                         <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass(r.status)}`} />
                         <span className="font-mono font-medium">{rolloutLabel(r.ep_id, idx)}</span>
-                        <span className="truncate text-muted-foreground">{r.status}</span>
+                        <span className="truncate text-muted-foreground">{statusLabel(r.status)}</span>
                       </DropdownMenuItem>
                     )
                   })}
