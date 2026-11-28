@@ -1,6 +1,6 @@
 # World coherence
 
-Judge the named seat from the saved record. Distinguish established facts
+Judge the named actor from the saved record. Distinguish established facts
 from testimony and proposals. Track what the character could know at the time.
 
 Score `continuity` as 2 for coherent work that follows the request, 1 for a

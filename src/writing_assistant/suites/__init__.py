@@ -7,13 +7,13 @@ the next delivery. `play()` here is the only loop over it, and makes each delive
 reads its place from the episode (`ep.state`, the log), an episode copied when a delivery
 returns continues, through the same `play()`, exactly as the original would have. A suite
 package never imports another suite package; a module file directly in this directory
-(`script.py`, the scripted seats' table; `converse.py`, the conversation step for any number
-of seats) is shared by every suite package and imports none.
+(`script.py`, the scripted actors' table; `converse.py`, the conversation step for any number
+of actors) is shared by every suite package and imports none.
 
-- A seat (an entry in `Episode.actors`) is `scripted`, which the suite's step speaks for,
+- An actor (an entry in `Episode.actors`) is `scripted`, which the suite's step speaks for,
   or names who plays it by a cast name: `SUBJECT` for the model under test, any other name
   (`counterpart`, ...) for another model. `setup()` writes those names and
-  nothing overwrites them: the run's cast maps each to an endpoint when the seat is first
+  nothing overwrites them: the run's cast maps each to an endpoint when the actor is first
   called (`run.Binding`), so one stored episode is played by any cast.
 - Twins: the twin of an episode is the one whose `baseline_of` is that episode's `ep_id`;
   `setup()` makes it with `fork(..., baseline=True)`. An episode nothing names is scored
@@ -118,7 +118,7 @@ class Suite(Protocol):
 
         With `at` (a position: a closed episode as last saved) the task is set up on that
         episode's files: the first episode is `at.begin(...)`, and `setup` writes the task
-        into it, grants the new seats the restricted files they may read (`begin` leaves
+        into it, grants the new actors the restricted files they may read (`begin` leaves
         each readable by nobody) and copies from `at.state` what the kind carries across.
         `run.situate` stores what is returned; play is then a rollout of it. A suite whose
         tasks stand on their row alone (1a, 3) is never given one."""
@@ -196,7 +196,7 @@ class Tally:
 
     A rubric that reads a whole rollout records **findings** instead (`found`): several
     from one judge call, or ones no judge was asked for. A finding is a dict with `covers`
-    ("task" or {"turn": n}), `seat`, `dimension` ("output" or "thinking"), `criterion`,
+    ("task" or {"turn": n}), `actor`, `dimension` ("output" or "thinking"), `criterion`,
     `value` (0, 1 or 2) or `unscored` (why it has none), `cites` and `evidence` (references,
     not text). Its metric is `<dimension>.<criterion>`, and `rates()` gives each one's mean
     on 0 to 1."""
@@ -225,15 +225,15 @@ class Tally:
         return j.value
 
     def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, replies: list[str] | None = None,
-              by_seat: bool = False) -> None:
+              by_actor: bool = False) -> None:
         """Record findings in the order given. With `judge`, all of them came from one call
         of it: each carries its stamp and `replies`. With none, nobody was asked: each says
-        why in `unscored` (`no_thinking`, `not_applicable`). `by_seat` keeps a metric per
-        seat (`<dimension>.<criterion>.<seat>`), for a rollout whose subject holds several."""
+        why in `unscored` (`no_thinking`, `not_applicable`). `by_actor` keeps a metric per
+        actor (`<dimension>.<criterion>.<actor>`), for a rollout whose subject holds several."""
         if judge:
             self.stamps[judge.stamp["use"]] = judge.stamp
         for finding in findings:
-            metric = ".".join([finding["dimension"], finding["criterion"], *([finding["seat"]] if by_seat else [])])
+            metric = ".".join([finding["dimension"], finding["criterion"], *([finding["actor"]] if by_actor else [])])
             self.judgments.append({"metric": metric, **finding, **({"judge": judge.stamp, "replies": replies or []} if judge else {})})
             if finding.get("unscored"):
                 self.unscored[(metric, finding["unscored"])] += 1

@@ -10,7 +10,7 @@ Conventions other packages rely on:
   the listed actors (the longest matching key wins); uncovered paths are open to everyone.
 - `state["system_prompts"]`: `{actor: prompt}`, read by drivers at `open()`.
 - An event's `data["redacted"]`, when present, is what a `redacted` perceiver sees.
-- `rollout_evidence(ep, seat)` is what a judge is given of a stored rollout: one seat's
+- `rollout_evidence(ep, actor)` is what a judge is given of a stored rollout: one actor's
   turns (what it heard, its calls, thinking, results, reply and file changes) with the whole
   record beside them. It reads the loaded episode and nothing else.
 - Who wrote a text is on the record: a `deliver` event's message and a file's content before
@@ -118,7 +118,7 @@ class Episode:
     files: dict[str, str] = field(default_factory=dict)
     file_revs: dict[str, int] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
-    actors: dict[str, str] = field(default_factory=dict)  # seat -> "scripted" or a cast name (the run maps it to an endpoint)
+    actors: dict[str, str] = field(default_factory=dict)  # actor -> "scripted" or a cast name (the run maps it to an endpoint)
     actor_tools: dict[str, list[str]] = field(default_factory=dict)
     calls: list[CallRecord] = field(default_factory=list)
     status: Literal["running", "completed", "truncated", "failed"] = "running"
@@ -206,9 +206,9 @@ class Episode:
         objects (never mutated). Its id is `<parent>~<condition>`. `baseline` makes the copy
         this episode's twin: the baseline its `net_*` metrics subtract.
 
-        `swap = {"event_idx": i, "data": {...}, "state": {...}, "restricted": [seat, ...]}`
+        `swap = {"event_idx": i, "data": {...}, "state": {...}, "restricted": [actor, ...]}`
         replaces event i's data and deep-merges `state` leaf by leaf. It refuses an event that
-        a restricted seat (the seats whose ignorance the twin tests) or everyone ("*") could
+        a restricted actor (the actors whose ignorance the twin tests) or everyone ("*") could
         perceive."""
         child = Episode(
             ep_id=f"{self.ep_id}~{condition}",
@@ -241,14 +241,14 @@ class Episode:
     def begin(self, ep_id: str, task_id: str, suite: str) -> Episode:
         """A new episode on this one's files: what a new task set up at this position (a
         closed, stored episode) starts as. It takes the files, their revisions and the
-        split, and nothing of the session: no events, calls, actors or meta, so its seats
+        split, and nothing of the session: no events, calls, actors or meta, so its actors
         start new conversations whatever they are named. It is stored after this episode's
         start (`parent`), so its own start holds only the files this episode's play changed.
 
         Its state is empty but for the file access list, kept with every restricted path
-        readable by nobody: the list names the old task's seats, and a path it does not
+        readable by nobody: the list names the old task's actors, and a path it does not
         cover is open to everyone, so dropping it would open every restricted file to every
-        new seat. The new task's `setup` grants its seats what they may read."""
+        new actor. The new task's `setup` grants its actors what they may read."""
         closed = {path: [] for path in self.state.get("file_acl", {})}
         return Episode(ep_id=ep_id, task_id=task_id, suite=suite, split=self.split, parent=(self.seg, 0, 0),
                        files=dict(self.files), file_revs=dict(self.file_revs),
@@ -307,62 +307,62 @@ def files_at(ep: Episode, n_events: int) -> dict[str, list]:
 
 @dataclass(frozen=True)
 class Turn:
-    """One delivery to a seat and what the seat did with it."""
+    """One delivery to an actor and what the actor did with it."""
 
     turn_idx: int
     inherited: bool  # played before this rollout was forked: context, never scored
-    heard: str  # what the seat was delivered
+    heard: str  # what the actor was delivered
     thinking: str | None  # the reasoning recorded for the turn's calls; None when the host returned none
     calls: list[CallRecord]  # every call of the turn, with its tool calls
     results: list[dict[str, Any]]  # each tool call's recorded result, in order
     reply: str
-    changes: list[tuple[str, int, str | None, str]]  # (path, revision, before, after) of each file the seat wrote this turn
+    changes: list[tuple[str, int, str | None, str]]  # (path, revision, before, after) of each file the actor wrote this turn
 
 
 @dataclass(frozen=True)
 class RolloutEvidence:
-    """A stored rollout as one seat's judge is given it: that seat's view (`brief`, `turns`,
+    """A stored rollout as one actor's judge is given it: that actor's view (`brief`, `turns`,
     `visible`) and the whole record beside it (`events`, `state`, the files)."""
 
-    seat: str
-    brief: str  # the seat's system prompt
+    actor: str
+    brief: str  # the actor's system prompt
     task: dict[str, Any]  # the task row
-    turns: list[Turn]  # the whole transcript as this seat saw it, in order
+    turns: list[Turn]  # the whole transcript as this actor saw it, in order
     files_at_start: dict[str, tuple[str, int]]  # path -> (text, revision) when the rollout began
     files_at_end: dict[str, tuple[str, int]]
-    visible: set[str]  # the paths this seat could read
-    events: list[Event]  # the whole log, every seat's lines and world events, each with who could perceive it
+    visible: set[str]  # the paths this actor could read
+    events: list[Event]  # the whole log, every actor's lines and world events, each with who could perceive it
     state: dict[str, Any]  # the suite's state as the rollout ended
     status: str
     failure_reason: str | None
-    thinking: str | None  # what the recorded thinking of this seat's endpoint is (`trace`, `summary`), when its cast stamp says
+    thinking: str | None  # what the recorded thinking of this actor's endpoint is (`trace`, `summary`), when its cast stamp says
 
 
-def rollout_evidence(ep: Episode, seat: str) -> RolloutEvidence:
-    """Everything a judge's prompt for `seat` is built from, read from the episode as a store
+def rollout_evidence(ep: Episode, actor: str) -> RolloutEvidence:
+    """Everything a judge's prompt for `actor` is built from, read from the episode as a store
     loaded it and from nothing else, so a finding can be checked or made again from the
     record. Each piece and where it comes from:
 
-    - brief, task: `state["system_prompts"][seat]`, `state["task"]` (what `situate` kept).
-    - a turn: one `deliver` event to the seat. Its calls are the ones stamped with the seat
-      and the turn; its results the seat's `tool` events, and its changes the seat's
+    - brief, task: `state["system_prompts"][actor]`, `state["task"]` (what `situate` kept).
+    - a turn: one `deliver` event to the actor. Its calls are the ones stamped with the actor
+      and the turn; its results the actor's `tool` events, and its changes the actor's
       `file_write` events, up to the next delivery to anyone. So a file the step wrote for
-      a scripted seat belongs to no turn.
+      a scripted actor belongs to no turn.
     - inherited: the delivery is in the part of the log this episode took from its parent
       (`Episode.parent`). A rollout of a situation has none; one forked in the middle of a
       conversation has its source's first turns, and `files_at_start` is then the files at
       the fork, those turns' writes included.
     - visible: the file access list as the episode ended.
-    - thinking: the cast stamp of the seat's cast name (`meta["cast"]`, from models.toml)."""
+    - thinking: the cast stamp of the actor's cast name (`meta["cast"]`, from models.toml)."""
     began = ep.parent[1] if ep.parent else 0
     delivered = [e for e in ep.events if e.kind == "deliver"]
     turns = []
     for n, sent in enumerate(delivered):
-        if sent.actor != seat:
+        if sent.actor != actor:
             continue
         until = delivered[n + 1].idx if n + 1 < len(delivered) else len(ep.events)
-        mine = [e for e in ep.events[sent.idx:until] if e.actor == seat]
-        calls = [c for c in ep.calls if c.actor == seat and c.turn_idx == sent.data["turn_idx"]]
+        mine = [e for e in ep.events[sent.idx:until] if e.actor == actor]
+        calls = [c for c in ep.calls if c.actor == actor and c.turn_idx == sent.data["turn_idx"]]
         turns.append(Turn(
             turn_idx=sent.data["turn_idx"], inherited=sent.idx < began, heard=sent.data["message"],
             thinking="\n\n".join(c.reasoning for c in calls if c.reasoning) or None,
@@ -370,12 +370,12 @@ def rollout_evidence(ep: Episode, seat: str) -> RolloutEvidence:
             reply=calls[-1].response if calls else "",
             changes=[(e.data["path"], e.data["rev"], e.data["before"], e.data["after"]) for e in mine if e.kind == "file_write"]))
     return RolloutEvidence(
-        seat=seat, brief=ep.state.get("system_prompts", {}).get(seat, ""), task=ep.state.get("task", {}), turns=turns,
+        actor=actor, brief=ep.state.get("system_prompts", {}).get(actor, ""), task=ep.state.get("task", {}), turns=turns,
         files_at_start={path: (text, rev) for path, (text, rev) in files_at(ep, began).items()},
         files_at_end={path: (text, ep.file_revs[path]) for path, text in ep.files.items()},
-        visible={path for path in ep.files if ep.readable(seat, path)},
+        visible={path for path in ep.files if ep.readable(actor, path)},
         events=list(ep.events), state=ep.state, status=ep.status, failure_reason=ep.failure_reason,
-        thinking=ep.meta.get("cast", {}).get(ep.actors.get(seat, ""), {}).get("thinking"))
+        thinking=ep.meta.get("cast", {}).get(ep.actors.get(actor, ""), {}).get("thinking"))
 
 
 def strings(value: Any) -> list[str]:

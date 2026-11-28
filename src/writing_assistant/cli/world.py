@@ -53,7 +53,7 @@ async def run_world(args: argparse.Namespace) -> int:
     except AccountError as e:
         print(f"stopped: the host refused the account ({e}). The same command continues.", file=sys.stderr)
         return 1
-    except ValueError as e:  # a cast that lacks a seat's name, a group asked for again with another size
+    except ValueError as e:  # a cast that lacks an actor's name, a group asked for again with another size
         sys.exit(f"--world {args.world}: {e}")
     print(f"{args.world}: {len(groups)} groups of {args.rollouts} played ({', '.join(groups.values())}); "
           f"`wa-bench score --world {args.world}` judges them")

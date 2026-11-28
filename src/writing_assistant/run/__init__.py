@@ -6,16 +6,16 @@ builds one `Runner` and hands it groups of episodes. Nothing here scores: judgin
 separate pass over closed episodes (`run/scoring.py`), which this module does not import
 (`tests/test_layering.py`).
 
-- A **seat** is an entry in `Episode.actors`; its value is `scripted` or a **cast name**:
+- An **actor** is an entry in `Episode.actors`; its value is `scripted` or a **cast name**:
   `subject` (the model under test) or any other name the task uses. The run's **cast** maps
   cast names to endpoints: `subject` is the run's endpoint, the rest come from a
   `[cast.<name>]` table of models.toml (`cast_from`). Nothing writes an endpoint into
-  `actors`: `Binding` looks a seat's name up when the seat is first called, so the same
+  `actors`: `Binding` looks an actor's name up when the actor is first called, so the same
   stored episode is played by any cast, and a rollout onto another subject changes no
-  other seat. The resolved cast is stamped on every episode a run binds (`meta["cast"]`:
+  other actor. The resolved cast is stamped on every episode a run binds (`meta["cast"]`:
   name -> endpoint and model).
-- `Binding` is the `Turn` that `suites.play()` delivers through. The subject's seats go
-  through the run's driver; every other model seat goes through `direct`, so it is the
+- `Binding` is the `Turn` that `suites.play()` delivers through. The subject's actors go
+  through the run's driver; every other model actor goes through `direct`, so it is the
   same whatever harness the subject is run through (its limits in `state["sampling"]`).
 - `Runner.play` is the one way episodes are played: saved before play and each time a
   delivery returns, then closed together. A task's episodes are played as one
@@ -143,7 +143,7 @@ def run_info(run_dir: Path) -> Iterator[dict[str, Any]]:
 # -- the cast and the Turn binding ---------------------------------------------------------
 
 def cast_from(config: dict[str, Any], name: str) -> dict[str, str]:
-    """The `[cast.<name>]` table of models.toml: cast name -> endpoint, for every model seat
+    """The `[cast.<name>]` table of models.toml: cast name -> endpoint, for every model actor
     that is not the subject's. `subject` is the run's endpoint and `scripted` is no model,
     so a table that defines either is refused."""
     tables = config.get("cast", {})
@@ -158,11 +158,11 @@ def cast_from(config: dict[str, Any], name: str) -> dict[str, str]:
 
 
 class Binding:
-    """The `Turn` that `suites.play()` makes each delivery through: (episode, seat, message).
-    Logs the delivery with `Episode.deliver`, then runs the seat's driver in the seat's
-    session, opening one on first use of each (episode, seat); a fork has its own ep_id, so
-    its own session. The session is opened on `cast[ep.actors[seat]]`: `driver` plays the
-    subject's seats and `direct` every other one (two drivers only while a run can choose a
+    """The `Turn` that `suites.play()` makes each delivery through: (episode, actor, message).
+    Logs the delivery with `Episode.deliver`, then runs the actor's driver in the actor's
+    session, opening one on first use of each (episode, actor); a fork has its own ep_id, so
+    its own session. The session is opened on `cast[ep.actors[actor]]`: `driver` plays the
+    subject's actors and `direct` every other one (two drivers only while a run can choose a
     harness for its subject)."""
 
     def __init__(self, cast: dict[str, str], driver: Driver, direct: Driver) -> None:
@@ -276,12 +276,12 @@ class Runner:
 
     def bind(self, eps: list[Episode]) -> list[Episode]:
         """Make episodes this run's: its stamps in `meta`, the cast that will play them
-        included. A seat whose cast name this run's cast lacks is refused here, before the
-        episode is saved or any seat called."""
+        included. An actor whose cast name this run's cast lacks is refused here, before the
+        episode is saved or any actor called."""
         for ep in eps:
-            for seat, name in ep.actors.items():
+            for actor, name in ep.actors.items():
                 if name != "scripted" and name not in self.cast:
-                    raise ValueError(f"{ep.ep_id}: seat {seat!r} is played by {name!r}; the cast has "
+                    raise ValueError(f"{ep.ep_id}: actor {actor!r} is played by {name!r}; the cast has "
                                      f"{', '.join(sorted(self.cast))} (--cast picks a [cast.<name>] table)")
             ep.meta |= self.meta
         return eps
@@ -318,8 +318,8 @@ class Runner:
                                  f"{source.ep_id} (from another run's store); give these rollouts their own --out")
         new = [ep for ep in members if ep.ep_id not in stored]
         for ep in new:
-            # The base-* stores were written when a run overwrote its subject's seats with its
-            # endpoint and listed them here: give those seats their cast name back.
+            # The base-* stores were written when a run overwrote its subject's actors with its
+            # endpoint and listed them here: give those actors their cast name back.
             ep.actors |= dict.fromkeys(ep.meta.pop("subject_actors", []), SUBJECT)
             ep.meta |= {"group": group, "group_size": n}
         return self.bind(new)

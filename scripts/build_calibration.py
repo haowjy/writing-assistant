@@ -102,12 +102,13 @@ def finding_items(store: Store, where: str, use: str, profile: str) -> list[dict
                 continue
             ep = episodes.get(j["scored"]) or episodes.setdefault(j["scored"], store.load(j["scored"]))
             turn = None if j["covers"] == "task" else j["covers"]["turn"]
+            actor = j.get("actor") or j["seat"]  # findings stored before actors were called seats
             cited = "; ".join(f"turn {c['turn']}: {c['note']}" for c in j["cites"])
             out.append({
-                "question": f"{use}: for seat {j['seat']}, on {'the whole task' if turn is None else f'turn {turn}'}, the judge "
+                "question": f"{use}: for actor {actor}, on {'the whole task' if turn is None else f'turn {turn}'}, the judge "
                             f"scored {j['dimension']}.{j['criterion']} at {j['value']} of 2"
                             + (f", citing {cited}" if cited else "") + ". Is that the right score under the rubric?",
-                "evidence": render(rollout_evidence(ep, j["seat"]), turn),
+                "evidence": render(rollout_evidence(ep, actor), turn),
                 "model": True, "answers": {j["judge"]["model"]: True}, "judge": j["judge"],
                 "source": {"run": where, "subject": ep.meta.get("endpoint"), "ep_id": ep.ep_id, "metric": j["metric"],
                            "kind": ep.meta.get("row", {}).get("kind"), "stratum": f"scored {j['value']}", "finding": j["id"], "split": ep.split}})

@@ -134,7 +134,7 @@ def _fake_turn(replies: list[Reply] | dict[str, list[Reply]], tools: ToolTable |
     """`run.Binding` over the real `DirectDriver` and a `FakeLLM`, so tool calls run
     through `dispatch_tool` and every call is attested. `replies` follow FakeLLM: one queue,
     or a dict keyed by endpoint; a tool-using turn takes one reply per model call. The
-    subject's seats are played by the endpoint "subject-endpoint", and `cast` maps any other
+    subject's actors are played by the endpoint "subject-endpoint", and `cast` maps any other
     cast name the episodes use to an endpoint. `turn.llm` exposes the requests."""
     llm = FakeLLM(replies)
     driver = DirectDriver(llm, tools or {}, **driver_kw)

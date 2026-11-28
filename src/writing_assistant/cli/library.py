@@ -2,7 +2,7 @@
 
     library create NAME --files DIR [--split S] [--closed PATH ...]
                                                   a new world whose root holds DIR's files; a closed one is
-                                                  read by no seat until a task's setup grants it (`reads`)
+                                                  read by no actor until a task's setup grants it (`reads`)
     library list                                  every world: name, split, what it holds
     library push --run DIR [EP_ID ...]            add a run directory's closed episodes to their world
     library verify NAME                           say what is wrong with a world file, or that nothing is
@@ -34,7 +34,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     c.add_argument("--files", required=True, help="a folder; every file under it becomes a file of the world's root")
     c.add_argument("--split", default="dev", choices=[*SPLITS, LOCAL_DEV], help="the world's split, which everything in it has")
     c.add_argument("--closed", nargs="+", default=[], metavar="PATH",
-                   help="files of the folder (paths relative to it) no seat may read unless a task's row grants it")
+                   help="files of the folder (paths relative to it) no actor may read unless a task's row grants it")
     cmd.add_parser("list", help="every world in the library")
     ps = cmd.add_parser("push", help="add a run directory's closed episodes, with their score rows, to their world")
     ps.add_argument("--run", required=True)

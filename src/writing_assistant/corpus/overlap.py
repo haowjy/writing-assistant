@@ -6,7 +6,7 @@ Three sets, defined by who wrote the text (design/benchmark.md, "The Corpus"):
   (the Turn binding delivers prompts and scripted actors' lines), the system prompts, files as
   a non-model writer left them (setup, scripted actors), events logged by non-model actors,
   and results of suite tools other than fetches. Only what some model actor could perceive
-  counts: a file its ACL hides or an event no model seat sees was never in front of it.
+  counts: a file its ACL hides or an event no model actor sees was never in front of it.
 - `tool_copy`: text fetch tools (search, read page, read paper) brought into the episode.
 - `memorization`: the cached text of the works in `ep.state["work_ids"]`, minus both.
 
@@ -94,7 +94,7 @@ def _models(ep: Episode) -> set[str]:
 
 def _perceived(event_visible_to: dict[str, str], models: set[str]) -> str | None:
     """The most a model actor saw of an event: "full", "redacted", or None."""
-    modes = {m for seat, m in event_visible_to.items() if seat == "*" or seat in models}
+    modes = {m for actor, m in event_visible_to.items() if actor == "*" or actor in models}
     return "full" if "full" in modes else "redacted" if "redacted" in modes else None
 
 

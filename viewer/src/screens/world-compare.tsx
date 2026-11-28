@@ -34,8 +34,11 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
+  findingActor,
   findingResultText,
   findingScoreBadgeClass,
+  isRoleplay,
+  metricLabel,
   metricValueClass,
   rolloutLabel,
   shortErrorBadge,
@@ -77,11 +80,6 @@ export function WorldCompare({
   const qA = useQuery(rolloutQuery(worldName, epA, judges))
   const qB = useQuery(rolloutQuery(worldName, epB, judges))
 
-  const [tab, setTab] = useState<"kb" | "conversation" | "judging">("kb")
-  const [fileMode, setFileMode] = useState<FileMode>("diff")
-  const [selectedPath, setSelectedPath] = useState<string | null>(null)
-  const [showThinking, setShowThinking] = useState(false)
-
   const { situation, siblings } = useMemo(() => {
     const sit = world?.situations.find((s) =>
       s.groups.some((g) => g.rollouts.some((r) => r.ep_id === epA || r.ep_id === epB)),
@@ -90,12 +88,20 @@ export function WorldCompare({
     return { situation: sit, siblings: list }
   }, [world, epA, epB])
 
+  const defaultTab: "kb" | "conversation" | "judging" =
+    situation && isRoleplay(situation) ? "conversation" : "kb"
+  const [userTab, setUserTab] = useState<"kb" | "conversation" | "judging" | null>(null)
+  const tab = userTab ?? defaultTab
+  const [fileMode, setFileMode] = useState<FileMode>("diff")
+  const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  const [showThinking, setShowThinking] = useState(false)
+
   const idxA = siblings.findIndex((r) => r.ep_id === epA)
   const idxB = siblings.findIndex((r) => r.ep_id === epB)
   const labelA = rolloutLabel(epA, idxA >= 0 ? idxA : undefined)
   const labelB = rolloutLabel(epB, idxB >= 0 ? idxB : undefined)
   const title = situation
-    ? situationHeadline(situation, 44).shortTitle
+    ? situationHeadline(situation).shortTitle
     : taskTitle(qA.data?.task_id ?? "Compare", qA.data?.title)
 
   const setPair = (nextA: string, nextB: string) => {
@@ -220,7 +226,7 @@ export function WorldCompare({
       ) : (
         <Tabs
           value={tab}
-          onValueChange={(v) => setTab(v as "kb" | "conversation" | "judging")}
+          onValueChange={(v) => setUserTab(v as "kb" | "conversation" | "judging")}
           className="flex min-h-0 flex-1 flex-col gap-0"
         >
           {/* Compact 1-line summary + mode bar */}
@@ -393,11 +399,13 @@ export function WorldCompare({
                             <span className="line-clamp-3 font-mono text-[11px]">{sc.not_scored}</span>
                           </div>
                         ) : (
-                          <dl className="mt-1.5 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 font-mono tabular-nums">
+                          <dl className="mt-1.5 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
                             {Object.entries(sc.metrics ?? {}).map(([m, v]) => (
                               <div key={m} className="contents">
-                                <dt className="truncate text-muted-foreground">{m}</dt>
-                                <dd className={metricValueClass(v)}>{fmt(v, 2)}</dd>
+                                <dt className="truncate text-muted-foreground" title={m}>
+                                  {metricLabel(m, ep.actor_names)}
+                                </dt>
+                                <dd className={`font-mono ${metricValueClass(v)}`}>{fmt(v, 2)}</dd>
                               </div>
                             ))}
                           </dl>
@@ -410,7 +418,7 @@ export function WorldCompare({
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-foreground">
                             {readable(f.criterion ?? f.metric)}
-                            {f.seat ? ` · ${actorName(f.seat, ep.actor_names)}` : ""}
+                            {findingActor(f) ? ` · ${actorName(findingActor(f)!, ep.actor_names)}` : ""}
                           </span>
                           <Badge
                             variant="outline"

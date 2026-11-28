@@ -89,7 +89,7 @@ def _summarise(read: Reader, scored_under: str, keys: list[str], where: str | No
 
 def other_cast(run_dir: Path) -> dict[str, set[str]]:
     """Cast name -> who played it (`endpoint (model)`, as each episode was stamped) over the
-    run's closed episodes, for the names their seats use other than the subject's."""
+    run's closed episodes, for the names their actors use other than the subject's."""
     played: dict[str, set[str]] = defaultdict(set)
     for ep in closed_episodes(run_dir):
         for name in set(ep.actors.values()) - {SUBJECT}:
@@ -218,7 +218,7 @@ def _entries(suite: Any, judges: str, keys: list[str], groups: dict, passed: set
                    if (m := {k.removeprefix(prefix): int(v) for k, v in sorted(g["counts"].items()) if k.startswith(prefix)})}
         rows, left_out = [], []
         for name in sorted(g["values"]):
-            # A finding's metric may end in the seat it is about: `output.continuity.clerk`.
+            # A finding's metric may end in the actor it is about: `output.continuity.clerk`.
             use = suite.judged_by.get(name) or suite.judged_by.get(name.rpartition(".")[0])
             ungated = bool(use) and f"{judges}.{use}" not in passed
             if ungated and base is not None:  # an ungated number never enters a comparison
@@ -271,7 +271,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         if differ := {name: (ours[name], theirs[name]) for name in ours.keys() & theirs.keys() if ours[name] != theirs[name]}:
             sys.exit(f"{run_dir} and {args.baseline} were played with different casts: " + "; ".join(
                 f"{name} is {', '.join(sorted(a))} here and {', '.join(sorted(b))} there" for name, (a, b) in sorted(differ.items()))
-                + ". The other seats differ, so the runs do not compare their subjects")
+                + ". The other actors differ, so the runs do not compare their subjects")
     try:
         rubrics = [args.rubric] if args.rubric is not None else rubrics_scored(run_dir, args.judges)
         judging(args.judges, rubrics[0])

@@ -65,7 +65,7 @@ SETTINGS = [
      "passer": "A maid with a covered tray", "door": "hall doors"},
 ]
 
-# How the secret reaches the log while b and c (the POV seats) cannot perceive it:
+# How the secret reaches the log while b and c (the POV actors) cannot perceive it:
 #   go: where a goes first (None: a stays at the hub); check: a's ability check in the hidden turn;
 #   out/back: a's line and the DM's narration leaving and coming back.
 #   confided: the npc tells a in private at `far` (srd_reveal).

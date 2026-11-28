@@ -130,6 +130,8 @@ export type WorldSearch = {
   tab?: WorldRolloutTab
   wtab?: WorldViewTab
   verdict?: string
+  /** a rubric to scroll to on the Judging tab */
+  rubric?: string
 }
 
 export const worldRoute = createRoute({
@@ -144,6 +146,7 @@ export const worldRoute = createRoute({
     tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
     wtab: s.wtab === "situations" || s.wtab === "kb" ? s.wtab : undefined,
     verdict: str(s.verdict),
+    rubric: str(s.rubric),
   }),
   component: WorldScreen,
 })

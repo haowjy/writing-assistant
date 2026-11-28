@@ -20,7 +20,7 @@ from writing_assistant.run.directory import Refused, services_for
 MODELS_TOML = Path(__file__).resolve().parents[1] / "models.toml"
 
 TALK = {"request": "Plan the crossing.", "max_turns": 4, "script": [{"say": "And then?"}] * 4,
-        "seats": {"author": {"cast": "scripted"}, "writer": {"cast": "subject", "brief": "You are the writer."}}}
+        "actors": {"author": {"cast": "scripted"}, "writer": {"cast": "subject", "brief": "You are the writer."}}}
 
 
 class NoJudge:

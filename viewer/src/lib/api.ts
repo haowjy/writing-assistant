@@ -99,6 +99,8 @@ export type Judgment = {
   cites?: string[]
   criterion?: string
   covers?: "task" | { turn: number }
+  actor?: string | null
+  /** legacy name of `actor`, in records written before the rename */
   seat?: string | null
   turn_cites?: { turn: number; note: string }[]
 }
@@ -311,8 +313,16 @@ export type WorldSummary = {
   profiles: string[]
 }
 
+/** a rubric's prompt as the judges read it, from `judges/rubrics/<name>.md` */
+export type RubricDoc = { title: string; markdown: string; path: string }
+
+/** the judge's raw points behind a normalized metric; `count` findings were summed */
+export type MetricPoints = { value: number; max: number; count?: number; note?: string | null }
+
 export type WorldRolloutScore = {
   metrics: Record<string, number>
+  /** metric -> raw points, keyed like `metrics` */
+  points?: Record<string, MetricPoints>
   not_scored: string | null
   judged: boolean
   error: boolean
@@ -332,6 +342,8 @@ export type WorldRollout = {
   tool_calls: number
   tool_errors: number
   files_changed: string[]
+  /** directed `say` events: lines only some actors heard */
+  private_lines?: number
   has_thinking: boolean
   /** rubric -> what the rollout scored under it */
   scores: Record<string, WorldRolloutScore>
@@ -368,6 +380,15 @@ export type WorldGroup = {
   rollouts: WorldRollout[]
 }
 
+export type SituationActor = {
+  id: string
+  name: string | null
+  cast: string
+  reads: string[]
+  heard_by: string[] | null
+  brief_preview: string | null
+}
+
 export type WorldSituation = {
   name: string
   suite: string
@@ -378,7 +399,11 @@ export type WorldSituation = {
   request: string | null
   parent_ep: string | null
   extra_files: string[]
-  seats: Record<string, string>
+  /** actor -> cast ("subject", "scripted", or an endpoint) */
+  actors?: Record<string, string>
+  /** legacy name of `actors` */
+  seats?: Record<string, string>
+  actors_info?: SituationActor[]
   actor_names: Record<string, string>
   file_acl: Record<string, string[]>
   max_turns: number | null
@@ -409,6 +434,7 @@ export type WorldState = {
 export type World = Omit<WorldSummary, "situations"> & {
   profile: string
   rubrics: string[]
+  rubric_docs?: Record<string, RubricDoc>
   root: WorldRoot | null
   states: WorldState[]
   situations: WorldSituation[]
@@ -504,6 +530,7 @@ export type WorldEpisodeMeta = {
 
 export type WorldFamily = Family & {
   rubrics: string[]
+  rubric_docs?: Record<string, RubricDoc>
   rubric_scores: Record<string, RubricScore>
   workspace: WorkspaceHistory
   world_meta: WorldEpisodeMeta
@@ -538,7 +565,7 @@ export type RawCallRecord = {
 
 export type JudgeInputRecord = {
   ep_id: string
-  seat: string
+  actor?: string
   turn: number | null
   rubric: string | null
   prompt: string | null
@@ -568,14 +595,14 @@ export const callQuery = (world: string, ep: string, call: number) =>
     queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call) }),
   })
 
-export const judgeRecordQuery = (world: string, ep: string, seat: string, turn?: number, rubric?: string) =>
+export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string) =>
   queryOptions({
-    queryKey: ["judge-record", world, ep, seat, turn ?? null, rubric ?? null],
+    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null],
     queryFn: () =>
       get<JudgeInputRecord>("judge-record", {
         world,
         ep,
-        seat,
+        actor,
         turn: turn !== undefined ? String(turn) : undefined,
         rubric: rubric || undefined,
       }),

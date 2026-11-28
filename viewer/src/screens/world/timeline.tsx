@@ -18,6 +18,7 @@ import { readable, toolLabel } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
+  findingActor,
   basename,
   findingResultText,
   findingScoreBadgeClass,
@@ -214,7 +215,7 @@ export function TrajectoryTimeline({
             const turnFindings =
               item.turnIdx !== null
                 ? (findingsByTurn.get(item.turnIdx) ?? []).filter(
-                    (f) => !f.seat || f.seat === item.actor,
+                    (f) => (findingActor(f) ?? item.actor) === item.actor,
                   )
                 : []
             return (
@@ -569,9 +570,10 @@ function ActorTurnMessage({
       {/* Failed tools & call errors ALWAYS stay visible inline */}
       {summary.failedTools.map(({ callIdx, tool }, i) => {
         const args = tool.arguments && typeof tool.arguments === "object" ? (tool.arguments as Record<string, unknown>) : {}
+        const rawRecipients = args.actors ?? args.seats
         const target =
-          tool.name === "say_to" && Array.isArray(args.seats)
-            ? `(${args.seats.join(", ")})`
+          tool.name === "say_to" && Array.isArray(rawRecipients)
+            ? `(${rawRecipients.join(", ")})`
             : typeof args.path === "string"
               ? `(${args.path})`
               : ""

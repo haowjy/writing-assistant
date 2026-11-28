@@ -10,6 +10,7 @@ import { callQuery, type Episode, type RawCallMessage } from "@/lib/api"
 import {
   actorName,
   finishReasonBadgeClass,
+  formatCharsCompact,
   formatErrorValue,
   formatTokens,
 } from "@/screens/world/utils"
@@ -172,6 +173,16 @@ export function InspectorCall({
               </div>
             )}
 
+            {/* Model output (tool calls, assistant text, reasoning) */}
+            {(data.tool_calls.length > 0 || Boolean(data.response?.trim()) || Boolean(data.reasoning?.trim())) && (
+              <ModelOutputSection
+                finishReason={data.finish_reason}
+                response={data.response}
+                reasoning={data.reasoning}
+                toolCalls={data.tool_calls}
+              />
+            )}
+
             {/* Exact messages sent */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -191,6 +202,95 @@ export function InspectorCall({
           </>
         )}
       </div>
+    </div>
+  )
+}
+
+function formatToolArgs(args: unknown): string {
+  if (typeof args === "string") {
+    try {
+      return JSON.stringify(JSON.parse(args), null, 2)
+    } catch {
+      return args
+    }
+  }
+  return messageText(args)
+}
+
+function ModelOutputSection({
+  finishReason,
+  response,
+  reasoning,
+  toolCalls,
+}: {
+  finishReason: string | null
+  response: string
+  reasoning: string | null
+  toolCalls: { id?: string; name?: string; arguments?: unknown }[]
+}) {
+  const [showReasoning, setShowReasoning] = useState(
+    finishReason === "length" && !response.trim() && toolCalls.length === 0,
+  )
+
+  return (
+    <div className="space-y-2">
+      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+        Model output
+      </h3>
+
+      {toolCalls.length > 0 && (
+        <div className="space-y-1.5">
+          {toolCalls.map((tc, i) => (
+            <div key={tc.id ?? i} className="rounded-md border bg-card text-xs">
+              <div className="flex items-center justify-between gap-2 border-b bg-muted/20 px-2.5 py-1.5">
+                <span className="font-mono font-medium text-foreground">
+                  {tc.name || "tool_call"}
+                </span>
+                {finishReason === "length" && (
+                  <Badge variant="outline" className="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-[10px] text-amber-700 dark:text-amber-400">
+                    cut off
+                  </Badge>
+                )}
+              </div>
+              <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
+                {formatToolArgs(tc.arguments) || "(empty arguments)"}
+              </pre>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {response.trim() && (
+        <div className="rounded-md border bg-card text-xs">
+          <div className="border-b bg-muted/20 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
+            Assistant reply ({formatCharsCompact(response.length)} chars)
+          </div>
+          <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
+            {response}
+          </pre>
+        </div>
+      )}
+
+      {reasoning?.trim() && (
+        <div className="rounded-md border bg-card text-xs">
+          <button
+            type="button"
+            onClick={() => setShowReasoning((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
+          >
+            <span>Reasoning ({formatCharsCompact(reasoning.length)} chars)</span>
+            <ChevronDown
+              className={`size-3.5 transition-transform ${showReasoning ? "rotate-180" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+          {showReasoning && (
+            <pre className="max-h-72 overflow-auto border-t p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground">
+              {reasoning}
+            </pre>
+          )}
+        </div>
+      )}
     </div>
   )
 }

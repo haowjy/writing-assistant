@@ -47,7 +47,7 @@ def services_for(models: Path, profile: str) -> Services:
 def identity(services: Services, *, suite: str, driver: str, endpoint: str, split: str, max_tokens: int,
              cast: dict[str, str], world: str | None = None) -> dict[str, Any]:
     """A run's identity as run.json holds it. Refuses an endpoint models.toml does not have,
-    and a `local_dev` run with a hosted endpoint in any seat: personal text may reach only
+    and a `local_dev` run with a hosted endpoint playing any actor: personal text may reach only
     an endpoint with `local = true`."""
     endpoints = services.llm.endpoints
     if endpoint not in endpoints:

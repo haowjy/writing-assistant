@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { AlertCircle, Check, ChevronDown, Copy, FileCode2, Scale } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -9,11 +10,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { judgeRecordQuery, type Episode, type Judgment, type WorldFamily } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
+import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
+  findingActor,
   findingResultText,
   findingScoreBadgeClass,
+  metricLabel,
   metricValueClass,
+  rubricBody,
+  rubricPath,
 } from "@/screens/world/utils"
 
 export function InspectorJudging({
@@ -24,6 +30,7 @@ export function InspectorJudging({
   profiles,
   onSelectProfile,
   highlightedFindingId,
+  highlightedRubric,
   onJumpToTurn,
   onSelectFile,
 }: {
@@ -34,6 +41,7 @@ export function InspectorJudging({
   profiles: string[]
   onSelectProfile: (profile: string) => void
   highlightedFindingId: string | null
+  highlightedRubric: string | null
   onJumpToTurn: (turnIdx: number) => void
   onSelectFile: (path: string) => void
 }) {
@@ -45,6 +53,11 @@ export function InspectorJudging({
     const el = document.getElementById(`finding-${highlightedFindingId}`)
     el?.scrollIntoView({ behavior: "smooth", block: "nearest" })
   }, [highlightedFindingId])
+
+  useEffect(() => {
+    if (!highlightedRubric || highlightedFindingId) return
+    document.getElementById(`rubric-${highlightedRubric}`)?.scrollIntoView({ behavior: "smooth", block: "start" })
+  }, [highlightedRubric, highlightedFindingId])
 
   return (
     <div className="space-y-5 p-3">
@@ -83,17 +96,17 @@ export function InspectorJudging({
           <div className="space-y-2">
             {rubricEntries.map(([rubric, sc]) => {
               const metricPairs = Object.entries(sc.metrics ?? {})
+              const doc = family.rubric_docs?.[rubric]
               return (
                 <div
                   key={rubric}
-                  className={`rounded-md border p-2.5 text-xs ${
+                  id={`rubric-${rubric}`}
+                  className={`scroll-mt-3 rounded-md border p-2.5 text-xs ${
                     sc.error ? "border-destructive/40 bg-destructive/5" : "bg-card"
-                  }`}
+                  } ${highlightedRubric === rubric ? "ring-1 ring-ring" : ""}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-foreground" title={rubric}>
-                      {readable(rubric)}
-                    </span>
+                    <span className="font-semibold text-foreground">{doc?.title || readable(rubric)}</span>
                     {sc.judges.length > 0 && (
                       <span className="truncate font-mono text-[11px] text-muted-foreground">
                         {sc.judges
@@ -116,11 +129,11 @@ export function InspectorJudging({
                       </pre>
                     </div>
                   ) : metricPairs.length > 0 ? (
-                    <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 font-mono text-xs tabular-nums">
+                    <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
                       {metricPairs.map(([metric, val]) => (
                         <div key={metric} className="contents">
-                          <dt className="truncate text-muted-foreground">{metric}</dt>
-                          <dd className={metricValueClass(val)}>{fmt(val, 2)}</dd>
+                          <dt className="truncate text-muted-foreground">{metricLabel(metric, episode.actor_names)}</dt>
+                          <dd className={`font-mono ${metricValueClass(val)}`}>{fmt(val, 2)}</dd>
                         </div>
                       ))}
                     </dl>
@@ -128,6 +141,22 @@ export function InspectorJudging({
                     <p className="mt-1.5 text-muted-foreground">{sc.not_scored}</p>
                   ) : (
                     <p className="mt-1.5 text-muted-foreground">No outcome metrics.</p>
+                  )}
+
+                  {doc && (
+                    <Accordion type="single" collapsible className="mt-2 border-t">
+                      <AccordionItem value="prompt">
+                        <AccordionTrigger className="py-1.5 text-xs font-normal text-muted-foreground hover:text-foreground hover:no-underline">
+                          Rubric prompt
+                        </AccordionTrigger>
+                        <AccordionContent className="space-y-2 pb-1">
+                          <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] font-normal">
+                            {rubricPath(rubric, doc)}
+                          </Badge>
+                          <MarkdownView content={rubricBody(doc.markdown)} variant="note" />
+                        </AccordionContent>
+                      </AccordionItem>
+                    </Accordion>
                   )}
                 </div>
               )
@@ -194,6 +223,7 @@ function FindingCard({
       : "Whole task"
   const turnCites = finding.turn_cites ?? []
   const fileRefs = (finding.evidence_refs ?? []).filter((r) => typeof r.path === "string" && r.path)
+  const actor = findingActor(finding)
 
   return (
     <li
@@ -206,7 +236,7 @@ function FindingCard({
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
             {finding.rubric && (
-              <span className="font-mono text-[11px] text-muted-foreground">{finding.rubric}</span>
+              <span className="text-[11px] text-muted-foreground">{readable(finding.rubric)}</span>
             )}
             <span className="font-medium text-foreground">
               {readable(finding.criterion ?? finding.metric)}
@@ -214,8 +244,8 @@ function FindingCard({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{scope}</span>
-            {finding.seat && <span>· {actorName(finding.seat, actorNames)}</span>}
-            {finding.dimension && <span>· {finding.dimension}</span>}
+            {actor && <span>· {actorName(actor, actorNames)}</span>}
+            {finding.dimension && <span>· {readable(finding.dimension)}</span>}
           </div>
         </div>
 
@@ -304,8 +334,12 @@ export function JudgeInputInspector({
   family: WorldFamily
   episode: Episode
 }) {
-  const actors = useMemo(() => Object.keys(episode.actors), [episode.actors])
-  const modelActor = actors.find((a) => episode.actors[a] !== "scripted") ?? actors[0] ?? ""
+  const actors = useMemo(() => {
+    const all = Object.keys(episode.actors)
+    const nonScripted = all.filter((a) => episode.actors[a] !== "scripted")
+    return nonScripted.length > 0 ? nonScripted : all
+  }, [episode.actors])
+  const modelActor = actors[0] ?? ""
   const turnIndices = useMemo(
     () =>
       [...new Set(episode.turns.map((t) => t.turn_idx).filter((n): n is number => n !== null))].sort(
@@ -383,13 +417,13 @@ export function JudgeInputInspector({
 
         {rubrics.length > 0 && (
           <Select value={rubric} onValueChange={(v) => setRubric(v)}>
-            <SelectTrigger size="sm" className="col-span-2 h-7 w-full font-mono text-xs" aria-label="Rubric prompt">
+            <SelectTrigger size="sm" className="col-span-2 h-7 w-full text-xs" aria-label="Rubric for judge input">
               <SelectValue placeholder="Rubric" />
             </SelectTrigger>
             <SelectContent>
               {rubrics.map((r) => (
-                <SelectItem key={r} value={r} className="font-mono text-xs">
-                  {r}
+                <SelectItem key={r} value={r} className="text-xs">
+                  {readable(r)}
                 </SelectItem>
               ))}
             </SelectContent>

@@ -21,7 +21,7 @@ def test_view_masks_events_and_hides_acl_files():
     ep.log("dm", "world", {"text": "the key is red", "redacted": "the DM rolls"}, {"dm": "full", "pc": "redacted"})
     ep.log("dm", "world", {"text": "trap armed"}, {"dm": "full", "pc": "existence"})
     ep.log("dm", "decision", {"text": "the duke lied"}, {"dm": "full"})
-    ep.log("dm", "say", {"text": "aside"}, {"*": "full", "pc": "existence"})  # seat entry beats "*"
+    ep.log("dm", "say", {"text": "aside"}, {"*": "full", "pc": "existence"})  # actor entry beats "*"
 
     v = ep.view("pc")
     assert [(e.idx, e.actor, e.kind, e.data) for e in v.events] == [

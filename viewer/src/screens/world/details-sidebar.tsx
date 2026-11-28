@@ -208,7 +208,9 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
                     : String(entry ?? "")
               return (
                 <div key={role} className="flex items-baseline justify-between gap-2">
-                  <span className="shrink-0 text-foreground">{role}</span>
+                  <span className="shrink-0 text-foreground">
+                    {role === "subject" ? "Model under test" : role === "scripted" ? "Scripted" : role}
+                  </span>
                   <span className="truncate text-right text-muted-foreground" title={label}>
                     {label}
                   </span>
@@ -230,8 +232,12 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
                 <span className="font-medium text-foreground">
                   {actorWithRole(actor, episode.actor_names)}
                 </span>
-                <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] font-normal">
-                  {episode.actors[actor] ?? "model"}
+                <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+                  {episode.actors[actor] === "subject"
+                    ? "Model under test"
+                    : episode.actors[actor] === "scripted"
+                      ? "Scripted"
+                      : (episode.actors[actor] ?? "Model")}
                 </Badge>
               </div>
               <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{prompt}</p>

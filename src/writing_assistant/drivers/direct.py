@@ -3,8 +3,8 @@ and tests. The session holds the conversation while it is open, and `open()` reb
 from the episode, so a session opened on an episode already under way (a fork, or one
 reopened after a delivery) goes on with what the actor was last sent.
 
-What a seat samples with is the episode's when it says: `ep.state["sampling"][actor]` may fix
-`temperature`, `max_tokens` and `max_steps`, so a seat that is not the model under test keeps
+What an actor samples with is the episode's when it says: `ep.state["sampling"][actor]` may fix
+`temperature`, `max_tokens` and `max_steps`, so an actor that is not the model under test keeps
 them whatever run plays the episode. Otherwise the temperature is the task kind's
 (`ep.meta["temperature"]`, set by the suite's `setup()`) or `TEMPERATURE`, and the two
 limits are the run's."""
@@ -22,7 +22,7 @@ from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolTable, dispatch
 from writing_assistant.llm.client import LLMClient, assistant_message
 
 
-TEMPERATURE = 0.7  # when neither the seat nor the task kind names one
+TEMPERATURE = 0.7  # when neither the actor nor the task kind names one
 
 
 @dataclass
@@ -79,12 +79,15 @@ class DirectDriver:
             )
             rec = replace(rec, actor=actor, turn_idx=turn_idx, at_event=len(ep.events))
             ep.calls.append(rec)
+            # A call cut off at max_tokens may hold a tool call whose arguments end mid-JSON:
+            # it is never run, and the turn ends before it would be sent back to the server.
+            if cut := {"length": f"{actor} was cut off at max_tokens={conv.max_tokens}",
+                       "unparseable_tool_call": f"{actor} made a tool call whose arguments were not valid JSON",
+                       }.get(rec.finish_reason):
+                _truncate(ep, cut)
+                return
             conv.messages.append(assistant_message(rec))
             if not rec.tool_calls:
-                if rec.finish_reason == "length":
-                    _truncate(ep, f"{actor} was cut off at max_tokens={conv.max_tokens}")
-                elif rec.finish_reason == "unparseable_tool_call":
-                    _truncate(ep, f"{actor} made a tool call whose arguments were not valid JSON")
                 return
             for call in rec.tool_calls:
                 result = await dispatch_tool(ep, actor, call["name"], call["arguments"], self.tools)

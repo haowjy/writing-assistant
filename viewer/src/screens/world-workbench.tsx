@@ -75,7 +75,7 @@ export function WorldWorkbench({
 
   const episode = family?.episodes[0]
   const actorLens = search.actor
-  const activeTab: WorldRolloutTab = search.verdict ? "judging" : (search.tab ?? "kb")
+  const activeTab: WorldRolloutTab = search.verdict || search.rubric ? "judging" : (search.tab ?? "kb")
 
   // Locate sibling rollouts of the same situation.
   const { situation, siblings } = useMemo(() => {
@@ -202,7 +202,7 @@ export function WorldWorkbench({
 
   const handleSelectFile = (path: string) => {
     setSelectedFile(path)
-    if (activeTab !== "kb") updateSearch({ tab: "kb", verdict: undefined })
+    if (activeTab !== "kb") updateSearch({ tab: "kb", verdict: undefined, rubric: undefined })
   }
 
   const handleInspectCall = (callIdx: number) => {
@@ -443,6 +443,7 @@ export function WorldWorkbench({
                     updateSearch({
                       tab: v as WorldRolloutTab,
                       verdict: v === "judging" ? search.verdict : undefined,
+                      rubric: v === "judging" ? search.rubric : undefined,
                     })
                   }
                   className="flex h-full min-h-0 flex-col gap-0"
@@ -499,6 +500,7 @@ export function WorldWorkbench({
                       profiles={family.profiles ?? world?.profiles ?? []}
                       onSelectProfile={(p) => updateSearch({ judges: p })}
                       highlightedFindingId={search.verdict ?? null}
+                      highlightedRubric={search.rubric ?? null}
                       onJumpToTurn={handleJumpToTurn}
                       onSelectFile={handleSelectFile}
                     />

@@ -1,9 +1,11 @@
 import type {
   DiffLine,
   Judgment,
+  RubricDoc,
   World,
   WorldGroup,
   WorldRollout,
+  WorldRolloutScore,
   WorldSituation,
   WorldState,
 } from "@/lib/api"
@@ -37,8 +39,7 @@ export function situationHeadline(
 ): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
   const typeInfo = taskTypeInfo(situation)
   const typeLabel = typeInfo.label.toLowerCase()
-  const isRoleplay = typeInfo.slug.includes("play-several-seats") || typeInfo.slug === "converse"
-  const bodyLabel = isRoleplay ? "Opening line" : "Prompt"
+  const bodyLabel = isRoleplay(situation) ? "Opening line" : "Prompt"
   const explicit = situation.title?.trim() ?? ""
   const brief = (situation.description || situation.request || "").trim()
 
@@ -123,6 +124,12 @@ export function stateLineage(activeStateId: string | undefined, states: WorldSta
     cur = cur.parent_state ? byId.get(cur.parent_state) : undefined
   }
   return chain.reverse()
+}
+
+/** Multi-actor roleplay: its output is the conversation, not saved files. */
+export function isRoleplay(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): boolean {
+  const { slug } = taskTypeInfo(situation)
+  return slug.includes("play-several-seats") || slug === "converse"
 }
 
 export type TaskTypeInfo = {
@@ -290,6 +297,11 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
 }
 
+/** The actor a finding judged; older records name it `seat`. */
+export function findingActor(finding: Judgment): string | null {
+  return finding.actor ?? finding.seat ?? null
+}
+
 export function findingResultText(finding: Judgment): string {
   if (finding.model === null) return finding.unscored ? readable(finding.unscored) : "Unscored"
   if (typeof finding.model === "boolean") return finding.model ? "Yes" : "No"
@@ -333,6 +345,57 @@ const KNOWN_CRITERIA: Record<string, { short: string; full: string; description:
   },
 }
 
+/** A metric key `dimension.criterion[.actor]` split into its parts; a bare key is the criterion. */
+export function parseMetricKey(metric: string): { dimension: string | null; criterion: string; actor: string | null } {
+  const parts = metric.split(".")
+  if (parts.length < 2) return { dimension: null, criterion: metric, actor: null }
+  return { dimension: parts[0], criterion: parts[1], actor: parts.length >= 3 ? parts.slice(2).join(".") : null }
+}
+
+/** A metric as a reader names it: `Continuity · Clerk`. */
+export function metricLabel(metric: string, actorNames?: Record<string, string> | null): string {
+  const { criterion, actor } = parseMetricKey(metric)
+  const name = KNOWN_CRITERIA[criterion]?.short ?? readable(criterion)
+  return actor ? `${name} · ${actorName(actor, actorNames)}` : name
+}
+
+/** The judge's raw points behind a normalized score: `2/2`, `4/4 across 2 turns`. Without recorded
+ * points, a known 0–2 criterion is read back from the normalized value; anything else has none. */
+export function pointsText(
+  sc: WorldRolloutScore,
+  metric: string,
+  value: number,
+): { points: string; across: string | null } | null {
+  const p = sc.points?.[metric]
+  if (!p) {
+    return KNOWN_CRITERIA[parseMetricKey(metric).criterion] ? { points: `${Math.round(value * 2)}/2`, across: null } : null
+  }
+  return { points: `${p.value}/${p.max}`, across: p.count !== undefined && p.count > 1 ? `across ${p.count} turns` : null }
+}
+
+export function rubricPath(name: string, doc?: RubricDoc): string {
+  return doc?.path || `judges/rubrics/${name}.md`
+}
+
+/** A rubric's text without its `# Title` line, for places that already show the title. */
+export function rubricBody(markdown: string): string {
+  return markdown.replace(/^#\s[^\n]*\n+/, "")
+}
+
+/** The rubric's sentences about one criterion (those naming it in backticks), else its first paragraph. */
+export function rubricExcerpt(markdown: string, criterion: string | null): string {
+  const paragraphs = markdown
+    .split(/\n\s*\n/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter((p) => p && !p.startsWith("#"))
+  if (criterion) {
+    const sentences = paragraphs.flatMap((p) => p.split(/(?<=\.)\s+(?=[A-Z`"])/))
+    const hits = sentences.filter((x) => x.includes(`\`${criterion}\``))
+    if (hits.length) return hits.join(" ").replace(/`/g, "")
+  }
+  return (paragraphs[0] ?? "").replace(/`/g, "")
+}
+
 /** Ordered rubric/metric columns for a rollout triage table. Groups columns by actor when multiple actors are scored. */
 export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
   const judgedRubrics = new Set<string>()
@@ -367,10 +430,7 @@ export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
       })
     } else {
       for (const metric of metrics) {
-        const parts = metric.split(".")
-        const dimension = parts.length >= 2 ? parts[0] : null
-        const criterion = parts.length >= 2 ? parts[1] : metric
-        const actor = parts.length >= 3 ? parts.slice(2).join(".") : null
+        const { dimension, criterion, actor } = parseMetricKey(metric)
         cols.push({
           key: `${rubric}::${metric}`,
           rubric,

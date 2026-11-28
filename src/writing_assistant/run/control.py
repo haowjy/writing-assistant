@@ -52,7 +52,7 @@ class Work:
 @dataclass(frozen=True)
 class Settings:
     """How work is played. Data, from flags and models.toml; it names no judge. `cast` is a
-    `[cast.<name>]` table of `models` (None: every model seat is the subject's). `runs` is
+    `[cast.<name>]` table of `models` (None: every model actor is the subject's). `runs` is
     where the run directories go."""
 
     endpoint: str

@@ -17,7 +17,7 @@ KB = "The harbour town of Sel. " * 400
 
 class Notes:
     """A suite for these tests: a writer (the subject) is sent one message, set up at a
-    position. The payload may grant the writer restricted files (`grant`) and seat a reviewer
+    position. The payload may grant the writer restricted files (`grant`) and add a reviewer
     played by the cast's `counterpart`, with limits of its own, who is sent one message
     after the writer has answered (`review`)."""
 
@@ -107,8 +107,8 @@ def members(run, source: str) -> list[Episode]:
 
 
 def played_by(ep: Episode) -> dict[str, set[str]]:
-    """seat -> the endpoints its calls went to."""
-    return {seat: {c.endpoint for c in ep.calls if c.actor == seat} for seat in ep.actors}
+    """actor -> the endpoints its calls went to."""
+    return {actor: {c.endpoint for c in ep.calls if c.actor == actor} for actor in ep.actors}
 
 
 def test_a_new_task_takes_a_closed_episodes_files_and_nothing_of_its_session(notes):
@@ -136,12 +136,12 @@ def test_a_new_task_takes_a_closed_episodes_files_and_nothing_of_its_session(not
     assert notes.suite.first_replies[again] == ""
 
 
-def test_a_file_restricted_at_the_position_is_closed_to_every_new_seat_until_setup_grants_it(notes):
+def test_a_file_restricted_at_the_position_is_closed_to_every_new_actor_until_setup_grants_it(notes):
     [closed] = notes.situate("sel")
     [granted] = notes.situate("sel", payload={"grant": ["secret.md"]})
     with Store(notes.out / "store.db", readonly=True) as store:
         closed, granted = store.load(closed), store.load(granted)
-    assert not any(closed.readable(seat, "secret.md") for seat in ("writer", "gm", "anyone"))
+    assert not any(closed.readable(actor, "secret.md") for actor in ("writer", "gm", "anyone"))
     assert "secret.md" not in closed.view("writer").files and closed.readable("writer", "kb.md")
     assert granted.readable("writer", "secret.md") and not granted.readable("gm", "secret.md")
 
@@ -189,9 +189,9 @@ def test_a_situation_copied_into_another_store_is_one_there_and_plays_by_name(no
 MODELS = {"gemma-4-26b": "gemma-4-26B_q4_0-it.gguf", "qwen3.5-9b": "Qwen3.5-9B-Q8_0.gguf", "qwen3-32b-mini": "qwen3-32b"}
 
 
-def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_played_each_seat(notes, tmp_path, capsys, monkeypatch):
+def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_played_each_actor(notes, tmp_path, capsys, monkeypatch):
     """Three runs of one stored situation: two subjects against the benchmark cast, and one
-    subject with itself in the other seat. A seat keeps its cast name in every one, each
+    subject with itself as the other actor. An actor keeps its cast name in every one, each
     episode is stamped with the models that played (and whether an endpoint's recorded
     thinking is a trace or a summary, when models.toml says), the reviewer keeps the situation's
     limits whatever `--max-tokens` the run has, and `report --baseline` compares only the
@@ -209,7 +209,7 @@ def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_pl
     assert played_by(in_own) == {"writer": {"gemma-4-26b"}, "reviewer": {"gemma-4-26b"}}
     for ep, subject, counterpart in ((in_a, "gemma-4-26b", "qwen3-32b-mini"), (in_b, "qwen3.5-9b", "qwen3-32b-mini"),
                                      (in_own, "gemma-4-26b", "gemma-4-26b")):
-        assert {seat: ep.meta["cast"][cast_name] for seat, cast_name in ep.actors.items()} == {
+        assert {actor: ep.meta["cast"][cast_name] for actor, cast_name in ep.actors.items()} == {
             "writer": {"endpoint": subject, "model": MODELS[subject]} | ({"thinking": "summary"} if subject == "qwen3.5-9b" else {}),
             "reviewer": {"endpoint": counterpart, "model": MODELS[counterpart]}}
     infos = [json.loads((run / "run.json").read_text()) for run in (a, b, own)]
@@ -225,9 +225,9 @@ def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_pl
         cli.main(["report", "--run", str(own), "--judges", "none", "--baseline", str(a)])
 
 
-def test_a_seat_the_cast_does_not_name_stops_the_run_before_any_call(notes, monkeypatch):
+def test_an_actor_the_cast_does_not_name_stops_the_run_before_any_call(notes, monkeypatch):
     [name] = notes.situate("sel", payload={"review": True})
-    with pytest.raises(SystemExit, match="seat 'reviewer' is played by 'counterpart'; the cast has subject"):
+    with pytest.raises(SystemExit, match="actor 'reviewer' is played by 'counterpart'; the cast has subject"):
         notes.play(f"{name}@0")
     monkeypatch.setitem(notes.llm.config["cast"], "mine", {"counterpart": "qwen3-32b-mini", "subject": "qwen3.5-9b"})
     with pytest.raises(SystemExit, match=r"\[cast.mine\] may not name subject"):
@@ -252,9 +252,9 @@ def test_a_run_killed_at_the_reviewers_turn_is_resumed_by_the_same_cast_and_by_n
 
 
 def test_a_rollout_of_an_episode_stored_with_its_subject_on_an_endpoint_is_played_by_this_runs_subject(notes):
-    """The ten base-* stores were written when a run overwrote its subject's seats with its
+    """The ten base-* stores were written when a run overwrote its subject's actors with its
     endpoint and listed them in `meta["subject_actors"]`. A rollout of such an episode onto
-    another endpoint re-points those seats and no other."""
+    another endpoint re-points those actors and no other."""
     with Store(notes.out / "store.db") as store:
         old = Episode(ep_id="old", task_id="old", suite="notes", split="dev", actors={"writer": "gemma-4-26b", "author": "scripted"},
                       actor_tools={"writer": ["episode_write"]},

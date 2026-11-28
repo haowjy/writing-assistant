@@ -54,14 +54,14 @@ path through the same writer.
 
 Two rules live in `run/`:
 
-- A **seat** is an entry in `Episode.actors`. `setup` gives it `scripted` (the suite's step
+- An **actor** is an entry in `Episode.actors`. `setup` gives it `scripted` (the suite's step
   speaks for it) or a **cast name**: `subject`, the model under test, or any other name the
   task uses (`counterpart`, ...). Nothing writes an endpoint there. The run's
   **cast** maps names to endpoints: `subject` is `--endpoint`, the rest come from the
   `[cast.<name>]` table `--cast` picks in `models.toml` (a table defining `subject` or
-  `scripted` is refused). `run.Binding` looks a seat up when it is first called, so one
+  `scripted` is refused). `run.Binding` looks an actor up when it is first called, so one
   stored episode is played by any cast and a rollout onto another subject changes no other
-  seat. `Runner.bind` refuses a seat whose name the cast lacks, before the episode is saved
+  actor. `Runner.bind` refuses an actor whose name the cast lacks, before the episode is saved
   or any model called. The resolved cast (name, endpoint, model) is in run.json's identity
   (without `subject`, which `endpoint` and `model` already are) and on every episode a run
   binds (`meta["cast"]`, `subject` included); who really answered a call is
@@ -70,26 +70,26 @@ Two rules live in `run/`:
   Thinking is never replayed to a model and never counted as the reply. `report --baseline`
   refuses two runs whose episodes used a cast name, other than `subject`, played by
   different models; the page's side-by-side screen does not check.
-- The ten `base-*` stores were written when a run overwrote its subject's seats with its
-  endpoint; `Runner.rollouts` puts `subject` back on those seats, and that line goes when
+- The ten `base-*` stores were written when a run overwrote its subject's actors with its
+  endpoint; `Runner.rollouts` puts `subject` back on those actors, and that line goes when
   the stores do.
-- A seat that is not the subject's is driven through `direct` whatever `--driver` is. What
-  a seat samples with is the episode's when `setup` gave it (`state["sampling"][seat]`), so
-  the other seats keep their limits whatever `--max-tokens` a run has; otherwise the
+- An actor that is not the subject's is driven through `direct` whatever `--driver` is. What
+  an actor samples with is the episode's when `setup` gave it (`state["sampling"][actor]`), so
+  the other actors keep their limits whatever `--max-tokens` a run has; otherwise the
   temperature is the task kind's or 0.7, and the limits are the run's.
 
-A conversation among any number of seats is one shared step, `suites/converse.py`: seats
-speak in table order, every line is a `say` event visible to the seats that hear it
-(`data["to"]` addresses it to some), a model seat is delivered what it was shown since its
-last delivery, and a scripted seat speaks from `state["script"]`. It ends at `max_turns`,
-on `conversation_end`, on an empty script or when every seat was passed over
-(`state["converse"]["ended"]`). A delivery to a seat that is not the subject's that leaves
+A conversation among any number of actors is one shared step, `suites/converse.py`: actors
+speak in table order, every line is a `say` event visible to the actors that hear it
+(`data["to"]` addresses it to some), a model actor is delivered what it was shown since its
+last delivery, and a scripted actor speaks from `state["script"]`. It ends at `max_turns`,
+on `conversation_end`, on an empty script or when every actor was passed over
+(`state["converse"]["ended"]`). A delivery to an actor that is not the subject's that leaves
 the episode truncated fails it, so its row is `skipped`. Only round robin is built. Suite 1a
 keeps its own two schedules until it goes. A module file directly under `suites/` is shared
 by every suite package and imports none.
 
 `suites/situations/` is a placeholder suite with one kind, `converse`, built on that step
-(seats, each with a cast name, a brief, who hears it, the restricted files it may read; a
+(actors, each with a cast name, a brief, who hears it, the restricted files it may read; a
 request; a turn budget; scored with no judge on turns, the subject's lines and words, and how
 it ended). It is what later phases play until the benchmark's new kinds exist; its rows
 hold no book text and it declares no `text_fields`. It sets a task up at a position
@@ -215,7 +215,7 @@ the reasons).
   episode (`wa-bench situate`, `run.situate`). The task takes the position's files and
   revisions and nothing of its session (`Episode.begin`). `begin` keeps
   `state["file_acl"]` with every restricted path readable by nobody, and `setup` must
-  grant the new seats what they may read: a path the list does not cover is open to
+  grant the new actors what they may read: a path the list does not cover is open to
   everyone. Play of a situation is always a group of rollouts. `Store.names` and `episodes`
   leave starts out, so no reader of played episodes meets one. A situation's name is
   `<its root episode's name>/<12 hex>` unless the row gives `task_id`; its row is in
@@ -337,13 +337,13 @@ profile's first rubric only.
 **A rubric a judge scores by reading the rollout** (`judges/findings.py`): one judge use
 per prompt file in `judges/rubrics/` (the file name is the use; the prompt version is a
 hash of the text, so editing a prompt starts a new version). The judge is given the stored
-rollout rendered for one seat (`episode.rollout_evidence`, `judges.findings.render`) and
+rollout rendered for one actor (`episode.rollout_evidence`, `judges.findings.render`) and
 replies with a JSON `findings` array; a reply in any other shape is unscored, never read
-leniently. A finding is stored as `covers`, `seat`, `dimension` (`output` or `thinking`),
+leniently. A finding is stored as `covers`, `actor`, `dimension` (`output` or `thinking`),
 `criterion`, `value` 0/1/2 or `unscored` with the reason, and references: no text of the
 rollout, since the record can be rendered again. The situations suite registers three
 (`READS`): `world_coherence` and `character_voice_consistency` cover the task,
-`thinking_about_prose` each turn. Each is asked once per seat the subject held; metrics are
+`thinking_about_prose` each turn. Each is asked once per actor the subject held; metrics are
 `<dimension>.<criterion>` on 0 to 1. A criterion about thinking is not asked where none was
 recorded and is stored as `no_thinking`. Scoring one of these under a profile that names
 no endpoint for it is refused before any row is written (`Suite.needs`,
@@ -404,7 +404,7 @@ failed run restarts from saved state) and log what it does, so a failure can be 
 
 ## Messages and prompts
 
-Start every message and prompt minimal: a command's output and errors, a judge or seat
+Start every message and prompt minimal: a command's output and errors, a judge or actor
 prompt, a brief. Add text only when a real failure shows it is needed. Delete text that
 does not help its reader.
 

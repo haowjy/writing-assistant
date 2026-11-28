@@ -56,7 +56,7 @@ from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, t
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS, render as render_judge_record
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run import ERRORS_FILE, row_meta
-from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
+from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, converse, listed_rubrics, play
 
 # The built page; any path that is not an API call or a built file is the page's own route.
 DIST = Path(__file__).with_name("view_dist")
@@ -211,7 +211,7 @@ def _turns(ep: Episode) -> list[dict[str, Any]]:
     """Each delivery with the calls that served it; calls outside a delivery come last."""
     def call_view(call_idx: int, c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
         # Tool call IDs can repeat. Read the events from this call's own span, or
-        # the results appended to its messages before the next call by this seat.
+        # the results appended to its messages before the next call by this actor.
         end = following.at_event if following is not None else len(ep.events)
         events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
         replies = {}
@@ -409,7 +409,7 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
     (turns and calls), its files, its scores and the judge items behind them."""
     scene = ep.state.get("scene", {}) if isinstance(ep.state.get("scene"), dict) else {}
     v = {"ep_id": ep.ep_id, "condition": ep.condition, "twin_of": twin_of, "status": ep.status,
-         "failure": ep.failure_reason, "actors": ep.actors, "actor_names": ep.state.get("seat_names", {}),
+         "failure": ep.failure_reason, "actors": ep.actors, "actor_names": converse.upgrade(ep.state).get("actor_names", {}),
          "meta": {k: ep.meta.get(k) for k in
                                                                     ("temperature", "max_tokens", "code", "harness")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
@@ -557,19 +557,39 @@ class World:
 
 
 def _rubric_scores(world: World, profile: str, ep_id: str) -> dict[str, dict[str, Any]]:
-    """rubric -> the episode's row under it as the page shows it, for the rubrics it has a row under."""
+    """rubric -> the episode's row under it as the page shows it, for the rubrics it has a row
+    under. `points` is what each finding metric's rate in `metrics` was made of: the scored
+    findings' summed `value`, its `max` (2 each), their `count`, and the first cited note."""
     out = {}
     for rubric in world.rubrics(profile):
-        row = world.scores(judging(profile, rubric)).get(ep_id)
+        name = judging(profile, rubric)
+        row = world.scores(name).get(ep_id)
         if row is not None:
-            key = rubric or "(unnamed)"
-            out[key] = _score_view(row) | {
+            points: dict[str, dict[str, Any]] = {}
+            for j in world.judgments(name, ep_id):
+                if "criterion" in j and "value" in j:
+                    p = points.setdefault(j["metric"], {"value": 0, "max": 0, "count": 0, "note": None})
+                    p["value"] += j["value"]
+                    p["max"] += 2
+                    p["count"] += 1
+                    p["note"] = p["note"] or next((c["note"] for c in j.get("cites", []) if c.get("note")), None)
+            out[rubric or "(unnamed)"] = _score_view(row) | {
                 "judges": row.get("judges") or [],
                 "scored_at": row.get("scored_at"),
                 "code": row.get("code"),
                 "error": "error" in row,
+                "points": points,
             }
     return out
+
+
+def _rubric_docs() -> dict[str, dict[str, str]]:
+    """Each rollout-reading rubric's prompt as the page shows it: its title (the first `# `
+    heading), the markdown, and where it lives."""
+    return {name: {"title": next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")),
+                                 name.replace("_", " ").capitalize()),
+                   "markdown": text, "path": f"judges/rubrics/{name}.md"}
+            for name, text in RUBRIC_PROMPTS.items()}
 
 
 def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -598,6 +618,7 @@ def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str
         "ended_by": (ep.state.get("converse") or {}).get("ended"),
         "words": sum(len(w["text"].split()) for w in written(ep)),
         "turns": sum(1 for e in ep.events if e.kind == "deliver"),
+        "private_lines": sum(1 for e in ep.events if e.kind == "say" and e.data.get("to")),
         "calls": len(ep.calls),
         "input_tokens": in_tok,
         "output_tokens": out_tok,
@@ -612,6 +633,7 @@ def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str
                 "not_scored": sc.get("not_scored"),
                 "judged": bool(sc.get("judges")),
                 "error": bool(sc.get("error")),
+                "points": sc.get("points", {}),
             }
             for rubric, sc in scores.items()
         },
@@ -678,6 +700,8 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
         parent_id = seg_to_id.get(parent_seg) if parent_seg else None
         parent_obj = starts.get(parent_id) or rollouts.get(parent_id) if parent_id else None
         extra_files = sorted(p for p in sit.files if parent_obj is None or sit.files[p] != parent_obj.files.get(p))
+        rows = payload.get("actors") or payload.get("seats") or {}  # "seats" in rows written before the rename
+        heard_by = sit.state.get("heard_by", {})
         out.append({
             "name": name,
             "suite": sit.suite,
@@ -687,8 +711,14 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "request": payload.get("request"),
             "parent_ep": parent_id,
             "extra_files": extra_files,
-            "seats": sit.actors,
-            "actor_names": sit.state.get("seat_names", {}),
+            "actors": sit.actors,
+            "seats": sit.actors,  # the page before actors were named so reads this
+            "actors_info": [{"id": actor, "name": rows.get(actor, {}).get("name"), "cast": cast,
+                             "reads": rows.get(actor, {}).get("reads", []), "heard_by": heard_by.get(actor),
+                             "brief_preview": ((b[:160].rstrip() + "…") if len(b) > 160 else (b or None))
+                             if (b := (rows.get(actor, {}).get("brief") or "").strip()) else None}
+                            for actor, cast in sit.actors.items()],
+            "actor_names": converse.upgrade(sit.state).get("actor_names", {}),
             "file_acl": sit.state.get("file_acl", {}),
             "max_turns": payload.get("max_turns"),
             "sampling": sit.state.get("sampling", {}),
@@ -752,6 +782,7 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
     return world.summary() | {
         "profile": profile,
         "rubrics": world.rubrics(profile),
+        "rubric_docs": _rubric_docs(),
         "root": {"ep_id": root.ep_id, "files": sorted(root.files), "split": root.split} if root else None,
         "states": states,
         "situations": out,
@@ -760,7 +791,7 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
 
 def _workspace(ep: Episode) -> dict[str, Any]:
     """Initial files, final files, every write diff and file read stamped with event/turn index,
-    and per-seat file readability so the viewer can scrub workspace state per turn."""
+    and per-actor file readability so the viewer can scrub workspace state per turn."""
     initial = dict(ep.files)
     for e in reversed(ep.events):
         if e.kind == "file_write":
@@ -821,11 +852,12 @@ def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
         "rubric": rubric,
     }
     if "criterion" in j:
+        actor = j.get("actor") or j.get("seat")  # "seat" in findings stored before the rename
         covers = j.get("covers")
         where = f"turn {covers['turn'] + 1}" if isinstance(covers, dict) and "turn" in covers else "the whole task"
         v |= {"id": f"{rubric}:{j['id']}", "model": j.get("value"), "metric": f"{rubric}: {j.get('metric')}",  # as the score names it
-              "question": f"{j['criterion']}, of {where}" + (f", seat {j['seat']}" if j.get("seat") else ""),
-              "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "seat": j.get("seat"),
+              "question": f"{j['criterion']}, of {where}" + (f", actor {actor}" if actor else ""),
+              "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "actor": actor, "seat": actor,
               "turn_cites": j.get("cites", []),
               "evidence_refs": [e for e in j.get("evidence", []) if isinstance(e, dict)],
               "cites": [f"turn {c['turn'] + 1}: {c.get('note', '')}" for c in j.get("cites", [])]
@@ -869,6 +901,7 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
         "profile": profile,
         "profiles": world.profiles(),
         "rubrics": rubrics,
+        "rubric_docs": _rubric_docs(),
         "rubric_scores": scores,
         "workspace": _workspace(ep),
         "world_meta": {
@@ -913,18 +946,19 @@ def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None
     }
 
 
-def world_judge_record(world: World, ep_id: str, seat: str, turn: int | None, rubric: str | None) -> dict[str, Any] | None:
-    """Re-render the exact input record a rollout-reading judge receives for one seat (and optional turn)."""
+def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None) -> dict[str, Any] | None:
+    """Re-render the exact input record a rollout-reading judge receives for one actor (and optional turn)."""
     ep = world.rollouts().get(ep_id)
-    if ep is None or seat not in ep.actors:
+    if ep is None or actor not in ep.actors:
         return None
-    ev = rollout_evidence(ep, seat)
+    ev = rollout_evidence(ep, actor)
     record = render_judge_record(ev, turn=turn)
     prompt = RUBRIC_PROMPTS.get(rubric) if rubric else None
     total_chars = len(record) + (len(prompt) if prompt else 0)
     return {
         "ep_id": ep.ep_id,
-        "seat": seat,
+        "actor": actor,
+        "seat": actor,  # the page before actors were named so reads this
         "turn": turn,
         "rubric": rubric,
         "prompt": prompt,
@@ -971,7 +1005,7 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
         "kind": "root" if root and ep.ep_id == root.ep_id else ("situation" if ep.ep_id in starts else "rollout"),
         "split": ep.split,
         "actors": ep.actors,
-        "actor_names": ep.state.get("seat_names", {}),
+        "actor_names": converse.upgrade(ep.state).get("actor_names", {}),
         "file_acl": acl,
         "files": files,
     }
@@ -1247,8 +1281,8 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                             turn = int(q["turn"])
                         except ValueError:
                             return self._send(400, b"bad turn", "text/plain")
-                    rec = world_judge_record(world, q.get("ep", ""), q.get("seat", ""), turn, q.get("rubric"))
-                    return self._json(rec) if rec else self._send(404, b"no such seat or rollout", "text/plain")
+                    rec = world_judge_record(world, q.get("ep", ""), q.get("actor") or q.get("seat", ""), turn, q.get("rubric"))
+                    return self._json(rec) if rec else self._send(404, b"no such actor or rollout", "text/plain")
                 return self._send(404, b"not found", "text/plain")
             if url.path == "/api/kinds":
                 suite = q.get("suite", "")

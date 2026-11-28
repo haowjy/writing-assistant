@@ -340,7 +340,7 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--world", help="play --rollouts rollouts of each situation of this library world (see --where), into "
                                    "the world; nothing is scored (`score --world` does that)")
     r.add_argument("--endpoint", required=True, help="models.toml endpoint name of the subject")
-    r.add_argument("--cast", help="[cast.<name>] in models.toml: the endpoint of every model seat that is not the subject's")
+    r.add_argument("--cast", help="[cast.<name>] in models.toml: the endpoint of every model actor that is not the subject's")
     r.add_argument("--driver", default="direct", choices=sorted(DRIVERS))
     r.add_argument("--split", default="dev", choices=["train", "dev", "test", LOCAL_DEV], help="with --world, the world's is used")
     r.add_argument("--held-out-test", action="store_true",

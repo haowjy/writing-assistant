@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
   ArrowLeft,
+  ArrowRight,
   ChevronDown,
   Columns2,
   FileText,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -20,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
@@ -36,19 +39,28 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import {
   worldQuery,
   worldsQuery,
+  type RubricDoc,
+  type SituationActor,
   type WorldGroup,
   type WorldRollout,
+  type WorldRolloutScore,
   type WorldSituation,
 } from "@/lib/api"
-import { fmt } from "@/lib/view"
+import { fmt, readable } from "@/lib/view"
 import type { WorldSearch, WorldViewTab } from "@/router"
 import { KBExplorer } from "@/screens/world/kb-explorer"
+import { RubricDialog } from "@/screens/world/rubric-dialog"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import {
   actorName,
+  actorWithRole,
   formatMetricColHeader,
   groupMetricColumns,
+  type GroupMetricColumn,
+  isRoleplay,
   metricValueClass,
+  pointsText,
+  rubricExcerpt,
   rolloutHasJudgeError,
   rolloutLabel,
   shortErrorBadge,
@@ -459,6 +471,7 @@ export function WorldOverview({
                           key={situation.name}
                           worldName={worldName}
                           situation={situation}
+                          rubricDocs={data.rubric_docs}
                           filter={filter}
                           onOpenRollout={openRollout}
                           onOpenCompare={openCompare}
@@ -547,6 +560,7 @@ function GroupSummaryMeta({ group, showRound }: { group: WorldGroup; showRound: 
 function SituationBlock({
   worldName,
   situation,
+  rubricDocs,
   filter,
   onOpenRollout,
   onOpenCompare,
@@ -554,6 +568,7 @@ function SituationBlock({
 }: {
   worldName: string
   situation: WorldSituation
+  rubricDocs?: Record<string, RubricDoc>
   filter: StatusFilter
   onOpenRollout: (epId: string) => void
   onOpenCompare: (a: string, b: string) => void
@@ -620,6 +635,8 @@ function SituationBlock({
             )}
           </div>
         )}
+
+        <SituationSetup situation={situation} />
       </div>
 
       {situation.groups.length === 0 ? (
@@ -634,6 +651,8 @@ function SituationBlock({
               worldName={worldName}
               group={group}
               actorNames={situation.actor_names}
+              roleplay={isRoleplay(situation)}
+              rubricDocs={rubricDocs}
               showGroupSubheader={situation.groups.length > 1}
               showRound={multipleRounds}
               filter={filter}
@@ -650,6 +669,8 @@ function GroupTable({
   worldName,
   group,
   actorNames,
+  roleplay,
+  rubricDocs,
   showGroupSubheader,
   showRound,
   filter,
@@ -658,12 +679,15 @@ function GroupTable({
   worldName: string
   group: WorldGroup
   actorNames: Record<string, string>
+  roleplay: boolean
+  rubricDocs?: Record<string, RubricDoc>
   showGroupSubheader: boolean
   showRound: boolean
   filter: StatusFilter
   onOpenRollout: (epId: string) => void
 }) {
   const columns = useMemo(() => groupMetricColumns(group), [group])
+  const [rubricOpen, setRubricOpen] = useState<string | null>(null)
 
   // Build actor super-header groups when multiple actors are scored side-by-side (e.g. Clerk | Courier).
   const actorGroups = useMemo(() => {
@@ -680,6 +704,11 @@ function GroupTable({
     }
     return spans
   }, [columns])
+
+  const headers = useMemo(
+    () => columns.map((col) => formatMetricColHeader(col, actorNames, Boolean(actorGroups))),
+    [columns, actorNames, actorGroups],
+  )
 
   const groupBoundaryIdx = useMemo(() => {
     const set = new Set<number>()
@@ -732,9 +761,10 @@ function GroupTable({
             <TableRow className="hover:bg-transparent">
               <TableHead className="w-16 pl-4 pr-2">Rollout</TableHead>
               <TableHead className="px-2">Status</TableHead>
-              <TableHead className="w-14 px-2 text-right">Edits</TableHead>
+              <TableHead className="px-2 text-right">Output</TableHead>
               {columns.map((col, colIdx) => {
-                const hdr = formatMetricColHeader(col, actorNames, Boolean(actorGroups))
+                const hdr = headers[colIdx]
+                const doc = rubricDocs?.[col.rubric]
                 const isGroupStart = groupBoundaryIdx.has(colIdx)
                 return (
                   <TableHead
@@ -743,11 +773,12 @@ function GroupTable({
                       isGroupStart ? "border-l border-border/60" : ""
                     } text-right align-bottom`}
                   >
-                    <Tooltip>
-                      <TooltipTrigger asChild>
+                    <HoverCard openDelay={120} closeDelay={80}>
+                      <HoverCardTrigger asChild>
                         <button
                           type="button"
-                          className="ml-auto inline-flex cursor-help flex-col items-end leading-tight text-right focus-visible:outline-none"
+                          onClick={doc ? () => setRubricOpen(col.rubric) : undefined}
+                          className="ml-auto inline-flex cursor-help flex-col items-end text-right leading-tight focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         >
                           <span className="border-b border-dotted border-muted-foreground/50 text-[11px] font-medium text-foreground">
                             {hdr.top}
@@ -756,16 +787,28 @@ function GroupTable({
                             <span className="text-[10px] font-normal text-muted-foreground">{hdr.sub}</span>
                           )}
                         </button>
-                      </TooltipTrigger>
-                      <TooltipContent
+                      </HoverCardTrigger>
+                      <HoverCardContent
                         side="top"
-                        className="max-w-72 flex-col items-start gap-1 p-2.5 text-left leading-relaxed"
+                        className={`w-80 space-y-1.5 p-3 text-left text-xs leading-relaxed ${rubricOpen ? "hidden" : ""}`}
                       >
-                        <div className="font-semibold">{hdr.fullTitle}</div>
-                        <div className="text-[10px] opacity-75">{hdr.scope}</div>
-                        <p className="text-[11px] opacity-90">{hdr.description}</p>
-                      </TooltipContent>
-                    </Tooltip>
+                        <div className="font-semibold text-foreground">{hdr.fullTitle}</div>
+                        <div className="text-[11px] text-muted-foreground">{hdr.scope}</div>
+                        <p className="text-foreground/85">
+                          {doc ? rubricExcerpt(doc.markdown, col.criterion) : hdr.description}
+                        </p>
+                        {doc && (
+                          <Button
+                            variant="link"
+                            size="xs"
+                            className="h-auto px-0 text-xs"
+                            onClick={() => setRubricOpen(col.rubric)}
+                          >
+                            View full rubric
+                          </Button>
+                        )}
+                      </HoverCardContent>
+                    </HoverCard>
                   </TableHead>
                 )
               })}
@@ -808,7 +851,7 @@ function GroupTable({
                           variant="outline"
                           className={`h-5 shrink-0 px-1.5 text-[11px] font-normal ${statusBadgeClass(r.status)}`}
                         >
-                          {r.status}
+                          {r.status === "truncated" ? "Cut off" : r.status === "failed" ? "Failed" : r.status}
                         </Badge>
                         {r.failure && (
                           <span title={r.failure} className="truncate text-xs text-muted-foreground">
@@ -818,64 +861,38 @@ function GroupTable({
                       </div>
                     )}
                   </TableCell>
-                  <TableCell className="px-2 text-right font-mono text-xs">
-                    {r.files_changed.length > 0 ? (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span className="text-foreground">{r.files_changed.length}</span>
-                        </TooltipTrigger>
-                        <TooltipContent className="font-mono text-xs">
-                          {r.files_changed.join("\n")}
-                        </TooltipContent>
-                      </Tooltip>
-                    ) : (
-                      <span className="text-muted-foreground/60">0</span>
-                    )}
+                  <TableCell className="px-2 text-right text-xs whitespace-nowrap">
+                    <OutputSummary rollout={r} roleplay={roleplay} />
                   </TableCell>
                   {columns.map((col, colIdx) => {
                     const sc = r.scores[col.rubric]
                     const cellPad = `${columns.length >= 5 ? "px-2" : "px-2.5"}${groupBoundaryIdx.has(colIdx) ? " border-l border-border/60" : ""}`
-                    if (!sc) {
+                    const val = col.metric ? sc?.metrics[col.metric] : undefined
+                    const stat = col.metric ? group.metric_stats[col.rubric]?.[col.metric] : undefined
+                    const uniformPass = Boolean(
+                      stat && stat.n === group.rollouts.length && stat.min >= 1 && stat.max >= 1,
+                    )
+                    if (sc && (sc.error || val !== undefined)) {
                       return (
-                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
-                          –
-                        </TableCell>
-                      )
-                    }
-                    if (sc.error) {
-                      return (
-                        <TableCell key={col.key} className={`${cellPad} text-right`}>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
-                                {shortErrorBadge(sc.not_scored)}
-                              </Badge>
-                            </TooltipTrigger>
-                            <TooltipContent className="max-w-sm break-words font-mono text-xs">
-                              {sc.not_scored || "Judge error"}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TableCell>
-                      )
-                    }
-                    if (!col.metric) {
-                      return (
-                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
-                          {sc.not_scored ? "unscored" : "–"}
-                        </TableCell>
-                      )
-                    }
-                    const val = sc.metrics[col.metric]
-                    if (val === undefined) {
-                      return (
-                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
-                          –
+                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
+                          <ScoreCard
+                            worldName={worldName}
+                            epId={r.ep_id}
+                            col={col}
+                            sc={sc}
+                            value={val}
+                            muted={uniformPass && !sc.error && val !== undefined && val >= 1}
+                            criterion={headers[colIdx].top}
+                            actor={col.actor ? actorName(col.actor, actorNames) : null}
+                            onReadRubric={rubricDocs?.[col.rubric] ? () => setRubricOpen(col.rubric) : undefined}
+                            dialogOpen={rubricOpen !== null}
+                          />
                         </TableCell>
                       )
                     }
                     return (
-                      <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs ${metricValueClass(val)}`}>
-                        {fmt(val, 2)}
+                      <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
+                        {sc?.not_scored ? "unscored" : "–"}
                       </TableCell>
                     )
                   })}
@@ -944,6 +961,221 @@ function GroupTable({
           )}
         </Table>
       )}
+
+      <RubricDialog rubric={rubricOpen} docs={rubricDocs} onClose={() => setRubricOpen(null)} />
     </div>
+  )
+}
+
+/** What a rollout produced: saved files for writing tasks, conversation turns for roleplay. */
+function OutputSummary({ rollout: r, roleplay }: { rollout: WorldRollout; roleplay: boolean }) {
+  const files = r.files_changed.length
+  if (files > 0) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="cursor-help text-foreground tabular-nums">
+            {files} {files === 1 ? "file" : "files"} · {r.words} words
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="flex-col items-start font-mono text-xs">
+          {r.files_changed.map((path) => (
+            <div key={path}>{path}</div>
+          ))}
+        </TooltipContent>
+      </Tooltip>
+    )
+  }
+  if (!roleplay) return <span className="text-muted-foreground/70">0 edits</span>
+  const turns = `${r.turns} ${r.turns === 1 ? "turn" : "turns"}`
+  if (r.turns === 0) return <span className="text-muted-foreground/70">{turns}</span>
+  return (
+    <span className="text-foreground tabular-nums">
+      {turns}
+      {r.private_lines ? <span className="text-muted-foreground"> · {r.private_lines} private</span> : null}
+    </span>
+  )
+}
+
+/** A score in the overview table: hover for the raw points and the judge's note; click opens the
+ * rollout's Judging tab at this rubric. */
+function ScoreCard({
+  worldName,
+  epId,
+  col,
+  sc,
+  value,
+  muted = false,
+  criterion,
+  actor,
+  onReadRubric,
+  dialogOpen,
+}: {
+  worldName: string
+  epId: string
+  col: GroupMetricColumn
+  sc: WorldRolloutScore
+  value: number | undefined
+  muted?: boolean
+  criterion: string
+  actor: string | null
+  onReadRubric?: () => void
+  /** the rubric dialog is up: keep this card from drawing over it */
+  dialogOpen: boolean
+}) {
+  const toJudging = (prev: { judges?: string }) => ({ judges: prev.judges, ep: epId, tab: "judging" as const, rubric: col.rubric })
+  const points = col.metric && value !== undefined ? pointsText(sc, col.metric, value) : null
+  const note = col.metric ? sc.points?.[col.metric]?.note : null
+  const rubricTitle = readable(col.rubric)
+  const title = criterion === rubricTitle ? rubricTitle : `${rubricTitle} · ${criterion}`
+
+  return (
+    <HoverCard openDelay={150} closeDelay={80}>
+      <HoverCardTrigger asChild>
+        <Link
+          from={FROM}
+          to={FROM}
+          params={{ world: worldName }}
+          search={toJudging}
+          onClick={(e) => e.stopPropagation()}
+          className={`rounded-sm hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+            value !== undefined ? (muted ? "font-normal text-muted-foreground" : metricValueClass(value)) : ""
+          }`}
+        >
+          {sc.error || value === undefined ? (
+            <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
+              {shortErrorBadge(sc.not_scored)}
+            </Badge>
+          ) : (
+            fmt(value, 2)
+          )}
+        </Link>
+      </HoverCardTrigger>
+      {/* the card is portalled but its clicks still bubble to the row, which would open the rollout */}
+      <HoverCardContent
+        align="end"
+        className={`w-72 space-y-2 p-3 text-left font-sans text-xs ${dialogOpen ? "hidden" : ""}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div>
+          <div className="font-semibold text-foreground">{title}</div>
+          {actor && <div className="text-[11px] text-muted-foreground">{actor}</div>}
+        </div>
+        {sc.error || value === undefined ? (
+          <pre className="max-h-32 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
+            {sc.not_scored || "Judge error"}
+          </pre>
+        ) : (
+          <div className="flex items-baseline gap-2 tabular-nums">
+            <span className={`font-mono text-base font-semibold ${metricValueClass(value)}`}>
+              {points?.points ?? fmt(value, 2)}
+            </span>
+            {points?.across && <span className="text-foreground/85">{points.across}</span>}
+            {points && <span className="ml-auto font-mono text-muted-foreground">{fmt(value, 2)}</span>}
+          </div>
+        )}
+        {note && <p className="line-clamp-4 leading-relaxed text-foreground/85">{note}</p>}
+        <div className="flex items-center gap-3 border-t pt-2">
+          <Link
+            from={FROM}
+            to={FROM}
+            params={{ world: worldName }}
+            search={toJudging}
+            className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
+          >
+            Open in Judging
+            <ArrowRight className="size-3" aria-hidden="true" />
+          </Link>
+          {onReadRubric && (
+            <Button variant="link" size="xs" className="h-auto px-0 text-xs" onClick={onReadRubric}>
+              Read rubric
+            </Button>
+          )}
+        </div>
+      </HoverCardContent>
+    </HoverCard>
+  )
+}
+
+const CAST_LABEL: Record<string, string> = { subject: "Model under test", scripted: "Scripted" }
+
+/** Who is in the scene before it starts: each actor, who plays them, and what only they can read. */
+function SituationSetup({ situation }: { situation: WorldSituation }) {
+  const actors: SituationActor[] =
+    situation.actors_info ??
+    Object.entries(situation.actors ?? situation.seats ?? {}).map(([id, cast]) => ({
+      id,
+      name: null,
+      cast,
+      reads: Object.entries(situation.file_acl)
+        .filter(([, readers]) => readers.includes(id))
+        .map(([path]) => path),
+      heard_by: null,
+      brief_preview: null,
+    }))
+  if (actors.length === 0) return null
+
+  const names = { ...situation.actor_names }
+  for (const a of actors) if (a.name) names[a.id] = a.name
+  const modelPlayed = actors.filter((a) => a.cast === "subject").length
+  const restrictedEntries = Object.entries(situation.file_acl)
+  const restricted = restrictedEntries.length
+  const closedFiles = restrictedEntries.filter(([, readers]) => readers.length === 0).map(([path]) => path)
+  const summary = [
+    `${actors.length} ${actors.length === 1 ? "actor" : "actors"}`,
+    modelPlayed > 0 && `${modelPlayed} played by the model under test`,
+    restricted > 0 && `${restricted} restricted ${restricted === 1 ? "file" : "files"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ")
+
+  return (
+    <Accordion type="single" collapsible className="rounded-md border bg-muted/20 px-3">
+      <AccordionItem value="setup">
+        <AccordionTrigger className="py-1.5 text-xs font-normal hover:no-underline">
+          <span>
+            <span className="font-medium text-foreground">Setup</span>{" "}
+            <span className="ml-1 text-muted-foreground">{summary}</span>
+          </span>
+        </AccordionTrigger>
+        <AccordionContent className="space-y-3 pb-3">
+          <ul className="grid gap-x-6 gap-y-3 text-xs sm:grid-cols-2">
+            {actors.map((a) => (
+              <li key={a.id} className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-foreground">{actorWithRole(a.id, names)}</span>
+                  <Badge
+                    variant={a.cast === "subject" ? "secondary" : "outline"}
+                    className="h-4.5 px-1.5 text-[10px] font-normal"
+                  >
+                    {CAST_LABEL[a.cast] ?? a.cast}
+                  </Badge>
+                </div>
+                {a.reads.length > 0 && (
+                  <div className="text-muted-foreground">
+                    Can read <span className="font-mono text-foreground/85">{a.reads.join(", ")}</span>
+                  </div>
+                )}
+                {a.heard_by && (
+                  <div className="text-muted-foreground">
+                    Heard by{" "}
+                    {a.heard_by.length > 0 ? a.heard_by.map((h) => actorName(h, names)).join(", ") : "no one"}
+                  </div>
+                )}
+                {a.brief_preview && (
+                  <p className="line-clamp-2 leading-relaxed text-muted-foreground">{a.brief_preview}</p>
+                )}
+              </li>
+            ))}
+          </ul>
+          {closedFiles.length > 0 && (
+            <div className="border-t pt-2 text-xs text-muted-foreground">
+              Restricted (no actor can read):{" "}
+              <span className="font-mono text-foreground/85">{closedFiles.join(", ")}</span>
+            </div>
+          )}
+        </AccordionContent>
+      </AccordionItem>
+    </Accordion>
   )
 }

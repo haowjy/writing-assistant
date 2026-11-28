@@ -25,7 +25,7 @@ JUDGE = "qwen3-14b-mini"
 
 def talk(brief: str, **payload) -> dict:
     return {"request": "Plan the crossing.", "max_turns": 6, "script": [{"say": "And then?"}] * 4,
-            "seats": {"author": {"cast": "scripted"}, "writer": {"cast": "subject", "brief": brief}}} | payload
+            "actors": {"author": {"cast": "scripted"}, "writer": {"cast": "subject", "brief": brief}}} | payload
 
 
 def subject(messages, tools, endpoint):
@@ -115,7 +115,7 @@ def test_each_rollout_gets_its_situations_rubrics_once_and_findings_of_a_task_an
     turns = [e.data["turn_idx"] for e in ep.events if e.kind == "deliver"]
     task = next(j for j in items if j["scored"] == ep.ep_id and j.get("criterion") == "continuity")
     per_turn = [j for j in items if j["scored"] == ep.ep_id and j.get("criterion") == "writing_decision"]
-    assert (task["covers"], task["seat"], task["value"]) == ("task", "writer", 2)
+    assert (task["covers"], task["actor"], task["value"]) == ("task", "writer", 2)
     assert [c["turn"] for c in task["cites"]] == [turns[0], turns[-1]] and task["evidence"] == [{"path": "kb.md", "revision": 1}]
     assert [j["covers"] for j in per_turn] == [{"turn": n} for n in turns] and {j["value"] for j in per_turn} == {1}
     # A rollout played without thinking: nobody is asked, and each turn says why it has no score.

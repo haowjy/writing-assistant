@@ -1,11 +1,11 @@
-"""What scripted seats say: a table of lines in `ep.state["script"]`, shared by every suite.
+"""What scripted actors say: a table of lines in `ep.state["script"]`, shared by every suite.
 
-Scripted seats never go through `Turn`; the suite's step asks this table what the author
+Scripted actors never go through `Turn`; the suite's step asks this table what the author
 (or a scripted player) says next, and that line is delivered to the model. The table and
 its position are all the step knows of where it is, and they are in `state`: a fork, or an
 episode reopened after a delivery, faces exactly the turns its original would have faced.
-One table serves every scripted seat of an episode: entries are taken in the order the
-seats come to speak.
+One table serves every scripted actor of an episode: entries are taken in the order the
+actors come to speak.
 
     state["script"] = {
         "pos": 0,                       # next entry
