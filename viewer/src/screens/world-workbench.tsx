@@ -88,7 +88,7 @@ export function WorldWorkbench({
 
   const currentIdx = siblings.findIndex((r) => r.ep_id === ep)
   const title = situation
-    ? situationHeadline(situation, 52).title
+    ? situationHeadline(situation, 52).shortTitle
     : taskTitle(family?.task_id ?? "Rollout", family?.title)
 
   const updateSearch = useCallback(
@@ -266,7 +266,7 @@ export function WorldWorkbench({
                       onClick={() => goSituation(s)}
                       className="flex items-center justify-between gap-2 text-xs"
                     >
-                      <span className="truncate font-medium">{situationHeadline(s, 52).title}</span>
+                      <span className="truncate font-medium">{situationHeadline(s, 52).shortTitle}</span>
                       <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                         {s.groups.reduce((n, g) => n + g.rollouts.length, 0)} rollouts
                       </span>

@@ -181,11 +181,13 @@ export function WorldStateRail({
           const parentX = row.parentLane !== null ? PAD_X + row.parentLane * LANE_W : myX
 
           const label =
-            row.state.kind === "root" ? "root" : stateLabel(row.state, world)
+            row.state.kind === "root" ? "Initial state" : stateLabel(row.state, world)
+          const filesWord = row.state.files_count === 1 ? "file" : "files"
+          const sitWord = row.state.situations.length === 1 ? "situation" : "situations"
           const sub =
             row.state.kind === "root"
-              ? `${row.state.ep_id} · ${row.state.files_count}f · ${row.state.situations.length} sit`
-              : `gen ${row.state.depth} · ${row.state.files_count}f · ${row.state.situations.length} sit`
+              ? `${row.state.files_count} ${filesWord} · ${row.state.situations.length} ${sitWord}`
+              : `Step ${row.state.depth} · ${row.state.files_count} ${filesWord} · ${row.state.situations.length} ${sitWord}`
 
           return (
             <button

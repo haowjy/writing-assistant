@@ -218,7 +218,7 @@ export function FinalKbPane({
                   variant="outline"
                   className="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-400"
                 >
-                  edited{activeFile.rev ? ` · rev ${activeFile.rev}` : ""}
+                  edited{activeFile.rev ? ` · ${activeFile.rev} ${activeFile.rev === 1 ? "save" : "saves"}` : ""}
                 </Badge>
               )}
               {activeFile.readCount > 0 && (

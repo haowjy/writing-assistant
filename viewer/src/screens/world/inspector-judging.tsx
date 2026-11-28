@@ -260,7 +260,7 @@ function FindingCard({
               <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
               <span>{ref.path}</span>
               {ref.revision !== undefined && (
-                <span className="text-muted-foreground">rev {ref.revision}</span>
+                <span className="text-muted-foreground">save {ref.revision}</span>
               )}
             </button>
           ))}

@@ -7,7 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
 import { JudgeInputInspector } from "@/screens/world/inspector-judging"
-import { actorName, actorWithRole, formatTokens, statusBadgeClass } from "@/screens/world/utils"
+import { actorName, actorWithRole, formatTokens, humanEndedBy, statusBadgeClass } from "@/screens/world/utils"
 
 export type DetailsTab = "run" | "calls" | "judge-input"
 
@@ -126,11 +126,11 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           </Badge>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
-          <dt className="text-muted-foreground">ID</dt>
+          <dt className="text-muted-foreground">Rollout ID</dt>
           <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
           {wm?.endpoint && (
             <>
-              <dt className="text-muted-foreground">Endpoint</dt>
+              <dt className="text-muted-foreground">Model server</dt>
               <dd className="font-mono text-foreground">{wm.endpoint}</dd>
             </>
           )}
@@ -142,17 +142,17 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           )}
           {wm?.group && (
             <>
-              <dt className="text-muted-foreground">Group</dt>
+              <dt className="text-muted-foreground">Rollout group</dt>
               <dd className="font-mono text-foreground">
                 {wm.group}
-                {wm.round ? ` · round ${wm.round}` : ""}
+                {wm.round !== null && wm.round !== undefined && wm.round !== "" ? ` · Round ${wm.round}` : ""}
               </dd>
             </>
           )}
           {wm?.ended_by && (
             <>
               <dt className="text-muted-foreground">Ended by</dt>
-              <dd className="font-mono text-foreground">{wm.ended_by}</dd>
+              <dd className="text-foreground">{humanEndedBy(wm.ended_by)}</dd>
             </>
           )}
           <dt className="text-muted-foreground">Calls / Tokens</dt>
@@ -161,7 +161,7 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           </dd>
           {episode.meta?.code !== undefined && episode.meta?.code !== null && (
             <>
-              <dt className="text-muted-foreground">Code</dt>
+              <dt className="text-muted-foreground">Benchmark commit</dt>
               <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
             </>
           )}

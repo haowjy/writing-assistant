@@ -95,7 +95,7 @@ export function WorldCompare({
   const labelA = rolloutLabel(epA, idxA >= 0 ? idxA : undefined)
   const labelB = rolloutLabel(epB, idxB >= 0 ? idxB : undefined)
   const title = situation
-    ? situationHeadline(situation, 44).title
+    ? situationHeadline(situation, 44).shortTitle
     : taskTitle(qA.data?.task_id ?? "Compare", qA.data?.title)
 
   const setPair = (nextA: string, nextB: string) => {
@@ -242,13 +242,17 @@ export function WorldCompare({
 
             <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeA.status)}`}>
-                A {labelA}: {episodeA.status} · {statsA?.turns}t · {statsA?.changed} edited
-                {statsA && statsA.judgeErr > 0 ? ` · ${statsA.judgeErr} err` : ""}
+                A {labelA}: {episodeA.status} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
+                {statsA && statsA.judgeErr > 0
+                  ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge error" : "judge errors"}`
+                  : ""}
               </Badge>
               <span className="text-muted-foreground">vs</span>
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeB.status)}`}>
-                B {labelB}: {episodeB.status} · {statsB?.turns}t · {statsB?.changed} edited
-                {statsB && statsB.judgeErr > 0 ? ` · ${statsB.judgeErr} err` : ""}
+                B {labelB}: {episodeB.status} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
+                {statsB && statsB.judgeErr > 0
+                  ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge error" : "judge errors"}`
+                  : ""}
               </Badge>
             </div>
 

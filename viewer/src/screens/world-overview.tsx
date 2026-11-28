@@ -6,13 +6,11 @@ import {
   Columns2,
   FileText,
   GitBranch,
-  X,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -73,19 +71,27 @@ function matchesFilter(r: WorldRollout, filter: StatusFilter): boolean {
   return true
 }
 
-function groupSummaryLine(group: WorldGroup): string {
-  const parts: string[] = []
-  if (group.endpoint) parts.push(group.endpoint)
-  if (group.round !== null && group.round !== undefined && group.round !== "") {
-    parts.push(String(group.round).startsWith("r") ? String(group.round) : `r${group.round}`)
-  }
+function groupSummaryParts(group: WorldGroup, showRound: boolean): {
+  endpoint: string | null
+  round: string | null
+  completed: string
+  judgeErr: string | null
+} {
   const total = group.size ?? group.rollouts.length
-  parts.push(`${group.stats.completed}/${total} ok`)
   const judgeErrRollouts = group.rollouts.filter(rolloutHasJudgeError).length
-  if (judgeErrRollouts > 0) {
-    parts.push(`${judgeErrRollouts} judge err`)
+  const round =
+    showRound && group.round !== null && group.round !== undefined && group.round !== ""
+      ? `Round ${String(group.round).replace(/^r/i, "")}`
+      : null
+  return {
+    endpoint: group.endpoint || null,
+    round,
+    completed: `${group.stats.completed}/${total} completed`,
+    judgeErr:
+      judgeErrRollouts > 0
+        ? `${judgeErrRollouts} ${judgeErrRollouts === 1 ? "judge error" : "judge errors"}`
+        : null,
   }
-  return parts.join(" · ")
 }
 
 export function WorldOverview({
@@ -103,7 +109,6 @@ export function WorldOverview({
 
   const [railOpen, setRailOpen] = useState(false)
   const [filter, setFilter] = useState<StatusFilter>("all")
-  const [compareIds, setCompareIds] = useState<string[]>([])
 
   const states = useMemo(() => data?.states ?? [], [data])
 
@@ -151,14 +156,6 @@ export function WorldOverview({
     }
     return { all, cutoff, judgeErr }
   }, [activeSituations])
-
-  const toggleCompare = (epId: string) => {
-    setCompareIds((prev) => {
-      if (prev.includes(epId)) return prev.filter((id) => id !== epId)
-      if (prev.length >= 2) return [prev[1], epId]
-      return [...prev, epId]
-    })
-  }
 
   const openCompare = (a: string, b: string) => {
     navigate({
@@ -217,9 +214,9 @@ export function WorldOverview({
   const stateFileCount = activeState?.files_count ?? data?.root?.files.length ?? 0
 
   const lineageText = useMemo(() => {
-    if (!data || lineage.length === 0) return "root"
+    if (!data || lineage.length === 0) return "Initial state"
     return lineage
-      .map((st) => (st.kind === "root" ? "root" : stateLabel(st, data)))
+      .map((st) => (st.kind === "root" ? "Initial state" : stateLabel(st, data)))
       .join(" › ")
   }, [data, lineage])
 
@@ -289,7 +286,7 @@ export function WorldOverview({
                       <DropdownMenuSeparator />
                       {states.map((st) => {
                         const isCur = st.ep_id === activeState.ep_id
-                        const name = st.kind === "root" ? `root (${st.ep_id})` : stateLabel(st, data)
+                        const name = st.kind === "root" ? "Initial state" : stateLabel(st, data)
                         return (
                           <DropdownMenuItem
                             key={st.ep_id}
@@ -304,7 +301,8 @@ export function WorldOverview({
                               {name}
                             </span>
                             <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                              {st.files_count}f · {st.situations.length} sit
+                              {st.files_count} {st.files_count === 1 ? "file" : "files"} · {st.situations.length}{" "}
+                              {st.situations.length === 1 ? "situation" : "situations"}
                             </span>
                           </DropdownMenuItem>
                         )
@@ -357,29 +355,6 @@ export function WorldOverview({
                   ))}
                 </SelectContent>
               </Select>
-            )}
-
-            {compareIds.length > 0 && (
-              <div className="flex items-center gap-1">
-                <Button
-                  size="xs"
-                  className="h-7"
-                  variant={compareIds.length === 2 ? "default" : "outline"}
-                  disabled={compareIds.length !== 2}
-                  onClick={() => compareIds.length === 2 && openCompare(compareIds[0], compareIds[1])}
-                >
-                  <Columns2 className="size-3.5" aria-hidden="true" />
-                  Compare ({compareIds.length})
-                </Button>
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => setCompareIds([])}
-                  aria-label="Clear comparison selection"
-                >
-                  <X className="size-3" />
-                </Button>
-              </div>
             )}
           </>
         }
@@ -459,7 +434,7 @@ export function WorldOverview({
                           Cut off {filterCounts.cutoff}
                         </ToggleGroupItem>
                         <ToggleGroupItem value="judge_err" className="h-6 px-2 text-xs tabular-nums">
-                          Judge err {filterCounts.judgeErr}
+                          Judge errors {filterCounts.judgeErr}
                         </ToggleGroupItem>
                       </ToggleGroup>
                     </div>
@@ -485,9 +460,8 @@ export function WorldOverview({
                           worldName={worldName}
                           situation={situation}
                           filter={filter}
-                          compareIds={compareIds}
-                          onToggleCompare={toggleCompare}
                           onOpenRollout={openRollout}
+                          onOpenCompare={openCompare}
                           onOpenStartKb={() => openSituationStartKb(situation.name)}
                         />
                       ))}
@@ -500,7 +474,7 @@ export function WorldOverview({
                         <div className="flex items-center gap-2">
                           <FileText className="size-3.5 text-muted-foreground" aria-hidden="true" />
                           <span className="font-medium text-foreground">
-                            Start KB · {situationHeadline(viewingStartKbSituation).title}
+                            Start KB · {situationHeadline(viewingStartKbSituation).shortTitle}
                           </span>
                           {viewingStartKbSituation.extra_files.length > 0 && (
                             <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
@@ -533,37 +507,74 @@ export function WorldOverview({
   )
 }
 
+function GroupSummaryMeta({ group, showRound }: { group: WorldGroup; showRound: boolean }) {
+  const parts = groupSummaryParts(group, showRound)
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+      {parts.endpoint && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="cursor-help border-b border-dotted border-muted-foreground/40">
+              Model under test: <span className="font-mono text-foreground/90">{parts.endpoint}</span>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-64 flex-col items-start gap-0.5 p-2 text-left leading-relaxed">
+            <div className="font-semibold">Model under test</div>
+            <p className="text-[11px] opacity-90">
+              Played the subject actor(s) in every rollout of this group.
+            </p>
+          </TooltipContent>
+        </Tooltip>
+      )}
+      {parts.round && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span>{parts.round}</span>
+        </>
+      )}
+      <span aria-hidden="true">·</span>
+      <span>{parts.completed}</span>
+      {parts.judgeErr && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span className="text-destructive">{parts.judgeErr}</span>
+        </>
+      )}
+    </span>
+  )
+}
+
 function SituationBlock({
   worldName,
   situation,
   filter,
-  compareIds,
-  onToggleCompare,
   onOpenRollout,
+  onOpenCompare,
   onOpenStartKb,
 }: {
   worldName: string
   situation: WorldSituation
   filter: StatusFilter
-  compareIds: string[]
-  onToggleCompare: (epId: string) => void
   onOpenRollout: (epId: string) => void
+  onOpenCompare: (a: string, b: string) => void
   onOpenStartKb: () => void
 }) {
   const [expandedBrief, setExpandedBrief] = useState(false)
-  const { title, subtitle: brief } = situationHeadline(situation)
-  const isLongBrief = brief.length > 160 || brief.includes("\n")
+  const { title, body, bodyLabel } = situationHeadline(situation)
+  const isLongBody = body.length > 520 || body.split("\n").length > 4
   const extraCount = situation.extra_files?.length ?? 0
   const singleGroup = situation.groups.length === 1 ? situation.groups[0] : null
+  const multipleRounds = new Set(situation.groups.map((g) => g.round).filter((r) => r !== null && r !== undefined)).size > 1
+  const allRollouts = situation.groups.flatMap((g) => g.rollouts)
 
   return (
     <section className="overflow-hidden rounded-lg border bg-card">
-      <div className="space-y-1.5 px-4 py-3">
+      <div className="space-y-2 px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Task Type front & center first, right beside the specific Situation title */}
+          {/* Task Type front & center first, right beside the specific Situation headline (when distinct) */}
           <TaskTypePill situation={situation} />
 
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>
+          {title && <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>}
 
           {extraCount > 0 && (
             <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] font-normal">
@@ -571,30 +582,40 @@ function SituationBlock({
             </Badge>
           )}
 
-          <div className="ml-auto flex items-center gap-2.5">
-            {singleGroup && (
-              <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                {groupSummaryLine(singleGroup)}
-              </span>
-            )}
+          <div className="ml-auto flex flex-wrap items-center gap-2.5">
+            {singleGroup && <GroupSummaryMeta group={singleGroup} showRound={multipleRounds} />}
             {extraCount > 0 && (
               <Button variant="outline" size="xs" className="h-6 text-xs" onClick={onOpenStartKb}>
                 Start KB
               </Button>
             )}
+            {allRollouts.length >= 2 && (
+              <Button
+                variant="outline"
+                size="xs"
+                className="h-6 gap-1 text-xs"
+                onClick={() => onOpenCompare(allRollouts[0].ep_id, allRollouts[1].ep_id)}
+              >
+                <Columns2 className="size-3" aria-hidden="true" />
+                Compare
+              </Button>
+            )}
           </div>
         </div>
 
-        {brief && (
+        {body && (
           <div className="text-xs leading-relaxed text-muted-foreground">
-            <p className={expandedBrief ? "whitespace-pre-line" : "line-clamp-1"}>{brief}</p>
-            {isLongBrief && (
+            <p className={isLongBody && !expandedBrief ? "line-clamp-4 whitespace-pre-line" : "whitespace-pre-line"}>
+              <span className="mr-1.5 font-medium text-foreground/75">{bodyLabel}:</span>
+              {body}
+            </p>
+            {isLongBody && (
               <button
                 type="button"
                 onClick={() => setExpandedBrief((v) => !v)}
                 className="mt-0.5 text-[11px] font-medium text-foreground/75 hover:text-foreground"
               >
-                {expandedBrief ? "Show less" : "More"}
+                {expandedBrief ? "Show less" : "Show full prompt"}
               </button>
             )}
           </div>
@@ -614,9 +635,8 @@ function SituationBlock({
               group={group}
               actorNames={situation.actor_names}
               showGroupSubheader={situation.groups.length > 1}
+              showRound={multipleRounds}
               filter={filter}
-              compareIds={compareIds}
-              onToggleCompare={onToggleCompare}
               onOpenRollout={onOpenRollout}
             />
           ))}
@@ -631,18 +651,16 @@ function GroupTable({
   group,
   actorNames,
   showGroupSubheader,
+  showRound,
   filter,
-  compareIds,
-  onToggleCompare,
   onOpenRollout,
 }: {
   worldName: string
   group: WorldGroup
   actorNames: Record<string, string>
   showGroupSubheader: boolean
+  showRound: boolean
   filter: StatusFilter
-  compareIds: string[]
-  onToggleCompare: (epId: string) => void
   onOpenRollout: (epId: string) => void
 }) {
   const columns = useMemo(() => groupMetricColumns(group), [group])
@@ -685,8 +703,8 @@ function GroupTable({
   return (
     <div>
       {showGroupSubheader && (
-        <div className="flex items-center justify-between border-b bg-muted/25 px-4 py-1.5 font-mono text-xs text-muted-foreground tabular-nums">
-          <span>{groupSummaryLine(group)}</span>
+        <div className="flex items-center justify-between border-b bg-muted/25 px-4 py-1.5">
+          <GroupSummaryMeta group={group} showRound={showRound} />
         </div>
       )}
 
@@ -699,7 +717,7 @@ function GroupTable({
           <TableHeader>
             {actorGroups && (
               <TableRow className="border-b-0 bg-muted/20 hover:bg-muted/20">
-                <TableHead colSpan={4} className="h-6 py-0" />
+                <TableHead colSpan={3} className="h-6 py-0" />
                 {actorGroups.map((span, idx) => (
                   <TableHead
                     key={`${span.actor ?? "other"}-${idx}`}
@@ -712,10 +730,9 @@ function GroupTable({
               </TableRow>
             )}
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-8 pl-3 pr-1" aria-label="Select for compare" />
-              <TableHead className="w-10 px-2">#</TableHead>
+              <TableHead className="w-16 pl-4 pr-2">Rollout</TableHead>
               <TableHead className="px-2">Status</TableHead>
-              <TableHead className="w-12 px-2 text-right">Edits</TableHead>
+              <TableHead className="w-14 px-2 text-right">Edits</TableHead>
               {columns.map((col, colIdx) => {
                 const hdr = formatMetricColHeader(col, actorNames, Boolean(actorGroups))
                 const isGroupStart = groupBoundaryIdx.has(colIdx)
@@ -756,26 +773,14 @@ function GroupTable({
           </TableHeader>
           <TableBody>
             {visibleRows.map(({ r, idx }) => {
-              const checked = compareIds.includes(r.ep_id)
               const label = rolloutLabel(r.ep_id, idx)
               return (
                 <TableRow
                   key={r.ep_id}
-                  data-state={checked ? "selected" : undefined}
                   onClick={() => onOpenRollout(r.ep_id)}
                   className="cursor-pointer"
                 >
-                  <TableCell
-                    className="pl-3 pr-1"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <Checkbox
-                      checked={checked}
-                      onCheckedChange={() => onToggleCompare(r.ep_id)}
-                      aria-label={`Select rollout ${label} for comparison`}
-                    />
-                  </TableCell>
-                  <TableCell className="px-2 font-mono text-xs font-semibold">
+                  <TableCell className="pl-4 pr-2 font-mono text-xs font-semibold">
                     <Link
                       from={FROM}
                       to={FROM}
@@ -787,13 +792,13 @@ function GroupTable({
                       {label}
                     </Link>
                   </TableCell>
-                  <TableCell className={columns.length >= 5 ? "max-w-xs px-2" : "max-w-md px-2"}>
+                  <TableCell className={columns.length >= 5 ? "max-w-sm px-2" : "max-w-md px-2"}>
                     {r.status === "completed" ? (
                       <span className="text-xs text-muted-foreground">
-                        ok
+                        Completed
                         {r.tool_errors > 0 && (
                           <span className="ml-1.5 text-amber-700 dark:text-amber-400">
-                            · {r.tool_errors} tool err
+                            · {r.tool_errors} {r.tool_errors === 1 ? "tool error" : "tool errors"}
                           </span>
                         )}
                       </span>
@@ -847,7 +852,7 @@ function GroupTable({
                               </Badge>
                             </TooltipTrigger>
                             <TooltipContent className="max-w-sm break-words font-mono text-xs">
-                              {sc.not_scored || "Scorer error"}
+                              {sc.not_scored || "Judge error"}
                             </TooltipContent>
                           </Tooltip>
                         </TableCell>
@@ -881,9 +886,20 @@ function GroupTable({
           {group.rollouts.length > 0 && columns.length > 0 && (
             <TableFooter>
               <TableRow className="text-xs hover:bg-transparent">
-                <TableCell colSpan={2} className="pl-3" />
-                <TableCell colSpan={2} className="px-2 font-normal text-muted-foreground">
-                  Mean (min–max)
+                <TableCell colSpan={3} className="pl-4 font-normal text-muted-foreground">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="cursor-help border-b border-dotted border-muted-foreground/50">
+                        Group average
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent className="max-w-72 flex-col items-start gap-1 p-2.5 text-left leading-relaxed">
+                      <div className="font-semibold">Group average (0.00–1.00)</div>
+                      <p className="text-[11px] opacity-90">
+                        Mean score across scored rollouts in this group (1.00 = 2/2 pass, 0.50 = 1/2 partial, 0.00 = 0/2 fail). Rollouts with judge errors are excluded.
+                      </p>
+                    </TooltipContent>
+                  </Tooltip>
                 </TableCell>
                 {columns.map((col, colIdx) => {
                   const stat = col.metric ? group.metric_stats[col.rubric]?.[col.metric] : undefined
@@ -895,23 +911,31 @@ function GroupTable({
                       </TableCell>
                     )
                   }
+                  const total = group.rollouts.length
+                  const partial = stat.n < total
+                  const hasSpread = Math.abs(stat.max - stat.min) > 1e-6
                   return (
                     <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
-                      {columns.length >= 5 ? (
-                        <div className="flex flex-col items-end leading-tight">
-                          <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
-                          <span className="text-[10px] text-muted-foreground">
-                            {fmt(stat.min, 2)}–{fmt(stat.max, 2)}
-                          </span>
-                        </div>
-                      ) : (
-                        <>
-                          <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
-                          <span className="ml-1 text-[11px] text-muted-foreground">
-                            ({fmt(stat.min, 2)}–{fmt(stat.max, 2)})
-                          </span>
-                        </>
-                      )}
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <div className="ml-auto inline-flex cursor-help flex-col items-end leading-tight">
+                            <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
+                            {(hasSpread || partial) && (
+                              <span className="text-[10px] text-muted-foreground">
+                                {hasSpread ? `${fmt(stat.min, 2)}–${fmt(stat.max, 2)}` : `n=${stat.n}/${total}`}
+                              </span>
+                            )}
+                          </div>
+                        </TooltipTrigger>
+                        <TooltipContent className="flex-col items-start gap-0.5 p-2 text-left text-[11px]">
+                          <div>
+                            Mean {fmt(stat.mean, 2)} · range {fmt(stat.min, 2)}–{fmt(stat.max, 2)}
+                          </div>
+                          <div className="opacity-80">
+                            Scored {stat.n} of {total} {total === 1 ? "rollout" : "rollouts"}
+                          </div>
+                        </TooltipContent>
+                      </Tooltip>
                     </TableCell>
                   )
                 })}

@@ -46,7 +46,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { kindsQuery, runsQuery, suitesQuery, tasksQuery, worldQuery, worldsQuery } from "@/lib/api"
 import { useTheme } from "@/lib/theme"
 import { useHidden, useScopeRuns } from "@/lib/view"
-import { situationHealth, stateLabel, statusDotClass, taskTitle } from "@/screens/world/utils"
+import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
   const [jump, setJump] = useState(false)
@@ -182,7 +182,8 @@ function WorldJump({
                   <GitBranch className="size-3.5 text-muted-foreground" />
                   <span className="truncate">{label}</span>
                   <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
-                    {st.kind === "root" ? "root" : `gen ${st.depth}`} · {st.files_count} files
+                    {st.kind === "root" ? "Initial state" : `Step ${st.depth}`} · {st.files_count}{" "}
+                    {st.files_count === 1 ? "file" : "files"}
                   </span>
                 </CommandItem>
               )
@@ -193,7 +194,7 @@ function WorldJump({
         {world && world.situations.length > 0 && (
           <CommandGroup heading="Situations">
             {world.situations.map((s) => {
-              const title = taskTitle(s.name, s.title)
+              const title = situationHeadline(s).shortTitle
               const firstEp = s.groups[0]?.rollouts[0]?.ep_id
               return (
                 <CommandItem
@@ -214,7 +215,7 @@ function WorldJump({
                   <span className={`size-2 shrink-0 rounded-full ${situationHealth(s).dotClass}`} aria-hidden="true" />
                   <span className="truncate">{title}</span>
                   <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
-                    {situationHealth(s).completed}/{situationHealth(s).total} ok
+                    {situationHealth(s).completed}/{situationHealth(s).total} completed
                   </span>
                 </CommandItem>
               )
@@ -225,7 +226,7 @@ function WorldJump({
         {world && (
           <CommandGroup heading="Rollouts">
             {world.situations.flatMap((s) => {
-              const title = taskTitle(s.name, s.title)
+              const title = situationHeadline(s).shortTitle
               return s.groups.flatMap((g) =>
                 g.rollouts.map((r, i) => (
                   <CommandItem
@@ -245,7 +246,7 @@ function WorldJump({
                     <span className="font-mono text-xs tabular-nums">#{i}</span>
                     <span className="truncate">{title}</span>
                     <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
-                      {r.status === "completed" ? "ok" : r.status}
+                      {r.status === "completed" ? "completed" : r.status}
                     </span>
                   </CommandItem>
                 )),

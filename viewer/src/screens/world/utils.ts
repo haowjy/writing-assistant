@@ -17,14 +17,6 @@ export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
 }
 
-function truncateAtWord(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text
-  const cut = text.slice(0, maxLen)
-  const lastSpace = cut.lastIndexOf(" ")
-  const trimmed = (lastSpace > maxLen * 0.55 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s]+$/, "")
-  return `${trimmed}…`
-}
-
 function firstSentence(text: string): { head: string; rest: string } {
   const flat = text.replace(/\s+/g, " ").trim()
   if (!flat) return { head: "", rest: "" }
@@ -38,30 +30,34 @@ function firstSentence(text: string): { head: string; rest: string } {
   return { head: flat, rest: "" }
 }
 
-/** Distinct situation headline (never duplicates the Task Type pill or raw slug like "Play several seats"). */
+/** Distinct situation headline & labeled prompt/opening line (never duplicates Task Type or chops mid-sentence). */
 export function situationHeadline(
   situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
-  maxLen = 74,
-): { title: string; subtitle: string } {
-  const typeLabel = taskTypeInfo(situation).label.toLowerCase()
+  maxLen = 68,
+): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
+  const typeInfo = taskTypeInfo(situation)
+  const typeLabel = typeInfo.label.toLowerCase()
+  const isRoleplay = typeInfo.slug.includes("play-several-seats") || typeInfo.slug === "converse"
+  const bodyLabel = isRoleplay ? "Opening line" : "Prompt"
   const explicit = situation.title?.trim() ?? ""
   const brief = (situation.description || situation.request || "").trim()
 
   if (explicit && explicit.toLowerCase() !== typeLabel) {
-    return { title: explicit, subtitle: brief }
+    return { title: explicit, shortTitle: explicit, body: brief, bodyLabel }
   }
 
   if (brief) {
     const { head, rest } = firstSentence(brief)
-    if (head) {
-      if (head.length <= maxLen) {
-        return { title: head, subtitle: rest }
-      }
-      return { title: truncateAtWord(head, maxLen), subtitle: brief }
+    if (head && head.length <= maxLen) {
+      return { title: head, shortTitle: head, body: rest, bodyLabel }
     }
+    // First sentence is long: don't chop it awkwardly and repeat it underneath on overview cards;
+    // show the full prompt below the Task Type pill, and use a clean short title only in tight breadcrumbs.
+    return { title: null, shortTitle: typeInfo.label, body: brief, bodyLabel }
   }
 
-  return { title: taskTitle(situation.name, situation.title), subtitle: brief }
+  const fallback = taskTitle(situation.name, situation.title)
+  return { title: fallback, shortTitle: fallback, body: "", bodyLabel }
 }
 
 /** Last dot-separated suffix of an ep_id, or index label `#i`. */
@@ -99,14 +95,14 @@ export function stateLabel(state: WorldState, world?: World): string {
       const flat = s.groups.flatMap((g) => g.rollouts)
       const idx = flat.findIndex((r) => r.ep_id === state.ep_id)
       if (idx >= 0) {
-        const title = taskTitle(s.name, s.title)
+        const title = situationHeadline(s).shortTitle
         const short = title.length > 26 ? `${title.slice(0, 25)}…` : title
         return `${short} #${idx}`
       }
     }
     if (state.rollout_of) {
       const sit = world.situations.find((s) => s.name === state.rollout_of)
-      const base = sit ? taskTitle(sit.name, sit.title) : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
+      const base = sit ? situationHeadline(sit).shortTitle : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
       const suffix = state.ep_id.split(".").at(-1) ?? ""
       return suffix ? `${base} ${suffix}` : base
     }
@@ -214,11 +210,27 @@ export function formatErrorValue(err: unknown): string {
 }
 
 export function shortErrorBadge(notScored?: string | null): string {
-  if (!notScored) return "Error"
-  const http = notScored.match(/\bHTTP\s*(\d{3})\b/i) ?? notScored.match(/\bstatus(?:\s+code)?\s*(\d{3})\b/i)
+  if (!notScored) return "Judge error"
+  const http =
+    notScored.match(/\bHTTP\s*(\d{3})\b/i) ??
+    notScored.match(/\bstatus(?:\s+code)?\s*(\d{3})\b/i) ??
+    notScored.match(/\b(?:Server|Client)\s+error\s+['"]?(\d{3})\b/i)
   if (http) return `HTTP ${http[1]}`
   if (/timeout|timed out/i.test(notScored)) return "Timeout"
-  return "Error"
+  return "Judge error"
+}
+
+export function humanEndedBy(endedBy?: string | null): string {
+  if (!endedBy) return "–"
+  const map: Record<string, string> = {
+    turn_budget: "Reached turn limit",
+    conversation_end: "Actor ended conversation",
+    script_end: "Script finished",
+    no_reply: "No actor replied",
+    truncated: "Hit token limit",
+    failed: "Error",
+  }
+  return map[endedBy] ?? readable(endedBy)
 }
 
 export function statusDotClass(status: string): string {
