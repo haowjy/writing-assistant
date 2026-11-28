@@ -77,10 +77,7 @@ export function TaskTypePill({
           className="relative z-50 w-80 rounded-lg border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none"
         >
           <div className="space-y-2">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-semibold text-foreground">{info.label}</span>
-              <span className="font-mono text-[10px] text-muted-foreground">{info.slug}</span>
-            </div>
+            <div className="font-semibold text-foreground">{info.label}</div>
             <p className="leading-relaxed text-muted-foreground">{info.summary}</p>
             {situation.rubrics.length > 0 && (
               <div className="space-y-1 border-t pt-2">

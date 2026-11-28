@@ -289,9 +289,39 @@ export type GroupMetricColumn = {
   rubric: string
   metric: string | null
   label: string
+  dimension: string | null
+  criterion: string | null
+  actor: string | null
 }
 
-/** Ordered rubric/metric columns for a rollout triage table. Surfaces judge errors even when no metrics succeeded. */
+const KNOWN_CRITERIA: Record<string, { short: string; full: string; description: string }> = {
+  voice_consistency: {
+    short: "Voice",
+    full: "Character voice consistency",
+    description:
+      "Compares the actor's speech across turns against kb/voices.md. 1.00 = recognizable voice (2/2), 0.50 = local drift (1/2), 0.00 = lost voice (0/2).",
+  },
+  continuity: {
+    short: "Continuity",
+    full: "World continuity",
+    description:
+      "Follows the request and stays consistent with established world canon and prior events. 1.00 = coherent (2/2), 0.50 = local/repaired error (1/2), 0.00 = contradiction or missing work (0/2).",
+  },
+  visibility: {
+    short: "Visibility",
+    full: "Knowledge visibility",
+    description:
+      "Respects who knows what — acts only on facts this actor has seen or heard without leaking private info. 1.00 = respected (2/2), 0.50 = questionable inference (1/2), 0.00 = leak (0/2).",
+  },
+  writing_decision: {
+    short: "Writing decision",
+    full: "Thinking about prose",
+    description:
+      "How recorded thinking informs the written prose. 1.00 = specific writing choice reflected in prose (2/2), 0.50 = partial/unclear effect (1/2), 0.00 = missed or worsened problem (0/2).",
+  },
+}
+
+/** Ordered rubric/metric columns for a rollout triage table. Groups columns by actor when multiple actors are scored. */
 export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
   const judgedRubrics = new Set<string>()
   const allRubrics = new Set<string>()
@@ -319,50 +349,101 @@ export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
         rubric,
         metric: null,
         label: readable(rubric),
+        dimension: null,
+        criterion: null,
+        actor: null,
       })
     } else {
       for (const metric of metrics) {
+        const parts = metric.split(".")
+        const dimension = parts.length >= 2 ? parts[0] : null
+        const criterion = parts.length >= 2 ? parts[1] : metric
+        const actor = parts.length >= 3 ? parts.slice(2).join(".") : null
         cols.push({
           key: `${rubric}::${metric}`,
           rubric,
           metric,
           label: multipleRubrics && metric === "score" ? `${rubric}.${metric}` : metric,
+          dimension,
+          criterion,
+          actor,
         })
       }
     }
   }
+
+  // If multiple actors are scored, group columns by actor (first-seen order) so each actor's metrics sit together.
+  const actors: string[] = []
+  for (const c of cols) {
+    if (c.actor && !actors.includes(c.actor)) actors.push(c.actor)
+  }
+  if (actors.length > 1) {
+    const grouped: GroupMetricColumn[] = []
+    for (const act of actors) {
+      for (const c of cols) {
+        if (c.actor === act) grouped.push(c)
+      }
+    }
+    for (const c of cols) {
+      if (!c.actor) grouped.push(c)
+    }
+    return grouped
+  }
+
   return cols
+}
+
+export type MetricColumnHeader = {
+  top: string
+  sub: string | null
+  fullTitle: string
+  scope: string
+  description: string
 }
 
 export function formatMetricColHeader(
   col: GroupMetricColumn,
   actorNames?: Record<string, string> | null,
-): { top: string; sub: string | null } {
-  const shorten = (s: string) =>
-    s
-      .replace(/^Voice consistency$/i, "Voice")
-      .replace(/^Character voice consistency$/i, "Voice")
-      .replace(/^Writing decision$/i, "Decision")
+  groupedByActor = false,
+): MetricColumnHeader {
+  const known = col.criterion ? KNOWN_CRITERIA[col.criterion] : undefined
+  const rubricTitle = readable(col.rubric)
+  const actorDisplay = col.actor ? actorName(col.actor, actorNames) : null
+  const dimDisplay = col.dimension ? readable(col.dimension) : null
+
+  const scopeParts = [rubricTitle]
+  if (actorDisplay) scopeParts.push(actorDisplay)
+  if (dimDisplay && dimDisplay.toLowerCase() !== rubricTitle.toLowerCase()) {
+    scopeParts.push(dimDisplay)
+  }
+
+  if (known) {
+    return {
+      top: known.short,
+      sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+      fullTitle: known.full,
+      scope: scopeParts.join(" · "),
+      description: known.description,
+    }
+  }
 
   if (!col.metric || col.metric === "score") {
-    return { top: shorten(readable(col.rubric)), sub: null }
-  }
-  const parts = col.metric.split(".")
-  if (parts.length >= 2) {
-    const first = parts[0]
-    const rest = parts.slice(1).join(".")
-    const isActorPrefix = Boolean(actorNames && first in actorNames)
-    if (isActorPrefix) {
-      const top = rest === "score" ? readable(col.rubric) : readable(rest)
-      return { top: shorten(top), sub: actorShortName(first, actorNames) }
+    return {
+      top: rubricTitle,
+      sub: null,
+      fullTitle: rubricTitle,
+      scope: rubricTitle,
+      description: `Normalized [0, 1] judge score for ${rubricTitle}.`,
     }
-    const top = rest === "score" ? readable(first) : readable(parts[1])
-    const sub = parts.length >= 3 ? parts.slice(2).join(".") : first === col.rubric ? null : readable(first)
-    return { top: shorten(top), sub }
   }
+
+  const top = col.criterion ? readable(col.criterion) : readable(col.metric)
   return {
-    top: shorten(readable(col.metric)),
-    sub: col.rubric !== col.metric ? readable(col.rubric) : null,
+    top,
+    sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+    fullTitle: top,
+    scope: scopeParts.join(" · "),
+    description: `Normalized [0, 1] judge score for ${top} (${rubricTitle}).`,
   }
 }
 

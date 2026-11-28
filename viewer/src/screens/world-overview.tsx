@@ -47,6 +47,7 @@ import type { WorldSearch, WorldViewTab } from "@/router"
 import { KBExplorer } from "@/screens/world/kb-explorer"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import {
+  actorName,
   formatMetricColHeader,
   groupMetricColumns,
   metricValueClass,
@@ -645,6 +646,34 @@ function GroupTable({
   onOpenRollout: (epId: string) => void
 }) {
   const columns = useMemo(() => groupMetricColumns(group), [group])
+
+  // Build actor super-header groups when multiple actors are scored side-by-side (e.g. Clerk | Courier).
+  const actorGroups = useMemo(() => {
+    const uniqueActors = new Set(columns.map((c) => c.actor).filter(Boolean))
+    if (uniqueActors.size < 2) return null
+    const spans: { actor: string | null; count: number }[] = []
+    for (const c of columns) {
+      const last = spans.at(-1)
+      if (last && last.actor === c.actor) {
+        last.count += 1
+      } else {
+        spans.push({ actor: c.actor, count: 1 })
+      }
+    }
+    return spans
+  }, [columns])
+
+  const groupBoundaryIdx = useMemo(() => {
+    const set = new Set<number>()
+    if (!actorGroups) return set
+    let offset = 0
+    for (const span of actorGroups) {
+      set.add(offset)
+      offset += span.count
+    }
+    return set
+  }, [actorGroups])
+
   const visibleRows = useMemo(
     () =>
       group.rollouts
@@ -668,25 +697,58 @@ function GroupTable({
       ) : (
         <Table className="tabular-nums">
           <TableHeader>
+            {actorGroups && (
+              <TableRow className="border-b-0 bg-muted/20 hover:bg-muted/20">
+                <TableHead colSpan={4} className="h-6 py-0" />
+                {actorGroups.map((span, idx) => (
+                  <TableHead
+                    key={`${span.actor ?? "other"}-${idx}`}
+                    colSpan={span.count}
+                    className="h-6 border-l border-border/60 px-2 py-0.5 text-center text-[11px] font-semibold tracking-tight text-foreground"
+                  >
+                    {span.actor ? actorName(span.actor, actorNames) : "Overall"}
+                  </TableHead>
+                ))}
+              </TableRow>
+            )}
             <TableRow className="hover:bg-transparent">
               <TableHead className="w-8 pl-3 pr-1" aria-label="Select for compare" />
               <TableHead className="w-10 px-2">#</TableHead>
               <TableHead className="px-2">Status</TableHead>
               <TableHead className="w-12 px-2 text-right">Edits</TableHead>
-              {columns.map((col) => {
-                const { top, sub } = formatMetricColHeader(col, actorNames)
+              {columns.map((col, colIdx) => {
+                const hdr = formatMetricColHeader(col, actorNames, Boolean(actorGroups))
+                const isGroupStart = groupBoundaryIdx.has(colIdx)
                 return (
                   <TableHead
                     key={col.key}
-                    title={col.label}
-                    className={`${columns.length >= 5 ? "w-20 px-2" : "w-28 px-2.5"} text-right align-bottom`}
+                    className={`${columns.length >= 5 ? "w-20 px-2" : "w-32 px-2.5"} ${
+                      isGroupStart ? "border-l border-border/60" : ""
+                    } text-right align-bottom`}
                   >
-                    <div className="flex flex-col items-end leading-tight">
-                      <span className="text-[11px] font-medium text-foreground">{top}</span>
-                      {sub && (
-                        <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
-                      )}
-                    </div>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="ml-auto inline-flex cursor-help flex-col items-end leading-tight text-right focus-visible:outline-none"
+                        >
+                          <span className="border-b border-dotted border-muted-foreground/50 text-[11px] font-medium text-foreground">
+                            {hdr.top}
+                          </span>
+                          {hdr.sub && (
+                            <span className="text-[10px] font-normal text-muted-foreground">{hdr.sub}</span>
+                          )}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent
+                        side="top"
+                        className="max-w-72 flex-col items-start gap-1 p-2.5 text-left leading-relaxed"
+                      >
+                        <div className="font-semibold">{hdr.fullTitle}</div>
+                        <div className="text-[10px] opacity-75">{hdr.scope}</div>
+                        <p className="text-[11px] opacity-90">{hdr.description}</p>
+                      </TooltipContent>
+                    </Tooltip>
                   </TableHead>
                 )
               })}
@@ -765,9 +827,9 @@ function GroupTable({
                       <span className="text-muted-foreground/60">0</span>
                     )}
                   </TableCell>
-                  {columns.map((col) => {
+                  {columns.map((col, colIdx) => {
                     const sc = r.scores[col.rubric]
-                    const cellPad = columns.length >= 5 ? "px-2" : "px-2.5"
+                    const cellPad = `${columns.length >= 5 ? "px-2" : "px-2.5"}${groupBoundaryIdx.has(colIdx) ? " border-l border-border/60" : ""}`
                     if (!sc) {
                       return (
                         <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
@@ -823,9 +885,9 @@ function GroupTable({
                 <TableCell colSpan={2} className="px-2 font-normal text-muted-foreground">
                   Mean (min–max)
                 </TableCell>
-                {columns.map((col) => {
+                {columns.map((col, colIdx) => {
                   const stat = col.metric ? group.metric_stats[col.rubric]?.[col.metric] : undefined
-                  const cellPad = columns.length >= 5 ? "px-2" : "px-2.5"
+                  const cellPad = `${columns.length >= 5 ? "px-2" : "px-2.5"}${groupBoundaryIdx.has(colIdx) ? " border-l border-border/60" : ""}`
                   if (!stat) {
                     return (
                       <TableCell key={col.key} className={`${cellPad} text-right font-mono text-muted-foreground`}>
