@@ -116,16 +116,19 @@ export const taskArmRoute = createRoute({
   component: TaskView,
 })
 
-// A library world: overview matrix, rollout workbench (`?ep=`), and side-by-side compare (`?ep=&compare=`).
-export type WorldMode = "inspect" | "read"
-export type WorldTab = "files" | "judging" | "call"
+// A library world: world-state overview & KB explorer (/world/$world), rollout workbench (?ep=),
+// and side-by-side compare (?ep=&compare=).
+export type WorldRolloutTab = "kb" | "judging"
+export type WorldViewTab = "situations" | "kb"
 
 export type WorldSearch = {
+  state?: string
+  kb?: string
   ep?: string
   compare?: string
-  seat?: string
-  mode?: WorldMode
-  tab?: WorldTab
+  actor?: string
+  tab?: WorldRolloutTab
+  wtab?: WorldViewTab
   verdict?: string
 }
 
@@ -133,11 +136,13 @@ export const worldRoute = createRoute({
   getParentRoute: () => root,
   path: "world/$world",
   validateSearch: (s: Record<string, unknown>): WorldSearch => ({
+    state: str(s.state),
+    kb: str(s.kb),
     ep: str(s.ep),
     compare: str(s.compare),
-    seat: str(s.seat),
-    mode: s.mode === "inspect" || s.mode === "read" ? s.mode : undefined,
-    tab: s.tab === "files" || s.tab === "judging" || s.tab === "call" ? s.tab : undefined,
+    actor: str(s.actor),
+    tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
+    wtab: s.wtab === "situations" || s.wtab === "kb" ? s.wtab : undefined,
     verdict: str(s.verdict),
   }),
   component: WorldScreen,

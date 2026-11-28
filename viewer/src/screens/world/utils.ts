@@ -1,17 +1,67 @@
 import type {
   DiffLine,
   Judgment,
+  World,
   WorldGroup,
   WorldRollout,
   WorldSituation,
-  WorkspaceHistory,
-  WorkspaceRead,
-  WorkspaceWrite,
+  WorldState,
 } from "@/lib/api"
 import { readable } from "@/lib/view"
 
+export function openWorldJump(): void {
+  window.dispatchEvent(new CustomEvent("wa:world-jump"))
+}
+
 export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
+}
+
+function truncateAtWord(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  const cut = text.slice(0, maxLen)
+  const lastSpace = cut.lastIndexOf(" ")
+  const trimmed = (lastSpace > maxLen * 0.55 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s]+$/, "")
+  return `${trimmed}…`
+}
+
+function firstSentence(text: string): { head: string; rest: string } {
+  const flat = text.replace(/\s+/g, " ").trim()
+  if (!flat) return { head: "", rest: "" }
+  // Match sentence boundary (. ! ?) followed by space+uppercase/quote or end of string (avoiding .md / 08:45).
+  const m = flat.match(/^(.+?[.!?])(?:\s+(?=[A-Z“"']|$)|$)/)
+  if (m && m[1].length >= 16) {
+    const head = m[1].replace(/\.$/, "").trim()
+    const rest = flat.slice(m[0].length).trim()
+    return { head, rest }
+  }
+  return { head: flat, rest: "" }
+}
+
+/** Distinct situation headline (never duplicates the Task Type pill or raw slug like "Play several seats"). */
+export function situationHeadline(
+  situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
+  maxLen = 74,
+): { title: string; subtitle: string } {
+  const typeLabel = taskTypeInfo(situation).label.toLowerCase()
+  const explicit = situation.title?.trim() ?? ""
+  const brief = (situation.description || situation.request || "").trim()
+
+  if (explicit && explicit.toLowerCase() !== typeLabel) {
+    return { title: explicit, subtitle: brief }
+  }
+
+  if (brief) {
+    const { head, rest } = firstSentence(brief)
+    if (head) {
+      if (head.length <= maxLen) {
+        return { title: head, subtitle: rest }
+      }
+      return { title: truncateAtWord(head, maxLen), subtitle: brief }
+    }
+  }
+
+  return { title: taskTitle(situation.name, situation.title), subtitle: brief }
 }
 
 /** Last dot-separated suffix of an ep_id, or index label `#i`. */
@@ -20,16 +70,120 @@ export function rolloutLabel(epId: string, index?: number): string {
   return epId.split(".").at(-1) ?? epId
 }
 
-export function seatName(seat: string, actorNames?: Record<string, string> | null): string {
-  const alias = actorNames?.[seat]
-  return alias ? alias : readable(seat)
+export function basename(path: string): string {
+  return path.split("/").at(-1) ?? path
 }
 
-export function seatWithRole(seat: string, actorNames?: Record<string, string> | null): string {
-  const alias = actorNames?.[seat]
-  const role = readable(seat)
+export function actorName(actor: string, actorNames?: Record<string, string> | null): string {
+  const alias = actorNames?.[actor]
+  return alias ? alias : readable(actor)
+}
+
+export function actorShortName(actor: string, actorNames?: Record<string, string> | null): string {
+  const full = actorName(actor, actorNames)
+  return full.split(/\s+/)[0] || full
+}
+
+export function actorWithRole(actor: string, actorNames?: Record<string, string> | null): string {
+  const alias = actorNames?.[actor]
+  const role = readable(actor)
   if (!alias || alias.toLowerCase() === role.toLowerCase()) return role
   return `${alias} (${role})`
+}
+
+/** Human-readable label for a WorldState node (root or branched rollout). */
+export function stateLabel(state: WorldState, world?: World): string {
+  if (state.kind === "root") return state.ep_id
+  if (world) {
+    for (const s of world.situations) {
+      const flat = s.groups.flatMap((g) => g.rollouts)
+      const idx = flat.findIndex((r) => r.ep_id === state.ep_id)
+      if (idx >= 0) {
+        const title = taskTitle(s.name, s.title)
+        const short = title.length > 26 ? `${title.slice(0, 25)}…` : title
+        return `${short} #${idx}`
+      }
+    }
+    if (state.rollout_of) {
+      const sit = world.situations.find((s) => s.name === state.rollout_of)
+      const base = sit ? taskTitle(sit.name, sit.title) : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
+      const suffix = state.ep_id.split(".").at(-1) ?? ""
+      return suffix ? `${base} ${suffix}` : base
+    }
+  }
+  return state.ep_id.split("/").at(-1) ?? state.ep_id
+}
+
+/** Ancestor chain from root down to `activeStateId` (inclusive). */
+export function stateLineage(activeStateId: string | undefined, states: WorldState[]): WorldState[] {
+  if (!activeStateId || states.length === 0) return []
+  const byId = new Map(states.map((s) => [s.ep_id, s]))
+  const chain: WorldState[] = []
+  const seen = new Set<string>()
+  let cur = byId.get(activeStateId)
+  while (cur && !seen.has(cur.ep_id)) {
+    seen.add(cur.ep_id)
+    chain.push(cur)
+    cur = cur.parent_state ? byId.get(cur.parent_state) : undefined
+  }
+  return chain.reverse()
+}
+
+export type TaskTypeInfo = {
+  slug: string
+  label: string
+  summary: string
+}
+
+const KNOWN_TASK_TYPES: Record<string, { label: string; summary: string }> = {
+  "play-several-seats": {
+    label: "Multi-actor roleplay",
+    summary:
+      "Plays multiple characters in a live scene with separate knowledge and file access, testing voice, continuity, and private-information boundaries.",
+  },
+  "advance-scene": {
+    label: "Advance scene",
+    summary:
+      "Continues a manuscript scene from the current world state while honoring established canon, character knowledge, and author direction.",
+  },
+  "repair-sprawling-story": {
+    label: "Repair sprawling story",
+    summary:
+      "Refocuses a drifting outline, open threads, and scene draft around a tighter dramatic question without breaking canon.",
+  },
+}
+
+/** Derive a human-readable benchmark Task Type + explanation from a situation. */
+export function taskTypeInfo(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): TaskTypeInfo {
+  const candidates = [
+    situation.task_type ?? "",
+    situation.name.split("/").at(-1) ?? "",
+    situation.kind,
+  ]
+    .map((s) => s.trim().toLowerCase().replace(/_/g, "-"))
+    .filter(Boolean)
+
+  for (const slug of candidates) {
+    if (slug in KNOWN_TASK_TYPES) {
+      return { slug, ...KNOWN_TASK_TYPES[slug] }
+    }
+    if (slug.includes("play-several-seats") || slug === "converse") {
+      return { slug, ...KNOWN_TASK_TYPES["play-several-seats"] }
+    }
+    if (slug.includes("advance-scene")) {
+      return { slug, ...KNOWN_TASK_TYPES["advance-scene"] }
+    }
+    if (slug.includes("repair-sprawling-story") || slug === "repair") {
+      return { slug, ...KNOWN_TASK_TYPES["repair-sprawling-story"] }
+    }
+  }
+
+  const fallbackSlug = candidates[0] || situation.kind || "task"
+  return {
+    slug: fallbackSlug,
+    label: readable(fallbackSlug),
+    summary: "Evaluates the actor's performance on this benchmark task against the listed rubrics.",
+  }
 }
 
 export function formatTokens(n: number | null | undefined): string {
@@ -44,6 +198,11 @@ export function formatTokensCompact(n: number | null | undefined): string {
   return n.toLocaleString("en")
 }
 
+export function formatCharsCompact(n: number): string {
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(n)
+}
+
 export function formatErrorValue(err: unknown): string {
   if (err === null || err === undefined) return ""
   if (typeof err === "string") return err
@@ -52,6 +211,14 @@ export function formatErrorValue(err: unknown): string {
   } catch {
     return String(err)
   }
+}
+
+export function shortErrorBadge(notScored?: string | null): string {
+  if (!notScored) return "Error"
+  const http = notScored.match(/\bHTTP\s*(\d{3})\b/i) ?? notScored.match(/\bstatus(?:\s+code)?\s*(\d{3})\b/i)
+  if (http) return `HTTP ${http[1]}`
+  if (/timeout|timed out/i.test(notScored)) return "Timeout"
+  return "Error"
 }
 
 export function statusDotClass(status: string): string {
@@ -167,6 +334,38 @@ export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
   return cols
 }
 
+export function formatMetricColHeader(
+  col: GroupMetricColumn,
+  actorNames?: Record<string, string> | null,
+): { top: string; sub: string | null } {
+  const shorten = (s: string) =>
+    s
+      .replace(/^Voice consistency$/i, "Voice")
+      .replace(/^Character voice consistency$/i, "Voice")
+      .replace(/^Writing decision$/i, "Decision")
+
+  if (!col.metric || col.metric === "score") {
+    return { top: shorten(readable(col.rubric)), sub: null }
+  }
+  const parts = col.metric.split(".")
+  if (parts.length >= 2) {
+    const first = parts[0]
+    const rest = parts.slice(1).join(".")
+    const isActorPrefix = Boolean(actorNames && first in actorNames)
+    if (isActorPrefix) {
+      const top = rest === "score" ? readable(col.rubric) : readable(rest)
+      return { top: shorten(top), sub: actorShortName(first, actorNames) }
+    }
+    const top = rest === "score" ? readable(first) : readable(parts[1])
+    const sub = parts.length >= 3 ? parts.slice(2).join(".") : first === col.rubric ? null : readable(first)
+    return { top: shorten(top), sub }
+  }
+  return {
+    top: shorten(readable(col.metric)),
+    sub: col.rubric !== col.metric ? readable(col.rubric) : null,
+  }
+}
+
 export function situationHealth(s: WorldSituation): {
   completed: number
   total: number
@@ -205,66 +404,45 @@ export function rolloutHasJudgeError(r: WorldRollout): boolean {
   return Object.values(r.scores).some((sc) => sc.error)
 }
 
-export type TurnScrubberValue = "final" | "initial" | number
-
-export type WorkspaceFileSnapshot = {
-  path: string
-  content: string
-  initialContent: string | null
-  status: "created" | "modified" | "unchanged"
-  writes: WorkspaceWrite[]
-  reads: WorkspaceRead[]
-  lastWrite: WorkspaceWrite | null
-  diff: DiffLine[] | null
-}
-
-/** Reconstruct workspace state at initial, final, or after turn N (0-indexed). */
-export function reconstructWorkspaceAtTurn(
-  workspace: WorkspaceHistory,
-  at: TurnScrubberValue,
-): WorkspaceFileSnapshot[] {
-  const activeWrites =
-    at === "initial"
-      ? []
-      : at === "final"
-        ? workspace.writes
-        : workspace.writes.filter((w) => w.turn_idx === null || w.turn_idx <= at)
-
-  const activeReads =
-    at === "initial"
-      ? []
-      : at === "final"
-        ? workspace.reads
-        : workspace.reads.filter((r) => r.turn_idx === null || r.turn_idx <= at)
-
-  const files: Record<string, string> = { ...workspace.initial_files }
-  for (const w of activeWrites) {
-    files[w.path] = w.after
-  }
-
-  const allPaths = [...new Set([...Object.keys(workspace.initial_files), ...Object.keys(files)])].sort()
-
-  return allPaths
-    .filter((p) => p in files)
-    .map((path) => {
-      const content = files[path]
-      const initialContent = path in workspace.initial_files ? workspace.initial_files[path] : null
-      const writes = activeWrites.filter((w) => w.path === path)
-      const reads = activeReads.filter((r) => r.path === path)
-      const lastWrite = writes.at(-1) ?? null
-      const status: WorkspaceFileSnapshot["status"] =
-        initialContent === null ? "created" : writes.length > 0 && content !== initialContent ? "modified" : "unchanged"
-      const diff = writes.length === 1 ? writes[0].diff : lastWrite?.diff ?? null
-      return { path, content, initialContent, status, writes, reads, lastWrite, diff }
-    })
-}
-
 export function normalizeRecipients(to?: string[] | string): string[] {
   if (!to) return []
   return Array.isArray(to) ? to : [to]
 }
 
-/** Compute a compact unified diff between two texts for multi-write or compare views. */
+const FOLDER_ORDER = ["kb/", "outline/", "manuscript/"]
+
+export type FolderGroup<T> = {
+  folder: string
+  items: T[]
+}
+
+/** Group workspace files by top-level folder (`kb/`, `outline/`, `manuscript/`, then others). */
+export function groupFilesByFolder<T extends { path: string }>(files: T[]): FolderGroup<T>[] {
+  const byFolder = new Map<string, T[]>()
+  for (const file of files) {
+    const slash = file.path.indexOf("/")
+    const folder = slash >= 0 ? file.path.slice(0, slash + 1) : ""
+    const list = byFolder.get(folder) ?? []
+    list.push(file)
+    byFolder.set(folder, list)
+  }
+  const folders = [...byFolder.keys()].sort((a, b) => {
+    const ia = FOLDER_ORDER.indexOf(a)
+    const ib = FOLDER_ORDER.indexOf(b)
+    if (ia !== -1 && ib !== -1) return ia - ib
+    if (ia !== -1) return -1
+    if (ib !== -1) return 1
+    if (a === "") return 1
+    if (b === "") return -1
+    return a.localeCompare(b)
+  })
+  return folders.map((folder) => ({
+    folder,
+    items: (byFolder.get(folder) ?? []).slice().sort((a, b) => a.path.localeCompare(b.path)),
+  }))
+}
+
+/** Compute a compact unified diff between two texts for final-vs-start or compare views. */
 export function computeUnifiedDiff(before: string, after: string, context = 3): DiffLine[] {
   const a = before ? before.split("\n") : []
   const b = after ? after.split("\n") : []
@@ -317,14 +495,21 @@ export function computeUnifiedDiff(before: string, after: string, context = 3): 
 
   const out: DiffLine[] = []
   let skipping = false
+  let aLine = 1
+  let bLine = 1
   for (let idx = 0; idx < raw.length; idx++) {
+    const [op] = raw[idx]
     if (keep[idx]) {
-      if (skipping && out.length > 0) out.push(["@", ""])
+      if (skipping) {
+        out.push(["@", `@@ -${aLine} +${bLine} @@`])
+      }
       skipping = false
       out.push(raw[idx])
     } else {
       skipping = true
     }
+    if (op === " " || op === "-") aLine++
+    if (op === " " || op === "+") bLine++
   }
   return out
 }

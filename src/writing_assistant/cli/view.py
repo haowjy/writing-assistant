@@ -675,6 +675,9 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             })
         payload = task.get("payload", {})
         parent_seg = sit.parent[0] if sit.parent else None
+        parent_id = seg_to_id.get(parent_seg) if parent_seg else None
+        parent_obj = starts.get(parent_id) or rollouts.get(parent_id) if parent_id else None
+        extra_files = sorted(p for p in sit.files if parent_obj is None or sit.files[p] != parent_obj.files.get(p))
         out.append({
             "name": name,
             "suite": sit.suite,
@@ -682,7 +685,8 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "title": payload.get("title"),
             "description": payload.get("description"),
             "request": payload.get("request"),
-            "parent_ep": seg_to_id.get(parent_seg) if parent_seg else None,
+            "parent_ep": parent_id,
+            "extra_files": extra_files,
             "seats": sit.actors,
             "actor_names": sit.state.get("seat_names", {}),
             "file_acl": sit.state.get("file_acl", {}),
@@ -692,10 +696,64 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "files": sorted(sit.files),
             "groups": groups,
         })
+    # World states: the root plus every closed position that hosts at least one situation (and its ancestors).
+    sits_by_state: dict[str, list[str]] = defaultdict(list)
+    for s in out:
+        if s["parent_ep"]:
+            sits_by_state[s["parent_ep"]].append(s["name"])
+    by_seg = {ep.seg: ep for ep in (*starts.values(), *rollouts.values())}
+    state_ids: list[str] = []
+    seen_states: set[str] = set()
+
+    def _add_state(ep: Episode | None) -> None:
+        if ep is None or ep.ep_id in seen_states:
+            return
+        # Walk parent state first so ancestors always precede descendants.
+        if ep.parent and ep.parent[0] in by_seg:
+            parent = by_seg[ep.parent[0]]
+            # If parent is a situation (start with parent), its state is its own parent.
+            if parent.parent and parent.ep_id in world.situations():
+                _add_state(by_seg.get(parent.parent[0]))
+            else:
+                _add_state(parent)
+        seen_states.add(ep.ep_id)
+        state_ids.append(ep.ep_id)
+
+    _add_state(root)
+    for pid in sits_by_state:
+        _add_state(starts.get(pid) or rollouts.get(pid))
+
+    def _parent_state_of(ep: Episode) -> str | None:
+        if not ep.parent or ep.parent[0] not in by_seg:
+            return None
+        p = by_seg[ep.parent[0]]
+        if p.ep_id in world.situations() and p.parent and p.parent[0] in by_seg:
+            return by_seg[p.parent[0]].ep_id
+        return p.ep_id if p.ep_id in seen_states else None
+
+    states = []
+    depth_of: dict[str, int] = {}
+    for sid in state_ids:
+        ep = starts.get(sid) or rollouts[sid]
+        ps = _parent_state_of(ep)
+        depth = 0 if ps is None else depth_of.get(ps, 0) + 1
+        depth_of[sid] = depth
+        states.append({
+            "ep_id": sid,
+            "kind": "root" if root and sid == root.ep_id else "rollout",
+            "parent_state": ps,
+            "depth": depth,
+            "files_count": len(ep.files),
+            "situations": sits_by_state.get(sid, []),
+            "endpoint": ep.meta.get("endpoint"),
+            "status": ep.status if sid in rollouts else None,
+            "rollout_of": ep.rollout_of[0] if ep.rollout_of else None,
+        })
     return world.summary() | {
         "profile": profile,
         "rubrics": world.rubrics(profile),
         "root": {"ep_id": root.ep_id, "files": sorted(root.files), "split": root.split} if root else None,
+        "states": states,
         "situations": out,
     }
 
@@ -874,6 +932,48 @@ def world_judge_record(world: World, ep_id: str, seat: str, turn: int | None, ru
         "chars": len(record),
         "total_chars": total_chars,
         "approx_tokens": round(total_chars / 4),
+    }
+
+
+def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
+    """The workspace KB files at a world checkpoint (world root, any situation start, or any
+    closed rollout), with diffs against its immediate parent checkpoint."""
+    starts = world.starts()
+    rollouts = world.rollouts()
+    all_eps = starts | rollouts
+    root = next((ep for ep in starts.values() if ep.parent is None), None)
+    ep = all_eps.get(at) if at else root
+    if ep is None:
+        return None
+    by_seg = {e.seg: e for e in all_eps.values()}
+    parent = by_seg.get(ep.parent[0]) if ep.parent else None
+    parent_files = parent.files if parent else {}
+    acl = ep.state.get("file_acl") or {}
+    files = []
+    for path in sorted(ep.files):
+        text = ep.files[path]
+        prev = parent_files.get(path) if parent else None
+        created = parent is not None and path not in parent_files
+        changed = parent is not None and not created and prev != text
+        files.append({
+            "path": path,
+            "text": text,
+            "chars": len(text),
+            "created": created,
+            "changed": changed,
+            "diff": diff_lines(prev or "", text, context=3) if (created or changed) else None,
+            "locked": path in acl,
+            "readable_by": sorted(a for a in ep.actors if ep.readable(a, path)) if ep.actors else None,
+        })
+    return {
+        "ep_id": ep.ep_id,
+        "parent_ep": parent.ep_id if parent else None,
+        "kind": "root" if root and ep.ep_id == root.ep_id else ("situation" if ep.ep_id in starts else "rollout"),
+        "split": ep.split,
+        "actors": ep.actors,
+        "actor_names": ep.state.get("seat_names", {}),
+        "file_acl": acl,
+        "files": files,
     }
 
 
@@ -1127,6 +1227,9 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                     return self._send(404, b"no such world", "text/plain")
                 if url.path == "/api/world":
                     return self._json(world_view(world, q.get("judges")))
+                if url.path == "/api/world-kb":
+                    kb = world_kb(world, q.get("at") or None)
+                    return self._json(kb) if kb else self._send(404, b"no such checkpoint", "text/plain")
                 if url.path == "/api/episode":
                     fam = world_episode(world, q.get("ep", ""), q.get("judges"))
                     return self._json(fam) if fam else self._send(404, b"no such rollout", "text/plain")

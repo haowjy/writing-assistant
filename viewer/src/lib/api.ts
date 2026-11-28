@@ -372,10 +372,12 @@ export type WorldSituation = {
   name: string
   suite: string
   kind: string
+  task_type?: string | null
   title?: string | null
   description?: string | null
   request: string | null
   parent_ep: string | null
+  extra_files: string[]
   seats: Record<string, string>
   actor_names: Record<string, string>
   file_acl: Record<string, string[]>
@@ -392,11 +394,46 @@ export type WorldRoot = {
   split: string | null
 }
 
+export type WorldState = {
+  ep_id: string
+  kind: "root" | "rollout"
+  parent_state: string | null
+  depth: number
+  files_count: number
+  situations: string[]
+  endpoint: string | null
+  status: string | null
+  rollout_of: string | null
+}
+
 export type World = Omit<WorldSummary, "situations"> & {
   profile: string
   rubrics: string[]
   root: WorldRoot | null
+  states: WorldState[]
   situations: WorldSituation[]
+}
+
+export type WorldKBFile = {
+  path: string
+  text: string
+  chars: number
+  created: boolean
+  changed: boolean
+  diff: DiffLine[] | null
+  locked: boolean
+  readable_by: string[] | null
+}
+
+export type WorldKB = {
+  ep_id: string
+  parent_ep: string | null
+  kind: "root" | "situation" | "rollout"
+  split: string | null
+  actors: Record<string, string>
+  actor_names: Record<string, string>
+  file_acl: Record<string, string[]>
+  files: WorldKBFile[]
 }
 
 export type RubricJudgeMeta = {
@@ -447,6 +484,8 @@ export type WorkspaceHistory = {
   readable_by: Record<string, string[]>
 }
 
+export type CastEntry = string | { endpoint?: string | null; model?: string | null }
+
 export type WorldEpisodeMeta = {
   group: string | null
   group_size: number | null
@@ -454,7 +493,7 @@ export type WorldEpisodeMeta = {
   endpoint: string | null
   model: string | null
   run: string | null
-  cast: Record<string, string>
+  cast: Record<string, CastEntry>
   sampling: Record<string, unknown>
   ended_by: string | null
   max_turns: number | null
@@ -513,6 +552,12 @@ export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => g
 
 export const worldQuery = (world: string, judges?: string) =>
   queryOptions({ queryKey: ["world", world, judges], queryFn: () => get<World>("world", { world, judges }) })
+
+export const worldKbQuery = (world: string, at?: string) =>
+  queryOptions({
+    queryKey: ["world-kb", world, at ?? null],
+    queryFn: () => get<WorldKB>("world-kb", { world, at }),
+  })
 
 export const rolloutQuery = (world: string, ep: string, judges?: string) =>
   queryOptions({ queryKey: ["rollout", world, ep, judges], queryFn: () => get<WorldFamily>("episode", { world, ep, judges }) })

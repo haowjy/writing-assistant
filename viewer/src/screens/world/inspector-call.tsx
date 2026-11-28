@@ -8,10 +8,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { callQuery, type Episode, type RawCallMessage } from "@/lib/api"
 import {
+  actorName,
   finishReasonBadgeClass,
   formatErrorValue,
   formatTokens,
-  seatName,
 } from "@/screens/world/utils"
 
 function messageText(content: unknown): string {
@@ -98,7 +98,7 @@ export function InspectorCall({
           <SelectContent>
             {allCalls.map((c) => (
               <SelectItem key={c.call_idx} value={String(c.call_idx)} className="font-mono text-xs">
-                Call #{c.call_idx} ({seatName(c.actor, episode.actor_names)}
+                Call #{c.call_idx} ({actorName(c.actor, episode.actor_names)}
                 {c.turn_idx !== null ? `, t${c.turn_idx + 1}` : ""})
                 {c.finish_reason ? ` · ${c.finish_reason}` : ""}
               </SelectItem>

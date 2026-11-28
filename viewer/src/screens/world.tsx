@@ -1,4 +1,4 @@
-// World route dispatcher: Overview matrix (/world/$world), Rollout Workbench (?ep=),
+// World route dispatcher: World State Overview & KB (/world/$world), Rollout View (?ep=),
 // and Side-by-Side Compare (?ep=&compare=).
 import { useQuery } from "@tanstack/react-query"
 import { useParams, useSearch } from "@tanstack/react-router"
@@ -40,5 +40,5 @@ export function WorldScreen() {
     )
   }
 
-  return <WorldOverview worldName={world} judges={judges} />
+  return <WorldOverview worldName={world} search={search} judges={judges} />
 }

@@ -1,21 +1,26 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
-  AlertTriangle,
-  Brain,
+  ArrowLeft,
   ChevronDown,
   Columns2,
-  FileCode2,
+  FileText,
   GitBranch,
-  LockKeyhole,
   X,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
-import { PageHeader } from "@/components/frame"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -32,39 +37,119 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   worldQuery,
-  type World,
+  worldsQuery,
   type WorldGroup,
   type WorldRollout,
   type WorldSituation,
 } from "@/lib/api"
-import { fmt, readable } from "@/lib/view"
+import { fmt } from "@/lib/view"
+import type { WorldSearch, WorldViewTab } from "@/router"
+import { KBExplorer } from "@/screens/world/kb-explorer"
+import { TaskTypePill } from "@/screens/world/task-type-pill"
 import {
-  finishReasonBadgeClass,
-  formatTokensCompact,
+  formatMetricColHeader,
   groupMetricColumns,
   metricValueClass,
   rolloutHasJudgeError,
   rolloutLabel,
-  seatWithRole,
+  shortErrorBadge,
+  situationHeadline,
+  stateLabel,
+  stateLineage,
   statusBadgeClass,
-  taskTitle,
 } from "@/screens/world/utils"
+import { WorldStateRail } from "@/screens/world/world-graph"
+import { WorldTopBar } from "@/screens/world/world-topbar"
 
-type StatusFilter = "all" | "completed" | "incomplete" | "judge_errors"
+const FROM = "/world/$world" as const
+
+type StatusFilter = "all" | "cutoff" | "judge_err"
 
 function matchesFilter(r: WorldRollout, filter: StatusFilter): boolean {
   if (filter === "all") return true
-  if (filter === "completed") return r.status === "completed"
-  if (filter === "incomplete") return r.status !== "completed"
-  if (filter === "judge_errors") return rolloutHasJudgeError(r)
+  if (filter === "cutoff") return r.status !== "completed"
+  if (filter === "judge_err") return rolloutHasJudgeError(r)
   return true
 }
 
-export function WorldOverview({ worldName, judges }: { worldName: string; judges?: string }) {
-  const navigate = useNavigate({ from: "/world/$world" })
+function groupSummaryLine(group: WorldGroup): string {
+  const parts: string[] = []
+  if (group.endpoint) parts.push(group.endpoint)
+  if (group.round !== null && group.round !== undefined && group.round !== "") {
+    parts.push(String(group.round).startsWith("r") ? String(group.round) : `r${group.round}`)
+  }
+  const total = group.size ?? group.rollouts.length
+  parts.push(`${group.stats.completed}/${total} ok`)
+  const judgeErrRollouts = group.rollouts.filter(rolloutHasJudgeError).length
+  if (judgeErrRollouts > 0) {
+    parts.push(`${judgeErrRollouts} judge err`)
+  }
+  return parts.join(" · ")
+}
+
+export function WorldOverview({
+  worldName,
+  search,
+  judges,
+}: {
+  worldName: string
+  search: WorldSearch
+  judges?: string
+}) {
+  const navigate = useNavigate({ from: FROM })
+  const { data: worlds = [] } = useQuery(worldsQuery)
   const { data, isPending, error } = useQuery(worldQuery(worldName, judges))
+
+  const [railOpen, setRailOpen] = useState(false)
   const [filter, setFilter] = useState<StatusFilter>("all")
   const [compareIds, setCompareIds] = useState<string[]>([])
+
+  const states = useMemo(() => data?.states ?? [], [data])
+
+  const activeState = useMemo(() => {
+    if (!states.length) return null
+    if (search.state) {
+      const exact = states.find((s) => s.ep_id === search.state)
+      if (exact) return exact
+    }
+    return states[0]
+  }, [states, search.state])
+
+  const activeStateId = activeState?.ep_id ?? data?.root?.ep_id ?? undefined
+
+  const lineage = useMemo(
+    () => stateLineage(activeStateId, states),
+    [activeStateId, states],
+  )
+
+  const activeSituations = useMemo(() => {
+    if (!data) return []
+    if (!activeStateId || states.length <= 1) return data.situations
+    return data.situations.filter((s) => s.parent_ep === activeStateId)
+  }, [data, activeStateId, states.length])
+
+  const viewingStartKbSituation = useMemo(
+    () => (search.kb ? data?.situations.find((s) => s.name === search.kb) ?? null : null),
+    [data, search.kb],
+  )
+
+  const activeTab: WorldViewTab = search.kb ? "kb" : search.wtab ?? "situations"
+
+  const filterCounts = useMemo(() => {
+    let all = 0
+    let cutoff = 0
+    let judgeErr = 0
+    for (const s of activeSituations) {
+      for (const g of s.groups) {
+        for (const r of g.rollouts) {
+          all += 1
+          if (r.status !== "completed") cutoff += 1
+          if (rolloutHasJudgeError(r)) judgeErr += 1
+        }
+      }
+    }
+    return { all, cutoff, judgeErr }
+  }, [activeSituations])
 
   const toggleCompare = (epId: string) => {
     setCompareIds((prev) => {
@@ -76,335 +161,439 @@ export function WorldOverview({ worldName, judges }: { worldName: string; judges
 
   const openCompare = (a: string, b: string) => {
     navigate({
-      to: "/world/$world",
+      to: FROM,
       params: { world: worldName },
       search: (prev) => ({ judges: prev.judges, ep: a, compare: b }),
     })
   }
 
-  const summary = useMemo(() => {
-    if (!data) return null
-    let completed = 0
-    let total = 0
-    let inputTokens = 0
-    let outputTokens = 0
-    let toolErrors = 0
-    let judgeErrors = 0
-    let incomplete = 0
-    for (const s of data.situations) {
-      for (const g of s.groups) {
-        total += g.rollouts.length
-        completed += g.stats.completed
-        incomplete += g.stats.truncated + g.stats.failed
-        inputTokens += g.stats.input_tokens
-        outputTokens += g.stats.output_tokens
-        toolErrors += g.stats.tool_errors
-        judgeErrors += g.stats.judge_errors
-      }
-    }
-    return {
-      situations: data.situations.length,
-      completed,
-      total,
-      incomplete,
-      inputTokens,
-      outputTokens,
-      toolErrors,
-      judgeErrors,
-    }
-  }, [data])
+  const selectState = (epId: string) => {
+    navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({
+        judges: prev.judges,
+        state: epId,
+        wtab: prev.wtab,
+      }),
+    })
+  }
 
-  const header = (
-    <PageHeader
-      crumbs={[
-        {
-          label: (
-            <span className="inline-flex items-center gap-2">
-              <span>{worldName}</span>
-              {data?.split && (
-                <Badge variant="outline" className="font-mono text-[11px] font-normal">
-                  {data.split}
-                </Badge>
-              )}
-            </span>
-          ),
-        },
-      ]}
-    >
-      {data && data.profiles.length > 1 && (
-        <Select
-          value={data.profile || data.profiles[0]}
-          onValueChange={(p) =>
-            navigate({
-              to: "/world/$world",
-              params: { world: worldName },
-              search: (prev) => ({ ...prev, judges: p }),
-            })
-          }
-        >
-          <SelectTrigger size="sm" className="w-40 font-mono text-xs" aria-label="Judge profile">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {data.profiles.map((p) => (
-              <SelectItem key={p} value={p} className="font-mono text-xs">
-                {p}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      )}
+  const selectTab = (tab: WorldViewTab) => {
+    navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({
+        judges: prev.judges,
+        state: prev.state,
+        wtab: tab === "situations" ? undefined : tab,
+        kb: undefined,
+      }),
+    })
+  }
 
-      {compareIds.length > 0 && (
-        <div className="flex items-center gap-1">
-          <Button
-            size="sm"
-            variant={compareIds.length === 2 ? "default" : "outline"}
-            disabled={compareIds.length !== 2}
-            onClick={() => compareIds.length === 2 && openCompare(compareIds[0], compareIds[1])}
-          >
-            <Columns2 className="size-3.5" />
-            Compare ({compareIds.length}/2)
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            onClick={() => setCompareIds([])}
-            aria-label="Clear compare selection"
-          >
-            <X className="size-3.5" />
-          </Button>
-        </div>
-      )}
-    </PageHeader>
-  )
+  const openSituationStartKb = (sitName: string) => {
+    navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({
+        judges: prev.judges,
+        state: prev.state,
+        wtab: "kb",
+        kb: sitName,
+      }),
+    })
+  }
+
+  const openRollout = (epId: string) => {
+    navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({ judges: prev.judges, ep: epId }),
+    })
+  }
+
+  const stateFileCount = activeState?.files_count ?? data?.root?.files.length ?? 0
+
+  const lineageText = useMemo(() => {
+    if (!data || lineage.length === 0) return "root"
+    return lineage
+      .map((st) => (st.kind === "root" ? "root" : stateLabel(st, data)))
+      .join(" › ")
+  }, [data, lineage])
 
   return (
-    <>
-      {header}
-      <div className="mx-auto w-full max-w-7xl space-y-6 px-5 py-6">
-        {error ? (
-          <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
-            {String(error.message)}
-          </div>
-        ) : isPending || !data || !summary ? (
-          <div className="space-y-4">
-            <Skeleton className="h-12 w-full" />
-            <Skeleton className="h-72 w-full" />
-          </div>
-        ) : (
+    <div className="flex min-h-screen flex-col">
+      <WorldTopBar
+        showLegacyLink
+        left={
           <>
-            <SummaryToolbar
-              data={data}
-              summary={summary}
-              filter={filter}
-              onFilter={setFilter}
-            />
-
-            {data.situations.length === 0 ? (
-              <Empty className="border">
-                <EmptyHeader>
-                  <EmptyTitle>No situations in {data.name}</EmptyTitle>
-                  <EmptyDescription>
-                    Run <code className="font-mono">wa-bench situate --world {data.name}</code> to create a situation
-                    at a starting position.
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
+            {worlds.length > 1 ? (
+              <Select
+                value={worldName}
+                onValueChange={(v) => navigate({ to: FROM, params: { world: v } })}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="h-7 w-auto gap-1.5 border-transparent px-2 text-sm font-semibold hover:bg-muted"
+                  aria-label="Active world"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {worlds.map((w) => (
+                    <SelectItem key={w.name} value={w.name} className="text-xs">
+                      <span>{w.name}</span>
+                      <span className="ml-2 font-mono text-muted-foreground tabular-nums">
+                        {w.rollouts}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             ) : (
-              <div className="space-y-8">
-                {data.situations.map((situation) => (
-                  <SituationSection
-                    key={situation.name}
-                    worldName={worldName}
-                    situation={situation}
-                    filter={filter}
-                    compareIds={compareIds}
-                    onToggleCompare={toggleCompare}
-                    onCompare={openCompare}
-                  />
-                ))}
+              <span className="truncate text-sm font-semibold tracking-tight text-foreground">
+                {worldName}
+              </span>
+            )}
+
+            {data?.split && (
+              <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px] font-normal">
+                {data.split}
+              </Badge>
+            )}
+
+            {data && states.length > 0 && activeState && (
+              <>
+                <span className="text-muted-foreground/50 select-none" aria-hidden="true">
+                  /
+                </span>
+
+                {/* Clean lineage breadcrumb + quick state switcher */}
+                {states.length > 1 ? (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
+                        aria-label="Switch world state"
+                      >
+                        <span className="truncate">{lineageText}</span>
+                        <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" className="w-72">
+                      <DropdownMenuLabel>World states</DropdownMenuLabel>
+                      <DropdownMenuSeparator />
+                      {states.map((st) => {
+                        const isCur = st.ep_id === activeState.ep_id
+                        const name = st.kind === "root" ? `root (${st.ep_id})` : stateLabel(st, data)
+                        return (
+                          <DropdownMenuItem
+                            key={st.ep_id}
+                            onSelect={() => selectState(st.ep_id)}
+                            className={`text-xs ${isCur ? "bg-accent font-medium" : ""}`}
+                          >
+                            <span
+                              className="truncate"
+                              style={{ paddingLeft: st.depth * 10 }}
+                            >
+                              {st.depth > 0 ? "↳ " : ""}
+                              {name}
+                            </span>
+                            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                              {st.files_count}f · {st.situations.length} sit
+                            </span>
+                          </DropdownMenuItem>
+                        )
+                      })}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                ) : (
+                  <span className="px-1 font-mono text-xs text-muted-foreground">
+                    {lineageText}
+                  </span>
+                )}
+
+                <Button
+                  variant={railOpen ? "secondary" : "outline"}
+                  size="xs"
+                  className="h-7 gap-1.5 px-2 text-xs tabular-nums"
+                  onClick={() => setRailOpen((o) => !o)}
+                  aria-expanded={railOpen}
+                >
+                  <GitBranch className="size-3" aria-hidden="true" />
+                  <span>
+                    {states.length} {states.length === 1 ? "state" : "states"}
+                  </span>
+                </Button>
+              </>
+            )}
+          </>
+        }
+        right={
+          <>
+            {data && data.profiles.length > 1 && (
+              <Select
+                value={data.profile || data.profiles[0]}
+                onValueChange={(p) =>
+                  navigate({
+                    to: FROM,
+                    params: { world: worldName },
+                    search: (prev) => ({ ...prev, judges: p }),
+                  })
+                }
+              >
+                <SelectTrigger size="sm" className="h-7 w-auto font-mono text-xs" aria-label="Judge profile">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {data.profiles.map((p) => (
+                    <SelectItem key={p} value={p} className="font-mono text-xs">
+                      {p}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {compareIds.length > 0 && (
+              <div className="flex items-center gap-1">
+                <Button
+                  size="xs"
+                  className="h-7"
+                  variant={compareIds.length === 2 ? "default" : "outline"}
+                  disabled={compareIds.length !== 2}
+                  onClick={() => compareIds.length === 2 && openCompare(compareIds[0], compareIds[1])}
+                >
+                  <Columns2 className="size-3.5" aria-hidden="true" />
+                  Compare ({compareIds.length})
+                </Button>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={() => setCompareIds([])}
+                  aria-label="Clear comparison selection"
+                >
+                  <X className="size-3" />
+                </Button>
               </div>
             )}
           </>
-        )}
-      </div>
-    </>
-  )
-}
+        }
+      />
 
-function SummaryToolbar({
-  data,
-  summary,
-  filter,
-  onFilter,
-}: {
-  data: World
-  summary: {
-    situations: number
-    completed: number
-    total: number
-    incomplete: number
-    inputTokens: number
-    outputTokens: number
-    toolErrors: number
-    judgeErrors: number
-  }
-  filter: StatusFilter
-  onFilter: (f: StatusFilter) => void
-}) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
-      <dl className="flex flex-wrap items-baseline gap-x-6 gap-y-2 text-sm tabular-nums">
-        <div className="flex items-baseline gap-1.5">
-          <dd className="font-semibold text-foreground">{summary.situations}</dd>
-          <dt className="text-xs text-muted-foreground">
-            {summary.situations === 1 ? "situation" : "situations"}
-          </dt>
-        </div>
-        <div className="flex items-baseline gap-1.5">
-          <dd className="font-semibold text-foreground">
-            {summary.completed}/{summary.total}
-          </dd>
-          <dt className="text-xs text-muted-foreground">completed</dt>
-        </div>
-        <div className="flex items-baseline gap-1.5">
-          <dd className="font-mono text-xs font-medium text-foreground">
-            {formatTokensCompact(summary.inputTokens)} / {formatTokensCompact(summary.outputTokens)}
-          </dd>
-          <dt className="text-xs text-muted-foreground">in / out tok</dt>
-        </div>
-        <div className="flex items-baseline gap-1.5">
-          <dd className={`font-semibold ${summary.toolErrors > 0 ? "text-destructive" : "text-foreground"}`}>
-            {summary.toolErrors}
-          </dd>
-          <dt className="text-xs text-muted-foreground">tool errors</dt>
-        </div>
-        <div className="flex items-baseline gap-1.5">
-          <dd className={`font-semibold ${summary.judgeErrors > 0 ? "text-destructive" : "text-foreground"}`}>
-            {summary.judgeErrors}
-          </dd>
-          <dt className="text-xs text-muted-foreground">judge errors</dt>
-        </div>
-        {data.profile && (
-          <div className="flex items-baseline gap-1.5">
-            <dt className="text-xs text-muted-foreground">profile</dt>
-            <dd className="font-mono text-xs text-foreground">{data.profile}</dd>
+      {/* Main body: optional docked vertical Metro-Line rail on left + active state workspace */}
+      <div className="flex min-h-0 flex-1">
+        {railOpen && data && activeStateId && (
+          <WorldStateRail
+            world={data}
+            activeStateId={activeStateId}
+            onSelectState={selectState}
+            onClose={() => setRailOpen(false)}
+          />
+        )}
+
+        <main className="min-w-0 flex-1">
+          <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-4 px-4 py-4">
+            {error ? (
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
+                {String(error.message)}
+              </div>
+            ) : isPending || !data ? (
+              <div className="space-y-4">
+                <Skeleton className="h-9 w-80" />
+                <Skeleton className="h-56 w-full" />
+                <Skeleton className="h-56 w-full" />
+              </div>
+            ) : (
+              <>
+                {/* State-level tabs + compact right-aligned filter */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b">
+                  <div role="tablist" aria-label="World state sections" className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "situations"}
+                      onClick={() => selectTab("situations")}
+                      className={`relative px-3 py-2 text-xs font-medium transition-colors ${
+                        activeTab === "situations"
+                          ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      Situations ({activeSituations.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "kb"}
+                      onClick={() => selectTab("kb")}
+                      className={`relative px-3 py-2 text-xs font-medium transition-colors ${
+                        activeTab === "kb"
+                          ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      KB at this state ({stateFileCount} {stateFileCount === 1 ? "file" : "files"})
+                    </button>
+                  </div>
+
+                  {activeTab === "situations" && filterCounts.all > 0 && (
+                    <div className="pb-1.5">
+                      <ToggleGroup
+                        type="single"
+                        variant="outline"
+                        size="sm"
+                        spacing={0}
+                        value={filter}
+                        onValueChange={(v) => v && setFilter(v as StatusFilter)}
+                        aria-label="Filter rollouts"
+                      >
+                        <ToggleGroupItem value="all" className="h-6 px-2 text-xs tabular-nums">
+                          All {filterCounts.all}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="cutoff" className="h-6 px-2 text-xs tabular-nums">
+                          Cut off {filterCounts.cutoff}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="judge_err" className="h-6 px-2 text-xs tabular-nums">
+                          Judge err {filterCounts.judgeErr}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
+                  )}
+                </div>
+
+                {activeTab === "situations" ? (
+                  activeSituations.length === 0 ? (
+                    <Empty className="border">
+                      <EmptyHeader>
+                        <EmptyTitle>No situations at this state</EmptyTitle>
+                        <EmptyDescription>
+                          Run <code className="font-mono">wa-bench situate --world {data.name}</code> to place a
+                          situation here.
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  ) : (
+                    <div className="space-y-5">
+                      {activeSituations.map((situation) => (
+                        <SituationBlock
+                          key={situation.name}
+                          worldName={worldName}
+                          situation={situation}
+                          filter={filter}
+                          compareIds={compareIds}
+                          onToggleCompare={toggleCompare}
+                          onOpenRollout={openRollout}
+                          onOpenStartKb={() => openSituationStartKb(situation.name)}
+                        />
+                      ))}
+                    </div>
+                  )
+                ) : (
+                  <div className="space-y-3">
+                    {viewingStartKbSituation && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <FileText className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span className="font-medium text-foreground">
+                            Start KB · {situationHeadline(viewingStartKbSituation).title}
+                          </span>
+                          {viewingStartKbSituation.extra_files.length > 0 && (
+                            <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
+                              +{viewingStartKbSituation.extra_files.length}{" "}
+                              {viewingStartKbSituation.extra_files.length === 1 ? "file" : "files"}
+                            </Badge>
+                          )}
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="h-6 text-xs"
+                          onClick={() => selectTab("kb")}
+                        >
+                          <ArrowLeft className="size-3" aria-hidden="true" />
+                          Back to state KB
+                        </Button>
+                      </div>
+                    )}
+
+                    <KBExplorer worldName={worldName} at={search.kb || activeStateId} />
+                  </div>
+                )}
+              </>
+            )}
           </div>
-        )}
-      </dl>
-
-      <ToggleGroup
-        type="single"
-        variant="outline"
-        size="sm"
-        spacing={0}
-        value={filter}
-        onValueChange={(v) => v && onFilter(v as StatusFilter)}
-        aria-label="Filter rollouts by status"
-      >
-        <ToggleGroupItem value="all" className="px-2.5 text-xs">
-          All
-        </ToggleGroupItem>
-        <ToggleGroupItem value="completed" className="px-2.5 text-xs tabular-nums">
-          Completed ({summary.completed})
-        </ToggleGroupItem>
-        <ToggleGroupItem value="incomplete" className="px-2.5 text-xs tabular-nums">
-          Cut off / Failed ({summary.incomplete})
-        </ToggleGroupItem>
-        <ToggleGroupItem value="judge_errors" className="px-2.5 text-xs tabular-nums">
-          Judge errors ({summary.judgeErrors})
-        </ToggleGroupItem>
-      </ToggleGroup>
+        </main>
+      </div>
     </div>
   )
 }
 
-function SituationSection({
+function SituationBlock({
   worldName,
   situation,
   filter,
   compareIds,
   onToggleCompare,
-  onCompare,
+  onOpenRollout,
+  onOpenStartKb,
 }: {
   worldName: string
   situation: WorldSituation
   filter: StatusFilter
   compareIds: string[]
   onToggleCompare: (epId: string) => void
-  onCompare: (a: string, b: string) => void
+  onOpenRollout: (epId: string) => void
+  onOpenStartKb: () => void
 }) {
   const [expandedBrief, setExpandedBrief] = useState(false)
-  const title = taskTitle(situation.name, situation.title)
-  const brief = (situation.description || situation.request || "").trim()
-  const isLongBrief = brief.length > 220 || brief.includes("\n")
-  const hasAcl = Object.keys(situation.file_acl).length > 0
+  const { title, subtitle: brief } = situationHeadline(situation)
+  const isLongBrief = brief.length > 160 || brief.includes("\n")
+  const extraCount = situation.extra_files?.length ?? 0
+  const singleGroup = situation.groups.length === 1 ? situation.groups[0] : null
 
   return (
-    <section className="space-y-3">
-      <div className="space-y-1.5">
+    <section className="overflow-hidden rounded-lg border bg-card">
+      <div className="space-y-1.5 px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-semibold tracking-tight">{title}</h2>
-          <Badge variant="secondary" className="font-mono text-[11px] font-normal">
-            {situation.kind}
-          </Badge>
-          {situation.parent_ep && (
-            <Badge variant="outline" className="gap-1 font-mono text-[11px] font-normal text-muted-foreground">
-              <GitBranch className="size-3" aria-hidden="true" />
-              from {situation.parent_ep.split("/").at(-1)}
-            </Badge>
-          )}
-          {situation.max_turns !== null && (
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              max {situation.max_turns} turns
-            </span>
-          )}
-          <span className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums">
-            {hasAcl && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="inline-flex items-center" aria-label="Has file ACL restrictions">
-                    <LockKeyhole className="size-3 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>
-                  Restricted paths: {Object.keys(situation.file_acl).join(", ")}
-                </TooltipContent>
-              </Tooltip>
-            )}
-            <FileCode2 className="size-3" aria-hidden="true" />
-            {situation.files.length} {situation.files.length === 1 ? "file" : "files"}
-          </span>
-        </div>
+          {/* Task Type front & center first, right beside the specific Situation title */}
+          <TaskTypePill situation={situation} />
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {Object.entries(situation.seats).map(([seat, cast]) => (
-            <Badge
-              key={seat}
-              variant="outline"
-              className="gap-1.5 rounded-md font-normal text-xs"
-            >
-              <span className="font-medium text-foreground">{seatWithRole(seat, situation.actor_names)}</span>
-              <span className="font-mono text-[11px] text-muted-foreground">{cast}</span>
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>
+
+          {extraCount > 0 && (
+            <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] font-normal">
+              +{extraCount} {extraCount === 1 ? "file" : "files"}
             </Badge>
-          ))}
+          )}
+
+          <div className="ml-auto flex items-center gap-2.5">
+            {singleGroup && (
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {groupSummaryLine(singleGroup)}
+              </span>
+            )}
+            {extraCount > 0 && (
+              <Button variant="outline" size="xs" className="h-6 text-xs" onClick={onOpenStartKb}>
+                Start KB
+              </Button>
+            )}
+          </div>
         </div>
 
         {brief && (
-          <div className="max-w-4xl text-sm leading-relaxed text-muted-foreground">
-            <p className={expandedBrief ? "whitespace-pre-line" : "line-clamp-2"}>{brief}</p>
+          <div className="text-xs leading-relaxed text-muted-foreground">
+            <p className={expandedBrief ? "whitespace-pre-line" : "line-clamp-1"}>{brief}</p>
             {isLongBrief && (
               <button
                 type="button"
                 onClick={() => setExpandedBrief((v) => !v)}
-                className="mt-0.5 inline-flex items-center gap-1 text-xs font-medium text-foreground/80 hover:text-foreground"
+                className="mt-0.5 text-[11px] font-medium text-foreground/75 hover:text-foreground"
               >
-                <ChevronDown
-                  className={`size-3 transition-transform ${expandedBrief ? "rotate-180" : ""}`}
-                  aria-hidden="true"
-                />
-                {expandedBrief ? "Show less" : "Show full brief"}
+                {expandedBrief ? "Show less" : "More"}
               </button>
             )}
           </div>
@@ -412,21 +601,22 @@ function SituationSection({
       </div>
 
       {situation.groups.length === 0 ? (
-        <div className="rounded-md border border-dashed px-4 py-5 text-sm text-muted-foreground">
-          No rollouts recorded. Run <code className="font-mono">wa-bench run --world {worldName}</code> to play a
-          group.
+        <div className="border-t px-4 py-4 text-xs text-muted-foreground">
+          No rollouts recorded. Run <code className="font-mono">wa-bench run --world {worldName}</code>.
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="divide-y border-t">
           {situation.groups.map((group) => (
-            <GroupMatrix
+            <GroupTable
               key={group.group}
               worldName={worldName}
               group={group}
+              actorNames={situation.actor_names}
+              showGroupSubheader={situation.groups.length > 1}
               filter={filter}
               compareIds={compareIds}
               onToggleCompare={onToggleCompare}
-              onCompare={onCompare}
+              onOpenRollout={onOpenRollout}
             />
           ))}
         </div>
@@ -435,20 +625,24 @@ function SituationSection({
   )
 }
 
-function GroupMatrix({
+function GroupTable({
   worldName,
   group,
+  actorNames,
+  showGroupSubheader,
   filter,
   compareIds,
   onToggleCompare,
-  onCompare,
+  onOpenRollout,
 }: {
   worldName: string
   group: WorldGroup
+  actorNames: Record<string, string>
+  showGroupSubheader: boolean
   filter: StatusFilter
   compareIds: string[]
   onToggleCompare: (epId: string) => void
-  onCompare: (a: string, b: string) => void
+  onOpenRollout: (epId: string) => void
 }) {
   const columns = useMemo(() => groupMetricColumns(group), [group])
   const visibleRows = useMemo(
@@ -459,83 +653,39 @@ function GroupMatrix({
     [group.rollouts, filter],
   )
 
-  const groupComparePicks = compareIds.filter((id) => group.rollouts.some((r) => r.ep_id === id))
-  const allComplete = group.stats.completed === group.rollouts.length && group.rollouts.length > 0
-
   return (
-    <div className="overflow-hidden rounded-lg border bg-card">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b bg-muted/30 px-3 py-2 text-xs">
-        <span className="font-medium text-foreground">{group.endpoint ?? "unknown endpoint"}</span>
-        {group.model && (
-          <span className="truncate font-mono text-[11px] text-muted-foreground">{group.model}</span>
-        )}
-        {group.round && (
-          <Badge variant="outline" className="font-mono text-[10px] font-normal">
-            round {group.round}
-          </Badge>
-        )}
-        <span className="font-mono text-[11px] text-muted-foreground">{group.group}</span>
-        <Badge
-          variant="outline"
-          className={`tabular-nums ${
-            allComplete
-              ? statusBadgeClass("completed")
-              : group.stats.failed > 0
-                ? statusBadgeClass("failed")
-                : group.stats.truncated > 0
-                  ? statusBadgeClass("truncated")
-                  : ""
-          }`}
-        >
-          {group.stats.completed}/{group.size ?? group.rollouts.length} completed
-        </Badge>
-        {group.stats.judge_errors > 0 && (
-          <Badge variant="destructive" className="tabular-nums">
-            {group.stats.judge_errors} judge {group.stats.judge_errors === 1 ? "error" : "errors"}
-          </Badge>
-        )}
-        <div className="ml-auto flex items-center gap-2">
-          {groupComparePicks.length === 2 && (
-            <Button
-              size="xs"
-              variant="default"
-              onClick={() => onCompare(groupComparePicks[0], groupComparePicks[1])}
-            >
-              <Columns2 className="size-3" />
-              Compare (2)
-            </Button>
-          )}
+    <div>
+      {showGroupSubheader && (
+        <div className="flex items-center justify-between border-b bg-muted/25 px-4 py-1.5 font-mono text-xs text-muted-foreground tabular-nums">
+          <span>{groupSummaryLine(group)}</span>
         </div>
-      </div>
+      )}
 
       {visibleRows.length === 0 ? (
-        <div className="px-4 py-6 text-center text-xs text-muted-foreground">
-          No rollouts in this group match the active filter.
+        <div className="px-4 py-4 text-xs text-muted-foreground">
+          No rollouts match this filter.
         </div>
       ) : (
         <Table className="tabular-nums">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-9 pl-3" aria-label="Select for compare" />
-              <TableHead>Rollout</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Turns / Calls</TableHead>
-              <TableHead className="text-right">Tokens (in / out)</TableHead>
-              <TableHead>Tools / Files</TableHead>
+              <TableHead className="w-8 pl-3 pr-1" aria-label="Select for compare" />
+              <TableHead className="w-10 px-2">#</TableHead>
+              <TableHead className="px-2">Status</TableHead>
+              <TableHead className="w-12 px-2 text-right">Edits</TableHead>
               {columns.map((col) => {
-                const parts = col.metric ? col.metric.split(".") : []
-                const top =
-                  parts.length >= 2
-                    ? readable(parts[1])
-                    : col.metric
-                      ? readable(col.metric)
-                      : readable(col.rubric)
-                const sub = parts.length >= 3 ? parts.slice(2).join(".") : parts.length === 2 ? parts[0] : col.rubric
+                const { top, sub } = formatMetricColHeader(col, actorNames)
                 return (
-                  <TableHead key={col.key} title={col.label} className="text-right align-bottom">
+                  <TableHead
+                    key={col.key}
+                    title={col.label}
+                    className={`${columns.length >= 5 ? "w-20 px-2" : "w-28 px-2.5"} text-right align-bottom`}
+                  >
                     <div className="flex flex-col items-end leading-tight">
                       <span className="text-[11px] font-medium text-foreground">{top}</span>
-                      {sub && <span className="font-mono text-[10px] font-normal text-muted-foreground">{sub}</span>}
+                      {sub && (
+                        <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
+                      )}
                     </div>
                   </TableHead>
                 )
@@ -545,116 +695,93 @@ function GroupMatrix({
           <TableBody>
             {visibleRows.map(({ r, idx }) => {
               const checked = compareIds.includes(r.ep_id)
-              const notableFinishes = Object.entries(r.finish_reasons).filter(
-                ([reason]) => reason !== "stop" && reason !== "tool_calls",
-              )
+              const label = rolloutLabel(r.ep_id, idx)
               return (
-                <TableRow key={r.ep_id} data-state={checked ? "selected" : undefined}>
-                  <TableCell className="pl-3">
+                <TableRow
+                  key={r.ep_id}
+                  data-state={checked ? "selected" : undefined}
+                  onClick={() => onOpenRollout(r.ep_id)}
+                  className="cursor-pointer"
+                >
+                  <TableCell
+                    className="pl-3 pr-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <Checkbox
                       checked={checked}
                       onCheckedChange={() => onToggleCompare(r.ep_id)}
-                      aria-label={`Select rollout ${rolloutLabel(r.ep_id, idx)} for comparison`}
+                      aria-label={`Select rollout ${label} for comparison`}
                     />
                   </TableCell>
-                  <TableCell className="font-mono text-xs">
+                  <TableCell className="px-2 font-mono text-xs font-semibold">
                     <Link
-                      from="/world/$world"
-                      to="/world/$world"
+                      from={FROM}
+                      to={FROM}
                       params={{ world: worldName }}
                       search={(prev) => ({ judges: prev.judges, ep: r.ep_id })}
-                      className="inline-flex items-center gap-1.5 font-semibold text-foreground hover:underline"
+                      onClick={(e) => e.stopPropagation()}
+                      className="text-foreground hover:underline"
                     >
-                      <span>{rolloutLabel(r.ep_id, idx)}</span>
-                      {r.has_thinking && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="inline-flex items-center" aria-label="Includes thinking">
-                              <Brain className="size-3 text-muted-foreground" aria-hidden="true" />
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent>Includes reasoning trace</TooltipContent>
-                        </Tooltip>
-                      )}
+                      {label}
                     </Link>
                   </TableCell>
-                  <TableCell className="max-w-52">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" className={`shrink-0 text-[11px] ${statusBadgeClass(r.status)}`}>
-                        {r.status}
-                      </Badge>
-                      {r.failure && (
-                        <span
-                          title={r.failure}
-                          className="truncate text-xs text-muted-foreground"
-                        >
-                          {r.failure}
-                        </span>
-                      )}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
-                      <span>
-                        {r.turns}t · {r.calls}c
+                  <TableCell className={columns.length >= 5 ? "max-w-xs px-2" : "max-w-md px-2"}>
+                    {r.status === "completed" ? (
+                      <span className="text-xs text-muted-foreground">
+                        ok
+                        {r.tool_errors > 0 && (
+                          <span className="ml-1.5 text-amber-700 dark:text-amber-400">
+                            · {r.tool_errors} tool err
+                          </span>
+                        )}
                       </span>
-                      {notableFinishes.map(([reason, count]) => (
+                    ) : (
+                      <div className="flex min-w-0 items-center gap-2">
                         <Badge
-                          key={reason}
                           variant="outline"
-                          className={`h-4 px-1.5 font-mono text-[10px] ${finishReasonBadgeClass(reason)}`}
+                          className={`h-5 shrink-0 px-1.5 text-[11px] font-normal ${statusBadgeClass(r.status)}`}
                         >
-                          {reason}
-                          {count > 1 ? ` ×${count}` : ""}
+                          {r.status}
                         </Badge>
-                      ))}
-                    </div>
+                        {r.failure && (
+                          <span title={r.failure} className="truncate text-xs text-muted-foreground">
+                            {r.failure}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </TableCell>
-                  <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                    <span>{formatTokensCompact(r.input_tokens)}</span>
-                    <span className="mx-1 text-muted-foreground/50">/</span>
-                    <span className="text-foreground">{formatTokensCompact(r.output_tokens)}</span>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-1.5 font-mono text-xs">
-                      {r.tool_errors > 0 && (
-                        <Badge variant="destructive" className="h-4 gap-1 px-1.5 font-mono text-[10px]">
-                          <AlertTriangle className="size-2.5" aria-hidden="true" />
-                          {r.tool_errors} err
-                        </Badge>
-                      )}
-                      {r.files_changed.length > 0 ? (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="text-muted-foreground">
-                              {r.files_changed.length} {r.files_changed.length === 1 ? "file" : "files"}
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent className="font-mono text-xs">
-                            {r.files_changed.join("\n")}
-                          </TooltipContent>
-                        </Tooltip>
-                      ) : (
-                        <span className="text-muted-foreground/60">0 files</span>
-                      )}
-                    </div>
+                  <TableCell className="px-2 text-right font-mono text-xs">
+                    {r.files_changed.length > 0 ? (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="text-foreground">{r.files_changed.length}</span>
+                        </TooltipTrigger>
+                        <TooltipContent className="font-mono text-xs">
+                          {r.files_changed.join("\n")}
+                        </TooltipContent>
+                      </Tooltip>
+                    ) : (
+                      <span className="text-muted-foreground/60">0</span>
+                    )}
                   </TableCell>
                   {columns.map((col) => {
                     const sc = r.scores[col.rubric]
+                    const cellPad = columns.length >= 5 ? "px-2" : "px-2.5"
                     if (!sc) {
                       return (
-                        <TableCell key={col.key} className="text-right font-mono text-xs text-muted-foreground">
+                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
                           –
                         </TableCell>
                       )
                     }
                     if (sc.error) {
                       return (
-                        <TableCell key={col.key} className="text-right">
+                        <TableCell key={col.key} className={`${cellPad} text-right`}>
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
-                                Error
+                                {shortErrorBadge(sc.not_scored)}
                               </Badge>
                             </TooltipTrigger>
                             <TooltipContent className="max-w-sm break-words font-mono text-xs">
@@ -666,7 +793,7 @@ function GroupMatrix({
                     }
                     if (!col.metric) {
                       return (
-                        <TableCell key={col.key} className="text-right font-mono text-xs text-muted-foreground">
+                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
                           {sc.not_scored ? "unscored" : "–"}
                         </TableCell>
                       )
@@ -674,13 +801,13 @@ function GroupMatrix({
                     const val = sc.metrics[col.metric]
                     if (val === undefined) {
                       return (
-                        <TableCell key={col.key} className="text-right font-mono text-xs text-muted-foreground">
+                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
                           –
                         </TableCell>
                       )
                     }
                     return (
-                      <TableCell key={col.key} className={`text-right font-mono text-xs ${metricValueClass(val)}`}>
+                      <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs ${metricValueClass(val)}`}>
                         {fmt(val, 2)}
                       </TableCell>
                     )
@@ -689,37 +816,40 @@ function GroupMatrix({
               )
             })}
           </TableBody>
-          {group.rollouts.length > 0 && (
+          {group.rollouts.length > 0 && columns.length > 0 && (
             <TableFooter>
               <TableRow className="text-xs hover:bg-transparent">
-                <TableCell colSpan={3} className="pl-3 font-medium text-muted-foreground">
-                  Group summary ({group.rollouts.length})
-                </TableCell>
-                <TableCell className="font-mono text-muted-foreground">
-                  {group.stats.calls} calls
-                </TableCell>
-                <TableCell className="text-right font-mono text-muted-foreground">
-                  {formatTokensCompact(group.stats.input_tokens)} / {formatTokensCompact(group.stats.output_tokens)}
-                </TableCell>
-                <TableCell className="font-mono text-muted-foreground">
-                  {group.stats.tool_errors > 0 ? `${group.stats.tool_errors} tool err` : "0 tool err"}
+                <TableCell colSpan={2} className="pl-3" />
+                <TableCell colSpan={2} className="px-2 font-normal text-muted-foreground">
+                  Mean (min–max)
                 </TableCell>
                 {columns.map((col) => {
                   const stat = col.metric ? group.metric_stats[col.rubric]?.[col.metric] : undefined
+                  const cellPad = columns.length >= 5 ? "px-2" : "px-2.5"
                   if (!stat) {
                     return (
-                      <TableCell key={col.key} className="text-right font-mono text-muted-foreground">
+                      <TableCell key={col.key} className={`${cellPad} text-right font-mono text-muted-foreground`}>
                         –
                       </TableCell>
                     )
                   }
-                  const hasSpread = Math.abs(stat.max - stat.min) > 1e-6
                   return (
-                    <TableCell key={col.key} className="text-right font-mono">
-                      <span className="font-semibold text-foreground">{fmt(stat.mean, 2)}</span>
-                      <span className={`ml-1 text-[11px] ${hasSpread ? "text-muted-foreground" : "text-muted-foreground/60"}`}>
-                        ({fmt(stat.min, 2)}–{fmt(stat.max, 2)})
-                      </span>
+                    <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
+                      {columns.length >= 5 ? (
+                        <div className="flex flex-col items-end leading-tight">
+                          <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {fmt(stat.min, 2)}–{fmt(stat.max, 2)}
+                          </span>
+                        </div>
+                      ) : (
+                        <>
+                          <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
+                          <span className="ml-1 text-[11px] text-muted-foreground">
+                            ({fmt(stat.min, 2)}–{fmt(stat.max, 2)})
+                          </span>
+                        </>
+                      )}
                     </TableCell>
                   )
                 })}

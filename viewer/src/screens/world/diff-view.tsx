@@ -9,7 +9,7 @@ export function DiffView({ lines, maxHeightClass = "max-h-none" }: { lines: Diff
       {lines.map(([op, t], i) =>
         op === "@" ? (
           <div key={i} className="my-0.5 border-y border-border/50 bg-muted/50 px-3 py-0.5 text-[11px] text-muted-foreground select-none">
-            ⋯
+            {t || "⋯"}
           </div>
         ) : (
           <div

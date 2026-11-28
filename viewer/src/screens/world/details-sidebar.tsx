@@ -1,0 +1,265 @@
+import { FileText, LockKeyhole, Scale, Terminal, X } from "lucide-react"
+import { useMemo } from "react"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import type { Episode, WorldFamily } from "@/lib/api"
+import { InspectorCall } from "@/screens/world/inspector-call"
+import { JudgeInputInspector } from "@/screens/world/inspector-judging"
+import { actorName, actorWithRole, formatTokens, statusBadgeClass } from "@/screens/world/utils"
+
+export type DetailsTab = "run" | "calls" | "judge-input"
+
+/** Docked, non-modal right sidebar for deep technical inspection (GGUF, max_tokens, briefs,
+ * ACLs, raw HTTP calls, exact chat-template messages, and judge input records). */
+export function DetailsSidebar({
+  worldName,
+  epId,
+  family,
+  episode,
+  activeTab,
+  onTabChange,
+  selectedCallIdx,
+  onSelectCallIdx,
+  onClose,
+}: {
+  worldName: string
+  epId: string
+  family: WorldFamily
+  episode: Episode
+  activeTab: DetailsTab
+  onTabChange: (tab: DetailsTab) => void
+  selectedCallIdx: number | null
+  onSelectCallIdx: (idx: number) => void
+  onClose: () => void
+}) {
+  const callCount = useMemo(
+    () => episode.turns.reduce((sum, t) => sum + t.calls.length, 0),
+    [episode.turns],
+  )
+
+  return (
+    <aside
+      aria-label="Details and raw call inspector"
+      className="flex h-full w-[420px] max-w-[44vw] shrink-0 flex-col border-l bg-background"
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-3">
+        <span className="text-xs font-semibold tracking-tight text-foreground">Details &amp; Raw</span>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="size-6 text-muted-foreground hover:text-foreground"
+          onClick={onClose}
+          aria-label="Close details sidebar"
+        >
+          <X className="size-3.5" />
+        </Button>
+      </div>
+
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => onTabChange(v as DetailsTab)}
+        className="flex min-h-0 flex-1 flex-col gap-0"
+      >
+        <TabsList
+          variant="line"
+          className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2"
+        >
+          <TabsTrigger value="run" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+            <FileText className="size-3.5" aria-hidden="true" />
+            Run &amp; Briefs
+          </TabsTrigger>
+          <TabsTrigger value="calls" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+            <Terminal className="size-3.5" aria-hidden="true" />
+            Raw Calls
+            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
+          </TabsTrigger>
+          <TabsTrigger value="judge-input" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+            <Scale className="size-3.5" aria-hidden="true" />
+            Judge input
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
+          <RunAndBriefsPanel family={family} episode={episode} />
+        </TabsContent>
+
+        <TabsContent value="calls" className="mt-0 min-h-0 flex-1 overflow-hidden">
+          <InspectorCall
+            worldName={worldName}
+            epId={epId}
+            episode={episode}
+            selectedCallIdx={selectedCallIdx}
+            onSelectCallIdx={onSelectCallIdx}
+          />
+        </TabsContent>
+
+        <TabsContent value="judge-input" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
+          <JudgeInputInspector worldName={worldName} epId={epId} family={family} episode={episode} />
+        </TabsContent>
+      </Tabs>
+    </aside>
+  )
+}
+
+function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
+  const wm = family.world_meta
+  const allCalls = episode.turns.flatMap((t) => t.calls)
+  const inTok = allCalls.reduce((s, c) => s + (c.usage?.input_tokens ?? 0), 0)
+  const outTok = allCalls.reduce((s, c) => s + (c.usage?.output_tokens ?? 0), 0)
+
+  const actorSampling = Object.entries(wm?.sampling ?? {}).filter(
+    (entry): entry is [string, Record<string, unknown>] => typeof entry[1] === "object" && entry[1] !== null,
+  )
+  const briefs = Object.entries(episode.system ?? {})
+  const aclEntries = Object.entries(wm?.file_acl ?? {})
+  const castEntries = Object.entries(wm?.cast ?? {})
+
+  return (
+    <div className="space-y-4 text-xs">
+      <section className="space-y-2 rounded-md border bg-card p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Rollout</span>
+          <Badge variant="outline" className={`h-5 text-[11px] ${statusBadgeClass(episode.status)}`}>
+            {episode.status}
+          </Badge>
+        </div>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
+          <dt className="text-muted-foreground">ID</dt>
+          <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
+          {wm?.endpoint && (
+            <>
+              <dt className="text-muted-foreground">Endpoint</dt>
+              <dd className="font-mono text-foreground">{wm.endpoint}</dd>
+            </>
+          )}
+          {wm?.model && (
+            <>
+              <dt className="text-muted-foreground">Model</dt>
+              <dd className="break-all font-mono text-[11px] text-foreground">{wm.model}</dd>
+            </>
+          )}
+          {wm?.group && (
+            <>
+              <dt className="text-muted-foreground">Group</dt>
+              <dd className="font-mono text-foreground">
+                {wm.group}
+                {wm.round ? ` · round ${wm.round}` : ""}
+              </dd>
+            </>
+          )}
+          {wm?.ended_by && (
+            <>
+              <dt className="text-muted-foreground">Ended by</dt>
+              <dd className="font-mono text-foreground">{wm.ended_by}</dd>
+            </>
+          )}
+          <dt className="text-muted-foreground">Calls / Tokens</dt>
+          <dd className="font-mono text-foreground">
+            {allCalls.length} calls · {formatTokens(inTok)} in / {formatTokens(outTok)} out
+          </dd>
+          {episode.meta?.code !== undefined && episode.meta?.code !== null && (
+            <>
+              <dt className="text-muted-foreground">Code</dt>
+              <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
+            </>
+          )}
+        </dl>
+      </section>
+
+      {actorSampling.length > 0 && (
+        <section className="space-y-1.5">
+          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+            Sampling limits
+          </h3>
+          <div className="space-y-1 rounded-md border bg-card p-2.5">
+            {actorSampling.map(([actor, cfg]) => (
+              <div key={actor} className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <span className="font-sans font-medium text-foreground">
+                  {actorWithRole(actor, episode.actor_names)}
+                </span>
+                <span className="text-muted-foreground tabular-nums">
+                  {[
+                    typeof cfg.max_tokens === "number" ? `max_tokens=${cfg.max_tokens}` : null,
+                    typeof cfg.temperature === "number" ? `temp=${cfg.temperature}` : null,
+                    typeof cfg.max_steps === "number" ? `max_steps=${cfg.max_steps}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {castEntries.length > 0 && (
+        <section className="space-y-1.5">
+          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Cast</h3>
+          <div className="space-y-1 rounded-md border bg-card p-2.5 font-mono text-[11px]">
+            {castEntries.map(([role, entry]) => {
+              const label =
+                typeof entry === "string"
+                  ? entry
+                  : entry && typeof entry === "object"
+                    ? [entry.endpoint, entry.model ? `(${entry.model})` : null].filter(Boolean).join(" ") ||
+                      JSON.stringify(entry)
+                    : String(entry ?? "")
+              return (
+                <div key={role} className="flex items-baseline justify-between gap-2">
+                  <span className="shrink-0 text-foreground">{role}</span>
+                  <span className="truncate text-right text-muted-foreground" title={label}>
+                    {label}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {briefs.length > 0 && (
+        <section className="space-y-2">
+          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+            Actor briefs (system prompts)
+          </h3>
+          {briefs.map(([actor, prompt]) => (
+            <div key={actor} className="rounded-md border bg-card p-2.5">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  {actorWithRole(actor, episode.actor_names)}
+                </span>
+                <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] font-normal">
+                  {episode.actors[actor] ?? "model"}
+                </Badge>
+              </div>
+              <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{prompt}</p>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {aclEntries.length > 0 && (
+        <section className="space-y-1.5">
+          <h3 className="flex items-center gap-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+            <LockKeyhole className="size-3" aria-hidden="true" />
+            File access restrictions
+          </h3>
+          <div className="space-y-1 rounded-md border bg-card p-2.5 font-mono text-[11px]">
+            {aclEntries.map(([path, readers]) => (
+              <div key={path} className="flex items-baseline justify-between gap-2">
+                <span className="text-foreground">{path}</span>
+                <span className="text-muted-foreground">
+                  {readers.length > 0
+                    ? readers.map((r) => actorName(r, episode.actor_names)).join(", ")
+                    : "restricted (no actor)"}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  )
+}

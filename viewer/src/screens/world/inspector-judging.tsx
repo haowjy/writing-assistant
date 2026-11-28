@@ -10,10 +10,10 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { judgeRecordQuery, type Episode, type Judgment, type WorldFamily } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
 import {
+  actorName,
   findingResultText,
   findingScoreBadgeClass,
   metricValueClass,
-  seatName,
 } from "@/screens/world/utils"
 
 export function InspectorJudging({
@@ -91,7 +91,9 @@ export function InspectorJudging({
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-foreground">{rubric}</span>
+                    <span className="font-semibold text-foreground" title={rubric}>
+                      {readable(rubric)}
+                    </span>
                     {sc.judges.length > 0 && (
                       <span className="truncate font-mono text-[11px] text-muted-foreground">
                         {sc.judges
@@ -212,7 +214,7 @@ function FindingCard({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{scope}</span>
-            {finding.seat && <span>· {seatName(finding.seat, actorNames)}</span>}
+            {finding.seat && <span>· {actorName(finding.seat, actorNames)}</span>}
             {finding.dimension && <span>· {finding.dimension}</span>}
           </div>
         </div>
@@ -291,7 +293,7 @@ function FindingCard({
   )
 }
 
-function JudgeInputInspector({
+export function JudgeInputInspector({
   worldName,
   epId,
   family,
@@ -302,8 +304,8 @@ function JudgeInputInspector({
   family: WorldFamily
   episode: Episode
 }) {
-  const seats = useMemo(() => Object.keys(episode.actors), [episode.actors])
-  const modelSeat = seats.find((s) => episode.actors[s] !== "scripted") ?? seats[0] ?? ""
+  const actors = useMemo(() => Object.keys(episode.actors), [episode.actors])
+  const modelActor = actors.find((a) => episode.actors[a] !== "scripted") ?? actors[0] ?? ""
   const turnIndices = useMemo(
     () =>
       [...new Set(episode.turns.map((t) => t.turn_idx).filter((n): n is number => n !== null))].sort(
@@ -316,7 +318,7 @@ function JudgeInputInspector({
     [family.rubrics, family.rubric_scores],
   )
 
-  const [seat, setSeat] = useState(modelSeat)
+  const [actor, setActor] = useState(modelActor)
   const [scope, setScope] = useState("all")
   const [rubric, setRubric] = useState(rubrics[0] ?? "")
   const [requested, setRequested] = useState(false)
@@ -325,8 +327,8 @@ function JudgeInputInspector({
   const parsedTurn = scope === "all" ? undefined : Number(scope)
 
   const { data, isFetching, error, refetch } = useQuery({
-    ...judgeRecordQuery(worldName, epId, seat, parsedTurn, rubric || undefined),
-    enabled: requested && !!seat,
+    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined),
+    enabled: requested && !!actor,
   })
 
   const tokenWarningClass =
@@ -350,14 +352,14 @@ function JudgeInputInspector({
         What the judge saw
       </h3>
       <div className="grid grid-cols-2 gap-2">
-        <Select value={seat} onValueChange={(v) => setSeat(v)}>
-          <SelectTrigger size="sm" className="h-7 w-full text-xs" aria-label="Judge record seat">
-            <SelectValue placeholder="Seat" />
+        <Select value={actor} onValueChange={(v) => setActor(v)}>
+          <SelectTrigger size="sm" className="h-7 w-full text-xs" aria-label="Judge record actor">
+            <SelectValue placeholder="Actor" />
           </SelectTrigger>
           <SelectContent>
-            {seats.map((s) => (
-              <SelectItem key={s} value={s} className="text-xs">
-                {seatName(s, episode.actor_names)}
+            {actors.map((a) => (
+              <SelectItem key={a} value={a} className="text-xs">
+                {actorName(a, episode.actor_names)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -399,7 +401,7 @@ function JudgeInputInspector({
         size="sm"
         variant="outline"
         className="w-full text-xs"
-        disabled={!seat || isFetching}
+        disabled={!actor || isFetching}
         onClick={() => {
           if (requested) void refetch()
           else setRequested(true)
