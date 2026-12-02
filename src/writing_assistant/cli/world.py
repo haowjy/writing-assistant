@@ -10,6 +10,7 @@ beside a `run --world` that is still pushing included.
 from __future__ import annotations
 
 import argparse
+import shlex
 import sqlite3
 import sys
 from contextlib import ExitStack
@@ -20,12 +21,12 @@ from writing_assistant.cli.common import close, episode_row, scored, selected
 from writing_assistant.episode.library import Busy, Library
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import matches
-from writing_assistant.llm.client import AccountError
+from writing_assistant.llm.client import AccountError, LLMClient
 from writing_assistant.run import Log, code_version
 from writing_assistant.run.control import Settings, Unplayed, Work, play_groups
 from writing_assistant.run.directory import services_for
-from writing_assistant.run.scoring import score_into
-from writing_assistant.suites import SUITES
+from writing_assistant.run.scoring import judging_profiles, required_judges, score_into
+from writing_assistant.suites import SUITES, listed_rubrics
 
 
 async def run_world(args: argparse.Namespace) -> int:
@@ -34,9 +35,14 @@ async def run_world(args: argparse.Namespace) -> int:
     lib = Library()
     try:
         with lib.open(args.world) as home, home.reading():
-            names = every = home.situations()
-            if args.where:  # a row's fields are in the situation, so each is loaded: only when asked
-                names = [name for name in names if matches({"task_id": name} | episode_row(home.load(name)), args.where)]
+            every = home.situations()
+            names, required = [], set()
+            for name in every:
+                ep = home.load(name)
+                suite = SUITES[ep.suite]
+                required |= required_judges(suite, set(listed_rubrics(suite, ep)))
+                if not args.where or matches({"task_id": name} | episode_row(ep), args.where):
+                    names.append(name)
     except (LookupError, sqlite3.Error) as e:
         sys.exit(f"--world {args.world}: {e}")
     if not names:
@@ -55,8 +61,14 @@ async def run_world(args: argparse.Namespace) -> int:
         return 1
     except ValueError as e:  # a cast that lacks an actor's name, a group asked for again with another size
         sys.exit(f"--world {args.world}: {e}")
-    print(f"{args.world}: {len(groups)} groups of {args.rollouts} played ({', '.join(groups.values())}); "
-          f"`wa-bench score --world {args.world}` judges them")
+    profiles = judging_profiles(LLMClient(args.models).config, required)
+    profile = args.judges if args.judges in profiles else next(iter(profiles), None)
+    command = "wa-bench"
+    if args.models != Path("models.toml"):
+        command += f" --models {shlex.quote(str(args.models))}"
+    next_step = (f"`{command} score --world {args.world} --judges {shlex.quote(profile)}` judges them" if profile else
+                 "configure a judges profile for this world's rubrics before scoring")
+    print(f"{args.world}: {len(groups)} groups of {args.rollouts} played ({', '.join(groups.values())}); {next_step}")
     return 0
 
 

@@ -83,7 +83,7 @@ def world(tmp_path, monkeypatch, fake_llm, capsys):
     with lib.writing("sel") as store:
         for name, payload in (("plain", talk("You are the writer.")), ("judged", talk("You think aloud.", rubrics=rubrics)),
                               ("quiet", talk("You are the writer.", rubrics=["thinking_about_prose"]))):
-            situate(store, services_for(MODELS_TOML, "none"), "situations", "converse", payload, "sel", name=f"sel/{name}")
+            situate(store, services_for(MODELS_TOML, "none"), "situations", "roleplay", payload, "sel", name=f"sel/{name}")
     lib.settings = Settings(endpoint="gemma-4-26b", cast=None, max_tokens=256, concurrency=4, models=MODELS_TOML,
                             runs=tmp_path / "runs")
     lib.work = [Work("sel", f"sel/{name}", 2) for name in ("plain", "judged", "quiet")]

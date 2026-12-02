@@ -58,17 +58,21 @@ def _said(mine: list[dict]) -> tuple[list[str], bool]:
     asked = ", ".join(f"{k} {start[k]}" for k in ("endpoint", "judges", "rubric") if start.get(k))
     did = Counter(e["event"] for e in mine[1:] if e["event"] != "finished")
     results = Counter(e["result"] for e in mine if e["event"] == "judged")
+    count = start.get("to_score", 0)
+    waiting = (f"judging {count} episode{'s' if count != 1 else ''}; no judgment finished yet"
+               if running and count else "nothing to do")
+    last_name = " / ".join(str(last[k]) for k in ("ep_id", "actor", "judging") if last.get(k)) or last.get("name", "")
     out = [f"`{start['cmd']}`{' (' + asked + ')' if asked else ''} started {start['at']}: {end}",
-           "  " + (", ".join(f"{n} {event}" for event, n in did.items()) or "nothing to do")
+           "  " + (", ".join(f"{n} {event}" for event, n in did.items()) or waiting)
            + (f" ({', '.join(f'{n} {r}' for r, n in results.items())})" if results else "")
-           + (f"; last: {last['event']} {last.get('ep_id') or last.get('name') or ''} at {last['at']}"
+           + (f"; last: {last['event']} {last_name} at {last['at']}"
               if last["event"] not in ("started", "finished") else "")]
     failed = Counter(f"{e['name']} in {e['phase']}: {e['error']}" for e in mine if e["event"] == "failed")
     out += [f"  failed{f' {n} times' if n > 1 else ''}: {what}" for what, n in failed.items()]
     unjudged = [e for e in mine if e["event"] == "judged" and e["result"] in ("error", "unscored")]
     for (result, why), n in Counter((e["result"], e.get("why", "")) for e in unjudged).items():
         first = next(e for e in unjudged if (e["result"], e.get("why", "")) == (result, why))
-        out.append(f"  {n} rows {result} ({why}), the first {first['ep_id']} under {first['judging']}")
+        out.append(f"  {n} judgments {result} ({why}), the first {first['ep_id']} under {first['judging']}")
     return out, running
 
 
@@ -95,7 +99,7 @@ def _run(run_dir: Path, args: argparse.Namespace) -> list[str]:
                 todo = sum(g["size"] - sum(store.is_closed(n) for n in store.rollouts(g["source"], 0, group))
                            for group, g in start["groups"].items())
                 out.append(f"  next: the same command plays {todo} rollouts ({len(open_)} of them open, continued from their last turn)"
-                           if todo else "  next: nothing to play; `wa-bench score --world` judges the world")
+                           if todo else "  next: nothing to play; score the world with a configured judges profile")
             elif start["cmd"] == "run":
                 out.append(f"  next: the same command continues {len(open_)} open episodes and plays the task rows not yet stored"
                            if open_ else "  next: the same command plays the task rows not yet stored, if any")
@@ -107,7 +111,7 @@ def _run(run_dir: Path, args: argparse.Namespace) -> list[str]:
 def _to_score(store: Store, args: argparse.Namespace, start: dict[str, Any]) -> str:
     """What the last `score` would do if run again, by the rule it would use."""
     try:
-        want, _, _ = to_score(store, start["judges"], services_for(args.models, start["judges"]).judges, rubric=start.get("rubric"))
+        want, _, _ = to_score(store, start["judges"], services_for(args.models, start["judges"]), rubric=start.get("rubric"))
     except (Refused, KeyError) as e:
         return f"  next: {e}"
     rows = sum(len(rubrics) for wanted in want.values() for rubrics in wanted.values())

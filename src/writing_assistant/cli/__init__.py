@@ -46,7 +46,7 @@ from writing_assistant.run import LOG_FILE, ROOT, Log, Runner, cast_from, code_v
 from writing_assistant.run import now as _now
 from writing_assistant.run.directory import Refused, open_run, record_usage, services_for
 from writing_assistant.run.directory import identity as run_identity
-from writing_assistant.run.scoring import refuse, score_into
+from writing_assistant.run.scoring import refuse, required_judges, score_into
 from writing_assistant.suites import SUITES, listed_rubrics, rubrics_of
 
 # task kind -> payload fields that carry work text (the licence rule in corpus/release.py)
@@ -154,8 +154,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         if (missing := [r for r in rubrics if ep_id not in have.get(r, ())])}
         if not args.no_score:  # a rubric this profile has no judge for stops the run before it plays, not after
             to_play = listed([ep for eps in unfinished.values() for ep in eps]).values()
-            refuse(suite, {r for t in tasks for r in rubrics_of(suite, t.kind, t.payload)}
-                   | {r for rubrics in [*unscored.values(), *to_play] for r in rubrics}, services.judges, args.judges)
+            rubrics = ({r for t in tasks for r in rubrics_of(suite, t.kind, t.payload)}
+                       | {r for names in [*unscored.values(), *to_play] for r in names})
+            refuse(services, args.judges, required_judges(suite, rubrics))
         with run_info(run_dir) as info:  # every refusal is behind: this invocation plays
             info.setdefault("invocations", []).append(
                 {"at": _now(), "code": code, "where": args.where, "limit": args.limit}

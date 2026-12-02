@@ -64,7 +64,7 @@ def selected(args: argparse.Namespace, store: Store, services: Services, **kw: A
         judging(args.judges, args.rubric or "")
     except ValueError as e:
         sys.exit(str(e))
-    return to_score(store, args.judges, services.judges, rubric=args.rubric, pending=args.pending, again=args.all, **kw)
+    return to_score(store, args.judges, services, rubric=args.rubric, pending=args.pending, again=args.all, **kw)
 
 
 def scored(where: str, args: argparse.Namespace, suite: str, rows: list[dict], unknown: dict[str, int], services: Services,

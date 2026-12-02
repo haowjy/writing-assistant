@@ -47,6 +47,8 @@ controller run directory loses the run's id: the same work then plays as new gro
 `pid` and the names that find the thing in the store) to `log.jsonl` in the run directory;
 `run --world` and `score --world` also to `<library>/worlds/<world>.log.jsonl`. A line holds
 no episode text, and a failure of a `local_dev` episode logs the error's type only.
+A findings rubric logs each actor when its judgments finish; the score row is saved once
+the rubric can report all actors.
 `wa-bench status --run DIR | --world NAME` reads the log and the store: what is running or
 last ran, how far it got, what failed, what the same command would do next. Log a new code
 path through the same writer.
@@ -85,12 +87,10 @@ the episode truncated fails it, so its row is `skipped`. Only round robin is bui
 keeps its own two schedules until it goes. A module file directly under `suites/` is shared
 by every suite package and imports none.
 
-`suites/situations/` is a placeholder suite with one kind, `converse`, built on that step
-(actors, each with a cast name, a brief, who hears it, the restricted files it may read; a
-request; a turn budget; scored with no judge on turns, the subject's lines and words, and how
-it ended). It is what later phases play until the benchmark's new kinds exist; its rows
-hold no book text and it declares no `text_fields`. It sets a task up at a position
-(`situate`) or from a row alone.
+`suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
+conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
+`counts` scores turns and the subject's lines and words without a judge. `situate` sets up
+a task on a world's files. The suite declares no book-text fields.
 
 Run tests with
 `CUDA_VISIBLE_DEVICES= uv run pytest` (no test may touch the network or a GPU); the fakes in
@@ -245,13 +245,15 @@ directories (default `runs/` in the working directory): keep it, since a killed 
 from it and a restore pushes from it again.
 
 ```
-export WA_LIBRARY=/cold/<scratch>/library
-uv run wa-bench library create alder-quay --files pack/world/base --closed kb/private-gate.md   # the world: its root holds the folder's files
-uv run wa-bench situate --world alder-quay --at alder-quay --row pack/tasks/advance-scene.json   # a task on the root's files; prints its name
-uv run wa-bench situate --world alder-quay --at alder-quay --row pack/tasks/repair.json --files pack/world/sprawling   # a start that adds or replaces files
+export WA_LIBRARY=/tmp/your-practice-2/library
+PACK=/home/jimyao/.meridian/git/haowjy-docs/writing-assistant/work/writing-benchmark/runtime/practice-2/pack
+uv run wa-bench library create alder-quay --files "$PACK/world/base" --closed kb/private-gate.md
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/play-several-seats.json"
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/advance-scene.json"
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
-uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
+uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
 uv run wa-bench score --world alder-quay --judges practice                     # each rollout under the rubrics its row lists
 uv run wa-bench report --world alder-quay --judges practice [--rubric world_coherence]
 uv run wa-bench view --world alder-quay                                        # the page: situations, rollouts, findings
@@ -263,7 +265,7 @@ uv run wa-bench view --world alder-quay                                        #
 - A row lists its rubrics in `payload.rubrics`. `counts` needs no judge;
   `world_coherence`, `character_voice_consistency` and `thinking_about_prose` each need the
   `--judges` profile to name an endpoint for the use of the same name, or `score` refuses
-  before writing a row. No profile in the checkout's `models.toml` names them yet.
+  before writing a row. The `practice` profile names all three.
 - Asked again, `run --world` plays only what is missing of the same groups (`--round R`
   makes new ones) and `score --world` scores only what no row stands for.
 - `report --run` on the run directory under `--out` shows those rollouts unscored: the

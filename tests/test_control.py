@@ -47,7 +47,7 @@ def world(tmp_path, monkeypatch, fake_llm):
                            file_revs={"kb.md": 1}))
         with lib.writing(name) as store:
             for n in (1, 2):
-                situate(store, services_for(MODELS_TOML, "none"), "situations", "converse", TALK, name, name=f"{name}/s{n}")
+                situate(store, services_for(MODELS_TOML, "none"), "situations", "roleplay", TALK, name, name=f"{name}/s{n}")
     lib.llm, lib.uses = llm, tmp_path / "test-split-uses.jsonl"
     lib.settings = Settings(endpoint="gemma-4-26b", cast=None, max_tokens=256, concurrency=4, models=MODELS_TOML,
                             runs=tmp_path / "runs")

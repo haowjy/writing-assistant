@@ -1,7 +1,7 @@
 """A made-up conversation (placeholder suite; the benchmark's new task kinds will replace it).
 
-One kind, `converse`: actors talk in turn about a request, on whatever files the position
-holds, until the turn budget, an actor or the script ends it. A row holds no book text, so
+Actors talk in turn about a request, on whatever files the position holds, until the
+turn budget, an actor or the script ends it. A row holds no book text, so
 the suite declares no `text_fields`.
 
 Rubrics. `counts` scores what needs no judge and is the kind's default. The others are
@@ -43,13 +43,18 @@ from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 
-ABOUT = {"converse": KindAbout(
-    title="A conversation among actors",
-    tests="Nothing yet: a placeholder that exercises actors, casts and turn-taking with no judge.",
-    given="Each model actor gets its brief as a system prompt, then the lines it hears since it last spoke.",
-    kept=None,
-    arms={"base": "Every actor as the row describes it."},
-)}
+ABOUT = {
+    kind: KindAbout(
+        title=title, tests=tests,
+        given="Each actor receives a brief and the lines it hears since it last spoke.",
+        kept=None, arms={"base": "Every actor as the row describes it."},
+    )
+    for kind, title, tests in (
+        ("roleplay", "Multi-actor roleplay", "Distinguish character voices and keep private information from other actors."),
+        ("advance_scene", "Advance scene", "Continue a scene while preserving established facts and viewpoint."),
+        ("repair_story", "Repair sprawling story", "Refocus a story without losing continuity across its files."),
+    )
+}
 METRIC_ABOUT = {
     "turns": "Turns taken by all actors together, the opening request included.",
     "subject_lines": "Lines the model under test spoke, to everyone or to named actors, over all the actors it held.",
@@ -90,13 +95,15 @@ class Situations:
     about = ABOUT
     metric_about = METRIC_ABOUT
     text_fields: dict[str, list[str]] = {}
-    rubrics: dict[str, tuple[str, ...]] = {"counts": ("converse",)} | dict.fromkeys(READS, ())
+    rubrics: dict[str, tuple[str, ...]] = {"counts": tuple(ABOUT)} | dict.fromkeys(READS, ())
     needs = {rubric: (rubric,) for rubric in READS}  # each is its judge's findings and nothing else
 
     def tasks(self, split: str, where: str | None = None) -> Iterable[Task]:
         return task_rows("situations", split, where)
 
     def setup(self, task: Task, services, at: Episode | None = None) -> list[Episode]:
+        if task.kind not in ABOUT:
+            raise ValueError(f"unknown situation kind {task.kind!r}; choose {', '.join(ABOUT)}")
         p = task.payload
         ep = at.begin(task.task_id, task.task_id, task.suite) if at else Episode(task.task_id, task.task_id, task.suite, task.split)
         ep.state["work_ids"] = list(task.work_ids)
@@ -138,30 +145,43 @@ async def _read(ep: Episode, services: Services, rubric: str, tally: Tally) -> N
     scope it was asked about; a criterion it left out is `unparseable`."""
     reads, judge = READS[rubric], services.judges.findings[rubric]
     actors = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
-    calls = []
-    for actor in actors:
+
+    async def read_actor(actor: str):
         ev = rollout_evidence(ep, actor)
         cutoff = ev.timeline[-1] if ev.timeline and ep.status == "truncated" else None
         own = [t for t in ev.turns if not t.inherited and t is not cutoff and any(
             e.kind == "file_write" or (e.kind == "say" and e.data["text"].strip()) for e in t.events)]
-        if len(own) < reads.min_turns:
-            calls.append((actor, None, [], "unavailable", None))
-            continue
-        for turn in [None] if reads.covers == "task" else [t.turn_idx for t in own]:
+
+        async def read_scope(turn: int | None):
+            about = {"covers": "task" if turn is None else {"turn": turn}, "actor": actor}
+            empty = about | {"cites": [], "evidence": []}
+            if len(own) < reads.min_turns:
+                return [], [empty | {"dimension": d, "criterion": c, "unscored": "unavailable"}
+                            for d, c in reads.criteria], None
             thought = any(t.thinking for t in own if turn in (None, t.turn_idx))
             ask = [(d, c) for d, c in reads.criteria if d == "output" or thought]
-            calls.append((actor, turn, ask, "no_thinking", judge.judge(ev, turn) if ask else None))
-    answers = await asyncio.gather(*(call or asyncio.sleep(0) for *_, call in calls))
-    for (actor, turn, ask, unasked, _), j in zip(calls, answers, strict=True):
-        about = {"covers": "task" if turn is None else {"turn": turn}, "actor": actor}
-        empty = about | {"cites": [], "evidence": []}
-        if j:
-            got = {} if j.unscored else {(f["dimension"], f["criterion"]): f for f in j.value if f.get("actor", actor) == actor}
-            tally.found([got[d, c] | about if (d, c) in got else
-                         empty | {"dimension": d, "criterion": c, "unscored": j.unscored or "unparseable"} for d, c in ask],
-                        judge, j.calls, by_actor=len(actors) > 1)
-        tally.found([empty | {"dimension": d, "criterion": c, "unscored": unasked} for d, c in reads.criteria if (d, c) not in ask],
-                    by_actor=len(actors) > 1)
+            answer = await judge.judge(ev, turn) if ask else None
+            got = {(f["dimension"], f["criterion"]): f for f in answer.value
+                   if f.get("actor", actor) == actor} if answer and not answer.unscored else {}
+            found = [got[d, c] | about if (d, c) in got else
+                     empty | {"dimension": d, "criterion": c, "unscored": answer.unscored or "unparseable"}
+                     for d, c in ask]
+            unasked = [empty | {"dimension": d, "criterion": c, "unscored": "no_thinking"}
+                       for d, c in reads.criteria if (d, c) not in ask]
+            return found, unasked, answer
+
+        scopes = [None] if reads.covers == "task" or len(own) < reads.min_turns else [t.turn_idx for t in own]
+        answers = await asyncio.gather(*(read_scope(turn) for turn in scopes))
+        if tally.actor_finished:
+            tally.actor_finished(actor, [f for found, unasked, _ in answers for f in (*found, *unasked)])
+        return answers
+
+    # Report on completion, but store findings in actor and turn order.
+    for answers in await asyncio.gather(*(read_actor(actor) for actor in actors)):
+        for found, unasked, answer in answers:
+            if answer:
+                tally.found(found, judge, answer.calls, by_actor=len(actors) > 1)
+            tally.found(unasked, by_actor=len(actors) > 1)
 
 
 def _counts(ep: Episode) -> dict[str, float]:

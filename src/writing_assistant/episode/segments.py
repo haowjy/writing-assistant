@@ -205,7 +205,13 @@ class Store:
                         self.db.execute(f"PRAGMA user_version = {FORMAT}")
                         version = FORMAT
             if version != FORMAT:
-                raise Unreadable(f"{self.path}: store format {version}, this build reads {FORMAT}; regenerate the store")
+                message = f"{self.path}: store format {version}, this build reads {FORMAT}; regenerate the store"
+                if version < FORMAT and self.path.parent.name == "worlds":
+                    name = self.path.stem
+                    message += (f". Move the old world database aside, then run `wa-bench library create {name} --files WORLD_FILES` "
+                                f"and `wa-bench situate --world {name} --at {name} --row TASK.json` for each task. "
+                                "See the library setup commands in AGENTS.md.")
+                raise Unreadable(message)
         except BaseException:
             self.db.close()
             raise

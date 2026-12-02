@@ -202,6 +202,7 @@ class Tally:
     not text). Its metric is `<dimension>.<criterion>`, and `rates()` gives each one's mean
     on 0 to 1."""
 
+    actor_finished: Callable[[str, list[dict[str, Any]]], None] | None = None
     judged: Counter[str] = field(default_factory=Counter)
     unscored: Counter[tuple[str, str]] = field(default_factory=Counter)
     judgments: list[dict[str, Any]] = field(default_factory=list)

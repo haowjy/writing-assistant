@@ -24,7 +24,7 @@ CAST = {"counterpart": "other-endpoint"}
 def talk(actors: dict[str, dict], max_turns: int, lines: int = 0, **payload) -> Task:
     """A `converse` row: `actors` maps actor -> its cast name, or a dict with more of its fields."""
     actors = {name: {"brief": f"You are {name}."} | (s if isinstance(s, dict) else {"cast": s}) for name, s in actors.items()}
-    return Task("talk", "situations", "converse", "dev", [], {
+    return Task("talk", "situations", "roleplay", "dev", [], {
         "request": "Plan the crossing.", "max_turns": max_turns, "actors": actors,
         "script": [{"say": f"scripted line {n}"} for n in range(lines)]} | payload)
 
@@ -302,7 +302,7 @@ async def test_a_stored_rollouts_evidence_is_one_actors_turns_with_the_whole_rec
         earlier.log("old-actor", "say", {"text": "an earlier session"}, {"*": "full"})
         earlier.write_file("old-actor", "draft.md", "From before.")
         store.close(earlier)
-        [situation] = situate(store, None, "situations", "converse", task.payload, earlier.ep_id, name="sel/table")
+        [situation] = situate(store, None, "situations", "roleplay", task.payload, earlier.ep_id, name="sel/table")
         whole = store.load("sel/table", at=0).rollout(0, 0, "g")
         await play_out(store, whole)
         forked = store.load(whole.ep_id, at=3).rollout(3, 0, "h")

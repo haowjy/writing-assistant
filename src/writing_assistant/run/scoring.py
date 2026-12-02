@@ -14,18 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+from collections.abc import Callable
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import JudgmentBatch, Store, judging
 from writing_assistant.episode.store import LOCAL_DEV, local_only
 from writing_assistant.llm.client import AccountError
-from writing_assistant.judges import Judges
 from writing_assistant.run import Log, code_version
 from writing_assistant.run.directory import Refused
 from writing_assistant.suites import SUITES, Services, Suite, Tally, listed_rubrics
 
 
-def to_score(store: Store, profile: str, judges: Judges, *, rubric: str | None = None, pending: bool = False,
+def to_score(store: Store, profile: str, services: Services, *, rubric: str | None = None, pending: bool = False,
              again: bool = False, only: set[str] | None = None,
              loaded: dict[str, Episode] | None = None) -> tuple[dict[str, dict[str, list[str]]], dict[str, int], set[str]]:
     """What a scoring of `store`'s closed episodes under `profile` has to do, for `score`
@@ -48,6 +48,7 @@ def to_score(store: Store, profile: str, judges: Judges, *, rubric: str | None =
     refused here, before anything is scored (`refuse`). The listing is read from one
     loaded episode per source (`loaded`, or the store), since rollouts list what their
     source lists."""
+    judges = services.judges
     current = judges.stamps()
     want: dict[str, dict[str, list[str]]] = {}
     unknown: dict[str, int] = {}
@@ -73,22 +74,33 @@ def to_score(store: Store, profile: str, judges: Judges, *, rubric: str | None =
                       or not all(map(judges.named, suite.needs.get(r, ()))))]
         if stale:
             want.setdefault(name, {})[ep_id] = stale
-    for name, wanted in want.items():
-        refuse(SUITES[name], {r for rubrics in wanted.values() for r in rubrics}, judges, profile)
+    refuse(services, profile, {pair for name, wanted in want.items()
+                               for pair in required_judges(SUITES[name], {r for rubrics in wanted.values() for r in rubrics})})
     return want, unknown, suites
 
 
-def refuse(suite: Suite, rubrics: set[str], judges: Judges, profile: str) -> None:
-    """Raise `Refused` when one of `rubrics` needs a judge use (`Suite.needs`) that
-    `profile` names no endpoint for. Scored anyway, such a rubric would get a row in which
-    nothing is scored, and that row would read as the rollout having been judged."""
-    if missing := sorted((r, use) for r in rubrics for use in suite.needs.get(r, ()) if not judges.named(use)):
+def required_judges(suite: Suite, rubrics: set[str]) -> set[tuple[str, str]]:
+    return {(rubric, use) for rubric in rubrics for use in suite.needs.get(rubric, ())}
+
+
+def judging_profiles(config: dict, required: set[tuple[str, str]]) -> list[str]:
+    """Profiles with a configured endpoint for every required judge use."""
+    return sorted(profile for profile, uses in config["judges"].items()
+                  if all(uses.get(use) in config["endpoints"] for _, use in required))
+
+
+def refuse(services: Services, profile: str, required: set[tuple[str, str]]) -> None:
+    """Refuse a pass before it can write rows without a rubric's required judge."""
+    if missing := sorted((rubric, use) for rubric, use in required if not services.judges.named(use)):
+        profiles = judging_profiles(services.llm.config, required)
+        hint = (". Choose " + " or ".join(f"`--judges {name}`" for name in profiles) if profiles
+                else ". No profile in models.toml defines all the required judges")
         raise Refused("; ".join(f"rubric {r!r} needs the judge use {use!r}, and [judges.{profile}] names no endpoint for it"
-                                for r, use in missing) + ". Nothing was scored.")
+                                for r, use in missing) + hint + ". Nothing was scored.")
 
 
 async def score_episode(suite: Suite, ep: Episode, twin: Episode | None, services: Services,
-                        rubrics: list[str]) -> dict[str, tuple[dict, JudgmentBatch]]:
+                        rubrics: list[str], *, actor_finished: Callable[[str, str, list[dict]], None] | None = None) -> dict[str, tuple[dict, JudgmentBatch]]:
     """rubric -> (score row, the judgments behind it), for each of `rubrics`. A row with
     `error` says the scorer raised, which is what a judge that is down leaves: the episode
     is pending under that judging until it has a row without one (`score --pending`). The
@@ -100,7 +112,9 @@ async def score_episode(suite: Suite, ep: Episode, twin: Episode | None, service
     rows = {rubric: base | ({"rubric": rubric} if rubric else {}) for rubric in rubrics}
     if ep.status == "failed":
         return {rubric: (row | {"skipped": ep.failure_reason}, JudgmentBatch()) for rubric, row in rows.items()}
-    tallies = {rubric: Tally() for rubric in rubrics}
+    tallies = {rubric: Tally(actor_finished=(
+        lambda actor, findings, rubric=rubric: actor_finished(rubric, actor, findings)
+    ) if actor_finished else None) for rubric in rubrics}
     try:
         with local_only(ep.split == LOCAL_DEV):
             metrics = await suite.score(ep, services, tallies, twin)
@@ -139,26 +153,36 @@ async def score_into(store: Store, profile: str, suite: Suite, episodes: list[Ep
     scorer raised and an older one does not. A twin is a baseline, judged only through the
     `score()` of the episode it names: its row says whose it is. Twins are paired over all
     of `episodes`; a rollout is the baseline of nothing and has none. Each row is one
-    `judged` line of `log`."""
-    refuse(suite, {r for rubrics in want.values() for r in rubrics}, services.judges, profile)  # the one writer of rows
+    `judged` line of `log` unless the rubric already logged its actors."""
+    refuse(services, profile, required_judges(suite, {r for rubrics in want.values() for r in rubrics}))  # the one writer of rows
     twins = {ep.baseline_of: ep for ep in episodes if ep.baseline_of is not None}
     sem = asyncio.Semaphore(concurrency)
     code = code_version()
 
     async def one(ep: Episode, rubrics: list[str]) -> list[dict]:
+        reported: set[str] = set()
+
+        def actor_finished(rubric: str, actor: str, findings: list[dict]) -> None:
+            reported.add(rubric)
+            why = sorted({f["unscored"] for f in findings if f.get("unscored")})
+            result = "unscored" if findings and all(f.get("unscored") for f in findings) else "scored"
+            log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), actor=actor, result=result,
+                **({"why": ", ".join(why)} if why else {}))
+
         if ep.baseline_of is not None:
             scored = {rubric: ({"ep_id": ep.ep_id, "task_id": ep.task_id, "condition": ep.condition, "status": ep.status,
                                 "baseline_of": ep.baseline_of} | ({"rubric": rubric} if rubric else {}), JudgmentBatch()) for rubric in rubrics}
         else:
             async with sem:
-                scored = await score_episode(suite, ep, twins.get(ep.ep_id), services, rubrics)
+                scored = await score_episode(suite, ep, twins.get(ep.ep_id), services, rubrics, actor_finished=actor_finished)
         # To the microsecond: readers take the later of two rows, and one scored again at once must be it.
         stamp = {"code": code, "scored_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
         for rubric, (row, judgments) in scored.items():
             row |= stamp
             store.put_scores(judging(profile, rubric), [(row, judgments)])
             result, why = outcome(row)
-            log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), result=result, **({"why": why} if why else {}))
+            if rubric not in reported or result == "error":
+                log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), result=result, **({"why": why} if why else {}))
         return [row for row, _ in scored.values()]
 
     rows = await asyncio.gather(*(one(ep, want[ep.ep_id]) for ep in episodes if want.get(ep.ep_id)))
