@@ -324,6 +324,8 @@ export type RubricJudgeMeta = {
 
 export type RubricScore = {
   metrics?: Record<string, number>
+  /** metric -> raw points, keyed like `metrics` */
+  points?: Record<string, MetricPoints>
   prose?: Record<string, number>
   counts?: Record<string, number>
   not_scored?: string

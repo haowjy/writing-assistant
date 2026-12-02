@@ -137,7 +137,9 @@ export function InspectorJudging({
                       {metricPairs.map(([metric, val]) => (
                         <div key={metric} className="contents">
                           <dt className="truncate text-muted-foreground">{metricLabel(metric, episode.actor_names)}</dt>
-                          <dd className={`font-mono ${metricValueClass(val)}`}>{fmt(val, 2)}</dd>
+                          <dd className={`font-mono ${metricValueClass(val)}`}>
+                            {sc.points?.[metric] ? `${sc.points[metric].value}/${sc.points[metric].max}` : fmt(val, 2)}
+                          </dd>
                         </div>
                       ))}
                     </dl>
@@ -188,6 +190,7 @@ export function InspectorJudging({
                 key={finding.id}
                 finding={finding}
                 evidence={evidence}
+                multiCriteria={new Set(findings.filter((f) => f.rubric === finding.rubric).map((f) => f.criterion)).size > 1}
                 highlighted={highlightedFindingId === finding.id}
                 actorNames={episode.actor_names}
                 onJumpToTurn={onJumpToTurn}
@@ -212,6 +215,7 @@ export function InspectorJudging({
 function FindingCard({
   finding,
   evidence,
+  multiCriteria,
   highlighted,
   actorNames,
   onJumpToTurn,
@@ -219,6 +223,8 @@ function FindingCard({
 }: {
   finding: Judgment
   evidence: RolloutEvidence
+  /** its rubric scores more than one criterion, so the criterion alone doesn't say which rubric */
+  multiCriteria: boolean
   highlighted: boolean
   actorNames: Record<string, string>
   onJumpToTurn: (turnIdx: number) => void
@@ -242,7 +248,7 @@ function FindingCard({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            {finding.rubric && (
+            {finding.rubric && multiCriteria && (
               <span className="text-[11px] text-muted-foreground">{readable(finding.rubric)}</span>
             )}
             <span className="font-medium text-foreground">
@@ -271,8 +277,9 @@ function FindingCard({
             <li key={idx} className="flex items-start gap-2">
               <button
                 type="button"
+                disabled={!evidence.turns.has(cite.turn)}
                 onClick={() => onJumpToTurn(cite.turn)}
-                className="mt-0.5 shrink-0 rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground hover:bg-muted tabular-nums"
+                className="mt-0.5 shrink-0 rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground hover:bg-muted tabular-nums disabled:pointer-events-none disabled:opacity-50"
               >
                 Turn {cite.turn + 1}
               </button>

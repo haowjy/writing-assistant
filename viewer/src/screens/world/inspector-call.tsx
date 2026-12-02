@@ -99,8 +99,8 @@ export function InspectorCall({
           <SelectContent>
             {allCalls.map((c) => (
               <SelectItem key={c.call_idx} value={String(c.call_idx)} className="font-mono text-xs">
-                Call #{c.call_idx} ({actorName(c.actor, episode.actor_names)}
-                {c.turn_idx !== null ? `, t${c.turn_idx + 1}` : ""})
+                Call {c.call_idx + 1} · {actorName(c.actor, episode.actor_names)}
+                {c.turn_idx !== null ? ` (Turn ${c.turn_idx + 1})` : ""}
                 {c.finish_reason ? ` · ${c.finish_reason}` : ""}
               </SelectItem>
             ))}

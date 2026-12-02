@@ -175,7 +175,7 @@ export function TrajectoryTimeline({
               onClick={() => onInspectCall(breakingCall.call_idx)}
             >
               <Terminal className="size-3" aria-hidden="true" />
-              Open call {breakingCall.call_idx}
+              Open call {breakingCall.call_idx + 1}
             </Button>
           )}
         </div>
@@ -595,7 +595,7 @@ function ActorTurnMessage({
                 onClick={() => onInspectCall(callIdx)}
                 className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
               >
-                Open call {callIdx}
+                Open call {callIdx + 1}
               </button>
             )}
           </div>
@@ -618,7 +618,7 @@ function ActorTurnMessage({
               onClick={() => onInspectCall(al.callIdx)}
               className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
             >
-              Open call {al.callIdx}
+              Open call {al.callIdx + 1}
             </button>
           )}
         </div>

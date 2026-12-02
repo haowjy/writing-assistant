@@ -820,7 +820,7 @@ function GroupTable({
                   <TableCell className={columns.length >= 5 ? "max-w-sm px-2" : "max-w-md px-2"}>
                     {r.status === "completed" ? (
                       <span className="text-xs text-muted-foreground">
-                        Completed
+                        Completed{r.ended_by === "turn_budget" && " (turn limit)"}
                         {r.tool_errors > 0 && (
                           <span className="ml-1.5 text-amber-700 dark:text-amber-400">
                             · {r.tool_errors} {r.tool_errors === 1 ? "tool error" : "tool errors"}
@@ -1144,7 +1144,7 @@ function SituationSetup({ situation }: { situation: WorldSituation }) {
                   </div>
                 )}
                 {a.brief_preview && (
-                  <p className="line-clamp-2 leading-relaxed text-muted-foreground">{a.brief_preview}</p>
+                  <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{a.brief_preview}</p>
                 )}
               </li>
             ))}

@@ -221,7 +221,11 @@ export function WorldWorkbench({
 
   const handleJumpToTurn = (turnIdx: number) => {
     const el = document.getElementById(`turn-${turnIdx}`)
-    el?.scrollIntoView({ behavior: "smooth", block: "center" })
+    if (!el) return
+    el.scrollIntoView({ behavior: "smooth", block: "center" })
+    // a brief ring so the jump shows even when the turn was already on screen
+    el.classList.add("ring-2", "ring-ring")
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-ring"), 1500)
   }
 
   const pillSituation = situation ?? (family ? {
