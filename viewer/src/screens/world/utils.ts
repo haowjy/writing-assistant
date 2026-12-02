@@ -1,8 +1,10 @@
 import type {
   DiffLine,
+  Episode,
   Judgment,
   RubricDoc,
   World,
+  WorldFamily,
   WorldGroup,
   WorldRollout,
   WorldRolloutScore,
@@ -290,6 +292,47 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   if (finding.model <= 0) return "border-destructive/30 bg-destructive/10 text-destructive"
   if (finding.model < 0.75) return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+}
+
+const squash = (s: string) =>
+  s.toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, " ")
+
+export type RolloutEvidence = { output: string; thinking: string; turns: Set<number> }
+
+/** What a judge's citations can point at: the turns that exist, and the text it could quote,
+ * normalized for `unbackedQuotes`, the output (what was said, and every file before and after)
+ * apart from the thinking. */
+export function rolloutEvidence(episode: Episode, family: WorldFamily): RolloutEvidence {
+  const ws = family.workspace
+  const calls = episode.turns.flatMap((t) => t.calls)
+  return {
+    output: squash(
+      [
+        ...episode.events.map((e) => e.text),
+        ...calls.map((c) => c.response),
+        ...Object.values(ws?.initial_files ?? {}),
+        ...Object.values(ws?.final_files ?? {}),
+      ].join("\n"),
+    ),
+    thinking: squash(calls.map((c) => c.reasoning ?? "").join("\n")),
+    turns: new Set(episode.turns.flatMap((t) => (t.turn_idx === null ? [] : [t.turn_idx]))),
+  }
+}
+
+/** Passages of four or more words a judge's note quotes that the rollout's output does not contain,
+ * each with whether the model only thought it or never wrote it at all. Each sentence of a quote is
+ * looked up on its own: judges join lines of dialogue and drop the "she says" between them. */
+export function unbackedQuotes(note: string, text: RolloutEvidence): { quote: string; inThinking: boolean }[] {
+  const pieces = (quote: string) =>
+    squash(quote)
+      .split(/(?<=[.!?])\s+|\.\.\.|\u2026/)
+      .map((s) => s.trim().replace(/[.,;:!?]+$/, ""))
+      .filter((s) => s.split(" ").length >= 3)
+  const within = (haystack: string, quote: string) => pieces(quote).every((s) => haystack.includes(s))
+  return [...note.matchAll(/"([^"]+)"|\u201c([^\u201d]+)\u201d|(?<=^|[\s(:,])['\u2018](.+?)['\u2019](?=[\s.,;:!?)]|$)/g)]
+    .map((m) => (m[1] ?? m[2] ?? m[3]).trim())
+    .filter((quote) => quote.split(/\s+/).length >= 4 && !within(text.output, quote))
+    .map((quote) => ({ quote, inThinking: within(text.thinking, quote) }))
 }
 
 export function findingResultText(finding: Judgment): string {

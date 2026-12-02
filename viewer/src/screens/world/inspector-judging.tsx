@@ -17,6 +17,9 @@ import {
   findingScoreBadgeClass,
   metricLabel,
   metricValueClass,
+  type RolloutEvidence,
+  unbackedQuotes,
+  rolloutEvidence,
   rubricBody,
   rubricPath,
 } from "@/screens/world/utils"
@@ -45,6 +48,7 @@ export function InspectorJudging({
   onSelectFile: (path: string) => void
 }) {
   const findings = episode.judgments ?? []
+  const evidence = useMemo(() => rolloutEvidence(episode, family), [episode, family])
   const rubricEntries = Object.entries(family.rubric_scores ?? {})
 
   useEffect(() => {
@@ -108,6 +112,7 @@ export function InspectorJudging({
                     <span className="font-semibold text-foreground">{doc?.title || readable(rubric)}</span>
                     {sc.judges.length > 0 && (
                       <span className="truncate font-mono text-[11px] text-muted-foreground">
+                        judged by{" "}
                         {sc.judges
                           .map((j) => {
                             const model = j.model || j.endpoint || j.use || ""
@@ -182,6 +187,7 @@ export function InspectorJudging({
               <FindingCard
                 key={finding.id}
                 finding={finding}
+                evidence={evidence}
                 highlighted={highlightedFindingId === finding.id}
                 actorNames={episode.actor_names}
                 onJumpToTurn={onJumpToTurn}
@@ -205,12 +211,14 @@ export function InspectorJudging({
 
 function FindingCard({
   finding,
+  evidence,
   highlighted,
   actorNames,
   onJumpToTurn,
   onSelectFile,
 }: {
   finding: Judgment
+  evidence: RolloutEvidence
   highlighted: boolean
   actorNames: Record<string, string>
   onJumpToTurn: (turnIdx: number) => void
@@ -244,7 +252,7 @@ function FindingCard({
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{scope}</span>
             {actor && <span>· {actorName(actor, actorNames)}</span>}
-            {finding.dimension && <span>· {readable(finding.dimension)}</span>}
+            {finding.dimension && <span>· from the {finding.dimension.replace(/_/g, " ")}</span>}
           </div>
         </div>
 
@@ -268,8 +276,16 @@ function FindingCard({
               >
                 Turn {cite.turn + 1}
               </button>
-              <span className="min-w-0 flex-1 leading-relaxed text-foreground/85 wrap-break-word">
-                {cite.note}
+              <span className="min-w-0 flex-1 space-y-1 leading-relaxed text-foreground/85 wrap-break-word">
+                <span className="block">{cite.note}</span>
+                {!evidence.turns.has(cite.turn) && (
+                  <span className="block text-amber-700 dark:text-amber-400">This rollout has no turn {cite.turn + 1}</span>
+                )}
+                {unbackedQuotes(cite.note, evidence).map(({ quote, inThinking }) => (
+                  <span key={quote} className="block text-amber-700 dark:text-amber-400">
+                    {inThinking ? "Only in the thinking, not the output" : "Not in this rollout"}: “{quote}”
+                  </span>
+                ))}
               </span>
             </li>
           ))}
@@ -304,7 +320,7 @@ function FindingCard({
               className="size-3 -rotate-90 transition-transform group-data-[state=open]/reply:rotate-0"
               aria-hidden="true"
             />
-            Raw judge reply ({finding.replies.length})
+            {finding.replies.length === 1 ? "Judge's full reply" : `Judge's full replies (${finding.replies.length})`}
           </CollapsibleTrigger>
           <CollapsibleContent className="mt-1.5 space-y-1.5">
             {finding.replies.map((reply, i) => (
@@ -440,7 +456,7 @@ export function JudgeInputInspector({
           else setRequested(true)
         }}
       >
-        {isFetching ? "Loading judge input…" : requested ? "Reload judge input" : "Load judge input"}
+        {isFetching ? "Loading…" : requested ? "Reload" : "Show judge input"}
       </Button>
 
       {error && (
@@ -456,11 +472,8 @@ export function JudgeInputInspector({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge variant="outline" className={`font-mono text-[11px] ${tokenWarningClass}`}>
-                ~{data.approx_tokens.toLocaleString("en")} tok
+                ~{data.approx_tokens.toLocaleString("en")} tokens
               </Badge>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {data.chars.toLocaleString("en")} record chars ({data.total_chars.toLocaleString("en")} total)
-              </span>
             </div>
             <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge record">
               {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
@@ -474,7 +487,7 @@ export function JudgeInputInspector({
                   className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/prompt:rotate-0"
                   aria-hidden="true"
                 />
-                <span>Rubric system prompt</span>
+                <span>Rubric prompt</span>
                 <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
                   {data.prompt.length.toLocaleString("en")} chars
                 </span>

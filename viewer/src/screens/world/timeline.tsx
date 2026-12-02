@@ -175,7 +175,7 @@ export function TrajectoryTimeline({
               onClick={() => onInspectCall(breakingCall.call_idx)}
             >
               <Terminal className="size-3" aria-hidden="true" />
-              Inspect Call #{breakingCall.call_idx} →
+              Open call {breakingCall.call_idx}
             </Button>
           )}
         </div>
@@ -362,15 +362,17 @@ function ActorTurnMessage({
       if (c.finish_reason === "length") {
         callAlerts.push({
           callIdx: c.call_idx,
-          label: `Hit token limit (${c.usage?.output_tokens?.toLocaleString("en") ?? "?"} output tok)`,
-          detail: c.tool_calls.length > 0 ? `cut off mid ${c.tool_calls[0].name}` : undefined,
+          label: `Stopped at the output limit (${c.usage?.output_tokens?.toLocaleString("en") ?? "?"} tokens)${
+            c.tool_calls.length > 0 ? ` while writing ${toolLabel(c.tool_calls[0].name)}` : ""
+          }`,
         })
       }
       if (c.error) {
         callAlerts.push({
           callIdx: c.call_idx,
-          label: c.finish_reason === "unparseable_tool_call" ? "Invalid tool-call JSON (HTTP 500)" : "Call error",
-          detail: formatErrorValue(c.error),
+          ...(c.finish_reason === "unparseable_tool_call"
+            ? { label: "The model's tool call was not valid JSON, so the model server rejected it" }
+            : { label: "The model call failed", detail: formatErrorValue(c.error) }),
         })
       }
       for (const tc of c.tool_calls) {
@@ -410,7 +412,7 @@ function ActorTurnMessage({
   }, [calls, publicSays.length, privateSays.length])
 
   const activityBits: string[] = []
-  if (summary.thoughtChars > 0) activityBits.push(`Thought (${formatCharsCompact(summary.thoughtChars)})`)
+  if (summary.thoughtChars > 0) activityBits.push(`Thinking (${formatCharsCompact(summary.thoughtChars)} chars)`)
   if (summary.listed && summary.readPaths.length === 0) activityBits.push("Listed files")
   if (summary.readPaths.length === 1) activityBits.push(`Read ${basename(summary.readPaths[0])}`)
   else if (summary.readPaths.length > 1) activityBits.push(`Read ${summary.readPaths.length} files`)
@@ -460,7 +462,7 @@ function ActorTurnMessage({
                 type="button"
                 onClick={() => onSelectFinding?.(f.id)}
                 className={`inline-flex h-5 items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors hover:brightness-95 ${findingScoreBadgeClass(f)}`}
-                title={`${f.rubric ? `${readable(f.rubric)} · ` : ""}${f.question}`}
+                title={`${f.rubric ? `${readable(f.rubric)} · ` : ""}${readable(f.criterion ?? f.metric)}`}
               >
                 <span>{f.criterion ? readable(f.criterion) : f.metric}</span>
                 <span className="font-semibold">{findingResultText(f)}</span>
@@ -583,9 +585,8 @@ function ActorTurnMessage({
             className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/8 px-2.5 py-1.5 text-xs text-destructive"
           >
             <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="font-mono font-medium">
-              {tool.name}
-              {target} failed:
+            <span className="font-medium">
+              {toolLabel(tool.name)} {target} failed:
             </span>
             <span className="min-w-0 flex-1 truncate">{tool.result?.error || "error"}</span>
             {onInspectCall && (
@@ -594,7 +595,7 @@ function ActorTurnMessage({
                 onClick={() => onInspectCall(callIdx)}
                 className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
               >
-                Call #{callIdx}
+                Open call {callIdx}
               </button>
             )}
           </div>
@@ -617,7 +618,7 @@ function ActorTurnMessage({
               onClick={() => onInspectCall(al.callIdx)}
               className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
             >
-              Call #{al.callIdx} →
+              Open call {al.callIdx}
             </button>
           )}
         </div>
