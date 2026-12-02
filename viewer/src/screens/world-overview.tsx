@@ -905,10 +905,7 @@ function GroupTable({
                     )
                   }
                   const total = group.rollouts.length
-                  const partial = stat.n < total
                   const few = stat.n * 2 < total
-                  const hasSpread = Math.abs(stat.max - stat.min) > 1e-6
-                  const saturated = total >= 2 && stat.n === total && !hasSpread && stat.mean >= 1
                   return (
                     <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
                       <Tooltip>
@@ -918,15 +915,6 @@ function GroupTable({
                               {few && <AlertTriangle className="size-3" aria-label={`only ${stat.n} of ${total} judged`} />}
                               {fmt(stat.mean, 2)}
                             </span>
-                            {(hasSpread || partial || saturated) && (
-                              <span className="text-[10px] text-muted-foreground">
-                                {hasSpread
-                                  ? `${fmt(stat.min, 2)}–${fmt(stat.max, 2)}`
-                                  : partial
-                                    ? `n=${stat.n}/${total}`
-                                    : "no variance"}
-                              </span>
-                            )}
                           </div>
                         </TooltipTrigger>
                         <TooltipContent className="flex-col items-start gap-0.5 p-2 text-left text-[11px]">
