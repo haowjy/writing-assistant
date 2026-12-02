@@ -182,6 +182,8 @@ export type WorldRolloutScore = {
   not_scored: string | null
   judged: boolean
   error: boolean
+  /** metric -> {why the judge gave no score: how many items} */
+  unscored: Record<string, Record<string, number>>
 }
 
 export type WorldRollout = {
@@ -220,7 +222,6 @@ export type WorldGroupStats = {
   input_tokens: number
   output_tokens: number
   tool_errors: number
-  judge_errors: number
 }
 
 export type WorldGroup = {

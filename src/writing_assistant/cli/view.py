@@ -634,10 +634,21 @@ def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str
                 "judged": bool(sc.get("judges")),
                 "error": bool(sc.get("error")),
                 "points": sc.get("points", {}),
+                "unscored": _unscored(sc.get("counts", {})),
             }
             for rubric, sc in scores.items()
         },
     }
+
+
+def _unscored(counts: dict[str, float]) -> dict[str, dict[str, int]]:
+    """metric -> {why no judge score was given: how many items}, from `n_unscored.<metric>.<reason>`."""
+    out: dict[str, dict[str, int]] = {}
+    for k, n in counts.items():
+        if k.startswith("n_unscored."):
+            metric, reason = k.removeprefix("n_unscored.").rsplit(".", 1)
+            out.setdefault(metric, {})[reason] = int(n)
+    return out
 
 
 def world_view(world: World, asked: str | None) -> dict[str, Any]:
@@ -661,11 +672,8 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             first = ordered[0]
             r_items = [_rollout_summary(ep, _rubric_scores(world, profile, ep.ep_id)) for ep in ordered]
             metric_vals: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-            judge_errors = 0
             for r in r_items:
                 for rub, sc in r["scores"].items():
-                    if sc["error"]:
-                        judge_errors += 1
                     for m, val in sc["metrics"].items():
                         if isinstance(val, int | float):
                             metric_vals[rub][m].append(float(val))
@@ -690,7 +698,6 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
                     "input_tokens": sum(r["input_tokens"] for r in r_items),
                     "output_tokens": sum(r["output_tokens"] for r in r_items),
                     "tool_errors": sum(r["tool_errors"] for r in r_items),
-                    "judge_errors": judge_errors,
                 },
                 "metric_stats": metric_stats,
                 "rollouts": r_items,

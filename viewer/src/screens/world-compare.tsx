@@ -251,14 +251,14 @@ export function WorldCompare({
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeA.status)}`}>
                 A {labelA}: {statusLabel(episodeA.status)} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
                 {statsA && statsA.judgeErr > 0
-                  ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge error" : "judge errors"}`
+                  ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge failure" : "judge failures"}`
                   : ""}
               </Badge>
               <span className="text-muted-foreground">vs</span>
               <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeB.status)}`}>
                 B {labelB}: {statusLabel(episodeB.status)} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
                 {statsB && statsB.judgeErr > 0
-                  ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge error" : "judge errors"}`
+                  ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge failure" : "judge failures"}`
                   : ""}
               </Badge>
             </div>

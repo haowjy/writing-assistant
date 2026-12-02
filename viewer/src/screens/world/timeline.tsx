@@ -23,6 +23,7 @@ import {
   findingScoreBadgeClass,
   formatCharsCompact,
   formatErrorValue,
+  formatTokens,
   normalizeRecipients,
   statusLabel,
 } from "@/screens/world/utils"
@@ -151,7 +152,9 @@ export function TrajectoryTimeline({
     return map
   }, [episode.judgments])
 
-  // Keep `family` referenced for optional context without re-introducing clutter banners.
+  const allCalls = episode.turns.flatMap((t) => t.calls)
+  const inTok = allCalls.reduce((n, c) => n + (c.usage?.input_tokens ?? 0), 0)
+  const outTok = allCalls.reduce((n, c) => n + (c.usage?.output_tokens ?? 0), 0)
   const situationGoal = family.description && !compact ? family.description : null
 
   return (
@@ -164,7 +167,7 @@ export function TrajectoryTimeline({
         >
           <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="font-semibold">{statusLabel(episode.status)}:</span>
-          <span className="min-w-0 flex-1 truncate">
+          <span className="min-w-0 flex-1 break-words">
             {episode.failure || "Rollout did not complete."}
           </span>
           {breakingCall && onInspectCall && (
@@ -184,6 +187,15 @@ export function TrajectoryTimeline({
       {/* Quiet 1-line situation goal if present and distinct from the opening message */}
       {situationGoal && (
         <p className="text-xs leading-relaxed text-muted-foreground">{situationGoal}</p>
+      )}
+      {!compact && (
+        <p className="text-[11px] text-muted-foreground tabular-nums">
+          {[
+            family.world_meta?.endpoint && `Model under test: ${family.world_meta.endpoint}`,
+            `${allCalls.length} calls`, `${formatTokens(inTok)} in / ${formatTokens(outTok)} out tokens`]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
       )}
 
       {items.length === 0 ? (
@@ -588,7 +600,7 @@ function ActorTurnMessage({
             <span className="font-medium">
               {toolLabel(tool.name)} {target} failed:
             </span>
-            <span className="min-w-0 flex-1 truncate">{tool.result?.error || "error"}</span>
+            <span className="min-w-0 flex-1 break-words">{tool.result?.error || "error"}</span>
             {onInspectCall && (
               <button
                 type="button"

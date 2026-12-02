@@ -64,6 +64,8 @@ import {
   rolloutHasJudgeError,
   rolloutLabel,
   shortErrorBadge,
+  unscoredLabel,
+  unscoredProblems,
   situationHeadline,
   stateLabel,
   stateLineage,
@@ -101,7 +103,7 @@ function groupSummaryParts(group: WorldGroup, showRound: boolean): {
     completed: `${group.stats.completed}/${total} completed`,
     judgeErr:
       judgeErrRollouts > 0
-        ? `${judgeErrRollouts} ${judgeErrRollouts === 1 ? "judge error" : "judge errors"}`
+        ? `${judgeErrRollouts} ${judgeErrRollouts === 1 ? "judge failure" : "judge failures"}`
         : null,
   }
 }
@@ -427,7 +429,7 @@ export function WorldOverview({
                           Cut off {filterCounts.cutoff}
                         </ToggleGroupItem>
                         <ToggleGroupItem value="judge_err" className="h-6 px-2 text-xs tabular-nums">
-                          Judge errors {filterCounts.judgeErr}
+                          Judge failures {filterCounts.judgeErr}
                         </ToggleGroupItem>
                       </ToggleGroup>
                     </div>
@@ -854,7 +856,7 @@ function GroupTable({
                     const uniformPass = Boolean(
                       stat && stat.n === group.rollouts.length && stat.min >= 1 && stat.max >= 1,
                     )
-                    if (sc && (sc.error || val !== undefined)) {
+                    if (sc && (sc.error || val !== undefined || (col.metric && sc.unscored[col.metric]))) {
                       return (
                         <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
                           <ScoreCard
@@ -895,7 +897,7 @@ function GroupTable({
                     <TooltipContent className="max-w-72 flex-col items-start gap-1 p-2.5 text-left leading-relaxed">
                       <div className="font-semibold">Group average (0.00–1.00)</div>
                       <p className="text-[11px] opacity-90">
-                        Mean score across scored rollouts in this group (1.00 = 2/2 pass, 0.50 = 1/2 partial, 0.00 = 0/2 fail). Rollouts with judge errors are excluded.
+                        Mean score across scored rollouts in this group (1.00 = 2/2 pass, 0.50 = 1/2 partial, 0.00 = 0/2 fail). Scores the judge failed to give are left out.
                       </p>
                     </TooltipContent>
                   </Tooltip>
@@ -1018,6 +1020,8 @@ function ScoreCard({
   const toJudging = (prev: { judges?: string }) => ({ judges: prev.judges, ep: epId, tab: "judging" as const, rubric: col.rubric })
   const points = col.metric && value !== undefined ? pointsText(sc, col.metric, value) : null
   const note = col.metric ? sc.points?.[col.metric]?.note : null
+  const reasons = Object.entries((col.metric && sc.unscored[col.metric]) || {})
+  const problems = unscoredProblems(Object.fromEntries(reasons))
   const rubricTitle = readable(col.rubric)
   const title = criterion === rubricTitle ? rubricTitle : `${rubricTitle} · ${criterion}`
 
@@ -1034,12 +1038,21 @@ function ScoreCard({
             value !== undefined ? (muted ? "font-normal text-foreground/75" : metricValueClass(value)) : ""
           }`}
         >
-          {sc.error || value === undefined ? (
+          {sc.error ? (
             <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
               {shortErrorBadge(sc.not_scored)}
             </Badge>
+          ) : value === undefined ? (
+            <span className={`font-sans ${problems.length ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
+              {unscoredLabel(problems[0] ?? reasons[0][0])}
+            </span>
           ) : (
-            fmt(value, 2)
+            <>
+              {fmt(value, 2)}
+              {problems.length > 0 && (
+                <span className="ml-1 inline-block size-1.5 rounded-full bg-amber-500 align-middle" aria-label="some items unscored" />
+              )}
+            </>
           )}
         </Link>
       </HoverCardTrigger>
@@ -1053,11 +1066,11 @@ function ScoreCard({
           <div className="font-semibold text-foreground">{title}</div>
           {actor && <div className="text-[11px] text-muted-foreground">{actor}</div>}
         </div>
-        {sc.error || value === undefined ? (
+        {sc.error ? (
           <pre className="max-h-32 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
             {sc.not_scored || "Judge error"}
           </pre>
-        ) : (
+        ) : value === undefined ? null : (
           <div className="flex items-baseline gap-2 tabular-nums">
             <span className={`font-mono text-base font-semibold ${metricValueClass(value)}`}>
               {points?.points ?? fmt(value, 2)}
@@ -1065,6 +1078,16 @@ function ScoreCard({
             {points?.across && <span className="text-foreground/85">{points.across}</span>}
             {points && <span className="ml-auto font-mono text-muted-foreground">{fmt(value, 2)}</span>}
           </div>
+        )}
+        {reasons.length > 0 && (
+          <ul className="space-y-0.5">
+            {reasons.map(([reason, n]) => (
+              <li key={reason} className={unscoredProblems({ [reason]: n }).length ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
+                Not scored: {unscoredLabel(reason)}
+                {n > 1 ? ` (${n} items)` : ""}
+              </li>
+            ))}
+          </ul>
         )}
         {note && <p className="line-clamp-4 leading-relaxed text-foreground/85">{note}</p>}
         <div className="flex items-center gap-3 border-t pt-2">

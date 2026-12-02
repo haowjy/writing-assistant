@@ -7,7 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
 import { JudgeInputInspector } from "@/screens/world/inspector-judging"
-import { actorName, actorWithRole, formatTokens, humanEndedBy, statusBadgeClass } from "@/screens/world/utils"
+import { actorName, actorWithRole, humanEndedBy, statusBadgeClass } from "@/screens/world/utils"
 
 export type DetailsTab = "run" | "calls" | "judge-input"
 
@@ -105,10 +105,6 @@ export function DetailsSidebar({
 
 function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
   const wm = family.world_meta
-  const allCalls = episode.turns.flatMap((t) => t.calls)
-  const inTok = allCalls.reduce((s, c) => s + (c.usage?.input_tokens ?? 0), 0)
-  const outTok = allCalls.reduce((s, c) => s + (c.usage?.output_tokens ?? 0), 0)
-
   const actorSampling = Object.entries(wm?.sampling ?? {}).filter(
     (entry): entry is [string, Record<string, unknown>] => typeof entry[1] === "object" && entry[1] !== null,
   )
@@ -155,10 +151,6 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <dd className="text-foreground">{humanEndedBy(wm.ended_by)}</dd>
             </>
           )}
-          <dt className="text-muted-foreground">Calls / Tokens</dt>
-          <dd className="font-mono text-foreground">
-            {allCalls.length} calls · {formatTokens(inTok)} in / {formatTokens(outTok)} out
-          </dd>
           {episode.meta?.code !== undefined && episode.meta?.code !== null && (
             <>
               <dt className="text-muted-foreground">Benchmark commit</dt>

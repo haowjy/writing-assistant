@@ -335,8 +335,25 @@ export function unbackedQuotes(note: string, text: RolloutEvidence): { quote: st
     .map((quote) => ({ quote, inThinking: within(text.thinking, quote) }))
 }
 
+const UNSCORED_LABELS: Record<string, string> = {
+  unverified_citation: "Unverified quote",
+  truncated: "Judge cut off",
+  no_thinking: "No thinking",
+  not_applicable: "Not applicable",
+}
+
+/** Reasons no judge was asked, as opposed to a judge that failed to give a score. */
+const EXPECTED_UNSCORED = new Set(["no_thinking", "not_applicable"])
+
+export const unscoredLabel = (reason: string) => UNSCORED_LABELS[reason] ?? readable(reason)
+
+/** The reasons a judge failed to score this metric (expected gaps left out). */
+export function unscoredProblems(reasons: Record<string, number> | undefined): string[] {
+  return Object.keys(reasons ?? {}).filter((r) => !EXPECTED_UNSCORED.has(r))
+}
+
 export function findingResultText(finding: Judgment): string {
-  if (finding.model === null) return finding.unscored ? readable(finding.unscored) : "Unscored"
+  if (finding.model === null) return finding.unscored ? unscoredLabel(finding.unscored) : "Unscored"
   if (typeof finding.model === "boolean") return finding.model ? "Yes" : "No"
   return finding.criterion ? `${finding.model}/2` : finding.model.toFixed(2)
 }
@@ -440,7 +457,7 @@ export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
       allRubrics.add(rubric)
       if (sc.judged || sc.error || sc.not_scored) judgedRubrics.add(rubric)
       const set = metricsByRubric.get(rubric) ?? new Set<string>()
-      for (const m of Object.keys(sc.metrics)) set.add(m)
+      for (const m of [...Object.keys(sc.metrics), ...Object.keys(sc.unscored)]) set.add(m)
       metricsByRubric.set(rubric, set)
     }
   }
@@ -572,7 +589,7 @@ export function situationHealth(s: WorldSituation): {
     completed += g.stats.completed
     truncated += g.stats.truncated
     failed += g.stats.failed
-    judgeErrors += g.stats.judge_errors
+    judgeErrors += g.rollouts.filter(rolloutHasJudgeError).length
     toolErrors += g.stats.tool_errors
   }
   const dotClass =
@@ -586,8 +603,11 @@ export function situationHealth(s: WorldSituation): {
   return { completed, total, truncated, failed, judgeErrors, toolErrors, dotClass }
 }
 
+/** A rubric errored, or a judge was asked and gave no score. */
 export function rolloutHasJudgeError(r: WorldRollout): boolean {
-  return Object.values(r.scores).some((sc) => sc.error)
+  return Object.values(r.scores).some(
+    (sc) => sc.error || Object.values(sc.unscored).some((reasons) => unscoredProblems(reasons).length > 0),
+  )
 }
 
 export function normalizeRecipients(to?: string[] | string): string[] {
