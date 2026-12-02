@@ -22,6 +22,7 @@ import {
   rolloutEvidence,
   rubricBody,
   rubricPath,
+  shortErrorBadge,
 } from "@/screens/world/utils"
 
 export function JudgeProfilePicker({
@@ -85,7 +86,19 @@ export function InspectorJudging({
 }) {
   const findings = episode.judgments ?? []
   const evidence = useMemo(() => rolloutEvidence(episode, family), [episode, family])
-  const rubricEntries = Object.entries(family.rubric_scores ?? {})
+  const rubricEntries = useMemo(() => Object.entries(family.rubric_scores ?? {}), [family.rubric_scores])
+  const okRubricEntries = useMemo(() => rubricEntries.filter(([, sc]) => !sc.error), [rubricEntries])
+  const errorGroups = useMemo(() => {
+    const groups = new Map<string, { errorText: string; rubrics: string[] }>()
+    for (const [rubric, sc] of rubricEntries) {
+      if (!sc.error) continue
+      const errorText = (sc.not_scored || "Scorer error").trim()
+      const existing = groups.get(errorText)
+      if (existing) existing.rubrics.push(rubric)
+      else groups.set(errorText, { errorText, rubrics: [rubric] })
+    }
+    return [...groups.values()]
+  }, [rubricEntries])
 
   useEffect(() => {
     if (!highlightedFindingId) return
@@ -113,16 +126,52 @@ export function InspectorJudging({
           </p>
         ) : (
           <div className="space-y-2">
-            {rubricEntries.map(([rubric, sc]) => {
+            {errorGroups.map((grp) => {
+              const titles = grp.rubrics
+                .map((r) => family.rubric_docs?.[r]?.title || readable(r))
+                .join(", ")
+              const code = shortErrorBadge(grp.errorText)
+              const summary = code !== "Judge error" ? `Judge error (${code})` : "Judge error"
+              const isHighlighted = Boolean(highlightedRubric && grp.rubrics.includes(highlightedRubric))
+              const anchorId = isHighlighted ? `rubric-${highlightedRubric}` : `rubric-${grp.rubrics[0]}`
+              return (
+                <Collapsible
+                  key={grp.rubrics.join(",")}
+                  id={anchorId}
+                  className={`group/jerr scroll-mt-3 rounded-md border border-destructive/40 bg-destructive/5 text-xs ${
+                    isHighlighted ? "ring-1 ring-ring" : ""
+                  }`}
+                >
+                  <CollapsibleTrigger className="flex w-full items-center gap-2 px-2.5 py-2 text-left">
+                    <AlertCircle className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+                    <span className="min-w-0 truncate font-semibold text-foreground">{titles}</span>
+                    <span className="shrink-0 text-destructive">· {summary}</span>
+                    <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                      <span>Error</span>
+                      <ChevronDown
+                        className="size-3 -rotate-90 transition-transform group-data-[state=open]/jerr:rotate-0"
+                        aria-hidden="true"
+                      />
+                    </span>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="border-t border-destructive/20 px-2.5 py-2">
+                    <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
+                      {grp.errorText}
+                    </pre>
+                  </CollapsibleContent>
+                </Collapsible>
+              )
+            })}
+            {okRubricEntries.map(([rubric, sc]) => {
               const metricPairs = Object.entries(sc.metrics ?? {})
               const doc = family.rubric_docs?.[rubric]
               return (
                 <div
                   key={rubric}
                   id={`rubric-${rubric}`}
-                  className={`scroll-mt-3 rounded-md border p-2.5 text-xs ${
-                    sc.error ? "border-destructive/40 bg-destructive/5" : "bg-card"
-                  } ${highlightedRubric === rubric ? "ring-1 ring-ring" : ""}`}
+                  className={`scroll-mt-3 rounded-md border bg-card p-2.5 text-xs ${
+                    highlightedRubric === rubric ? "ring-1 ring-ring" : ""
+                  }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">{doc?.title || readable(rubric)}</span>
@@ -141,14 +190,7 @@ export function InspectorJudging({
                     )}
                   </div>
 
-                  {sc.error ? (
-                    <div className="mt-2 flex items-start gap-2 rounded border border-destructive/30 bg-destructive/10 p-2 text-destructive">
-                      <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                      <pre className="min-w-0 flex-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-                        {sc.not_scored || "Scorer error"}
-                      </pre>
-                    </div>
-                  ) : metricPairs.length > 0 ? (
+                  {metricPairs.length > 0 ? (
                     <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
                       {metricPairs.map(([metric, val]) => (
                         <div key={metric} className="contents">
