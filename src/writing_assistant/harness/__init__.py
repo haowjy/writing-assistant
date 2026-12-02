@@ -81,7 +81,8 @@ class Harness:
     async def turn(self, session: Session, message: str) -> None:
         try:
             history = ModelMessagesTypeAdapter.validate_python(replay(session.ep.calls, session.actor))
-            await session.agent.run(message, message_history=history, usage_limits=UsageLimits(request_limit=REQUEST_LIMIT))
+            with session.agent.parallel_tool_call_execution_mode("sequential"):
+                await session.agent.run(message, message_history=history, usage_limits=UsageLimits(request_limit=REQUEST_LIMIT))
         except _SilentReply:
             pass
         except UsageLimitExceeded:

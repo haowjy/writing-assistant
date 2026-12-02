@@ -122,7 +122,6 @@ export type Call = {
   tool_calls: ToolCall[]
   served: string | null
   error: unknown
-  message_count: number
   reasoning_chars: number
   response_chars: number
 }

@@ -78,9 +78,10 @@ def _adapter(ep: dict, api_key: str | None, *, settings: ModelSettings | None = 
             raise ValueError(f"model {ep['model']!r} is kind {kind!r}, not a chat model")
 
 
-def prepare_context(endpoint: dict, history: list[ModelMessage]) -> list[ModelMessage]:
+def prepare_context(client: LLMClient, endpoint: str, history: list[ModelMessage]) -> list[ModelMessage]:
     """Run PydanticAI's preparation for display only, with no credentials or request."""
-    return repair_messages(_adapter(endpoint, "unused").prepare_messages(repair_messages(history)))
+    model = _adapter(client._endpoint(endpoint), "unused", http_client=client.agent_http())
+    return repair_messages(model.prepare_messages(repair_messages(history)))
 
 
 def agent_settings(client: LLMClient, endpoint: str, *, max_tokens: int, temperature: float) -> ModelSettings:

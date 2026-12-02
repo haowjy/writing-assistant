@@ -47,6 +47,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+
 from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
 from writing_assistant.episode import CallRecord, Episode, strings
@@ -56,6 +58,7 @@ from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judg
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
+from writing_assistant.llm.models import prepare_context
 from writing_assistant.run import ERRORS_FILE, row_meta
 from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
 
@@ -224,7 +227,7 @@ def _turns(ep: Episode) -> list[dict[str, Any]]:
         return {"call_idx": call_idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
                 "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning, "response": c.response,
                 "tool_calls": tools, "served": c.ext.get("served"), "error": c.ext.get("error"),
-                "message_count": len(c.request), "reasoning_chars": len(c.reasoning or ""),
+                "reasoning_chars": len(c.reasoning or ""),
                 "response_chars": len(c.response or "")}
 
     by_turn = defaultdict(list)
@@ -407,7 +410,7 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
     v = {"ep_id": ep.ep_id, "condition": ep.condition, "twin_of": twin_of, "status": ep.status,
          "failure": ep.failure_reason, "actors": ep.actors, "actor_names": ep.state.get("actor_names", {}),
          "meta": {k: ep.meta.get(k) for k in
-                                                                    ("temperature", "max_tokens", "code", "harness")},
+                                                                    ("temperature", "max_tokens", "code")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
          "events": [{"idx": e.idx, "actor": e.actor, "kind": e.kind, "text": _event_text(e),
                      "seen_by": sorted(e.visible_to)}
@@ -916,7 +919,7 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     }
 
 
-def world_call(world: World, ep_id: str, call_idx: int, *, full: bool = False) -> dict[str, Any] | None:
+def world_call(world: World, ep_id: str, call_idx: int, *, prepare_with: LLMClient | None = None) -> dict[str, Any] | None:
     """Recorded exchange and, on request, its complete PydanticAI input context."""
     ep = world.rollouts().get(ep_id)
     if ep is None or call_idx < 0 or call_idx >= len(ep.calls):
@@ -940,8 +943,13 @@ def world_call(world: World, ep_id: str, call_idx: int, *, full: bool = False) -
         "tool_calls": c.tool_calls,
         "ext": c.ext,
     }
-    if full:
-        result["context"] = replay(ep.calls, c.actor, at_call=call_idx)
+    if prepare_with is not None:
+        history = replay(ep.calls, c.actor, at_call=call_idx)
+        if c.ext.get("purpose") != "compaction":
+            messages = ModelMessagesTypeAdapter.validate_python(history)
+            prepared = prepare_context(prepare_with, c.endpoint, messages)
+            history = ModelMessagesTypeAdapter.dump_python(prepared, mode="json")
+        result["context"] = history
     return result
 
 
@@ -1231,8 +1239,7 @@ def _scored_in(task: Task, runs: dict[str, Run]) -> list[dict[str, Any]]:
 
 # -- the server -------------------------------------------------------------------------------
 
-def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] | None = None) -> type[BaseHTTPRequestHandler]:
-    worlds = worlds or {}
+def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World], client: LLMClient) -> type[BaseHTTPRequestHandler]:
     tasks = Tasks()
 
     class Handler(BaseHTTPRequestHandler):
@@ -1267,7 +1274,10 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                         idx = int(q.get("call", "-1"))
                     except ValueError:
                         return self._send(400, b"bad call index", "text/plain")
-                    rec = world_call(world, q.get("ep", ""), idx, full=q.get("full") == "1")
+                    try:
+                        rec = world_call(world, q.get("ep", ""), idx, prepare_with=client if q.get("full") == "1" else None)
+                    except KeyError as e:
+                        return self._send(400, f"Use the run's --models file to prepare call context. {e}".encode(), "text/plain")
                     return self._json(rec) if rec else self._send(404, b"no such call", "text/plain")
                 if url.path == "/api/judge-record":
                     turn = None
@@ -1367,7 +1377,8 @@ def load_runs(paths: list[Path], passed: set[str]) -> dict[str, Run]:
 def cmd_view(args: argparse.Namespace) -> int:
     if not (DIST / "index.html").exists():
         raise SystemExit(f"the page is not built: {BUILD}")
-    passed = set(LLMClient(args.models).config.get("gates", {}).get("passed", []))
+    client = LLMClient(args.models)
+    passed = set(client.config.get("gates", {}).get("passed", []))
     runs = load_runs([Path(p) for p in args.run], passed)
     lib = Library()
     worlds = {name: World(lib, name) for name in args.world}
@@ -1385,7 +1396,7 @@ def cmd_view(args: argparse.Namespace) -> int:
     if private and not loopback:
         raise SystemExit(f"{', '.join(private)} hold{'s' * (len(private) == 1)} local_dev text: "
                          f"serve {'it' if len(private) == 1 else 'them'} on loopback only")
-    server = HTTPServer((args.host, args.port), make_handler(runs, loopback, worlds))
+    server = HTTPServer((args.host, args.port), make_handler(runs, loopback, worlds, client))
     shown = "localhost" if loopback else args.host
     # The URL opens the first run's own suite and split (a `local_dev` run is on no other
     # screen), or the first world when no run is loaded; the page's sidebar lists the rest.
