@@ -66,7 +66,7 @@ class Reads:
 
     covers: str
     criteria: tuple[tuple[str, str], ...]
-    # Own turns an actor needs for there to be anything to judge: with fewer, every criterion
+    # Delivered turns an actor needs for there to be anything to judge: with fewer, every criterion
     # is `unavailable` and no judge is called (a judge asked anyway scored an actor that never spoke).
     min_turns: int = 1
 
@@ -133,7 +133,7 @@ async def _read(ep: Episode, services: Services, rubric: str, tally: Tally) -> N
     """Ask the rubric's judge about each actor the subject held and record its findings, one
     per criterion and call, in an order that depends on the rollout alone. A criterion about
     thinking is not asked where none was recorded (`no_thinking`), nothing is asked of an
-    actor with fewer own turns than the rubric needs (`unavailable`), and a call with nothing
+    actor with fewer delivered turns than the rubric needs (`unavailable`), and a call with nothing
     left to ask is not made. Whatever the judge returns, a finding is about the actor and the
     scope it was asked about; a criterion it left out is `unparseable`."""
     reads, judge = READS[rubric], services.judges.findings[rubric]
@@ -141,7 +141,9 @@ async def _read(ep: Episode, services: Services, rubric: str, tally: Tally) -> N
     calls = []
     for actor in actors:
         ev = rollout_evidence(ep, actor)
-        own = [t for t in ev.turns if not t.inherited]
+        cutoff = ev.timeline[-1] if ev.timeline and ep.status == "truncated" else None
+        own = [t for t in ev.turns if not t.inherited and t is not cutoff and any(
+            e.kind == "file_write" or (e.kind == "say" and e.data["text"].strip()) for e in t.events)]
         if len(own) < reads.min_turns:
             calls.append((actor, None, [], "unavailable", None))
             continue

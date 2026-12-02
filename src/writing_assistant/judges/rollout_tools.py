@@ -12,9 +12,12 @@ from fastmcp.exceptions import ToolError
 
 from writing_assistant.episode import Event, RolloutEvidence
 
+_FAILED = "[FAILED TOOL CALL - NOT APPLIED]"
+
 
 class RolloutTools:
     def __init__(self, ev: RolloutEvidence, target: int | None):
+        self.opened: set[str] = set()
         self.turns = {t.turn_idx: t for t in ev.timeline if target is None or t.turn_idx <= target}
         cutoff = None
         if target is not None:
@@ -88,14 +91,19 @@ class RolloutTools:
             if turn_idx not in self.turns:
                 raise ToolError(f"No turn with turn_idx {turn_idx} in this judgment.")
             t = self.turns[turn_idx]
-            reply = next((e for e in reversed(t.events) if e.kind == "say" and "to" not in e.data), None)
+            reply = t.public_reply
             return {
                 "turn_idx": turn_idx, "actor": t.actor, "inherited": t.inherited,
                 "heard": {"text": t.heard, "visible_to": t.delivery.visible_to},
                 "thinking": {"text": t.thinking, "visible_to": {t.actor: "full"}} if include_thinking and t.thinking else None,
                 "reply": {"text": t.reply, "visible_to": reply.visible_to if reply else {}},
                 "events_before_delivery": [_event(e) for e in context[turn_idx]],
-                "events": [_event(e) for e in t.events if e is not reply],
+                "events": [_event(e) for e in t.events if e is not reply] + [
+                    {"kind": "tool", "actor": t.actor, "visible_to": {t.actor: "full"}, "status": _FAILED,
+                     "data": call | {"error": c.finish_reason}}
+                    for c in t.calls if c.finish_reason == "unparseable_tool_call"
+                    or (c.finish_reason == "length" and c.tool_calls)
+                    for call in (c.tool_calls or [{}])],
                 **({"events_after_last_turn": [_event(e) for e in between]}
                    if target is None and turn_idx == max(self.turns) and between else {}),
             }
@@ -104,16 +112,22 @@ class RolloutTools:
         def read_file(path: str, revision: int) -> str:
             """Read a workspace file at a revision from the summary."""
             try:
-                return self.revisions[path, revision]
+                text = self.revisions[path, revision]
             except KeyError:
                 raise ToolError(f"No revision {revision} of {path!r} in this judgment.") from None
+            self.opened.add(path)
+            return text
 
         @server.tool
         def diff_file(path: str, from_revision: int, to_revision: int) -> str:
             """Read the unified diff between two available revisions of a workspace file."""
+            before = self.revisions.get((path, from_revision))
+            after = self.revisions.get((path, to_revision))
+            if before is None or after is None:
+                raise ToolError(f"Both revisions of {path!r} must be available in this judgment.")
+            self.opened.add(path)
             return "".join(unified_diff(
-                read_file(path, from_revision).splitlines(keepends=True),
-                read_file(path, to_revision).splitlines(keepends=True),
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
                 f"{path} (revision {from_revision})", f"{path} (revision {to_revision})",
             ))
 
@@ -122,4 +136,7 @@ def _event(e: Event) -> dict[str, Any]:
     if e.kind == "file_write":
         return {"idx": e.idx, "actor": e.actor, "kind": e.kind, "visible_to": e.visible_to,
                 "data": {"path": e.data["path"], "revision": e.data["rev"]}}
-    return asdict(e)
+    row = asdict(e)
+    if e.kind == "tool" and e.data["result"].get("ok") is False:
+        row["status"] = _FAILED
+    return row

@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from pydantic_ai import Agent, ModelRetry, UsageLimits
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
 
+from writing_assistant.judges.citations import check_cite
 from writing_assistant.judges.reply import TEMPERATURE, Unscored, why_unanswered
 from writing_assistant.judges.rollout_tools import RolloutTools
 from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from writing_assistant.llm.client import LLMClient
 
 MAX_TOKENS = 8192
+_CREDIT = "Only credit file changes confirmed by diff_file/read_file and lines actually delivered; never credit failed or unapplied tool calls."
 PROMPTS = {path.stem: path.read_text(encoding="utf-8") for path in sorted((Path(__file__).parent / "rubrics").glob("*.md"))}
 _SUMMARIZE = "Retain which turns and file revisions were inspected, the evidence they supplied, and draft findings with citations. Do not reread inspected material unless needed."
 
@@ -81,25 +83,49 @@ async def findings(
     tools = RolloutTools(ev, turn)
     records: list[CallRecord] = []
     agent = Agent(
-        model, system_prompt=PROMPTS[use], toolsets=[MCPToolset(tools.server)],
+        model, system_prompt=PROMPTS[use] + "\n" + _CREDIT, toolsets=[MCPToolset(tools.server)],
         capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, records.append, summary_instructions=_SUMMARIZE, keep_messages=4)],
         output_type=Findings[Literal["task"]] if turn is None else Findings[TurnScope], retries=2, model_settings={"temperature": TEMPERATURE, "max_tokens": MAX_TOKENS},
     )
     scope = "task" if turn is None else TurnScope(turn=turn)
 
-    @agent.output_validator
-    def validate(output: Findings) -> Findings:
+    def checked(output: Findings) -> tuple[list[dict[str, Any]], list[str]]:
+        rows, problems = [], []
         for finding in output.findings:
-            if finding.covers != scope or finding.actor not in (None, ev.actor):
-                raise ModelRetry("Score only the requested actor and scope.")
-            if any(c.turn not in tools.turns for c in finding.cites):
-                raise ModelRetry("Cite only a turn_idx from this judgment's rollout.")
-            if any((e.path, e.revision) not in tools.revisions for e in finding.evidence):
-                raise ModelRetry("Cite only a file revision available in this judgment's rollout.")
+            row = finding.model_dump(mode="json", exclude_none=True)
+            issues = []
+            for cite in row["cites"]:
+                turn_idx = cite["turn"]
+                cite.update(check_cite(tools.turns.get(turn_idx), cite["note"], thinking=finding.dimension == "thinking"))
+                if not cite["turn_exists"]:
+                    issues.append(f"Missing turn_idx {turn_idx}.")
+                issues.extend(f"Unverified quote in turn_idx {turn_idx}: {q['quote']!r}." for q in cite["unbacked"])
+            for ref in finding.evidence:
+                if ref.path not in tools.opened:
+                    issues.append(f"File {ref.path!r} was never opened with read_file or diff_file.")
+                elif (ref.path, ref.revision) not in tools.revisions:
+                    issues.append(f"No revision {ref.revision} of {ref.path!r} in this judgment.")
+            if issues:
+                row.pop("value", None)
+                row["unscored"] = "unverified_citation"
+                problems.extend(issues)
+            rows.append(row)
+        return rows, problems
+
+    rows: list[dict[str, Any]] = []
+
+    @agent.output_validator
+    def validate(ctx: RunContext[None], output: Findings) -> Findings:
+        if any(f.covers != scope or f.actor not in (None, ev.actor) for f in output.findings):
+            raise ModelRetry("Score only the requested actor and scope.")
+        nonlocal rows
+        rows, problems = checked(output)
+        if problems and not ctx.last_attempt:
+            raise ModelRetry(" ".join(problems))
         return output
 
     try:
-        result = await agent.run(
+        await agent.run(
             f"Judge {ev.actor!r} on " + ("the whole task." if turn is None else f"turn {turn} (turn_idx)."),
             usage_limits=UsageLimits(request_limit=16),
         )
@@ -110,4 +136,4 @@ async def findings(
         raise Unscored("truncated", records) from None
     except UnexpectedModelBehavior:
         raise Unscored(why_unanswered(records[-1]) if records else "unparseable", records) from None
-    return [f.model_dump(mode="json", exclude_none=True) for f in result.output.findings], records
+    return rows, records

@@ -352,8 +352,13 @@ class Turn:
         return "\n\n".join(c.reasoning for c in self.calls if c.reasoning) or None
 
     @property
+    def public_reply(self) -> Event | None:
+        return next((e for e in reversed(self.events) if e.kind == "say" and "to" not in e.data), None)
+
+    @property
     def reply(self) -> str:
-        return self.calls[-1].response if self.calls else ""
+        reply = self.public_reply
+        return reply.data["text"] if reply else ""
 
 
 

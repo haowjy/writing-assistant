@@ -333,12 +333,15 @@ hash of the text, so editing a prompt starts a new version). A PydanticAI agent 
 rollout through read-only tools over `episode.rollout_evidence`, scoped to the target turn
 when applicable. It returns typed findings and retries invalid output. A stored finding
 names its scope, actor, dimension (`output` or `thinking`), criterion, and either a value
-of 0/1/2 or an unscored reason. Citations point to turns and file revisions. The judgment's
+of 0/1/2 or an unscored reason. Citations point to turns and file revisions. The judge retries missing turns, unsupported
+quotes and references to files it did not open. After two retries, an unsupported finding is
+stored as `unverified_citation` with its citation checks, not as a score. The judgment's
 `calls` hold the requests and responses that show what the judge read. The situations suite
 registers three (`READS`): `world_coherence` and `character_voice_consistency` cover the task,
 `thinking_about_prose` each turn. Each is asked once per actor the subject held; metrics are
 `<dimension>.<criterion>` on 0 to 1. A criterion about thinking is not asked where none was
-recorded and is stored as `no_thinking`. Scoring one of these under a profile that names
+recorded and is stored as `no_thinking`. Empty and cut-off turns do not count toward the
+rubric's minimum delivered turns. Scoring one of these under a profile that names
 no endpoint for it is refused before any row is written (`Suite.needs`,
 `run.scoring.refuse`): such a row would read as the rollout having been judged.
 
