@@ -8,9 +8,9 @@ from typing import Annotated
 
 import regex
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
 from fastmcp.server.middleware import Middleware
-from pydantic import Field, StrictInt, StrictStr, ValidationError
+from pydantic import Field, StrictInt, StrictStr
 
 from writing_assistant.episode.model import Episode, norm_path
 
@@ -31,7 +31,7 @@ class _ToolEvents(Middleware):
         call = context.message
         try:
             result = await call_next(context)
-        except (ToolError, ValidationError) as exc:
+        except (NotFoundError, ToolError, ValidationError) as exc:
             self._log(call, {"ok": False, "error": str(exc)})
             raise
         self._log(call, result.structured_content)

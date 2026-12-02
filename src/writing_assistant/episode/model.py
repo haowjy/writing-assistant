@@ -302,14 +302,14 @@ class Episode:
         fails `mcp_unattested`. A failed episode stays failed; a truncated one stays truncated."""
         if self.status == "failed":
             return
+        by_turn: dict[tuple[str, int | None], list[list[str]]] = {}
+        for call in self.calls:
+            by_turn.setdefault((call.actor, call.turn_idx), []).append(call.tools_advertised)
         for ev in self.events:
             if ev.kind != "deliver":
                 continue
             need = set(ev.data["tools"])
-            if not any(
-                c.actor == ev.actor and c.turn_idx == ev.data["turn_idx"] and need <= set(c.tools_advertised)
-                for c in self.calls
-            ):
+            if not any(need.issubset(advertised) for advertised in by_turn.get((ev.actor, ev.data["turn_idx"]), ())):
                 self.fail("mcp_unattested")
                 return
         if self.status == "running":

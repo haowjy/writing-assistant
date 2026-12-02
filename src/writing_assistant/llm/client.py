@@ -6,7 +6,6 @@ The local_only guard refuses to send local_dev text to hosted endpoints.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import tomllib
@@ -59,12 +58,10 @@ class LLMClient:
     async def chat(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
         *,
         endpoint: str,
         temperature: float,
         max_tokens: int,
-        seed: int | None = None,
     ) -> CallRecord:
         ep = self._guard(endpoint)
         if ep["kind"] == "openai":
@@ -74,12 +71,11 @@ class LLMClient:
         else:
             raise ValueError(f"endpoint {endpoint!r} is kind {ep['kind']!r}, not a chat endpoint")
         async with self._slot(endpoint):
-            rec = await adapter(self._client(), ep, self._headers(ep), messages, tools, temperature, max_tokens, seed)
+            rec = await adapter(self._client(), ep, self._headers(ep), messages, temperature, max_tokens)
         rec.endpoint = endpoint
         self.spent[endpoint] = self.spent.get(endpoint, 0.0) + rec.usage.get("cost_usd", 0.0)
         if served := rec.ext.get("served"):
             self.served.setdefault(endpoint, set()).add(served)
-        rec.tools_advertised = [t["name"] for t in tools or []]
         return rec
 
     async def embed(self, texts: list[str], *, endpoint: str) -> np.ndarray:
@@ -129,17 +125,6 @@ class LLMClient:
         if ep["kind"] == "anthropic":
             return {"x-api-key": key}
         return {"Authorization": f"Bearer {key}"}
-
-
-def _parse_args(raw: Any) -> Any:
-    if not isinstance(raw, str):
-        return raw
-    if not raw.strip():
-        return {}
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
 
 
 async def _post(http: httpx.AsyncClient, url: str, headers: dict, body: dict, timeout: float) -> dict[str, Any]:
@@ -192,36 +177,23 @@ def _usage(usage: dict[str, Any], names: tuple[tuple[str, str], ...]) -> dict[st
     return out
 
 
-async def _openai_compat(http, ep, headers, messages, tools, temperature, max_tokens, seed) -> CallRecord:
+async def _openai_compat(http, ep, headers, messages, temperature, max_tokens) -> CallRecord:
     body: dict[str, Any] = {
         "model": ep["model"],
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if seed is not None:
-        body["seed"] = seed
-    if tools:
-        body["tools"] = [{"type": "function", "function": t} for t in tools]
     body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
     data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0].get("message"), dict):
         raise ValueError(f"{ep['model']}: response has no message: {str(data)[:300]}")
     msg = choices[0]["message"]
-    calls = [
-        {
-            "id": c.get("id") or f"call_{i}",
-            "name": c["function"]["name"],
-            "arguments": _parse_args(c["function"].get("arguments")),
-        }
-        for i, c in enumerate(msg.get("tool_calls") or [])
-    ]
     reply, reasoning = split_reasoning(msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "")
     finish = choices[0].get("finish_reason") or ""
     return CallRecord(
         response=reply,
-        tool_calls=calls,
         usage=_usage(data.get("usage") or {}, (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"))),
         finish_reason=_FINISH.get(finish, finish),
         reasoning=reasoning,
@@ -238,38 +210,14 @@ async def _openai_embeddings(http, ep, headers, texts) -> list[list[float]]:
     return [r["embedding"] for r in rows]
 
 
-def _to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    """Neutral messages -> (system, Messages API messages); adjacent same-role turns merge,
-    so the tool results of one assistant turn travel in one user message."""
-    system, out = [], []
-    for m in messages:
-        if m["role"] == "system":
-            system.append(m["content"])
-            continue
-        if m["role"] == "tool":
-            role, blocks = "user", [{"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}]
-        else:
-            role, blocks = m["role"], [{"type": "text", "text": m["content"]}] if m.get("content") else []
-            for c in m.get("tool_calls") or []:
-                args = _parse_args(c["function"]["arguments"])
-                blocks.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
-                               "input": args if isinstance(args, dict) else {}})
-        if out and out[-1]["role"] == role:
-            out[-1]["content"] += blocks
-        else:
-            out.append({"role": role, "content": blocks})
-    return "\n\n".join(system), out
-
-
-async def _anthropic(http, ep, headers, messages, tools, temperature, max_tokens, seed) -> CallRecord:
+async def _anthropic(http, ep, headers, messages, temperature, max_tokens) -> CallRecord:
     # No temperature or seed: current Claude models reject sampling parameters (400), and the
     # Messages API has no seed. Claude runs are unpinned, as they are through Claude Code.
-    system, msgs = _to_anthropic(messages)
-    body: dict[str, Any] = {"model": ep["model"], "max_tokens": max_tokens, "messages": msgs}
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    body = {"model": ep["model"], "max_tokens": max_tokens,
+            "messages": [m for m in messages if m["role"] != "system"]}
     if system:
         body["system"] = system
-    if tools:
-        body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     url = ep.get("base_url", ANTHROPIC_URL).rstrip("/") + "/messages"
     data = await _post(http, url, headers | {"anthropic-version": ANTHROPIC_VERSION}, body, ep.get("timeout", TIMEOUT))
     if not isinstance(data.get("content"), list):
@@ -279,10 +227,5 @@ async def _anthropic(http, ep, headers, messages, tools, temperature, max_tokens
         response="".join(b.get("text", "") for b in data["content"] if b.get("type") == "text"),
         reasoning="".join(b.get("thinking", "") for b in data["content"] if b.get("type") == "thinking"),
         finish_reason=_FINISH.get(finish, finish),
-        tool_calls=[
-            {"id": b["id"], "name": b["name"], "arguments": b.get("input", {})}
-            for b in data["content"]
-            if b.get("type") == "tool_use"
-        ],
         usage=_usage(data.get("usage") or {}, (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"))),
     )

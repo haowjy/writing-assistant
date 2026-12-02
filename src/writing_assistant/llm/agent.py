@@ -51,7 +51,9 @@ class _TracedCompaction(TieredCompaction):
         }
 
     async def after_model_request(self, ctx, *, request_context, response):
-        messages = request_context.messages
+        # The provider adds framing to the outbound request. Persist the agent's messages
+        # so restoring history does not add a second copy of that framing.
+        messages = ctx.messages
         self.save(CallRecord.from_response(
             response, request=messages[-1:], history=messages[:-1] if self._rewrote else None,
             **self._fields(request_context),
@@ -71,7 +73,7 @@ class _TracedCompaction(TieredCompaction):
             finish, reason = "unparseable_tool_call", "made a tool call whose arguments were not valid JSON"
         else:
             raise error
-        messages = request_context.messages
+        messages = ctx.messages
         self.save(CallRecord(
             request=ModelMessagesTypeAdapter.dump_python(messages[-1:], mode="json"),
             history=ModelMessagesTypeAdapter.dump_python(messages[:-1], mode="json") if self._rewrote else None,
@@ -87,10 +89,10 @@ def traced_compaction(
     budget = client.endpoints[endpoint].get("budget_tokens", 400000)
     compact_at = min(budget, model.context_window or DEFAULT_CONTEXT_WINDOW) - min(max_tokens, 65536)
     def save_summary(ctx, *, request_context, response):
-        record = CallRecord.from_response(response, request=request_context.messages[-1:], endpoint=endpoint)
+        record = CallRecord.from_response(response, request=request_context.messages, endpoint=endpoint)
         record.ext["purpose"] = "compaction"
         save(record)
-        return response
+        return without_thinking(response)
 
     return _TracedCompaction(
         tiers=[

@@ -7,7 +7,7 @@
 # params (extra request-body fields),
 # thinking ("trace" when the reasoning the host returns is the model's own, "summary" when
 # it is the host's summary of it; absent when it returns none or nobody has looked). It is
-# stamped on every episode the endpoint plays a seat of (`meta["cast"]`), for judges.
+# stamped on every episode the endpoint plays an actor in (`meta["cast"]`), for judges.
 # Keys come from the environment; `wa-bench` loads `.env` from the working directory.
 
 # -- subjects: local on the RTX 3090 (DECISIONS #13) ---------------------------------------
@@ -15,7 +15,8 @@
 # its own port so a call never reaches another model. A llama.cpp server ignores `model`; it is
 # the weights file, so a run's identity names the quantisation, and run.json `served` records
 # the file and engine build that answered. `concurrency` is the server's slot count: a request
-# queued behind a full server would spend its timeout waiting.
+# queued behind a full server would spend its timeout waiting. The Gemma and Qwen profiles
+# share a unified 131072-token cache; limit each to two in-flight requests for headroom.
 
 [endpoints.inkling-2-mini]          # llmpick start inkling-nvfp4q8
 kind = "openai"
@@ -159,8 +160,8 @@ embed_semantic = "qwen3-embed-mini"
 # "<profile>.<use>" entries whose human-label gate has passed (benchmark.md, judge stack).
 # `wa-bench report` marks every metric that depends on any other model judge as ungated.
 # -- casts ----------------------------------------------------------------------------------
-# `wa-bench run --cast <name>`: who plays each model seat that is not the subject's. A seat
-# names a cast name (`counterpart`, ...) and the run maps it to an endpoint here;
+# `wa-bench run --cast <name>`: who plays each model actor that is not the subject's. An actor
+# has a cast name (`counterpart`, ...) and the run maps it to an endpoint here;
 # `subject` is always the run's --endpoint and `scripted` is no model, so neither is defined.
 # The resolved cast is part of a run's identity, and `report --baseline` compares two runs
 # only when the names their episodes used resolve to the same endpoint and model.
@@ -170,10 +171,10 @@ world_coherence = "qwen3-14b-mini"
 character_voice_consistency = "qwen3-14b-mini"
 thinking_about_prose = "qwen3-14b-mini"
 
-[cast.bench]            # benchmark: the other seats are the same model for every subject
+[cast.bench]            # benchmark: the other actors are the same model for every subject
 counterpart = "qwen3-32b-mini"
 
-[cast.self]             # training: one served model in every seat (the subject's server)
+[cast.self]             # training: one served model for every actor (the subject's server)
 counterpart = "gemma-4-26b"
 
 

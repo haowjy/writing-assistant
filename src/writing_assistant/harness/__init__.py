@@ -9,12 +9,13 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai.usage import UsageLimits
 
 from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.replay import replay
 from writing_assistant.episode.tools import ToolFactory, tool_server
-from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, DeliveryCutoff, traced_compaction, without_thinking
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, DeliveryCutoff, traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import build_model
 
@@ -93,21 +94,7 @@ class Harness:
 
 
 def _history(ep: Episode, actor: str) -> list[ModelMessage]:
-    """Read only this actor's suffix after the last compaction checkpoint."""
-    suffix = []
-    for call in reversed(ep.calls):
-        if call.actor != actor or call.ext.get("purpose") == "compaction":
-            continue
-        messages = call.request + ([call.model_response] if call.model_response else [])
-        suffix.append(messages)
-        if call.history is not None:
-            suffix.append(call.history)
-            break
-    return [
-        without_thinking(m) if isinstance(m, ModelResponse) else m
-        for m in ModelMessagesTypeAdapter.validate_python([m for messages in reversed(suffix) for m in messages])
-    ]
-
+    return ModelMessagesTypeAdapter.validate_python(replay(ep.calls, actor))
 
 def _truncate(session: Session, reason: str) -> None:
     if session.ep.status == "running":

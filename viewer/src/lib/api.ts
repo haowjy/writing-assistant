@@ -519,6 +519,8 @@ export type WorldEpisodeMeta = {
   rollout_of: [string, number] | null
   heard_by: Record<string, string[]>
   file_acl: Record<string, string[]>
+  max_tokens: number | null
+  temperature: number | null
 }
 
 export type WorldFamily = Family & {
@@ -555,6 +557,7 @@ export type RawCallRecord = {
   request: RawCallMessage[]
   model_response: RawCallMessage | null
   history: RawCallMessage[] | null
+  context?: RawCallMessage[]
   reasoning: string | null
   response: string
   tool_calls: { id?: string; name?: string; arguments?: unknown }[]
@@ -583,10 +586,10 @@ export const worldKbQuery = (world: string, at?: string) =>
 export const rolloutQuery = (world: string, ep: string, judges?: string) =>
   queryOptions({ queryKey: ["rollout", world, ep, judges], queryFn: () => get<WorldFamily>("episode", { world, ep, judges }) })
 
-export const callQuery = (world: string, ep: string, call: number) =>
+export const callQuery = (world: string, ep: string, call: number, full = false) =>
   queryOptions({
-    queryKey: ["call", world, ep, call],
-    queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call) }),
+    queryKey: ["call", world, ep, call, full],
+    queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call), full: full ? "1" : undefined }),
   })
 
 export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string, judges?: string) =>

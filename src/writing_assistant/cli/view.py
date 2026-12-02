@@ -51,6 +51,7 @@ from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
 from writing_assistant.episode import CallRecord, Episode, strings
 from writing_assistant.episode.library import Library
+from writing_assistant.episode.replay import replay
 from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
@@ -226,16 +227,23 @@ def _turns(ep: Episode) -> list[dict[str, Any]]:
                 "message_count": len(c.request), "reasoning_chars": len(c.reasoning or ""),
                 "response_chars": len(c.response or "")}
 
-    calls = [call_view(i, c, ep.calls[i + 1] if i + 1 < len(ep.calls) else None) for i, c in enumerate(ep.calls)]
+    by_turn = defaultdict(list)
+    loose = []
+    for i, call in enumerate(ep.calls):
+        view = call_view(i, call, ep.calls[i + 1] if i + 1 < len(ep.calls) else None)
+        if call.turn_idx is None:
+            loose.append(view)
+        else:
+            by_turn[call.actor, call.turn_idx].append((call, view))
     out = []
     for e in ep.events:
         if e.kind == "deliver":
             idx = e.data["turn_idx"]
-            mine = [(c, item) for c, item in zip(ep.calls, calls, strict=True) if c.actor == e.actor and c.turn_idx == idx]
+            mine = by_turn[e.actor, idx]
             available = list(dict.fromkeys(name for c, _ in mine for name in c.tools_advertised))
             out.append({"actor": e.actor, "turn_idx": idx, "message": e.data["message"],
                         "available_tools": available, "calls": [item for _, item in mine]})
-    if loose := [v for c, v in zip(ep.calls, calls, strict=True) if c.turn_idx is None]:
+    if loose:
         out.append({"actor": "", "turn_idx": None, "message": None, "available_tools": [], "calls": loose})
     return out
 
@@ -897,6 +905,8 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
             "model": ep.meta.get("model"),
             "run": ep.meta.get("run"),
             "cast": ep.meta.get("cast") or {},
+            "max_tokens": ep.meta.get("max_tokens"),
+            "temperature": ep.meta.get("temperature"),
             "ended_by": (ep.state.get("converse") or {}).get("ended"),
             "max_turns": (ep.state.get("converse") or {}).get("max_turns"),
             "rollout_of": list(ep.rollout_of) if ep.rollout_of else None,
@@ -906,13 +916,13 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     }
 
 
-def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None:
-    """Exact recorded model request/response for one call index (fetched on demand)."""
+def world_call(world: World, ep_id: str, call_idx: int, *, full: bool = False) -> dict[str, Any] | None:
+    """Recorded exchange and, on request, its complete PydanticAI input context."""
     ep = world.rollouts().get(ep_id)
     if ep is None or call_idx < 0 or call_idx >= len(ep.calls):
         return None
     c = ep.calls[call_idx]
-    return {
+    result = {
         "ep_id": ep.ep_id,
         "call_idx": call_idx,
         "actor": c.actor,
@@ -930,6 +940,10 @@ def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None
         "tool_calls": c.tool_calls,
         "ext": c.ext,
     }
+    if full:
+        result["context"] = replay(ep.calls, c.actor, at_call=call_idx)
+    return result
+
 
 
 def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None,
@@ -1249,7 +1263,7 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                         idx = int(q.get("call", "-1"))
                     except ValueError:
                         return self._send(400, b"bad call index", "text/plain")
-                    rec = world_call(world, q.get("ep", ""), idx)
+                    rec = world_call(world, q.get("ep", ""), idx, full=q.get("full") == "1")
                     return self._json(rec) if rec else self._send(404, b"no such call", "text/plain")
                 if url.path == "/api/judge-record":
                     turn = None

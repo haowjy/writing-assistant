@@ -50,7 +50,11 @@ def build_model(client: LLMClient, endpoint: str, *, seed: int | None = None) ->
             profile.update(openai_chat_thinking_field="reasoning_content", openai_chat_send_back_thinking_parts=False)
             model = OpenAIChatModel(ep["model"], provider=provider, settings=settings, profile=profile)
         case "anthropic":
-            provider = AnthropicProvider(base_url=ep.get("base_url"), api_key=headers.get("x-api-key"))
+            base_url = ep.get("base_url")
+            provider = AnthropicProvider(
+                base_url=base_url.rstrip("/").removesuffix("/v1") if base_url else None,
+                api_key=headers.get("x-api-key"),
+            )
             model = AnthropicModel(ep["model"], provider=provider, settings=settings, profile=profile)
         case kind:
             raise ValueError(f"endpoint {endpoint!r} is kind {kind!r}, not a chat endpoint")
