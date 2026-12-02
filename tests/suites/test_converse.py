@@ -317,11 +317,13 @@ async def test_a_stored_rollouts_evidence_is_one_actors_turns_with_the_whole_rec
     for n, t in enumerate(ana.turns, 1):
         assert [c.finish_reason for c in t.calls] == ["tool_call", "stop"] and not t.inherited
         assert (t.thinking, t.reply) == (f"ana thinks {n}\n\nana decides {n}", f"ana says {n}")
-        assert t.results == [{"ok": True, "path": f"ana-{n}.md", "rev": 1}] and t.changes == [(f"ana-{n}.md", 1, None, f"note {n}")]
-    assert [(t.thinking, t.changes, len(t.calls), t.reply) for t in bo.turns] == [(None, [], 1, "the other speaks")] * len(bo.turns)
+        assert [e.data["result"] for e in t.events if e.kind == "tool"] == [{"ok": True, "path": f"ana-{n}.md", "rev": 1}]
+        assert [e.data for e in t.events if e.kind == "file_write"] == [
+            {"path": f"ana-{n}.md", "rev": 1, "before": None, "after": f"note {n}"}]
+    assert [(t.thinking, len(t.calls), t.reply) for t in bo.turns] == [(None, 1, "the other speaks")] * len(bo.turns)
+    assert all(e.kind != "file_write" for t in bo.turns for e in t.events)
     start = {"kb.md": ("Sel.", 1), "secret.md": ("Orin.", 1), "draft.md": ("From before.", 1)}
     assert ana.files_at_start == start == {p: (t, situation.file_revs[p]) for p, t in situation.files.items()}
-    assert ana.files_at_end == start | {f"ana-{n}.md": (f"note {n}", 1) for n in (1, 2, 3)} == bo.files_at_end
     assert "secret.md" in ana.visible and "secret.md" not in bo.visible and "kb.md" in bo.visible
     assert ana.events == whole.events and not any(e.actor == "old-actor" for e in ana.events)  # nothing of the position's earlier play
     # Forked after the third delivery (to ana, bo and dee): each one's first turn is inherited, no later one.

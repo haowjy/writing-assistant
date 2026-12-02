@@ -355,14 +355,6 @@ class Turn:
     def reply(self) -> str:
         return self.calls[-1].response if self.calls else ""
 
-    @property
-    def results(self) -> list[dict[str, Any]]:
-        return [e.data["result"] for e in self.events if e.kind == "tool"]
-
-    @property
-    def changes(self) -> list[tuple[str, int, str | None, str]]:
-        return [(e.data["path"], e.data["rev"], e.data["before"], e.data["after"])
-                for e in self.events if e.kind == "file_write"]
 
 
 @dataclass(frozen=True)
@@ -374,7 +366,6 @@ class RolloutEvidence:
     task: dict[str, Any]
     timeline: list[Turn]
     files_at_start: dict[str, tuple[str, int]]  # path -> (text, revision) when the rollout began
-    files_at_end: dict[str, tuple[str, int]]
     visible: set[str]
     events: list[Event]
     actors: dict[str, str]
@@ -399,7 +390,7 @@ def rollout_evidence(ep: Episode, actor: str) -> RolloutEvidence:
     delivered = [e for e in ep.events if e.kind == "deliver"]
     by_turn: dict[tuple[str, int], list[CallRecord]] = {}
     for call in ep.calls:
-        if call.turn_idx is not None:
+        if call.turn_idx is not None and call.ext.get("purpose") != "compaction":
             by_turn.setdefault((call.actor, call.turn_idx), []).append(call)
     timeline = []
     for sent, until in zip(delivered, [e.idx for e in delivered[1:]] + [len(ep.events)]):
@@ -411,7 +402,6 @@ def rollout_evidence(ep: Episode, actor: str) -> RolloutEvidence:
     return RolloutEvidence(
         actor=actor, brief=ep.state.get("system_prompts", {}).get(actor, ""), task=ep.state.get("task", {}), timeline=timeline,
         files_at_start={path: (text, rev) for path, (text, rev) in files_at(ep, began).items()},
-        files_at_end={path: (text, ep.file_revs[path]) for path, text in ep.files.items()},
         visible={path for path in ep.files if ep.readable(actor, path)},
         events=list(ep.events), actors=ep.actors, state=ep.state, status=ep.status, failure_reason=ep.failure_reason,
         thinking=ep.meta.get("cast", {}).get(ep.actors.get(actor, ""), {}).get("thinking"))
