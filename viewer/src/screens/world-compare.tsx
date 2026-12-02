@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowLeftRight,
   Brain,
@@ -25,22 +24,16 @@ import {
   type WorldFamily,
   type WorldRollout,
 } from "@/lib/api"
-import { fmt, readable } from "@/lib/view"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
+import { InspectorJudging } from "@/screens/world/inspector-judging"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
-  actorName,
   basename,
   computeUnifiedDiff,
-  findingResultText,
-  findingScoreBadgeClass,
   isRoleplay,
-  metricLabel,
-  metricValueClass,
   rolloutLabel,
-  shortErrorBadge,
   situationHeadline,
   statusBadgeClass,
   statusDotClass,
@@ -354,100 +347,45 @@ export function WorldCompare({
             )}
           </TabsContent>
 
-          <TabsContent value="conversation" className="mt-0 min-h-0 flex-1 overflow-hidden">
-            <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-              <div className="flex min-h-0 flex-col overflow-hidden">
-                <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                  A · {labelA}
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <TrajectoryTimeline family={famA} episode={episodeA} showThinking={showThinking} compact />
-                </div>
-              </div>
-              <div className="flex min-h-0 flex-col overflow-hidden">
-                <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                  B · {labelB}
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <TrajectoryTimeline family={famB} episode={episodeB} showThinking={showThinking} compact />
-                </div>
-              </div>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-hidden">
-            <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-              {[
-                { side: "A", label: labelA, fam: famA, ep: episodeA },
-                { side: "B", label: labelB, fam: famB, ep: episodeB },
-              ].map(({ side, label, fam, ep }) => (
-                <div key={side} className="flex min-h-0 flex-col overflow-hidden">
-                  <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                    {side} · {label}
+          {(["conversation", "judging"] as const).map((pane) => (
+            <TabsContent key={pane} value={pane} className="mt-0 min-h-0 flex-1 overflow-hidden">
+              <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+                {[
+                  { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA },
+                  { side: "B", label: labelB, id: epB, fam: famB, ep: episodeB },
+                ].map(({ side, label, id, fam, ep }) => (
+                  <div key={side} className="flex min-h-0 flex-col overflow-hidden">
+                    <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
+                      {side} · {label}
+                    </div>
+                    <div className="min-h-0 flex-1 overflow-y-auto">
+                      {pane === "conversation" ? (
+                        <TrajectoryTimeline family={fam} episode={ep} showThinking={showThinking} compact />
+                      ) : (
+                        <InspectorJudging
+                          worldName={worldName}
+                          epId={id}
+                          family={fam}
+                          episode={ep}
+                          profiles={fam.profiles ?? world?.profiles ?? []}
+                          onSelectProfile={(p) =>
+                            void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
+                          }
+                          highlightedFindingId={null}
+                          highlightedRubric={null}
+                          onJumpToTurn={() => setUserTab("conversation")}
+                          onSelectFile={(path) => {
+                            setSelectedPath(path)
+                            setUserTab("kb")
+                          }}
+                        />
+                      )}
+                    </div>
                   </div>
-                  <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-                    {Object.entries(fam.rubric_scores ?? {}).map(([rubric, sc]) => (
-                      <div
-                        key={rubric}
-                        className={`rounded-md border p-2.5 ${
-                          sc.error ? "border-destructive/35 bg-destructive/5" : "bg-card"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono font-semibold">{readable(rubric)}</span>
-                          {sc.error && (
-                            <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
-                              {shortErrorBadge(sc.not_scored)}
-                            </Badge>
-                          )}
-                        </div>
-                        {sc.error ? (
-                          <div className="mt-1.5 flex items-start gap-1.5 text-destructive">
-                            <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                            <span className="line-clamp-3 font-mono text-[11px]">{sc.not_scored}</span>
-                          </div>
-                        ) : (
-                          <dl className="mt-1.5 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
-                            {Object.entries(sc.metrics ?? {}).map(([m, v]) => (
-                              <div key={m} className="contents">
-                                <dt className="truncate text-muted-foreground" title={m}>
-                                  {metricLabel(m, ep.actor_names)}
-                                </dt>
-                                <dd className={`font-mono ${metricValueClass(v)}`}>{fmt(v, 2)}</dd>
-                              </div>
-                            ))}
-                          </dl>
-                        )}
-                      </div>
-                    ))}
-
-                    {(ep.judgments ?? []).map((f) => (
-                      <div key={f.id} className="space-y-1 rounded-md border bg-card p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground">
-                            {readable(f.criterion ?? f.metric)}
-                            {f.actor ? ` · ${actorName(f.actor!, ep.actor_names)}` : ""}
-                          </span>
-                          <Badge
-                            variant="outline"
-                            className={`h-5 font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(f)}`}
-                          >
-                            {findingResultText(f)}
-                          </Badge>
-                        </div>
-                        {(f.turn_cites ?? []).map((c, i) => (
-                          <p key={i} className="leading-relaxed text-muted-foreground">
-                            <span className="mr-1 font-mono text-[10px] text-foreground">T{c.turn + 1}:</span>
-                            {c.note}
-                          </p>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </TabsContent>
+                ))}
+              </div>
+            </TabsContent>
+          ))}
         </Tabs>
       )}
     </div>
