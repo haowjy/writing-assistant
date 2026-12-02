@@ -26,6 +26,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+
 EventKind = Literal["tool", "say", "deliver", "file_write", "world", "decision", "swap"]
 Visibility = Literal["full", "redacted", "existence"]
 
@@ -43,8 +45,11 @@ class Event:
 
 @dataclass
 class CallRecord:
-    """One model call. `tools_advertised` holds bare tool names (`episode_read`): a harness
-    driver strips its MCP prefix (`mcp__episode__`) before recording."""
+    """One model call: new request messages and a response in PydanticAI's wire format.
+
+    A compaction checkpoint replaces prior history, before the new request messages.
+    `response` and `reasoning` are the separate text fields used by readers.
+    """
 
     actor: str = ""
     turn_idx: int | None = None  # the delivery this call served; None outside a delivery
@@ -52,18 +57,41 @@ class CallRecord:
     # calls are the actor's `tool` events from there on.
     at_event: int = 0
     endpoint: str = ""
-    messages: list[dict[str, Any]] = field(default_factory=list)
+    request: list[dict[str, Any]] = field(default_factory=list)
+    model_response: dict[str, Any] | None = None
+    history: list[dict[str, Any]] | None = None  # compacted prefix, not repeated on later calls
     response: str = ""  # the reply text only: never the model's reasoning
     tool_calls: list[dict[str, Any]] = field(default_factory=list)  # {id, name, arguments}
     tools_advertised: list[str] = field(default_factory=list)
     # input_tokens, output_tokens, cost_usd (when the host reports it); {} if unreported
     usage: dict[str, float] = field(default_factory=dict)
     # Why the model stopped: "stop", "length", "tool_calls", "refusal", "unparseable_tool_call"
-    # (the server could not parse its tool call: llm.client.UnparseableToolCall), or the host's own word;
+    # (the server could not parse its tool call), or the host's own word;
     # "" when the host did not say. A refusal or a length cut-off is not an empty reply.
     finish_reason: str = ""
     reasoning: str = ""  # thinking the host returned beside the reply; saved, never scored or replayed
     ext: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_response(
+        cls, response: ModelResponse, *, request: list[ModelMessage], history: list[ModelMessage] | None = None, **fields: Any,
+    ) -> CallRecord:
+        """Capture the PydanticAI exchange and its reader fields."""
+        return cls(
+            **fields,
+            request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
+            model_response=ModelMessagesTypeAdapter.dump_python([response], mode="json")[0],
+            history=None if history is None else ModelMessagesTypeAdapter.dump_python(history, mode="json"),
+            response=response.text or "",
+            reasoning=response.thinking or "",
+            tool_calls=[
+                {"id": part.tool_call_id, "name": part.tool_name, "arguments": part.typed_args if part.typed_args is not None else part.args}
+                for part in response.tool_calls
+            ],
+            usage={"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens},
+            finish_reason=response.finish_reason or "",
+            ext={"served": response.model_name} if response.model_name else {},
+        )
 
 
 @dataclass(frozen=True)

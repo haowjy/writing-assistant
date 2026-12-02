@@ -3,7 +3,8 @@
 # kind: "openai" (chat completions), "openai-embeddings", "anthropic".
 # Optional per endpoint: local = true (may receive local_dev text; absent means hosted),
 # cutoff (training cutoff, for post-cutoff familiarity at report time), timeout (s),
-# concurrency (requests in flight, default 16), params (extra request-body fields),
+# concurrency (requests in flight, default 16), context_window (tokens per slot),
+# params (extra request-body fields),
 # thinking ("trace" when the reasoning the host returns is the model's own, "summary" when
 # it is the host's summary of it; absent when it returns none or nobody has looked). It is
 # stamped on every episode the endpoint plays a seat of (`meta["cast"]`), for judges.
@@ -20,6 +21,7 @@
 kind = "openai"
 base_url = "http://127.0.0.1:18080/v1"
 model = "Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf"
+context_window = 262144
 api_key_env = ""
 local = true
 # One slot: llamAmpere's 24ink preset refuses more, and with its flags spelled out and four
@@ -30,6 +32,7 @@ concurrency = 1
 kind = "openai"
 base_url = "http://127.0.0.1:18083/v1"
 model = "Qwen3.5-9B-Q8_0.gguf"
+context_window = 32768
 api_key_env = ""
 local = true
 concurrency = 4
@@ -38,6 +41,7 @@ concurrency = 4
 kind = "openai"
 base_url = "http://127.0.0.1:18084/v1"
 model = "gemma-4-26B_q4_0-it.gguf"
+context_window = 32768
 api_key_env = ""
 local = true
 concurrency = 4
@@ -70,6 +74,7 @@ api_key_env = "DEEPINFRA_API_KEY"
 kind = "openai"
 base_url = "http://j-mini48:8400/v1"
 model = "qwen3-32b"
+context_window = 24576
 api_key_env = ""
 local = true
 # One in flight: the position-swapped second call then reuses the first call's cached
@@ -81,6 +86,7 @@ params = { chat_template_kwargs = { enable_thinking = false } }
 kind = "openai"
 base_url = "http://j-mini48:8400/v1"
 model = "qwen3-14b"
+context_window = 24576
 api_key_env = ""
 local = true
 concurrency = 4
