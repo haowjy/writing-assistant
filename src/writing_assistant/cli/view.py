@@ -52,7 +52,7 @@ from writing_assistant.corpus import Corpus
 from writing_assistant.episode import CallRecord, Episode, strings
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.replay import replay
-from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judging, open_episodes, read_run, split_judging
+from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judge_trace_key, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
@@ -953,10 +953,14 @@ def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, r
     if ep is None or actor not in ep.actors:
         return None
     profile = world.profile(asked)
-    covers = "task" if turn is None else {"turn": turn}
-    calls = next((j["calls"] for name in ([rubric] if rubric else world.rubrics(profile))
-                  for j in world.judgments(judging(profile, name), ep_id)
-                  if j.get("actor") == actor and j.get("covers") == covers and "calls" in j), [])
+    calls = []
+    names = [rubric] if rubric else world.rubrics(profile)
+    with world.lib.open(world.name) as store:
+        for name in names:
+            batch = next(store.judgment_batches(judging(profile, name), scored=ep_id), None)
+            if batch is not None and (key := judge_trace_key(actor, turn, name)) in batch.traces:
+                calls = batch.traces[key]
+                break
     return {"ep_id": ep_id, "actor": actor, "turn": turn, "rubric": rubric, "calls": calls}
 
 

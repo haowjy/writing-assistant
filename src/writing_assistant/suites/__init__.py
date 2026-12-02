@@ -49,6 +49,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.segments import judge_trace_key
 
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
@@ -205,6 +206,7 @@ class Tally:
     unscored: Counter[tuple[str, str]] = field(default_factory=Counter)
     judgments: list[dict[str, Any]] = field(default_factory=list)
     stamps: dict[str, dict[str, str]] = field(default_factory=dict)
+    traces: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     async def ask(self, metric: str, judge: Judge, *args: Any, about: str | None = None) -> Any:
         # The slot is taken before the await: judgments keep the order the items were asked
@@ -227,15 +229,20 @@ class Tally:
     def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, calls: list[CallRecord] | None = None,
               by_actor: bool = False) -> None:
         """Record findings in the order given. With `judge`, all of them came from one judgment:
-        each carries its stamp and `calls`. With none, nobody was asked: each says
+        each carries its stamp and a reference to the trace. With none, nobody was asked: each says
         why in `unscored` (`no_thinking`, `not_applicable`). `by_actor` keeps a metric per
         actor (`<dimension>.<criterion>.<actor>`), for a rollout whose subject holds several."""
-        if judge:
-            self.stamps[judge.stamp["use"]] = judge.stamp
-        trace = [asdict(c) for c in calls] if calls else []
+        metadata = {}
+        if judge and findings:
+            use = judge.stamp["use"]
+            self.stamps[use] = judge.stamp
+            scope = findings[0]["covers"]
+            key = judge_trace_key(findings[0]["actor"], None if scope == "task" else scope["turn"], use)
+            self.traces[key] = [asdict(c) for c in calls or []]
+            metadata = {"judge": judge.stamp, "trace": key}
         for finding in findings:
             metric = ".".join([finding["dimension"], finding["criterion"], *([finding["actor"]] if by_actor else [])])
-            self.judgments.append({"metric": metric, **finding, **({"judge": judge.stamp, "calls": trace} if judge else {})})
+            self.judgments.append({"metric": metric, **finding, **metadata})
             if finding.get("unscored"):
                 self.unscored[(metric, finding["unscored"])] += 1
             else:

@@ -16,7 +16,7 @@ import asyncio
 import datetime as dt
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.segments import Store, judging
+from writing_assistant.episode.segments import JudgmentBatch, Store, judging
 from writing_assistant.episode.store import LOCAL_DEV, local_only
 from writing_assistant.llm.client import AccountError
 from writing_assistant.judges import Judges
@@ -88,7 +88,7 @@ def refuse(suite: Suite, rubrics: set[str], judges: Judges, profile: str) -> Non
 
 
 async def score_episode(suite: Suite, ep: Episode, twin: Episode | None, services: Services,
-                        rubrics: list[str]) -> dict[str, tuple[dict, list[dict]]]:
+                        rubrics: list[str]) -> dict[str, tuple[dict, JudgmentBatch]]:
     """rubric -> (score row, the judgments behind it), for each of `rubrics`. A row with
     `error` says the scorer raised, which is what a judge that is down leaves: the episode
     is pending under that judging until it has a row without one (`score --pending`). The
@@ -99,7 +99,7 @@ async def score_episode(suite: Suite, ep: Episode, twin: Episode | None, service
             "twin": twin.ep_id if twin else None} | ({"group": ep.group} if ep.group else {})
     rows = {rubric: base | ({"rubric": rubric} if rubric else {}) for rubric in rubrics}
     if ep.status == "failed":
-        return {rubric: (row | {"skipped": ep.failure_reason}, []) for rubric, row in rows.items()}
+        return {rubric: (row | {"skipped": ep.failure_reason}, JudgmentBatch()) for rubric, row in rows.items()}
     tallies = {rubric: Tally() for rubric in rubrics}
     try:
         with local_only(ep.split == LOCAL_DEV):
@@ -107,12 +107,12 @@ async def score_episode(suite: Suite, ep: Episode, twin: Episode | None, service
     except AccountError:
         raise
     except Exception as e:  # one episode's scorer failing must not stop the others
-        return {rubric: (row | {"error": f"{type(e).__name__}: {e}"}, []) for rubric, row in rows.items()}
+        return {rubric: (row | {"error": f"{type(e).__name__}: {e}"}, JudgmentBatch()) for rubric, row in rows.items()}
     out = {}
     for rubric, tally in tallies.items():
         judgments = [{"id": f"{ep.ep_id}#{n}", "scored": ep.ep_id, "ep_id": ep.ep_id} | j for n, j in enumerate(tally.judgments)]
         out[rubric] = rows[rubric] | {"metrics": tally.into(metrics[rubric]),
-                                      "judges": [tally.stamps[use] for use in sorted(tally.stamps)]}, judgments
+                                      "judges": [tally.stamps[use] for use in sorted(tally.stamps)]}, JudgmentBatch(judgments, tally.traces)
     return out
 
 
@@ -148,7 +148,7 @@ async def score_into(store: Store, profile: str, suite: Suite, episodes: list[Ep
     async def one(ep: Episode, rubrics: list[str]) -> list[dict]:
         if ep.baseline_of is not None:
             scored = {rubric: ({"ep_id": ep.ep_id, "task_id": ep.task_id, "condition": ep.condition, "status": ep.status,
-                                "baseline_of": ep.baseline_of} | ({"rubric": rubric} if rubric else {}), []) for rubric in rubrics}
+                                "baseline_of": ep.baseline_of} | ({"rubric": rubric} if rubric else {}), JudgmentBatch()) for rubric in rubrics}
         else:
             async with sem:
                 scored = await score_episode(suite, ep, twins.get(ep.ep_id), services, rubrics)
@@ -156,7 +156,7 @@ async def score_into(store: Store, profile: str, suite: Suite, episodes: list[Ep
         stamp = {"code": code, "scored_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
         for rubric, (row, judgments) in scored.items():
             row |= stamp
-            store.put_scores(judging(profile, rubric), [row], judgments)
+            store.put_scores(judging(profile, rubric), [row], judgments.items, traces={ep.ep_id: judgments.traces})
             result, why = outcome(row)
             log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), result=result, **({"why": why} if why else {}))
         return [row for row, _ in scored.values()]

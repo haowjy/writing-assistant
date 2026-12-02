@@ -94,8 +94,8 @@ def finding_items(store: Store, where: str, use: str, profile: str) -> list[dict
     """The scored findings of one rollout-reading judge in `store`, each as a yes/no item
     with the record its judge read."""
     out, episodes = [], {}
-    for name in store.judgings(profile):
-        for j in store.judgments(name):
+    for batch in (b for name in store.judgings(profile) for b in store.judgment_batches(name)):
+        for j in batch.items:
             if j.get("judge", {}).get("use") != use or "value" not in j:
                 continue
             ep = episodes.get(j["scored"]) or episodes.setdefault(j["scored"], store.load(j["scored"]))
@@ -106,7 +106,7 @@ def finding_items(store: Store, where: str, use: str, profile: str) -> list[dict
                 "question": f"{use}: for actor {actor}, on {'the whole task' if turn is None else f'turn {turn}'}, the judge "
                             f"scored {j['dimension']}.{j['criterion']} at {j['value']} of 2"
                             + (f", citing {cited}" if cited else "") + ". Is that the right score under the rubric?",
-                "evidence": json.dumps(j["calls"], ensure_ascii=False, indent=2),
+                "evidence": json.dumps(batch.traces[j["trace"]], ensure_ascii=False, indent=2),
                 "model": True, "answers": {j["judge"]["model"]: True}, "judge": j["judge"],
                 "source": {"run": where, "subject": ep.meta.get("endpoint"), "ep_id": ep.ep_id, "metric": j["metric"],
                            "kind": ep.meta.get("row", {}).get("kind"), "stratum": f"scored {j['value']}", "finding": j["id"], "split": ep.split}})

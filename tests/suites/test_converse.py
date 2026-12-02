@@ -224,7 +224,7 @@ async def test_an_actor_with_fewer_turns_than_a_rubric_needs_is_unavailable_and_
     # The budget ends the talk after a's one turn: b never speaks.
     ep = await played(talk({"author": "scripted", "a": SUBJECT, "b": SUBJECT}, 2), fake_turn(["We sail at dawn."], converse.tools))
     scored = await score_episode(suite, ep, None, services, list(findings))
-    unscored = {rubric: sorted((j["actor"], j["criterion"]) for j in found if j.get("unscored") == "unavailable")
+    unscored = {rubric: sorted((j["actor"], j["criterion"]) for j in found.items if j.get("unscored") == "unavailable")
                 for rubric, (_, found) in scored.items()}
     assert asked == ["a"]
     assert unscored == {"world_coherence": [("b", "continuity"), ("b", "visibility")],

@@ -82,7 +82,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -162,6 +162,16 @@ class _Tip:
     tip: dict[str, Any]  # the tip as saved there: what the next checkpoint's change is against
     listed: bool
     ep: weakref.ref[Episode]  # the object those counts are of: another one of the same segment is not its sequel
+
+
+@dataclass
+class JudgmentBatch:
+    items: list[dict[str, Any]] = field(default_factory=list)
+    traces: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+
+def judge_trace_key(actor: str, turn: int | None, use: str) -> str:
+    return json.dumps([actor, turn, use], separators=(",", ":"))
 
 
 class Store:
@@ -504,18 +514,22 @@ class Store:
 
     # -- score rows ------------------------------------------------------------------------
 
-    def put_scores(self, judging: str, rows: list[dict[str, Any]], judgments: list[dict[str, Any]] = ()) -> None:
-        """Add score rows under a judging, each with the judge items that count in it
-        (`judgments` whose `scored` is the row's `ep_id`, in the order given), all in one
-        transaction. A row carries `ep_id` and `scored_at`. Nothing is replaced: the rows an
-        episode had stay, and `_current` says which is read."""
+    def put_scores(self, judging: str, rows: list[dict[str, Any]], judgments: list[dict[str, Any]] = (),
+                   *, traces: dict[str, dict[str, list[dict]]] | None = None) -> None:
+        """Add score rows and their judge items in one transaction.
+
+        Items are grouped by `scored`; traces are keyed by episode and then judgment.
+        The items keep their order. Readers select a row with `_current`.
+        """
         behind: dict[str, list[dict[str, Any]]] = {}
         for j in judgments:
             behind.setdefault(j["scored"], []).append(j)
         with self._write():
             for row in rows:
-                items = behind.get(row["ep_id"])
-                self._add_score(judging, json.dumps(row, ensure_ascii=False), _pack(items) if items else None)
+                ep_id = row["ep_id"]
+                items = behind.get(ep_id)
+                body = {"items": items, "traces": (traces or {}).get(ep_id, {})} if items else None
+                self._add_score(judging, json.dumps(row, ensure_ascii=False), _pack(body) if body else None)
 
     def _add_score(self, judging: str, text: str, items: bytes | None) -> int:
         """One row arriving, as its JSON text, with its judge items packed (None: it has
@@ -566,16 +580,19 @@ class Store:
         return {ep_id: json.loads(row) for ep_id, row in rows.fetchall()}
 
     def judgments(self, judging: str | None = None, scored: str | None = None, superseded: bool = False) -> list[dict[str, Any]]:
-        """The judge items behind the score rows readers take (`_current`), in the order they
-        were asked within a row: under one judging or every one, of every episode or of the
-        one named `scored`. `superseded` gives the items of an episode's other rows as
-        well: everything `copy` would carry."""
+        """Judge items in order, without their rollout traces."""
+        return [item for batch in self.judgment_batches(judging, scored, superseded) for item in batch.items]
+
+    def judgment_batches(self, judging: str | None = None, scored: str | None = None,
+                         superseded: bool = False) -> Iterator[JudgmentBatch]:
+        """Items and traces behind each current score row; include other rows with `superseded`."""
         tests = {"s.profile": judging, "s.ep_id": scored}
         rows = self.db.execute(
             "SELECT j.body FROM judgments j JOIN scores s ON s.id = j.score WHERE " + ("1" if superseded else _current("s"))
             + "".join(f" AND {c} = ?" for c, v in tests.items() if v is not None) + " ORDER BY s.rowid",
             tuple(v for v in tests.values() if v is not None))
-        return [item for r in rows.fetchall() for item in _unpack(r[0])]
+        for (body,) in rows:
+            yield JudgmentBatch(**_unpack(body))
 
     def groups(self, group: str | None = None) -> dict[str, dict[str, Any]]:
         """Every group of rollouts stored here, or the one named: group id -> `size` (the
