@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Brain,
   ChevronRight,
+  Eye,
   FolderOpen,
   MessageSquare,
   Scale,
@@ -17,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   rolloutQuery,
   type Episode,
@@ -30,6 +32,7 @@ import { InspectorJudging, JudgeProfilePicker } from "@/screens/world/inspector-
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
+  actorName,
   basename,
   computeUnifiedDiff,
   isRoleplay,
@@ -150,6 +153,7 @@ export function WorldCompare({
   const [userFileMode, setUserFileMode] = useState<FileMode | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [showThinking, setShowThinking] = useState(false)
+  const [actorLens, setActorLens] = useState<string | undefined>(undefined)
 
   const idxA = siblings.findIndex((r) => r.ep_id === epA)
   const idxB = siblings.findIndex((r) => r.ep_id === epB)
@@ -196,6 +200,28 @@ export function WorldCompare({
 
   const statsA = episodeA && famA ? compactRolloutChip(episodeA, famA) : null
   const statsB = episodeB && famB ? compactRolloutChip(episodeB, famB) : null
+
+  const allActors = useMemo(() => {
+    const seen = new Set<string>()
+    for (const ep of [episodeA, episodeB]) {
+      if (!ep) continue
+      for (const a of Object.keys(ep.actors)) seen.add(a)
+    }
+    return [...seen]
+  }, [episodeA, episodeB])
+
+  const mergedActorNames = useMemo(
+    () => ({ ...(episodeB?.actor_names ?? {}), ...(episodeA?.actor_names ?? {}) }),
+    [episodeA?.actor_names, episodeB?.actor_names],
+  )
+
+  const roleplaySituation = Boolean(
+    situation
+      ? isRoleplay(situation)
+      : famA && isRoleplay({ name: famA.task_id, kind: famA.kind, task_type: null }),
+  )
+  const showActorLens = roleplaySituation && allActors.length > 1
+  const activeActorLens = actorLens && allActors.includes(actorLens) ? actorLens : undefined
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background">
@@ -343,15 +369,51 @@ export function WorldCompare({
                 </>
               )}
               {tab === "conversation" && (
-                <Button
-                  variant={showThinking ? "secondary" : "outline"}
-                  size="xs"
-                  className="h-7 gap-1 px-2 text-xs"
-                  onClick={() => setShowThinking((v) => !v)}
-                >
-                  <Brain className="size-3.5" aria-hidden="true" />
-                  Thinking
-                </Button>
+                <>
+                  {showActorLens && (
+                    <div className="flex items-center gap-1">
+                      <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <Select
+                        value={activeActorLens ?? "__all__"}
+                        onValueChange={(v) => setActorLens(v === "__all__" ? undefined : v)}
+                      >
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <SelectTrigger
+                              size="sm"
+                              className="h-7 w-36 text-xs"
+                              aria-label="View conversation as actor"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">
+                            Filter both transcripts to what this actor could perceive.
+                          </TooltipContent>
+                        </Tooltip>
+                        <SelectContent align="end">
+                          <SelectItem value="__all__" className="text-xs">
+                            All actors
+                          </SelectItem>
+                          {allActors.map((a) => (
+                            <SelectItem key={a} value={a} className="text-xs">
+                              {actorName(a, mergedActorNames)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <Button
+                    variant={showThinking ? "secondary" : "outline"}
+                    size="xs"
+                    className="h-7 gap-1 px-2 text-xs"
+                    onClick={() => setShowThinking((v) => !v)}
+                  >
+                    <Brain className="size-3.5" aria-hidden="true" />
+                    Thinking
+                  </Button>
+                </>
               )}
             </div>
           </div>
@@ -419,7 +481,13 @@ export function WorldCompare({
                     <CompareColumnHeader side={side} label={label} status={ep.status} stats={stats} />
                     <div className="min-h-0 flex-1 overflow-y-auto">
                       {pane === "conversation" ? (
-                        <TrajectoryTimeline family={fam} episode={ep} showThinking={showThinking} compact />
+                        <TrajectoryTimeline
+                          family={fam}
+                          episode={ep}
+                          actorLens={activeActorLens}
+                          showThinking={showThinking}
+                          compact
+                        />
                       ) : (
                         <InspectorJudging
                           worldName={worldName}
