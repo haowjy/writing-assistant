@@ -6,7 +6,7 @@ the episode its other metrics."""
 import json
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from writing_assistant import cli
@@ -58,7 +58,7 @@ def test_wa_bench_run_refuses_a_hosted_subject_for_local_dev(local_dev_row):
 def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(local_dev_row, monkeypatch):
     sent = []
 
-    def endpoint(request: httpx.Request) -> httpx.Response:  # the local subject, over the real client
+    def endpoint(request: httpx2.Request) -> httpx2.Response:  # the local subject, over the real client
         sent.append(request.url.host)
         if len(sent) == 1:
             call = {"id": "c1", "type": "function", "function": {"name": "write", "arguments": json.dumps(
@@ -66,7 +66,7 @@ def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(loc
             message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": "Sharpened paragraph two."}, "stop"
-        return httpx.Response(200, json={"id": "local", "model": "local", "created": 0, "object": "chat.completion",
+        return httpx2.Response(200, json={"id": "local", "model": "local", "created": 0, "object": "chat.completion",
                                          "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
 
     models = local_dev_row / "models.toml"  # the eval profile's edit_pair judge on a hosted endpoint
@@ -74,7 +74,7 @@ def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(loc
     client = LLMClient(models)
     provider = agent_models.OpenAIProvider
     monkeypatch.setattr(agent_models, "OpenAIProvider", lambda **kwargs: provider(
-        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(endpoint)),
+        **kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(endpoint)),
     ))
     monkeypatch.setattr(directory, "LLMClient", lambda models: client)
     out = local_dev_row / "run"

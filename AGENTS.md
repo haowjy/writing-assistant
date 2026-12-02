@@ -72,8 +72,8 @@ Two rules live in `run/`:
 - Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server is
   in process and exposes only that actor's tools. All actors use the task kind's temperature
   (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
-  context window). Compaction reserves output room once, using the endpoint's configured
-  context window and optional budget. Request or output cutoffs truncate the episode.
+  context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
+  Request or output cutoffs truncate the episode.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it
@@ -147,8 +147,7 @@ imports `cn` from an npm package named `cn`; point it back at `@/lib/utils` and 
 
 `--judges none` names no judge: with no judge served, `run` plays, saves and scores only what
 needs no model judge (the judged metrics print as unscored "unavailable"), and `score
---judges eval` judges the saved run once a judge is up. run.json `served` records the weights
-file and engine build that answered, so a number names the build it holds for.
+--judges eval` judges the saved run once a judge is up. run.json `served` records the model name returned by the endpoint (the weights file for llama.cpp).
 `GUARDRAILS_LIMIT=N` runs N items per guardrail tool and writes no `guardrails.json`: check
 a new endpoint with it before a full run.
 
@@ -166,8 +165,7 @@ with exit 1, what was saved staying resumable.
 ## How episodes are stored
 
 A run directory is `run.json` (the run's identity, its random `id`, one entry per
-invocation, the USD hosts reported, and `served`: the weights file and engine build that
-answered), `store.db`, `log.jsonl`, `errors.jsonl` and `run.lock`. Episodes and their score
+invocation, the USD hosts reported, and `served`: what the endpoint named in its replies), `store.db`, `log.jsonl`, `errors.jsonl` and `run.lock`. Episodes and their score
 rows are in `store.db` (SQLite; `episode/segments.py` has the model and the rules,
 `design/branch-store.md` and `design/buildout.md` in the work item `project-reorientation`
 the reasons).
