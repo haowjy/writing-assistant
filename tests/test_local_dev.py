@@ -15,6 +15,7 @@ from writing_assistant.episode import store
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import LocalOnly, local_only
 from writing_assistant.llm.client import LLMClient
+from writing_assistant.llm import models as agent_models
 
 MODELS_TOML = Path(__file__).resolve().parents[1] / "models.toml"
 ROW = {"task_id": "ld-1", "suite": "3", "kind": "critique_edit", "split": "dev", "work_ids": [], "payload": {
@@ -60,17 +61,21 @@ def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(loc
     def endpoint(request: httpx.Request) -> httpx.Response:  # the local subject, over the real client
         sent.append(request.url.host)
         if len(sent) == 1:
-            call = {"id": "c1", "type": "function", "function": {"name": "episode_write", "arguments": json.dumps(
+            call = {"id": "c1", "type": "function", "function": {"name": "write", "arguments": json.dumps(
                 {"path": "passage.md", "text": "One.\n\nTwo, and the engine coughed.\n\nThree.", "rev": 1})}}
             message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": "Sharpened paragraph two."}, "stop"
-        return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": finish}], "usage": {}})
+        return httpx.Response(200, json={"id": "local", "model": "local", "created": 0, "object": "chat.completion",
+                                         "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
 
     models = local_dev_row / "models.toml"  # the eval profile's edit_pair judge on a hosted endpoint
     models.write_text(MODELS_TOML.read_text().replace('edit_pair = "qwen3-32b-mini"', 'edit_pair = "hy4"', 1))
     client = LLMClient(models)
-    client._http = httpx.AsyncClient(transport=httpx.MockTransport(endpoint))
+    provider = agent_models.OpenAIProvider
+    monkeypatch.setattr(agent_models, "OpenAIProvider", lambda **kwargs: provider(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(endpoint)),
+    ))
     monkeypatch.setattr(directory, "LLMClient", lambda models: client)
     out = local_dev_row / "run"
     cli.main(["--models", str(models), "run", "--suite", "3", "--split", "local_dev",

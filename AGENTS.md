@@ -18,11 +18,10 @@ packages are layered and `tests/test_layering.py` enforces the direction; the la
 the four protocols are in `plan/benchmark-code.md` §2 of the work item
 `project-reorientation` (`meridian context --name work` gives its folder). The suite protocol
 changed since: a suite keeps no state outside the episode, and its `next_delivery(ep,
-last_reply)` is one step that `suites.play()`, the only loop, drives. A driver rebuilds its
-conversation from the episode at `open()`, so an episode saved when a delivery returns
-continues as the original would have.
+last_reply)` is one step that `suites.play()`, the only loop, drives. The harness rebuilds each actor's
+conversation from the episode, so play resumes or forks at a delivery checkpoint.
 
-`run/` sits between `suites`/`drivers` and `cli`. `Runner.play` saves a group of episodes
+`run/` sits between `suites`/`harness` and `cli`. `Runner.play` saves a group of episodes
 before play and each time a delivery returns, and closes them together; `run/directory.py`
 is the one way a run directory is claimed (`open_run`); `run/control.py` is the controller.
 Anything that needs episodes played (a generation loop, a trainer) calls `run`, never `cli`.
@@ -70,13 +69,11 @@ Two rules live in `run/`:
   Thinking is never replayed to a model and never counted as the reply. `report --baseline`
   refuses two runs whose episodes used a cast name, other than `subject`, played by
   different models; the page's side-by-side screen does not check.
-- The ten `base-*` stores were written when a run overwrote its subject's actors with its
-  endpoint; `Runner.rollouts` puts `subject` back on those actors, and that line goes when
-  the stores do.
-- An actor that is not the subject's is driven through `direct` whatever `--driver` is. What
-  an actor samples with is the episode's when `setup` gave it (`state["sampling"][actor]`), so
-  the other actors keep their limits whatever `--max-tokens` a run has; otherwise the
-  temperature is the task kind's or 0.7, and the limits are the run's.
+- Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server is
+  in process and exposes only that actor's tools. All actors use the task kind's temperature
+  (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
+  context window). Compaction reserves output room once, using the endpoint's configured
+  context window and optional budget. Request or output cutoffs truncate the episode.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it
@@ -162,7 +159,7 @@ the value, so `--where "author=Austen, Jane,mode=instruction"` works.
 `run` defaults to the `dev` split; `test` is held out and never used to choose anything, so
 `--split test` also needs `--held-out-test` and every such run is logged in
 `test-split-uses.jsonl` (in the data directory). A run directory is resumable (same
-`--out`); a resume with another identity (suite, driver, endpoint, model, split,
+`--out`); a resume with another identity (suite, endpoint, model, split,
 `--max-tokens`, `--cast`) is refused, and an HTTP 401/402/403 from a host stops the run
 with exit 1, what was saved staying resumable.
 
@@ -175,11 +172,9 @@ rows are in `store.db` (SQLite; `episode/segments.py` has the model and the rule
 `design/branch-store.md` and `design/buildout.md` in the work item `project-reorientation`
 the reasons).
 
-- The store's format is a count of steps that only add (`PRAGMA user_version`, now 3). A
-  writer that opens an older store brings it up to date in place, in one transaction; a
-  reader changes no file and refuses an older store, saying to `score` or `run` it once. A
-  change that cannot be made by adding is a new store with no reader for the old one.
-  Format 1 kept score rows in JSONL files beside the store: nothing reads those now.
+- The store uses format 4. Regenerate older stores: this build cannot read them. A call
+  holds its new request and response in PydanticAI's message format, and a replacement
+  history only when compaction changed it. Thinking stays on the trace, not in the replay.
 - An episode is a **segment**: its own part of a log, stored after a parent segment or none.
   `Episode.parent` means only that; `Episode` itself keeps no history.
 - `run` saves each episode before play and every time a delivery returns (**turn

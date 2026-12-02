@@ -101,7 +101,6 @@ export type Judgment = {
   covers?: "task" | { turn: number }
   actor?: string | null
   /** legacy name of `actor`, in records written before the rename */
-  seat?: string | null
   turn_cites?: { turn: number; note: string }[]
 }
 
@@ -399,15 +398,10 @@ export type WorldSituation = {
   request: string | null
   parent_ep: string | null
   extra_files: string[]
-  /** actor -> cast ("subject", "scripted", or an endpoint) */
-  actors?: Record<string, string>
-  /** legacy name of `actors` */
-  seats?: Record<string, string>
-  actors_info?: SituationActor[]
+  actors_info: SituationActor[]
   actor_names: Record<string, string>
   file_acl: Record<string, string[]>
   max_turns: number | null
-  sampling: Record<string, unknown>
   rubrics: string[]
   files: string[]
   groups: WorldGroup[]
@@ -520,7 +514,6 @@ export type WorldEpisodeMeta = {
   model: string | null
   run: string | null
   cast: Record<string, CastEntry>
-  sampling: Record<string, unknown>
   ended_by: string | null
   max_turns: number | null
   rollout_of: [string, number] | null
@@ -536,14 +529,17 @@ export type WorldFamily = Family & {
   world_meta: WorldEpisodeMeta
 }
 
-export type RawCallMessage = {
-  role: string
+export type RawCallPart = {
+  part_kind: string
   content?: unknown
-  tool_calls?: unknown[]
   tool_call_id?: string
-  name?: string
-  reasoning_content?: string
-  [k: string]: unknown
+  tool_name?: string
+  args?: unknown
+}
+
+export type RawCallMessage = {
+  kind: "request" | "response"
+  parts: RawCallPart[]
 }
 
 export type RawCallRecord = {
@@ -556,7 +552,9 @@ export type RawCallRecord = {
   finish_reason: string | null
   usage: Record<string, number> | null
   tools_advertised: string[]
-  messages: RawCallMessage[]
+  request: RawCallMessage[]
+  model_response: RawCallMessage | null
+  history: RawCallMessage[] | null
   reasoning: string | null
   response: string
   tool_calls: { id?: string; name?: string; arguments?: unknown }[]

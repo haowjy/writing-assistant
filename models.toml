@@ -3,7 +3,7 @@
 # kind: "openai" (chat completions), "openai-embeddings", "anthropic".
 # Optional per endpoint: local = true (may receive local_dev text; absent means hosted),
 # cutoff (training cutoff, for post-cutoff familiarity at report time), timeout (s),
-# concurrency (requests in flight, default 16), context_window (tokens per slot),
+# concurrency (requests in flight, default 16), context_window (usable tokens), budget_tokens (compaction budget, default 400000),
 # params (extra request-body fields),
 # thinking ("trace" when the reasoning the host returns is the model's own, "summary" when
 # it is the host's summary of it; absent when it returns none or nobody has looked). It is
@@ -32,19 +32,19 @@ concurrency = 1
 kind = "openai"
 base_url = "http://127.0.0.1:18083/v1"
 model = "Qwen3.5-9B-Q8_0.gguf"
-context_window = 32768
+context_window = 131072
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 2
 
 [endpoints.gemma-4-26b]             # llmpick start gemma-4-26b-qat
 kind = "openai"
 base_url = "http://127.0.0.1:18084/v1"
 model = "gemma-4-26B_q4_0-it.gguf"
-context_window = 32768
+context_window = 131072
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 2
 
 # -- subjects on DeepInfra: fallbacks only (DECISIONS #11, #13) ----------------------------
 
@@ -89,7 +89,7 @@ model = "qwen3-14b"
 context_window = 24576
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 1
 params = { chat_template_kwargs = { enable_thinking = false } }
 
 [endpoints.qwen3-embed-mini]

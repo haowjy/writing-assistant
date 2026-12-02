@@ -44,7 +44,7 @@ async def run_world(args: argparse.Namespace) -> int:
                  else f"--world {args.world}: no situations; `wa-bench situate --world {args.world}` adds one")
     work = [Work(args.world, name, args.rollouts, args.round) for name in names]
     settings = Settings(endpoint=args.endpoint, cast=args.cast, max_tokens=args.max_tokens, concurrency=args.concurrency,
-                        driver=args.driver, models=args.models, runs=Path(args.out or "runs"), held_out_test=args.held_out_test)
+                        models=args.models, runs=Path(args.out or "runs"), held_out_test=args.held_out_test)
     try:
         groups = await play_groups(lib, work, settings)
     except Unplayed as e:

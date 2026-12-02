@@ -1,23 +1,6 @@
-"""`LLMClient`: chat and embeddings over endpoints named in models.toml. Client only; the
-relay that harnesses call lives in drivers/serve.py.
+"""One-shot judge chat and embeddings over endpoints named in models.toml.
 
-Messages and tools use one neutral shape whatever the endpoint:
-- messages are OpenAI chat messages: `system` / `user` / `assistant` (optional
-  `tool_calls: [{id, type: "function", function: {name, arguments: <JSON text>}}]`) /
-  `tool` (`tool_call_id`, `content`). `assistant_message(record)` turns a CallRecord back
-  into the assistant message to append.
-- a tool is `{"name", "description", "parameters"}` (the schema in a tool table).
-A `CallRecord` comes back with `actor=""` and `turn_idx=None`; a driver fills them in.
-Server responses are untrusted: missing `usage` gives `{}`, tool-call arguments may arrive as
-JSON text or an object, and arguments that are not valid JSON are kept as the raw string (the
-tool's validator then refuses them).
-
-Thinking never reaches `CallRecord.response`: a host's `reasoning_content` and an inline
-`<think>...</think>` block both go to `CallRecord.reasoning`, so scorers, judges and the next
-actor see only the reply, and the saved call still has the thinking.
-
-Inside `episode.store.local_only()` (the guard on `local_dev` text), every chat and embed
-call to an endpoint without `local = true` raises `LocalOnly` before anything is sent.
+The local_only guard refuses to send local_dev text to hosted endpoints.
 """
 
 from __future__ import annotations
@@ -51,19 +34,9 @@ ACCOUNT_STATUSES = (401, 402, 403)  # the key or the account, not this request: 
 _FINISH = {
     "stop": "stop", "end_turn": "stop", "stop_sequence": "stop", "eos": "stop",
     "length": "length", "max_tokens": "length", "model_length": "length",
-    "tool_calls": "tool_calls", "tool_use": "tool_calls", "function_call": "tool_calls",
+    "tool_calls": "tool_call", "tool_use": "tool_call", "function_call": "tool_call",
     "content_filter": "refusal", "refusal": "refusal",
 }
-
-class UnparseableToolCall(RuntimeError):
-    """llama.cpp's server answers HTTP 500 when the model's tool-call arguments are not valid
-    JSON. That is the model's output, not a server fault, and the driver seeds sampling, so a
-    retry draws the same call: `_post` raises this at once and the chat adapter records the
-    call as ended with `unparseable_tool_call`."""
-
-
-UNPARSEABLE_TOOL_CALL = "Failed to parse tool call arguments"
-
 
 class AccountError(RuntimeError):
     """The host refused the account (401, 402, 403): every later call would fail the same
@@ -103,7 +76,6 @@ class LLMClient:
         async with self._slot(endpoint):
             rec = await adapter(self._client(), ep, self._headers(ep), messages, tools, temperature, max_tokens, seed)
         rec.endpoint = endpoint
-        rec.messages = list(messages)
         self.spent[endpoint] = self.spent.get(endpoint, 0.0) + rec.usage.get("cost_usd", 0.0)
         if served := rec.ext.get("served"):
             self.served.setdefault(endpoint, set()).add(served)
@@ -159,24 +131,6 @@ class LLMClient:
         return {"Authorization": f"Bearer {key}"}
 
 
-def assistant_message(rec: CallRecord) -> dict[str, Any]:
-    """The assistant message a CallRecord adds to the conversation (neutral shape)."""
-    msg: dict[str, Any] = {"role": "assistant", "content": rec.response or None}
-    if rec.tool_calls:
-        msg["tool_calls"] = [
-            {
-                "id": c["id"],
-                "type": "function",
-                "function": {
-                    "name": c["name"],
-                    "arguments": c["arguments"] if isinstance(c["arguments"], str) else json.dumps(c["arguments"]),
-                },
-            }
-            for c in rec.tool_calls
-        ]
-    return msg
-
-
 def _parse_args(raw: Any) -> Any:
     if not isinstance(raw, str):
         return raw
@@ -202,8 +156,6 @@ async def _post(http: httpx.AsyncClient, url: str, headers: dict, body: dict, ti
             log.warning("%s: %s; retry %d in %.0fs", url, type(e).__name__, attempt, wait)
             await asyncio.sleep(wait)
             continue
-        if resp.status_code == 500 and UNPARSEABLE_TOOL_CALL in resp.text:
-            raise UnparseableToolCall(f"HTTP 500 from {url}: {resp.text[:300]}")
         if resp.status_code == 429 or resp.status_code >= 500:
             if attempt == RETRIES:
                 resp.raise_for_status()
@@ -252,10 +204,7 @@ async def _openai_compat(http, ep, headers, messages, tools, temperature, max_to
     if tools:
         body["tools"] = [{"type": "function", "function": t} for t in tools]
     body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
-    try:
-        data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
-    except UnparseableToolCall as e:
-        return CallRecord(response="", finish_reason="unparseable_tool_call", ext={"error": str(e)})
+    data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0].get("message"), dict):
         raise ValueError(f"{ep['model']}: response has no message: {str(data)[:300]}")

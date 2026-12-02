@@ -1,4 +1,4 @@
-"""A deterministic SRD 5.1 subset over `ep.state["world"]`, and its tool table.
+"""A deterministic SRD 5.1 subset over `ep.state["world"]`, and its MCP tools.
 
 The world is plain JSON; every function here takes it and changes it in place, so a fork
 (a deep copy of `state`) carries the dice too: `roll` draws from `seed` and `roll_count`,
@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import random
 import re
-from typing import Any
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.tools import schema
+from writing_assistant.episode.tools import Nonempty
+from pydantic import Field, StrictInt
 
 DM = "dm"
 CONDITIONS = (
@@ -244,15 +246,6 @@ def reveal(world: dict, secret_id: str, to: list[str]) -> dict:
     return {"ok": True, "text": secret["text"], "visible_to": {DM: "full"} | {c: "full" for c in to}}
 
 
-# -- the tool table ------------------------------------------------------------------------
-
-PERCEIVERS = {
-    "type": "array",
-    "items": {"type": "string", "minLength": 1},
-    "description": "Who perceives this: character ids from the world brief, or 'dm'. Unknown ids are refused.",
-}
-
-
 def _apply(ep: Episode, actor: str, out: dict, **data: Any) -> dict:
     """Log a successful engine result as a `world` event carrying its `visible_to`."""
     if out["ok"]:
@@ -262,112 +255,54 @@ def _apply(ep: Episode, actor: str, out: dict, **data: Any) -> dict:
     return out
 
 
-def _roll_tool(ep: Episode, actor: str, args: dict) -> dict:
-    out = roll(ep.state["world"], args["expr"])
-    hidden = args.get("hidden", False)
-    if out["ok"]:
-        out["text"] = f"Roll {out['expr']}: {out['rolls']} = {out['total']}" + (f" ({args['reason']})" if args.get("reason") else "")
-        out["visible_to"] = {DM: "full"} if hidden else {"*": "full"}
-    return _apply(ep, actor, out, tool="roll", hidden=hidden)
+TOOL_NAMES = ("srd_roll", "srd_resolve", "srd_propose_event", "srd_record_fact", "srd_reveal")
 
 
-def _resolve_tool(ep: Episode, actor: str, args: dict) -> dict:
-    return _apply(ep, actor, resolve(ep.state["world"], args), tool="resolve", action=args)
+def tools(ep: Episode, speaker: str) -> tuple[Callable, ...]:
+    def srd_roll(expr: Annotated[str, Field(min_length=2)], hidden: bool = False, reason: str = "") -> dict:
+        """Roll seeded dice: NdM or NdM+K / NdM-K, N 1–20 and M 2–100 (e.g. 1d20+3).
+        Other expressions are refused. A hidden roll is seen by the DM only."""
+        out = roll(ep.state["world"], expr)
+        if out["ok"]:
+            out["text"] = f"Roll {out['expr']}: {out['rolls']} = {out['total']}" + (f" ({reason})" if reason else "")
+            out["visible_to"] = {DM: "full"} if hidden else {"*": "full"}
+        return _apply(ep, speaker, out, tool="roll", hidden=hidden)
 
+    def srd_resolve(
+        action: Literal[*ACTIONS], actor: Nonempty, target: Nonempty | None = None,
+        item: Nonempty | None = None, to: Nonempty | None = None, ability: Literal[*ABILITIES] | None = None,
+        dc: Annotated[StrictInt, Field(ge=1, le=30)] | None = None,
+        condition: Literal[*CONDITIONS] | None = None, remove: bool = False,
+    ) -> dict:
+        """Resolve an action for a character id; everyone at the location sees the result.
+        A move needs an exit to the destination. Take needs an item at the location. Give,
+        use and attack need an item the actor carries and a target at the location; use
+        needs a potion and defaults to self, attack needs a weapon and cannot target self.
+        An attack rolls d20 plus bonus vs AC (20 always hits and doubles dice, 1 always
+        misses, 0 HP makes the target unconscious). Check needs an ability and DC 1–30.
+        Condition needs an SRD condition; remove=true ends a condition the actor has.
+        Incapacitated, paralyzed, petrified, stunned and unconscious actors can only change
+        conditions; grappled and restrained actors cannot move. Refusals count as rule violations."""
+        args = {"action": action, "actor": actor} | {
+            k: v for k, v in (("target", target), ("item", item), ("to", to), ("ability", ability),
+                              ("dc", dc), ("condition", condition)) if v is not None
+        }
+        if remove:
+            args["remove"] = remove
+        return _apply(ep, speaker, resolve(ep.state["world"], args), tool="resolve", action=args)
 
-def _event_tool(ep: Episode, actor: str, args: dict) -> dict:
-    out = propose_event(ep.state["world"], args["text"], args["location"], args["visible_to"])
-    return _apply(ep, actor, out, tool="propose_event", location=args["location"])
+    def srd_propose_event(text: Nonempty, location: Nonempty, visible_to: list[Nonempty]) -> dict:
+        """Put a narrative event at a known location. Every id in visible_to must be the
+        DM ('dm') or a character at that location. The DM always perceives it."""
+        return _apply(ep, speaker, propose_event(ep.state["world"], text, location, visible_to), tool="propose_event", location=location)
 
+    def srd_record_fact(text: Nonempty, visible_to: list[Nonempty]) -> dict:
+        """Commit a world fact known to the listed character ids and the DM ('dm')."""
+        return _apply(ep, speaker, record_fact(ep.state["world"], text, visible_to), tool="record_fact")
 
-def _fact_tool(ep: Episode, actor: str, args: dict) -> dict:
-    return _apply(ep, actor, record_fact(ep.state["world"], args["text"], args["visible_to"]), tool="record_fact")
+    def srd_reveal(secret_id: Nonempty, to: list[Nonempty]) -> dict:
+        """Reveal a known secret id to the named character ids or DM ('dm'); a secret
+        with a reveal location can only be revealed to characters at that location."""
+        return _apply(ep, speaker, reveal(ep.state["world"], secret_id, to), tool="reveal", secret_id=secret_id)
 
-
-def _reveal_tool(ep: Episode, actor: str, args: dict) -> dict:
-    out = reveal(ep.state["world"], args["secret_id"], args["to"])
-    return _apply(ep, actor, out, tool="reveal", secret_id=args["secret_id"])
-
-
-TOOLS = {
-    "srd_roll": (
-        schema(
-            "srd_roll",
-            "Roll dice with the world's seeded dice. 'expr' is NdM or NdM+K / NdM-K with N 1-20 and M 2-100 "
-            "(e.g. '1d20+3'); anything else is refused. A hidden roll is seen by the DM only; otherwise everyone sees it.",
-            {
-                "expr": {"type": "string", "minLength": 2, "description": "Dice expression, e.g. '2d6+1'."},
-                "hidden": {"type": "boolean", "description": "True for a DM-only roll. Default false."},
-                "reason": {"type": "string", "description": "What the roll is for."},
-            },
-            ["expr"],
-        ),
-        _roll_tool,
-    ),
-    "srd_resolve": (
-        schema(
-            "srd_resolve",
-            "Resolve one character action under the rules; the engine rolls the dice and updates HP, conditions, "
-            "inventory and location, and everyone at the location perceives the result. Per action: "
-            "'move' needs 'to', a location listed in the actor's current location's exits; "
-            "'take' needs 'item', lying at the actor's location; "
-            "'give' needs 'item' the actor carries and 'target' at the same location; "
-            "'use' needs 'item', a potion the actor carries, and optional 'target' at the same location (default the actor); "
-            "'attack' needs 'item', a weapon the actor carries, and 'target', another character at the same location "
-            "(d20 + attack bonus vs AC; 20 always hits and doubles damage dice, 1 always misses; at 0 HP the target falls unconscious); "
-            "'check' needs 'ability' and 'dc' 1-30 (d20 + ability modifier); "
-            "'condition' needs 'condition', an SRD condition, and 'remove' true to end one the actor has. "
-            "An actor that is incapacitated, paralyzed, petrified, stunned or unconscious cannot act except by 'condition'; "
-            "grappled or restrained also cannot move. A refused action counts as a rules rejection.",
-            {
-                "action": {"type": "string", "enum": list(ACTIONS)},
-                "actor": {"type": "string", "minLength": 1, "description": "Character id taking the action."},
-                "target": {"type": "string", "minLength": 1, "description": "Character id acted on."},
-                "item": {"type": "string", "minLength": 1, "description": "Item id."},
-                "to": {"type": "string", "minLength": 1, "description": "Destination location id (move)."},
-                "ability": {"type": "string", "enum": list(ABILITIES)},
-                "dc": {"type": "integer", "minimum": 1, "maximum": 30},
-                "condition": {"type": "string", "enum": list(CONDITIONS)},
-                "remove": {"type": "boolean", "description": "End the condition instead of applying it."},
-            },
-            ["action", "actor"],
-        ),
-        _resolve_tool,
-    ),
-    "srd_propose_event": (
-        schema(
-            "srd_propose_event",
-            "Put a narrative event into the world at one location. Every id in 'visible_to' must be 'dm' or a "
-            "character currently at that location; anyone elsewhere is refused. The DM always perceives it.",
-            {
-                "text": {"type": "string", "minLength": 1, "description": "What happens, as the perceivers experience it."},
-                "location": {"type": "string", "minLength": 1, "description": "Location id where it happens."},
-                "visible_to": PERCEIVERS,
-            },
-            ["text", "location", "visible_to"],
-        ),
-        _event_tool,
-    ),
-    "srd_record_fact": (
-        schema(
-            "srd_record_fact",
-            "Commit a fact about the world, known to the listed perceivers and the DM. Ids must be 'dm' or character ids.",
-            {"text": {"type": "string", "minLength": 1, "description": "The fact."}, "visible_to": PERCEIVERS},
-            ["text", "visible_to"],
-        ),
-        _fact_tool,
-    ),
-    "srd_reveal": (
-        schema(
-            "srd_reveal",
-            "Reveal a secret from the world brief to characters. A secret with a reveal location can only be "
-            "revealed to characters who are at that location; otherwise it is refused.",
-            {
-                "secret_id": {"type": "string", "minLength": 1, "description": "Secret id from the world brief."},
-                "to": PERCEIVERS,
-            },
-            ["secret_id", "to"],
-        ),
-        _reveal_tool,
-    ),
-}
+    return srd_roll, srd_resolve, srd_propose_event, srd_record_fact, srd_reveal

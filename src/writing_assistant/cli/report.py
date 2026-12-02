@@ -128,7 +128,6 @@ def build_report(run_dir: Path, judges: str, keys: list[str], where: str | None,
     suite = SUITES[info["suite"]]
     codes = sorted({i["code"] for i in info.get("invocations", [])} or {info.get("code", "unknown")})
     header = [f"run {run_dir.name}: suite {info['suite']}, endpoint {info['endpoint']} ({info['model']}), "
-              f"driver {info['driver']}{' (direct: reported apart from harness runs)' if info.get('reported_apart') else ''}, "
               f"split {info['split']}, played by code {', '.join(codes)}, judges {judges}"]  # the rubric is each block's
     if still_open := len(open_episodes(run_dir)):
         header.append(f"{'1 episode is' if still_open == 1 else f'{still_open} episodes are'} open and in no number below: "

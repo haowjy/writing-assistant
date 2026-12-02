@@ -381,11 +381,11 @@ function ActorTurnMessage({
           failedTools.push({ callIdx: c.call_idx, tool: tc })
           continue
         }
-        if (tc.name === "episode_read" && path) {
+        if (tc.name === "read" && path) {
           if (!readPaths.includes(path)) readPaths.push(path)
-        } else if (tc.name === "episode_list") {
+        } else if (tc.name === "list_files") {
           listed = true
-        } else if ((tc.name === "episode_write" || tc.name === "episode_edit") && path) {
+        } else if ((tc.name === "write" || tc.name === "edit") && path) {
           if (!editedPaths.includes(path)) editedPaths.push(path)
         } else if (tc.name !== "say_to") {
           otherTools.push({ callIdx: c.call_idx, tool: tc })
@@ -571,7 +571,7 @@ function ActorTurnMessage({
       {/* Failed tools & call errors ALWAYS stay visible inline (for the viewed actor or All actors) */}
       {showInternals && summary.failedTools.map(({ callIdx, tool }, i) => {
         const args = tool.arguments && typeof tool.arguments === "object" ? (tool.arguments as Record<string, unknown>) : {}
-        const rawRecipients = args.actors ?? args.seats
+        const rawRecipients = args.actors
         const target =
           tool.name === "say_to" && Array.isArray(rawRecipients)
             ? `(${rawRecipients.join(", ")})`

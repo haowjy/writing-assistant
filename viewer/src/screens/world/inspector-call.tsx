@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
-import { callQuery, type Episode, type RawCallMessage } from "@/lib/api"
+import { callQuery, type Episode, type RawCallPart } from "@/lib/api"
 import {
   actorName,
   finishReasonBadgeClass,
@@ -25,12 +25,14 @@ function messageText(content: unknown): string {
   }
 }
 
-function roleBadgeClass(role: string): string {
-  if (role === "system") return "border-border bg-muted text-foreground"
-  if (role === "user") return "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-400"
-  if (role === "assistant") return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-  if (role === "tool") return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-  return "border-border bg-muted text-muted-foreground"
+const partLabels: Record<string, string> = {
+  "system-prompt": "System",
+  "user-prompt": "User",
+  "tool-return": "Tool result",
+  "retry-prompt": "Retry",
+  "tool-call": "Tool call",
+  text: "Reply",
+  thinking: "Reasoning",
 }
 
 export function InspectorCall({
@@ -187,18 +189,28 @@ export function InspectorCall({
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                  Request messages
+                  Request parts
                 </h3>
                 <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                  {data.messages.length}
+                  {data.request.flatMap((message) => message.parts).length}
                 </span>
               </div>
               <ol className="space-y-2">
-                {data.messages.map((msg, i) => (
-                  <RawMessageCard key={i} index={i} message={msg} />
+                {data.request.flatMap((message) => message.parts).map((part, i) => (
+                  <RawPartCard key={i} part={part} />
                 ))}
               </ol>
             </div>
+            {data.history !== null && (
+              <details>
+                <summary className="cursor-pointer text-xs font-medium">Compacted history</summary>
+                <ol className="mt-2 space-y-2">
+                  {data.history.flatMap((message) => message.parts).map((part, i) => (
+                    <RawPartCard key={i} part={part} />
+                  ))}
+                </ol>
+              </details>
+            )}
           </>
         )}
       </div>
@@ -295,67 +307,19 @@ function ModelOutputSection({
   )
 }
 
-function RawMessageCard({ index, message }: { index: number; message: RawCallMessage }) {
-  const body = messageText(message.content)
-  const isLong = body.length > 500
-  const [expanded, setExpanded] = useState(!isLong)
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : []
-
+function RawPartCard({ part }: { part: RawCallPart }) {
+  const body = messageText(part.content ?? part.args)
   return (
     <li className="rounded-md border bg-card text-xs">
       <div className="flex items-center gap-2 border-b bg-muted/20 px-2.5 py-1.5">
-        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">#{index}</span>
-        <Badge variant="outline" className={`h-4 px-1.5 font-mono text-[10px] ${roleBadgeClass(message.role)}`}>
-          {message.role}
+        <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+          {partLabels[part.part_kind] ?? part.part_kind}
         </Badge>
-        {message.name && <span className="font-mono text-[11px] text-muted-foreground">{message.name}</span>}
-        {message.tool_call_id && (
-          <span className="truncate font-mono text-[10px] text-muted-foreground">
-            id:{message.tool_call_id}
-          </span>
-        )}
-        <span className="ml-auto font-mono text-[10px] text-muted-foreground tabular-nums">
-          {body.length.toLocaleString("en")} chars
-        </span>
-        {isLong && (
-          <button
-            type="button"
-            onClick={() => setExpanded((e) => !e)}
-            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
-          >
-            <ChevronDown
-              className={`size-3 transition-transform ${expanded ? "rotate-180" : ""}`}
-              aria-hidden="true"
-            />
-            {expanded ? "Collapse" : "Expand"}
-          </button>
-        )}
+        {part.tool_name && <span className="font-mono text-[11px]">{part.tool_name}</span>}
       </div>
-
-      <div className="space-y-2 p-2.5">
-        {body ? (
-          <pre
-            className={`font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word ${
-              expanded ? "" : "line-clamp-5 text-muted-foreground"
-            }`}
-          >
-            {body}
-          </pre>
-        ) : (
-          !toolCalls.length && <span className="text-[11px] text-muted-foreground">(empty content)</span>
-        )}
-
-        {toolCalls.length > 0 && (
-          <div className="space-y-1 border-t pt-2">
-            <div className="font-mono text-[10px] text-muted-foreground uppercase">
-              tool_calls ({toolCalls.length})
-            </div>
-            <pre className="max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-              {JSON.stringify(toolCalls, null, 2)}
-            </pre>
-          </div>
-        )}
-      </div>
+      <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+        {body || "(empty content)"}
+      </pre>
     </li>
   )
 }

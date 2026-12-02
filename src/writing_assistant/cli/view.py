@@ -56,7 +56,7 @@ from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, t
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS, render as render_judge_record
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run import ERRORS_FILE, row_meta
-from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, converse, listed_rubrics, play
+from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
 
 # The built page; any path that is not an API call or a built file is the page's own route.
 DIST = Path(__file__).with_name("view_dist")
@@ -210,25 +210,20 @@ def _tool_result(content: Any) -> dict[str, Any] | None:
 def _turns(ep: Episode) -> list[dict[str, Any]]:
     """Each delivery with the calls that served it; calls outside a delivery come last."""
     def call_view(call_idx: int, c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
-        # Tool call IDs can repeat. Read the events from this call's own span, or
-        # the results appended to its messages before the next call by this actor.
         end = following.at_event if following is not None else len(ep.events)
         events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
-        replies = {}
-        if following is not None and following.actor == c.actor and following.messages[:len(c.messages)] == c.messages:
-            replies = {m.get("tool_call_id"): m.get("content") for m in following.messages[len(c.messages):] if m.get("role") == "tool"}
         tools = []
         for i, t in enumerate(c.tool_calls):
             event = events[i] if i < len(events) else None
             recorded = None
             if event and event.data.get("name") == t.get("name") and event.data.get("args") == t.get("arguments"):
                 recorded = event.data.get("result")
-            result = _tool_result(recorded if recorded is not None else replies.get(t.get("id")))
+            result = _tool_result(recorded)
             tools.append({"name": t.get("name"), "arguments": t.get("arguments"), "result": result})
         return {"call_idx": call_idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
                 "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning, "response": c.response,
                 "tool_calls": tools, "served": c.ext.get("served"), "error": c.ext.get("error"),
-                "message_count": len(c.messages), "reasoning_chars": len(c.reasoning or ""),
+                "message_count": len(c.request), "reasoning_chars": len(c.reasoning or ""),
                 "response_chars": len(c.response or "")}
 
     calls = [call_view(i, c, ep.calls[i + 1] if i + 1 < len(ep.calls) else None) for i, c in enumerate(ep.calls)]
@@ -246,15 +241,8 @@ def _turns(ep: Episode) -> list[dict[str, Any]]:
 
 
 def _system(ep: Episode) -> dict[str, str]:
-    """Each model actor's system prompt as sent (the first call's), else as set up."""
-    out = {}
-    for actor in sorted(model_actors(ep)):
-        first = next((c for c in ep.calls if c.actor == actor and c.messages), None)
-        if first and first.messages[0].get("role") == "system":
-            out[actor] = first.messages[0].get("content") or ""
-        elif prompt := ep.state.get("system_prompts", {}).get(actor):
-            out[actor] = prompt
-    return out
+    """Each model actor's system prompt."""
+    return ep.state.get("system_prompts", {})
 
 
 def _event_text(e: Any) -> str:
@@ -409,7 +397,7 @@ def _episode_view(ep: Episode, twin_of: str | None, score: dict[str, Any], judgm
     (turns and calls), its files, its scores and the judge items behind them."""
     scene = ep.state.get("scene", {}) if isinstance(ep.state.get("scene"), dict) else {}
     v = {"ep_id": ep.ep_id, "condition": ep.condition, "twin_of": twin_of, "status": ep.status,
-         "failure": ep.failure_reason, "actors": ep.actors, "actor_names": converse.upgrade(ep.state).get("actor_names", {}),
+         "failure": ep.failure_reason, "actors": ep.actors, "actor_names": ep.state.get("actor_names", {}),
          "meta": {k: ep.meta.get(k) for k in
                                                                     ("temperature", "max_tokens", "code", "harness")},
          "system": _system(ep), "written": written(ep), "turns": _turns(ep), "files": _files(ep),
@@ -700,7 +688,7 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
         parent_id = seg_to_id.get(parent_seg) if parent_seg else None
         parent_obj = starts.get(parent_id) or rollouts.get(parent_id) if parent_id else None
         extra_files = sorted(p for p in sit.files if parent_obj is None or sit.files[p] != parent_obj.files.get(p))
-        rows = payload.get("actors") or payload.get("seats") or {}  # "seats" in rows written before the rename
+        rows = payload.get("actors", {})
         heard_by = sit.state.get("heard_by", {})
         out.append({
             "name": name,
@@ -711,17 +699,14 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "request": payload.get("request"),
             "parent_ep": parent_id,
             "extra_files": extra_files,
-            "actors": sit.actors,
-            "seats": sit.actors,  # the page before actors were named so reads this
             "actors_info": [{"id": actor, "name": rows.get(actor, {}).get("name"), "cast": cast,
                              "reads": rows.get(actor, {}).get("reads", []), "heard_by": heard_by.get(actor),
                              "brief_preview": ((b[:160].rstrip() + "…") if len(b) > 160 else (b or None))
                              if (b := (rows.get(actor, {}).get("brief") or "").strip()) else None}
                             for actor, cast in sit.actors.items()],
-            "actor_names": converse.upgrade(sit.state).get("actor_names", {}),
+            "actor_names": sit.state.get("actor_names", {}),
             "file_acl": sit.state.get("file_acl", {}),
             "max_turns": payload.get("max_turns"),
-            "sampling": sit.state.get("sampling", {}),
             "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
             "files": sorted(sit.files),
             "groups": groups,
@@ -852,12 +837,12 @@ def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
         "rubric": rubric,
     }
     if "criterion" in j:
-        actor = j.get("actor") or j.get("seat")  # "seat" in findings stored before the rename
+        actor = j.get("actor")
         covers = j.get("covers")
         where = f"turn {covers['turn'] + 1}" if isinstance(covers, dict) and "turn" in covers else "the whole task"
         v |= {"id": f"{rubric}:{j['id']}", "model": j.get("value"), "metric": f"{rubric}: {j.get('metric')}",  # as the score names it
               "question": f"{j['criterion']}, of {where}" + (f", actor {actor}" if actor else ""),
-              "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "actor": actor, "seat": actor,
+              "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "actor": actor,
               "turn_cites": j.get("cites", []),
               "evidence_refs": [e for e in j.get("evidence", []) if isinstance(e, dict)],
               "cites": [f"turn {c['turn'] + 1}: {c.get('note', '')}" for c in j.get("cites", [])]
@@ -912,7 +897,6 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
             "model": ep.meta.get("model"),
             "run": ep.meta.get("run"),
             "cast": ep.meta.get("cast") or {},
-            "sampling": ep.state.get("sampling") or {},
             "ended_by": (ep.state.get("converse") or {}).get("ended"),
             "max_turns": (ep.state.get("converse") or {}).get("max_turns"),
             "rollout_of": list(ep.rollout_of) if ep.rollout_of else None,
@@ -938,7 +922,9 @@ def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None
         "finish_reason": c.finish_reason,
         "usage": c.usage,
         "tools_advertised": c.tools_advertised,
-        "messages": c.messages,
+        "request": c.request,
+        "model_response": c.model_response,
+        "history": c.history,
         "reasoning": c.reasoning,
         "response": c.response,
         "tool_calls": c.tool_calls,
@@ -958,7 +944,6 @@ def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, r
     return {
         "ep_id": ep.ep_id,
         "actor": actor,
-        "seat": actor,  # the page before actors were named so reads this
         "turn": turn,
         "rubric": rubric,
         "prompt": prompt,
@@ -1005,7 +990,7 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
         "kind": "root" if root and ep.ep_id == root.ep_id else ("situation" if ep.ep_id in starts else "rollout"),
         "split": ep.split,
         "actors": ep.actors,
-        "actor_names": converse.upgrade(ep.state).get("actor_names", {}),
+        "actor_names": ep.state.get("actor_names", {}),
         "file_acl": acl,
         "files": files,
     }
@@ -1281,7 +1266,7 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World] 
                             turn = int(q["turn"])
                         except ValueError:
                             return self._send(400, b"bad turn", "text/plain")
-                    rec = world_judge_record(world, q.get("ep", ""), q.get("actor") or q.get("seat", ""), turn, q.get("rubric"))
+                    rec = world_judge_record(world, q.get("ep", ""), q.get("actor", ""), turn, q.get("rubric"), q.get("judges"))
                     return self._json(rec) if rec else self._send(404, b"no such actor or rollout", "text/plain")
                 return self._send(404, b"not found", "text/plain")
             if url.path == "/api/kinds":

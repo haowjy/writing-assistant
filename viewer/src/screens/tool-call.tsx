@@ -7,7 +7,7 @@ import { toolLabel } from "@/lib/view"
 export function ToolCallView({ tool, inPopover }: { tool: ToolCall; inPopover: boolean }) {
   const { name, arguments: input, result } = tool
   const args = input && typeof input === "object" ? input as Record<string, unknown> : {}
-  const rawRecipients = args.actors ?? args.seats
+  const rawRecipients = args.actors
   const recipients = name === "say_to" && Array.isArray(rawRecipients) ? rawRecipients.join(", ") : ""
   const note = typeof args.path === "string" ? args.path : recipients
   const message = name === "say_to" && typeof args.text === "string" ? args.text : null

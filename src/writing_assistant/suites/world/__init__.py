@@ -12,7 +12,7 @@ from writing_assistant.suites.world import score_1a, srd, tasks_1a
 
 
 class World1a:
-    tools = srd.TOOLS
+    tools = staticmethod(srd.tools)
     judged_by = score_1a.JUDGED_BY
     about = tasks_1a.ABOUT
     metric_about = score_1a.ABOUT

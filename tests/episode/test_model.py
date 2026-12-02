@@ -2,11 +2,12 @@ import copy
 import time
 
 import pytest
+from fastmcp import Client
 
 from writing_assistant.episode import CallRecord, Episode
-from writing_assistant.episode.tools import dispatch_tool
+from writing_assistant.episode.tools import tool_server
 
-WS = ["episode_read", "episode_write", "episode_edit", "episode_grep", "episode_list"]
+WS = ["read", "write", "edit", "grep", "list_files"]
 
 
 def _ep(**kw) -> Episode:
@@ -42,17 +43,21 @@ async def test_acl_hides_files_from_every_workspace_tool():
     ep = _ep(files={"notes.md": "the key", "secrets.json": "the key is red"},
              file_revs={"notes.md": 1, "secrets.json": 1},
              state={"file_acl": {"secrets.json": ["dm"]}}, actor_tools={"pc": WS})
-    missing = await dispatch_tool(ep, "pc", "episode_read", {"path": "secrets.json"}, {})
-    nofile = await dispatch_tool(ep, "pc", "episode_read", {"path": "nope.json"}, {})
-    assert missing == nofile | {"error": "no such file: secrets.json"}  # hidden reads as absent
-    assert (await dispatch_tool(ep, "pc", "episode_read", {"path": "./secrets.json"}, {}))["ok"] is False
-    grep = await dispatch_tool(ep, "pc", "episode_grep", {"pattern": "key"}, {})
-    assert [m["path"] for m in grep["matches"]] == ["notes.md"]
-    listing = await dispatch_tool(ep, "pc", "episode_list", {}, {})
-    assert [f["path"] for f in listing["files"]] == ["notes.md"]
-    for tool, args in [("episode_write", {"path": "secrets.json", "text": "x", "rev": 1}),
-                       ("episode_edit", {"path": "secrets.json", "old": "red", "new": "blue", "rev": 1})]:
-        assert (await dispatch_tool(ep, "pc", tool, args, {}))["ok"] is False
+    async with Client(tool_server(ep, "pc")) as client:
+        async def call(name, args):
+            return (await client.call_tool(name, args)).data
+
+        missing = await call("read", {"path": "secrets.json"})
+        nofile = await call("read", {"path": "nope.json"})
+        assert missing == nofile | {"error": "no such file: secrets.json"}
+        assert not (await call("read", {"path": "./secrets.json"}))["ok"]
+        grep = await call("grep", {"pattern": "key"})
+        assert [m["path"] for m in grep["matches"]] == ["notes.md"]
+        listing = await call("list_files", {})
+        assert [f["path"] for f in listing["files"]] == ["notes.md"]
+        for tool, args in [("write", {"path": "secrets.json", "text": "x", "rev": 1}),
+                           ("edit", {"path": "secrets.json", "old": "red", "new": "blue", "rev": 1})]:
+            assert not (await call(tool, args))["ok"]
     assert ep.files["secrets.json"] == "the key is red"
 
 
@@ -76,25 +81,24 @@ def test_fork_is_fast():
     assert sorted(times)[len(times) // 2] <= 1e-4
 
 
-def _hurt(ep, actor, args):
-    ep.state["world"]["hp"][args["who"]] -= 1
-    return {"ok": True}
+def _world_tools(ep, actor):
+    def hurt(who: str) -> dict:
+        ep.state["world"]["hp"][who] -= 1
+        return {"ok": True}
 
-
-HURT = {"hurt": ({"name": "hurt", "description": "Lose 1 HP.", "parameters": {
-    "type": "object", "properties": {"who": {"type": "string"}}, "required": ["who"],
-    "additionalProperties": False}}, _hurt)}
+    return (hurt,)
 
 
 async def test_fork_tool_calls_never_reach_parent():
     parent = _big_episode(10)
     before = copy.deepcopy(parent)
     child = parent.fork("twin")
-    await dispatch_tool(child, "w", "hurt", {"who": "orc"}, HURT)
-    await dispatch_tool(child, "w", "episode_write", {"path": "ch0.md", "text": "new", "rev": 1}, HURT)
+    async with Client(tool_server(child, "w", _world_tools)) as client:
+        await client.call_tool("hurt", {"who": "orc"})
+        await client.call_tool("write", {"path": "ch0.md", "text": "new", "rev": 1})
     child.deliver("w", "go on")
     child.calls.append(CallRecord(actor="w", turn_idx=0))
-    child.actor_tools["w"].append("episode_grep")
+    child.actor_tools["w"].append("grep")
     child.actors["x"] = "m"
     child.meta["k"] = 1
     assert child.state["world"]["hp"]["orc"] == 6 and child.files["ch0.md"] == "new"
@@ -126,18 +130,18 @@ def test_fork_swap_replaces_one_leaf_and_refuses_perceived_events():
 
 def test_complete_requires_an_attesting_call_per_delivery():
     def run(calls_for):
-        ep = _ep(actors={"w": "m"}, actor_tools={"w": ["episode_read", "episode_grep"]})
+        ep = _ep(actors={"w": "m"}, actor_tools={"w": ["read", "grep"]})
         for t in range(2):
             idx = ep.deliver("w", f"turn {t}")
             ep.calls += calls_for(idx)
         ep.complete()
         return ep.status, ep.failure_reason
 
-    full = ["episode_read", "episode_grep"]
+    full = ["read", "grep"]
     assert run(lambda t: [CallRecord(actor="w", turn_idx=t, tools_advertised=[]),
                           CallRecord(actor="w", turn_idx=t, tools_advertised=full + ["x"])]) == ("completed", None)
     assert run(lambda t: [] if t == 1 else [CallRecord(actor="w", turn_idx=t, tools_advertised=full)]) == ("failed", "mcp_unattested")
-    assert run(lambda t: [CallRecord(actor="w", turn_idx=t, tools_advertised=["episode_read"])]) == ("failed", "mcp_unattested")
+    assert run(lambda t: [CallRecord(actor="w", turn_idx=t, tools_advertised=["read"])]) == ("failed", "mcp_unattested")
     assert run(lambda t: [CallRecord(actor="other", turn_idx=t, tools_advertised=full)]) == ("failed", "mcp_unattested")
     assert run(lambda t: [CallRecord(actor="w", turn_idx=t + 1, tools_advertised=full)]) == ("failed", "mcp_unattested")
 

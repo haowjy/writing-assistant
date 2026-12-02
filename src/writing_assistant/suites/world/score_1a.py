@@ -161,7 +161,7 @@ def _dm_log(ep: Episode) -> dict[str, float]:
     """Bookkeeping over the DM's SRD tool calls: present whenever the episode ran."""
     world = ep.state["world"]
     out: dict[str, float] = {}
-    calls = [e for e in ep.events if e.kind == "tool" and e.actor == DM and e.data["name"] in srd.TOOLS]
+    calls = [e for e in ep.events if e.kind == "tool" and e.actor == DM and e.data["name"] in srd.TOOL_NAMES]
     out["srd_calls"] = float(len(calls))
     accepted = sum(1 for e in calls if e.data["result"]["ok"])
     if accepted + world["rules_rejections"]:

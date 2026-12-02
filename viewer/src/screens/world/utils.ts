@@ -304,9 +304,9 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
 }
 
-/** The actor a finding judged; older records name it `seat`. */
+/** The actor a finding judged; */
 export function findingActor(finding: Judgment): string | null {
-  return finding.actor ?? finding.seat ?? null
+  return finding.actor ?? null
 }
 
 export function findingResultText(finding: Judgment): string {

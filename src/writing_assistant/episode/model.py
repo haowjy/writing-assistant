@@ -8,7 +8,7 @@ tree and needs `seg`, `parent` and `forked_from` here for that.
 Conventions other packages rely on:
 - `state["file_acl"]`: `{path or "dir/": [actor, ...]}`. A covered path is reachable only by
   the listed actors (the longest matching key wins); uncovered paths are open to everyone.
-- `state["system_prompts"]`: `{actor: prompt}`, read by drivers at `open()`.
+- `state["system_prompts"]`: `{actor: prompt}`, read by the harness at `open()`.
 - An event's `data["redacted"]`, when present, is what a `redacted` perceiver sees.
 - `rollout_evidence(ep, actor)` is what a judge is given of a stored rollout: one actor's
   turns (what it heard, its calls, thinking, results, reply and file changes) with the whole
@@ -65,7 +65,7 @@ class CallRecord:
     tools_advertised: list[str] = field(default_factory=list)
     # input_tokens, output_tokens, cost_usd (when the host reports it); {} if unreported
     usage: dict[str, float] = field(default_factory=dict)
-    # Why the model stopped: "stop", "length", "tool_calls", "refusal", "unparseable_tool_call"
+    # Why the model stopped: "stop", "length", "tool_call", "refusal", "unparseable_tool_call"
     # (the server could not parse its tool call), or the host's own word;
     # "" when the host did not say. A refusal or a length cut-off is not an empty reply.
     finish_reason: str = ""
@@ -82,7 +82,7 @@ class CallRecord:
             request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
             model_response=ModelMessagesTypeAdapter.dump_python([response], mode="json")[0],
             history=None if history is None else ModelMessagesTypeAdapter.dump_python(history, mode="json"),
-            response=response.text or "",
+            response=(response.text or "").strip(),
             reasoning=response.thinking or "",
             tool_calls=[
                 {"id": part.tool_call_id, "name": part.tool_name, "arguments": part.typed_args if part.typed_args is not None else part.args}
@@ -161,7 +161,7 @@ class Episode:
 
     def deliver(self, actor: str, message: str) -> int:
         """Record one delivery to a model actor and return its `turn_idx`; the Turn binding
-        calls this before the driver runs. The delivery snapshots the actor's tools, which
+        calls this before the harness runs. The delivery snapshots the actor's tools, which
         `complete()` requires a call of this turn to have advertised."""
         turn_idx = sum(1 for e in self.events if e.kind == "deliver")
         data = {"turn_idx": turn_idx, "message": message, "tools": list(self.actor_tools.get(actor, []))}
@@ -169,7 +169,7 @@ class Episode:
         return turn_idx
 
     def current_turn(self, actor: str) -> int:
-        """`turn_idx` of the latest delivery to `actor` (what a driver stamps on its calls)."""
+        """`turn_idx` of the latest delivery to `actor` (what the harness stamps on its calls)."""
         for ev in reversed(self.events):
             if ev.kind == "deliver" and ev.actor == actor:
                 return ev.data["turn_idx"]

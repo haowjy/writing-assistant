@@ -82,7 +82,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -99,35 +99,27 @@ class Unreadable(Exception):
     """A run directory or store file this build will not read or write. The message is for
     the person at the command line: `wa-bench` exits with it and no traceback."""
 
-# The on-disk format is how many of these steps a file has had (PRAGMA user_version). Each
-# step only adds, so a writer brings an older file up to date in place; a change that cannot
-# be made by adding is a new store with no reader for the old one.
-_STEPS = ((
+# Format 4 stores each call as one exchange, not a prefix of legacy chat messages.
+FORMAT = 4
+_SCHEMA = (
     """CREATE TABLE segments (
         seg TEXT PRIMARY KEY, parent TEXT, parent_events INTEGER, parent_calls INTEGER,
         ep_id TEXT NOT NULL, task_id TEXT NOT NULL, suite TEXT NOT NULL, split TEXT NOT NULL,
-        condition TEXT NOT NULL, baseline_of TEXT, rollout_of TEXT, rollout_at INTEGER, meta TEXT NOT NULL)""",
+        condition TEXT NOT NULL, baseline_of TEXT, rollout_of TEXT, rollout_at INTEGER, meta TEXT NOT NULL, grp TEXT)""",
     "CREATE INDEX segments_split ON segments (split)",
+    "CREATE INDEX segments_rollout ON segments (rollout_of, rollout_at, grp)",
     # events, calls: how many the episode holds after this checkpoint, inherited ones included
     """CREATE TABLE checkpoints (
         seg TEXT NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, events INTEGER NOT NULL,
         calls INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (seg, n))""",
-    "CREATE TABLE episodes (ep_id TEXT PRIMARY KEY, seg TEXT NOT NULL UNIQUE)",
-), (  # 2: groups, and the score rows beside the episodes
-    "ALTER TABLE segments ADD COLUMN grp TEXT",  # a rollout's group; NULL otherwise
-    "CREATE INDEX segments_rollout ON segments (rollout_of, rollout_at, grp)",
-    # final: 0 for a row that says the scorer raised (`error`)
+    "CREATE TABLE episodes (ep_id TEXT PRIMARY KEY, seg TEXT NOT NULL UNIQUE, start INTEGER)",
+    # final: 0 for a row that says the scorer raised (`error`), 1 otherwise
     """CREATE TABLE scores (
         id TEXT PRIMARY KEY, ep_id TEXT NOT NULL, profile TEXT NOT NULL, final INT NOT NULL, scored_at TEXT NOT NULL,
         row TEXT NOT NULL)""",
     "CREATE INDEX scores_episode ON scores (ep_id, profile, final, scored_at)",
-    # The judge items that count in one score row (`score` is its id), in the order asked,
-    # packed together as a checkpoint's body is: one row's items repeat each other's evidence.
     "CREATE TABLE judgments (score TEXT PRIMARY KEY, body BLOB NOT NULL)",
-), (  # 3: episodes stored as a start and never played (`add_starts`): 1 on those, NULL otherwise
-    "ALTER TABLE episodes ADD COLUMN start INTEGER",
-))
-FORMAT = len(_STEPS)
+)
 _SEGMENT = ("seg, parent, parent_events, parent_calls, ep_id, task_id, suite, split, condition, baseline_of, "
             "rollout_of, rollout_at, meta, grp")
 
@@ -173,9 +165,7 @@ class _Tip:
 
 
 class Store:
-    """`with Store(path) as store:` opens the file, creating it when it is not there and
-    bringing one of an older format up to this one; `readonly=True` opens an existing one
-    and writes nothing, not even a lock file, so it refuses an older format."""
+    """Open a store, creating it when necessary unless readonly. Old formats must be regenerated."""
 
     def __init__(self, path: str | Path, readonly: bool = False) -> None:
         self.path = Path(path)
@@ -194,23 +184,18 @@ class Store:
                         raise
                     # SQLite must roll the dead writer's journal back before anything can be read.
                     raise Unreadable(f"{self.path}: a writer died mid-checkpoint; `wa-bench run` on this directory repairs it") from e
-                if version < FORMAT:
-                    raise Unreadable(f"{self.path}: store format {version}, and this build reads {FORMAT}; `wa-bench score "
-                                     "--run` or `wa-bench run` on its directory upgrades it in place")
             else:
-                # The version is read inside the write transaction: of two writers opening an
-                # old file together, the second waits and then finds nothing left to add.
                 with self._write():
                     version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 0 and self.db.execute("SELECT 1 FROM sqlite_master").fetchone():
-                        raise Unreadable(f"{self.path}: an SQLite file that is not an episode store")
-                    for step in _STEPS[version:]:
-                        for statement in step:
+                    if version == 0:
+                        if self.db.execute("SELECT 1 FROM sqlite_master").fetchone():
+                            raise Unreadable(f"{self.path}: an SQLite file that is not an episode store")
+                        for statement in _SCHEMA:
                             self.db.execute(statement)
-                    if version < FORMAT:
                         self.db.execute(f"PRAGMA user_version = {FORMAT}")
-            if version > FORMAT:
-                raise Unreadable(f"{self.path}: store format {version}, from a later build; this one reads {FORMAT}")
+                        version = FORMAT
+            if version != FORMAT:
+                raise Unreadable(f"{self.path}: store format {version}, this build reads {FORMAT}; regenerate the store")
         except BaseException:
             self.db.close()
             raise
@@ -290,7 +275,7 @@ class Store:
         if kind == "closing" or last.n < 0 or (now.events, now.calls, tip) != (last.events, last.calls, last.tip):
             now.n += 1
             body |= {"events": [_event_out(e) for e in ep.events[last.events:]],
-                     "calls": _calls_out(ep.calls, last.calls), "tip": _diff(last.tip, tip)}
+                     "calls": [asdict(call) for call in ep.calls[last.calls:]], "tip": _diff(last.tip, tip)}
             try:
                 self.db.execute("INSERT INTO checkpoints (seg, n, kind, events, calls, body) VALUES (?, ?, ?, ?, ?, ?)",
                                 (ep.seg, now.n, kind, now.events, now.calls, _pack(body)))
@@ -672,9 +657,7 @@ class Store:
                 for path, file in part["files"].items():
                     files.pop(path, None) if file is None else files.update({path: file})
             events += [Event(len(events) + i, *e) for i, e in enumerate(part["events"])]
-            for call in part["calls"]:
-                keep, then = call["messages"]
-                calls.append(CallRecord(**call | {"messages": _messages_before(calls, len(calls), call["actor"])[:keep] + then}))
+            calls.extend(CallRecord(**call) for call in part["calls"])
             _patch(tip, part["tip"])
         if cut:
             del events[cut[0]:], calls[cut[1]:]
@@ -699,23 +682,6 @@ def _unpack(blob: bytes) -> Any:
 
 def _event_out(event: Event) -> list:
     return [event.actor, event.kind, event.data, event.visible_to]  # its idx is its place in the log
-
-
-def _calls_out(calls: list[CallRecord], start: int) -> list[dict[str, Any]]:
-    """`calls[start:]` as stored. A conversation only grows, so a call's messages are kept as
-    [how many of the same actor's previous call's messages they begin with, the rest]: a
-    checkpoint then costs what the turn added, not the whole history again."""
-    out = []
-    for i in range(start, len(calls)):
-        call, before = calls[i], _messages_before(calls, i, calls[i].actor)
-        keep = next((k for k, (a, b) in enumerate(zip(before, call.messages)) if a != b), min(len(before), len(call.messages)))
-        out.append(asdict(replace(call, messages=[])) | {"messages": [keep, call.messages[keep:]]})
-    return out
-
-
-def _messages_before(calls: list[CallRecord], i: int, actor: str) -> list[dict[str, Any]]:
-    """The messages of `actor`'s last call before `calls[i]`; [] when it has none."""
-    return next((calls[j].messages for j in range(i - 1, -1, -1) if calls[j].actor == actor), [])
 
 
 def _diff(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:

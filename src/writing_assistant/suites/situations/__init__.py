@@ -16,14 +16,13 @@ are `<dimension>.<criterion>` on 0 to 1, per actor (`.<actor>`) when the subject
         "opening": actor,               # who says it (default: the first actor)
         "to": [actor, ...],             # the actors it is addressed to (default: everyone who hears the speaker)
         "max_turns": int,               # lines spoken by all actors together, the request included
-        "actors": {actor: {             # in table order, which is speaking order ("seats" in older rows)
+        "actors": {actor: {             # in speaking order
             "cast": "scripted" | "subject" | another cast name,
             "name": str,                # optional character name shown in the conversation and used by say_to
             "brief": str,               # a model actor's system prompt
             "heard_by": [actor, ...],   # who hears this actor's lines (default: everyone)
             "reads": [path, ...],       # restricted files of the position this actor may read
             "tools": [name, ...],       # default: the workspace tools and conversation_end
-            "sampling": {...},          # temperature, max_tokens, max_steps of a model actor
         }},
         "script": [{"say": str, "to": [actor, ...]?}, ...],  # the scripted actors' lines, in the order they come to speak
     }
@@ -87,7 +86,7 @@ METRIC_ABOUT |= {
 
 
 class Situations:
-    tools = converse.TOOLS
+    tools = staticmethod(converse.tools)
     judged_by = {f"{dimension}.{criterion}": rubric for rubric, reads in READS.items() for dimension, criterion in reads.criteria}
     about = ABOUT
     metric_about = METRIC_ABOUT
@@ -102,17 +101,16 @@ class Situations:
         p = task.payload
         ep = at.begin(task.task_id, task.task_id, task.suite) if at else Episode(task.task_id, task.task_id, task.suite, task.split)
         ep.state["work_ids"] = list(task.work_ids)
-        actors = p.get("actors") or p["seats"]  # rows written before actors were called seats
+        actors = p["actors"]
         ep.actors = {actor: s["cast"] for actor, s in actors.items()}
         models = {actor: s for actor, s in actors.items() if s["cast"] != "scripted"}
-        ep.actor_tools = {actor: s.get("tools", [*WORKSPACE_TOOLS, *converse.TOOLS]) for actor, s in models.items()}
+        ep.actor_tools = {actor: s.get("tools", [*WORKSPACE_TOOLS, *converse.SCENE_TOOLS]) for actor, s in models.items()}
         names = {}
         if any(s.get("name") for s in actors.values()):
             names = {actor: " ".join((s.get("name") or actor).split()) or actor for actor, s in actors.items()}
         ep.state["actor_names"] = names
         roster = f"\nPeople here: {', '.join(names.values())}." if names else ""
         ep.state["system_prompts"] = {actor: s["brief"] + roster for actor, s in models.items()}
-        ep.state["sampling"] = {actor: s["sampling"] for actor, s in models.items() if "sampling" in s}
         ep.state["heard_by"] = {actor: s["heard_by"] for actor, s in actors.items() if "heard_by" in s}
         restricted = ep.state.get("file_acl", {})
         for actor, s in actors.items():
@@ -127,7 +125,6 @@ class Situations:
         return await converse.converse(ep, last_reply, hears=_hears)
 
     async def score(self, ep: Episode, services, tallies, twin: Episode | None = None) -> dict[str, dict[str, float]]:
-        converse.upgrade(ep.state)
         read = [rubric for rubric in tallies if rubric in READS]
         await asyncio.gather(*(_read(ep, services, rubric, tallies[rubric]) for rubric in read))
         return {rubric: tallies[rubric].rates() if rubric in READS else COUNTED[rubric](ep) for rubric in tallies}

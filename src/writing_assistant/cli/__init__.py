@@ -24,6 +24,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+import pydantic_ai
+
 from writing_assistant.cli.common import close, episode_row, folder_files, played_here, scored, selected
 from writing_assistant.cli.library import add_parser as add_library_parser
 from writing_assistant.cli.library import cmd_library
@@ -34,7 +36,7 @@ from writing_assistant.cli.world import run_world, score_world
 from writing_assistant.corpus import Corpus
 from writing_assistant.corpus.collect import collect
 from writing_assistant.corpus.release import PERMISSIVE, export_public, stage_sync
-from writing_assistant.drivers import DRIVERS
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store, Unreadable, has_store, split_judging
@@ -79,7 +81,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
         cast = cast_from(services.llm.config, args.cast) if args.cast else {}
     except ValueError as e:
         sys.exit(f"--cast {args.cast}: {e}")
-    identity = run_identity(services, suite=args.suite, driver=args.driver, endpoint=args.endpoint, split=args.split,
+    identity = run_identity(services, suite=args.suite, endpoint=args.endpoint, split=args.split,
                             max_tokens=args.max_tokens, cast=cast)
     if args.split == "test" and not args.held_out_test:  # `open_run` refuses it too; said here before anything else is looked at
         sys.exit(f"--split test is held out: pass --held-out-test to run it (logged in {TEST_USES})")
@@ -108,7 +110,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     opened = open_run(run_dir, identity, held_out_test=args.held_out_test, note={"where": args.where, "limit": args.limit})
     store, alone = opened.store, opened.alone
     log = Log(run_dir / LOG_FILE)
-    runner = Runner(suite, services, store, run_dir, run_id=opened.run_id, endpoint=args.endpoint, driver=args.driver,
+    runner = Runner(suite, services, store, run_dir, run_id=opened.run_id, endpoint=args.endpoint,
                     max_tokens=args.max_tokens, concurrency=args.concurrency, cast=cast, round=args.round, log=log)
     stopped: AccountError | None = None
     counts = runner.counts  # this command adds what its scoring did to what the runner played
@@ -341,7 +343,6 @@ def parser() -> argparse.ArgumentParser:
                                    "the world; nothing is scored (`score --world` does that)")
     r.add_argument("--endpoint", required=True, help="models.toml endpoint name of the subject")
     r.add_argument("--cast", help="[cast.<name>] in models.toml: the endpoint of every model actor that is not the subject's")
-    r.add_argument("--driver", default="direct", choices=sorted(DRIVERS))
     r.add_argument("--split", default="dev", choices=["train", "dev", "test", LOCAL_DEV], help="with --world, the world's is used")
     r.add_argument("--held-out-test", action="store_true",
                    help="required with --split test; each such run is appended to $WA_DATA/test-split-uses.jsonl")
@@ -360,7 +361,7 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--judges", default="eval", help="[judges.<profile>] in models.toml; `none` scores only what needs no model judge")
     r.add_argument("--no-score", action="store_true", help="play and save only; score later")
     r.add_argument("--concurrency", type=int, default=8, help="tasks in flight")
-    r.add_argument("--max-tokens", type=int, default=16384, help="per model call, thinking included")
+    r.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="per model call, thinking included")
 
     st = sub.add_parser("situate", help="set a new task up on the files a closed episode ended with, and store it")
     where = st.add_mutually_exclusive_group(required=True)
@@ -439,6 +440,7 @@ COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report"
 
 
 def main(argv: list[str] | None = None) -> int:
+    pydantic_ai.BANNER_ENABLED = False
     load_dotenv(Path(".env"))
     args = parser().parse_args(argv)
     try:

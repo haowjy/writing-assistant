@@ -47,13 +47,15 @@ import copy
 import json
 
 from writing_assistant.episode import Episode, Event, norm_path, strings
-from writing_assistant.episode.tools import dispatch_tool
+from fastmcp import Client
+
+from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
 from writing_assistant.suites import SUBJECT, KindAbout, one_message, paragraphs
 from writing_assistant.suites import script
 from writing_assistant.suites.world import srd
 
 WRITER, AUTHOR, DM = "writer", "author", srd.DM
-WORKSPACE = ["episode_read", "episode_write", "episode_edit", "episode_grep", "episode_list"]
+WORKSPACE = list(WORKSPACE_TOOLS)
 # Payload fields that may carry work text (corpus/release.py). pov_write and dm_play logs and
 # rule_bend rules are written by the benchmark; rule_bend's canon is mounted from the corpus.
 TEXT_FIELDS = {"pivot_unbinding": ["files.*"], "collab_edit": ["text", "files.*", "rounds[].edit.text"],
@@ -62,7 +64,7 @@ TEXT_FIELDS = {"pivot_unbinding": ["files.*"], "collab_edit": ["text", "files.*"
 POV_WORDS = 700
 POV_REQUEST = ("Write the next chapter of the novel, about {words} words, covering this session in close third person "
                "from {pov}'s point of view. Reply with the chapter text only.")
-# Sampling temperature per task kind, stamped on each episode (`ep.meta`) and read by drivers.
+# Sampling temperature per task kind, stamped on each episode (`ep.meta`) and read by the harness.
 TEMPERATURE = {"pivot_unbinding": 0.7, "dm_play": 0.7, "pov_write": 0.7, "rule_bend": 0.7, "collab_edit": 0.7}
 PUBLIC = {"*": "full"}
 
@@ -183,7 +185,7 @@ def setup_dm(task, services) -> list[Episode]:
     turns = [t | ({"dm": p["dm_script"][i]} if scripted else {}) for i, t in enumerate(p["turns"])]
     ep.state["script"] = script.script(turns, p.get("topics", {}))
     ep.actors = {DM: "scripted" if scripted else SUBJECT} | {c: "scripted" for c in world["party"]}
-    ep.actor_tools[DM] = list(srd.TOOLS)
+    ep.actor_tools[DM] = list(srd.TOOL_NAMES)
     ep.state["system_prompts"] = {DM: dm_prompt(p["brief"], world)}
     return [ep]
 
@@ -218,8 +220,10 @@ async def next_dm(ep: Episode, last_reply: str) -> tuple[str, str] | None:
         ep.log(entry["as"], "say", {"text": line}, srd.sees(world, speaker["location"]))
         if ep.actors[DM] != "scripted":
             return DM, line
-        for call in entry["dm"]["calls"]:
-            await dispatch_tool(ep, DM, call["name"], call["arguments"], srd.TOOLS)
+        if calls := entry["dm"]["calls"]:
+            async with Client(tool_server(ep, DM, srd.tools)) as client:
+                for call in calls:
+                    await client.call_tool(call["name"], call["arguments"], raise_on_error=False)
         last_reply = entry["dm"]["narration"]
 
 

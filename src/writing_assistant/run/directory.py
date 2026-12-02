@@ -1,7 +1,7 @@
 """A run directory and what a run plays with: `services_for`, `open_run`, `record_usage`.
 
 A run directory is `run.json`, `store.db`, `errors.jsonl` and `run.lock`. It belongs to one
-run, whose **identity** is in run.json: suite, driver, endpoint and model, split, token
+run, whose **identity** is in run.json: suite, endpoint and model, split, token
 limit, the cast, and the world it plays (None for a run of task rows or of another run's
 episodes). `open_run` is the one way a directory is claimed, by the command line, the
 controller or anything else that plays, so what it checks cannot be skipped:
@@ -44,7 +44,7 @@ def services_for(models: Path, profile: str) -> Services:
     return Services(llm=client, judges=judges, search=None, refs=None, corpus=Corpus(judges=judges))
 
 
-def identity(services: Services, *, suite: str, driver: str, endpoint: str, split: str, max_tokens: int,
+def identity(services: Services, *, suite: str, endpoint: str, split: str, max_tokens: int,
              cast: dict[str, str], world: str | None = None) -> dict[str, Any]:
     """A run's identity as run.json holds it. Refuses an endpoint models.toml does not have,
     and a `local_dev` run with a hosted endpoint playing any actor: personal text may reach only
@@ -56,7 +56,7 @@ def identity(services: Services, *, suite: str, driver: str, endpoint: str, spli
     if split == LOCAL_DEV and hosted:
         raise Refused(f"local_dev text may reach only an endpoint with `local = true`; {', '.join(map(repr, hosted))} is "
                       f"hosted. Local endpoints: {sorted(n for n, e in endpoints.items() if e.get('local'))}")
-    return {"suite": suite, "driver": driver, "endpoint": endpoint, "model": endpoints[endpoint]["model"], "split": split,
+    return {"suite": suite, "endpoint": endpoint, "model": endpoints[endpoint]["model"], "split": split,
             "max_tokens": max_tokens, "cast": resolved(endpoints, cast), "world": world}
 
 
@@ -88,7 +88,7 @@ def open_run(run_dir: Path, identity: dict[str, Any], *, held_out_test: bool = F
     run_dir.mkdir(parents=True, exist_ok=True)
     with run_info(run_dir) as info:
         if not info:
-            info |= identity | {"started": now(), "reported_apart": identity["driver"] == "direct"}
+            info |= identity | {"started": now()}
         elif (was := {k: info.get(k) for k in identity} | {"cast": info.get("cast", {})}) != identity:  # no cast before runs had one
             raise Refused(f"{run_dir} holds a different run: {was}; this one is {identity}")
         run_id = info.setdefault("id", uuid.uuid4().hex)  # a directory claimed before runs had one gets it now

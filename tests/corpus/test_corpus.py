@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import numpy as np
 import pytest
+from fastmcp import Client
 
 from writing_assistant.corpus import Corpus, Work
 from writing_assistant.corpus.authors import K_VALUES, partition_author_corpus
@@ -18,7 +19,7 @@ from writing_assistant.corpus.release import export_public, stage_sync
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import local_only, split_of
-from writing_assistant.episode.tools import dispatch_tool
+from writing_assistant.episode.tools import tool_server
 
 VOCAB = [f"w{i}" for i in range(2000)]
 
@@ -164,7 +165,7 @@ async def test_overlap_separates_context_from_memorization(tmp_path):
     exemplar, unseen = corpus.chapters(work)[0], corpus.chapters(work)[2]
     ep = Episode(
         ep_id="e", task_id="t", suite="3", split=work.split, actors={"writer": "qwen"},
-        actor_tools={"writer": ["episode_read", "episode_write"]},
+        actor_tools={"writer": ["read", "write"]},
         files={"exemplar.md": exemplar}, file_revs={"exemplar.md": 1}, state={"work_ids": [work.work_id]},
     )
     ep.deliver("writer", "Write the next scene in this author's voice. Read exemplar.md first.")
@@ -175,8 +176,9 @@ async def test_overlap_separates_context_from_memorization(tmp_path):
 
     # The subject recites a chapter it was never shown, saves it and reads it back: its own
     # file is not context, so the recitation still counts as memorization.
-    await dispatch_tool(ep, "writer", "episode_write", {"path": "draft.md", "text": unseen, "rev": 0}, {})
-    await dispatch_tool(ep, "writer", "episode_read", {"path": "draft.md"}, {})
+    async with Client(tool_server(ep, "writer")) as client:
+        await client.call_tool("write", {"path": "draft.md", "text": unseen, "rev": 0})
+        await client.call_tool("read", {"path": "draft.md"})
     recited = corpus.overlap(unseen, ep)
     assert recited["context_copy"] == (0, 0.0)
     assert recited["memorization"][1] == 1.0 and recited["memorization"][0] > 300 and corpus.flag(recited)

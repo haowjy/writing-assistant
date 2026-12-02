@@ -3,7 +3,7 @@
 A suite keeps no state outside the episode. Its `next_delivery()` is one step of the turn
 schedule: given the reply to the last delivery, it does what that reply calls for and names
 the next delivery. `play()` here is the only loop over it, and makes each delivery through
-`Turn`; `run.Binding` binds the drivers to that, so suites never import drivers. Because the step
+`Turn`; `run.Binding` binds the harness to that, so suites never import it. Because the step
 reads its place from the episode (`ep.state`, the log), an episode copied when a delivery
 returns continues, through the same `play()`, exactly as the original would have. A suite
 package never imports another suite package; a module file directly in this directory
@@ -53,14 +53,14 @@ from writing_assistant.episode import Episode
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
     from writing_assistant.episode.store import Task
-    from writing_assistant.episode.tools import ToolTable
+    from writing_assistant.episode.tools import ToolFactory
     from writing_assistant.judges import Judge, Judges
     from writing_assistant.judges.embed import ReferenceIndex
     from writing_assistant.llm.client import LLMClient
     from writing_assistant.search.gateway import SearchGateway
 
 # (episode, actor, message): one delivery, made and answered. `run.Binding` appends
-# the `deliver` event (`Episode.deliver`) before the driver runs, so every delivery is on the
+# the `deliver` event (`Episode.deliver`) before the harness runs, so every delivery is on the
 # record; the reply is read back from the episode (`Episode.last_reply`), never returned.
 Turn = Callable[[Episode, str, str], Awaitable[None]]
 
@@ -94,7 +94,7 @@ class KindAbout:
 
 
 class Suite(Protocol):
-    tools: ToolTable  # the suite's static tool table; `run.Runner` hands it to the drivers
+    tools: ToolFactory | None  # suite tools added to an actor's MCP server
     judged_by: dict[str, str]  # metric -> judge use it depends on
     about: dict[str, KindAbout]  # task kind -> what it is, in plain words
     metric_about: dict[str, str]  # metric -> what a value means, in a sentence
