@@ -709,8 +709,7 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "extra_files": extra_files,
             "actors_info": [{"id": actor, "name": rows.get(actor, {}).get("name"), "cast": cast,
                              "reads": rows.get(actor, {}).get("reads", []), "heard_by": heard_by.get(actor),
-                             "brief_preview": ((b[:160].rstrip() + "…") if len(b) > 160 else (b or None))
-                             if (b := (rows.get(actor, {}).get("brief") or "").strip()) else None}
+                             "brief": (rows.get(actor, {}).get("brief") or "").strip() or None}
                             for actor, cast in sit.actors.items()],
             "actor_names": sit.state.get("actor_names", {}),
             "file_acl": sit.state.get("file_acl", {}),
