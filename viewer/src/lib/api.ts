@@ -18,47 +18,6 @@ export type RunSummary = {
   guardrails?: string
 }
 
-export type ReportRow = {
-  metric: string
-  mean: number | null
-  n: number
-  unflagged: number | null
-  refused: number | null
-  ungated: boolean
-  notes: string[]
-}
-
-export type ReportGroup = {
-  key: { kind: string; condition: string }
-  counts: Record<string, number>
-  missing: Record<string, Record<string, number>>
-  rows: ReportRow[]
-  left_out: string[]
-  absent: { metric: string; reason: string; n: number }[]
-}
-
-export type Report = {
-  info: Record<string, unknown> & { served?: Record<string, string[]>; spent_usd?: Record<string, number> }
-  header: string[]
-  groups: ReportGroup[]
-  profile: string
-  profiles: string[]
-}
-
-export type EpisodeItem = {
-  ep_id: string
-  task_id: string
-  kind: string
-  condition: string
-  status: string
-  failure: string | null
-  row: Record<string, string | number>
-  metrics: Record<string, number>
-  not_scored: string | null
-  no_output: string[]
-  words: number
-}
-
 export type DiffLine = [op: " " | "-" | "+" | "@", text: string]
 
 export type Shown = {
@@ -193,107 +152,12 @@ export type Family = {
   elsewhere: string[]
 }
 
-export type TaskItem = { task_id: string; kind: string; split: string; row: Record<string, string | number> }
-
-export type TaskEpisode = {
-  ep_id: string
-  condition: string
-  twin_of: string | null
-  parent: string | null
-  actors: Record<string, string>
-  tools: Record<string, string[]>
-  system: Record<string, string>
-  shown: Shown
-  files: { path: string; chars: number; text: string; readable: string[] }[]
-  events: EventView[]
-}
-
-export type TaskRow = {
-  task_id: string
-  suite: string
-  kind: string
-  split: string
-  row: Record<string, unknown>
-  error?: string
-  episodes?: TaskEpisode[]
-  fields?: { field: string; value: unknown; reaches: Record<string, number> }[]
-  judged_by?: Record<string, string>
-  diagram?: string
-}
-
 async function get<T>(path: string, params: Record<string, string | undefined>): Promise<T> {
   const q = new URLSearchParams(Object.entries(params).filter((kv): kv is [string, string] => kv[1] !== undefined))
   const res = await fetch(`/api/${path}?${q}`)
   if (!res.ok) throw new Error((await res.text()) || `${res.status} from /api/${path}`)
   return res.json() as Promise<T>
 }
-
-export const runsQuery = queryOptions({ queryKey: ["runs"], queryFn: () => get<RunSummary[]>("runs", {}) })
-
-export const reportQuery = (run: string, judges?: string) =>
-  queryOptions({ queryKey: ["report", run, judges], queryFn: () => get<Report>("report", { run, judges }) })
-
-export const episodesQuery = (run: string, judges?: string) =>
-  queryOptions({
-    queryKey: ["episodes", run, judges],
-    queryFn: () => get<{ profile: string; episodes: EpisodeItem[] }>("episodes", { run, judges }),
-  })
-
-export const familyQuery = (run: string, ep: string, judges?: string) =>
-  queryOptions({ queryKey: ["family", run, ep, judges], queryFn: () => get<Family>("episode", { run, ep, judges }) })
-
-export const tasksQuery = (suite: string, heldOut: boolean) =>
-  queryOptions({
-    queryKey: ["tasks", suite, heldOut],
-    queryFn: () => get<{ suites: string[]; tasks: TaskItem[] }>("tasks", { suite, test: heldOut ? "held-out" : undefined }),
-  })
-
-export const suitesQuery = queryOptions({ queryKey: ["suites"], queryFn: () => get<string[]>("suites", {}) })
-
-export type KindInfo = {
-  kind: string
-  title: string
-  tests: string
-  given: string
-  kept: string | null
-  arms: Record<string, string>
-  twin: string | null
-  rows: Record<string, number>
-  example: string | null
-  diagram: string | null
-}
-
-export type Kinds = {
-  suite: string
-  kinds: KindInfo[]
-  metrics: Record<string, string>
-  prose: Record<string, string>
-  judged_by: Record<string, string>
-}
-
-export const kindsQuery = (suite: string) =>
-  queryOptions({ queryKey: ["kinds", suite], queryFn: () => get<Kinds>("kinds", { suite }), staleTime: Infinity })
-
-export type CompareRun = {
-  run: string
-  endpoint: string
-  model: string
-  profile: string
-  episodes: {
-    ep_id: string
-    condition: string
-    twin_of: string | null
-    status: string
-    failure: string | null
-    written: { label: string; text: string }[]
-    metrics: Record<string, number>
-    not_scored: string | null
-    judged: { id: string; metric: string; question: string; model: boolean | number | null; unscored: string | null; about: string }[]
-  }[]
-}
-
-export const compareQuery = (task: string) =>
-  queryOptions({ queryKey: ["compare", task], queryFn: () => get<CompareRun[]>("compare", { task }) })
 
 // -- a library world: its situations, their groups of rollouts, and one rollout ------------------
 

@@ -570,7 +570,7 @@ function ActorTurnMessage({
       {/* Failed tools & call errors ALWAYS stay visible inline (for the viewed actor or All actors) */}
       {showInternals && summary.failedTools.map(({ callIdx, tool }, i) => {
         const args = tool.arguments && typeof tool.arguments === "object" ? (tool.arguments as Record<string, unknown>) : {}
-        const rawRecipients = args.actors ?? args.seats
+        const rawRecipients = args.actors
         const target =
           tool.name === "say_to" && Array.isArray(rawRecipients)
             ? `(${rawRecipients.join(", ")})`

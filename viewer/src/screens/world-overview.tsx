@@ -234,7 +234,6 @@ export function WorldOverview({
   return (
     <div className="flex min-h-screen flex-col">
       <WorldTopBar
-        showLegacyLink
         left={
           <>
             {worlds.length > 1 ? (
