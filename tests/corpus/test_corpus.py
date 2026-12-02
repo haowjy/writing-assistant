@@ -17,7 +17,7 @@ from writing_assistant.corpus.authors import K_VALUES, partition_author_corpus
 from writing_assistant.corpus.collect import collect
 from writing_assistant.corpus.release import export_public, stage_sync
 from writing_assistant.episode import Episode
-from writing_assistant.episode.segments import Store
+from writing_assistant.episode.segments import JudgmentBatch, Store
 from writing_assistant.episode.store import local_only, split_of
 from writing_assistant.episode.tools import tool_server
 
@@ -252,11 +252,12 @@ def test_sync_holds_back_an_episode_when_any_segment_of_its_chain_may_not_leave(
         middle.state = {"work_ids": [free], "note": ""}
         store.close(middle)
         names = ["free", "free~fork", "ancestor~clean", "middle"]
-        store.put_scores("eval", [{"ep_id": i, "scored_at": "t"} for i in names],
-                         [{"id": f"{i}#0", "scored": i, "ep_id": i} for i in names])
+        store.put_scores("eval", [({"ep_id": i, "scored_at": "t"}, JudgmentBatch([{"id": f"{i}#0", "scored": i, "ep_id": i}]))
+                                  for i in names])
     with Store(runs / "mine" / "store.db") as store:
         store.close(ep("personal", split="local_dev", note="HELD PERSONAL"))  # names no work at all
-        store.put_scores("eval", [{"ep_id": "personal", "scored_at": "t"}], [{"id": "personal#0", "scored": "personal", "ep_id": "personal"}])
+        batch = JudgmentBatch([{"id": "personal#0", "scored": "personal", "ep_id": "personal"}])
+        store.put_scores("eval", [({"ep_id": "personal", "scored_at": "t"}, batch)])
 
     counts = stage_sync(tmp_path / "stage", runs, corpus, {})
 

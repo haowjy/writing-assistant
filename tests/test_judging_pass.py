@@ -14,7 +14,7 @@ from pydantic_ai.models.function import FunctionModel
 from writing_assistant import cli
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
-from writing_assistant.episode.segments import judging
+from writing_assistant.episode.segments import JudgmentBatch, judging
 from writing_assistant.run import directory, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import services_for
@@ -258,7 +258,7 @@ def test_a_row_stands_only_while_its_judges_are_the_ones_the_profile_names_now(w
                   "metrics": {"n_unscored.output.voice_consistency.unavailable": 1.0},
                   "judges": [{"use": "character_voice_consistency", "endpoint": "", "model": "", "prompt": "x"}]} for ep_id in judged]
     with world.writing("sel") as store:
-        store.put_scores(judging("j", "character_voice_consistency"), stale)
+        store.put_scores(judging("j", "character_voice_consistency"), [(row, JudgmentBatch()) for row in stale])
     out = world.score("--rubric", "character_voice_consistency")
     assert "6 episodes" in out and stored(world)["character_voice_consistency"][judged[0]]["metrics"]["output.voice_consistency"] == 0.0
     assert ": nothing to score" in world.score() and ": nothing to score" in world.score("--rubric", "character_voice_consistency")

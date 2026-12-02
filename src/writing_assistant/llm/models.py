@@ -80,7 +80,7 @@ def _adapter(ep: dict, api_key: str | None, *, settings: ModelSettings | None = 
 
 def prepare_context(client: LLMClient, endpoint: str, history: list[ModelMessage]) -> list[ModelMessage]:
     """Run PydanticAI's preparation for display only, with no credentials or request."""
-    model = _adapter(client._endpoint(endpoint), "unused", http_client=client.agent_http())
+    model = _adapter(client._endpoint(endpoint), "unused")
     return repair_messages(model.prepare_messages(repair_messages(history)))
 
 

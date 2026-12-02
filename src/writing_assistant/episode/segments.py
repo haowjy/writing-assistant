@@ -514,22 +514,12 @@ class Store:
 
     # -- score rows ------------------------------------------------------------------------
 
-    def put_scores(self, judging: str, rows: list[dict[str, Any]], judgments: list[dict[str, Any]] = (),
-                   *, traces: dict[str, dict[str, list[dict]]] | None = None) -> None:
-        """Add score rows and their judge items in one transaction.
-
-        Items are grouped by `scored`; traces are keyed by episode and then judgment.
-        The items keep their order. Readers select a row with `_current`.
-        """
-        behind: dict[str, list[dict[str, Any]]] = {}
-        for j in judgments:
-            behind.setdefault(j["scored"], []).append(j)
+    def put_scores(self, judging: str, rows: list[tuple[dict[str, Any], JudgmentBatch]]) -> None:
+        """Add score rows and their judgment batches in one transaction."""
         with self._write():
-            for row in rows:
-                ep_id = row["ep_id"]
-                items = behind.get(ep_id)
-                body = {"items": items, "traces": (traces or {}).get(ep_id, {})} if items else None
-                self._add_score(judging, json.dumps(row, ensure_ascii=False), _pack(body) if body else None)
+            for row, batch in rows:
+                body = _pack({"items": batch.items, "traces": batch.traces}) if batch.items or batch.traces else None
+                self._add_score(judging, json.dumps(row, ensure_ascii=False), body)
 
     def _add_score(self, judging: str, text: str, items: bytes | None) -> int:
         """One row arriving, as its JSON text, with its judge items packed (None: it has

@@ -156,7 +156,7 @@ async def score_into(store: Store, profile: str, suite: Suite, episodes: list[Ep
         stamp = {"code": code, "scored_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
         for rubric, (row, judgments) in scored.items():
             row |= stamp
-            store.put_scores(judging(profile, rubric), [row], judgments.items, traces={ep.ep_id: judgments.traces})
+            store.put_scores(judging(profile, rubric), [(row, judgments)])
             result, why = outcome(row)
             log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), result=result, **({"why": why} if why else {}))
         return [row for row, _ in scored.values()]
