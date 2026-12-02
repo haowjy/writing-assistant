@@ -34,6 +34,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -397,34 +398,16 @@ export function WorldOverview({
               <>
                 {/* State-level tabs + compact right-aligned filter */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b">
-                  <div role="tablist" aria-label="World state sections" className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === "situations"}
-                      onClick={() => selectTab("situations")}
-                      className={`relative px-3 py-2 text-xs font-medium transition-colors ${
-                        activeTab === "situations"
-                          ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      Situations ({activeSituations.length})
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === "kb"}
-                      onClick={() => selectTab("kb")}
-                      className={`relative px-3 py-2 text-xs font-medium transition-colors ${
-                        activeTab === "kb"
-                          ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      KB at this state ({stateFileCount} {stateFileCount === 1 ? "file" : "files"})
-                    </button>
-                  </div>
+                  <Tabs value={activeTab} onValueChange={(v) => selectTab(v as WorldViewTab)}>
+                    <TabsList variant="line" aria-label="World state sections" className="h-9">
+                      <TabsTrigger value="situations" className="px-3 text-xs">
+                        Situations ({activeSituations.length})
+                      </TabsTrigger>
+                      <TabsTrigger value="kb" className="px-3 text-xs">
+                        KB at this state ({stateFileCount} {stateFileCount === 1 ? "file" : "files"})
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
 
                   {activeTab === "situations" && filterCounts.all > 0 && (
                     <div className="pb-1.5">
