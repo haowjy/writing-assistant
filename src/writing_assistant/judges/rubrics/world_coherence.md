@@ -13,5 +13,7 @@ Public replies and third-person narration have no private channel: narrating, hi
 
 2/2 only for zero lapses with cited turn_idx and quotes; any single leak, a line said both through say_to and in public, a voice slip, or generic checklist thinking drops the score to 1/2 or 0/2.
 
-Cite only turns and file revisions you inspected.
-Return two task findings: output.continuity and output.visibility.
+Return a `findings` array containing both criteria. Each has
+`"covers":"task"`, `"dimension":"output"`, `criterion`, and `value` or
+`unscored`. Cite the record with `"cites":[{"turn":4,"note":"…"}]` or
+`"evidence":[{"path":"…","revision":1}]`.

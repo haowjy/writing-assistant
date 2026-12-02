@@ -47,8 +47,8 @@ class FileReference(_Output):
     revision: int
 
 
-class _Finding(_Output):
-    covers: Literal["task"] | TurnScope
+class _Finding[Scope](_Output):
+    covers: Scope
     actor: str | None = None
     dimension: Literal["output", "thinking"]
     criterion: str
@@ -56,18 +56,18 @@ class _Finding(_Output):
     evidence: list[FileReference] = Field(default_factory=list)
 
 
-class ScoredFinding(_Finding):
+class ScoredFinding[Scope](_Finding[Scope]):
     value: Annotated[int, Field(strict=True, ge=0, le=2)]
 
 
-class UnscoredFinding(_Finding):
+class UnscoredFinding[Scope](_Finding[Scope]):
     unscored: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-class Findings(_Output):
+class Findings[Scope](_Output):
     """Each finding has a score or an unscored reason, never both."""
 
-    findings: list[ScoredFinding | UnscoredFinding] = Field(min_length=1)
+    findings: list[ScoredFinding[Scope] | UnscoredFinding[Scope]] = Field(min_length=1)
 
 
 def version(use: str) -> str:
@@ -83,7 +83,7 @@ async def findings(
     agent = Agent(
         model, system_prompt=PROMPTS[use], toolsets=[MCPToolset(tools.server)],
         capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, records.append, summary_instructions=_SUMMARIZE, keep_messages=4)],
-        output_type=Findings, retries=2, model_settings={"temperature": TEMPERATURE, "max_tokens": MAX_TOKENS},
+        output_type=Findings[Literal["task"]] if turn is None else Findings[TurnScope], retries=2, model_settings={"temperature": TEMPERATURE, "max_tokens": MAX_TOKENS},
     )
     scope = "task" if turn is None else TurnScope(turn=turn)
 
