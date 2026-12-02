@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from writing_assistant.llm.client import LLMClient
 
 MAX_TOKENS = 8192
+MAX_REFERENCES = 8
 REQUEST_LIMIT = 16
 TOOL_RETRIES = 2
 _CREDIT = "Only credit file changes confirmed by diff_file/read_file and lines actually delivered; never credit failed or unapplied tool calls."
@@ -59,8 +60,8 @@ class _Finding[Scope](_Output):
     dimension: Literal["output", "thinking"]
     criterion: str
     summary: str = Field(description="One sentence stating the score decision and its decisive reason.")
-    cites: list[TurnCitation] = Field(default_factory=list)
-    evidence: list[FileReference] = Field(default_factory=list)
+    cites: list[TurnCitation] = Field(default_factory=list, max_length=MAX_REFERENCES)
+    evidence: list[FileReference] = Field(default_factory=list, max_length=MAX_REFERENCES)
 
 
 class ScoredFinding[Scope](_Finding[Scope]):
