@@ -72,7 +72,8 @@ def _said(mine: list[dict]) -> tuple[list[str], bool]:
     unjudged = [e for e in mine if e["event"] == "judged" and e["result"] in ("error", "unscored")]
     for (result, why), n in Counter((e["result"], e.get("why", "")) for e in unjudged).items():
         first = next(e for e in unjudged if (e["result"], e.get("why", "")) == (result, why))
-        out.append(f"  {n} judgments {result} ({why}), the first {first['ep_id']} under {first['judging']}")
+        reason = f" ({why})" if why else ""
+        out.append(f"  {n} judgments {result}{reason}, the first {first['ep_id']} under {first['judging']}")
     return out, running
 
 

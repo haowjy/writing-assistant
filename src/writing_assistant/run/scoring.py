@@ -164,10 +164,8 @@ async def score_into(store: Store, profile: str, suite: Suite, episodes: list[Ep
 
         def actor_finished(rubric: str, actor: str, findings: list[dict]) -> None:
             reported.add(rubric)
-            why = sorted({f["unscored"] for f in findings if f.get("unscored")})
             result = "unscored" if findings and all(f.get("unscored") for f in findings) else "scored"
-            log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), actor=actor, result=result,
-                **({"why": ", ".join(why)} if why else {}))
+            log("judged", ep_id=ep.ep_id, judging=judging(profile, rubric), actor=actor, result=result)
 
         if ep.baseline_of is not None:
             scored = {rubric: ({"ep_id": ep.ep_id, "task_id": ep.task_id, "condition": ep.condition, "status": ep.status,
