@@ -239,7 +239,7 @@ export function WorldOverview({
       <WorldTopBar
         left={
           <>
-            {worlds.length > 1 ? (
+            {worlds.length > 0 ? (
               <Select
                 value={worldName}
                 onValueChange={(v) => navigate({ to: FROM, params: { world: v } })}
@@ -254,10 +254,7 @@ export function WorldOverview({
                 <SelectContent>
                   {worlds.map((w) => (
                     <SelectItem key={w.name} value={w.name} className="text-xs">
-                      <span>{w.name}</span>
-                      <span className="ml-2 font-mono text-muted-foreground tabular-nums">
-                        {w.rollouts}
-                      </span>
+                      {w.name}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -281,8 +278,7 @@ export function WorldOverview({
                 </span>
 
                 {/* Clean lineage breadcrumb + quick state switcher */}
-                {states.length > 1 ? (
-                  <DropdownMenu>
+                <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button
                         variant="ghost"
@@ -322,11 +318,6 @@ export function WorldOverview({
                       })}
                     </DropdownMenuContent>
                   </DropdownMenu>
-                ) : (
-                  <span className="px-1 font-mono text-xs text-muted-foreground">
-                    {lineageText}
-                  </span>
-                )}
 
                 {states.length > 1 && (
                   <Button

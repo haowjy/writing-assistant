@@ -1382,7 +1382,8 @@ def cmd_view(args: argparse.Namespace) -> int:
     passed = set(LLMClient(args.models).config.get("gates", {}).get("passed", []))
     runs = load_runs([Path(p) for p in args.run], passed)
     lib = Library()
-    worlds = {name: World(lib, name) for name in args.world}
+    names = args.world or ([] if args.run else [w.name for w in lib.worlds()])
+    worlds = {name: World(lib, name) for name in names}
     try:
         for world in worlds.values():  # read once before the page is served, as the runs are
             world.summary()

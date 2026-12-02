@@ -21,44 +21,31 @@ export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
 }
 
-function firstSentence(text: string): { head: string; rest: string } {
+function firstSentence(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim()
-  if (!flat) return { head: "", rest: "" }
   // Match sentence boundary (. ! ?) followed by space+uppercase/quote or end of string (avoiding .md / 08:45).
   const m = flat.match(/^(.+?[.!?])(?:\s+(?=[A-Z“"']|$)|$)/)
-  if (m && m[1].length >= 16) {
-    const head = m[1].replace(/\.$/, "").trim()
-    const rest = flat.slice(m[0].length).trim()
-    return { head, rest }
-  }
-  return { head: flat, rest: "" }
+  return m && m[1].length >= 16 ? m[1].replace(/\.$/, "").trim() : flat
 }
 
-/** Distinct situation headline & labeled prompt/opening line (never duplicates Task Type or chops mid-sentence). */
+/** A situation's headline and its prompt or opening line, each shown once: the headline is the
+ * situation's own title, or none when it has only a prompt. `shortTitle` names it in tight places. */
 export function situationHeadline(
   situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
   maxLen = 96,
 ): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
   const typeInfo = taskTypeInfo(situation)
-  const typeLabel = typeInfo.label.toLowerCase()
   const bodyLabel = isRoleplay(situation) ? "Opening line" : "Prompt"
   const explicit = situation.title?.trim() ?? ""
   const brief = (situation.description || situation.request || "").trim()
 
-  if (explicit && explicit.toLowerCase() !== typeLabel) {
+  if (explicit && explicit.toLowerCase() !== typeInfo.label.toLowerCase()) {
     return { title: explicit, shortTitle: explicit, body: brief, bodyLabel }
   }
-
   if (brief) {
-    const { head, rest } = firstSentence(brief)
-    if (head && head.length <= maxLen) {
-      return { title: head, shortTitle: head, body: rest, bodyLabel }
-    }
-    // First sentence is long: don't chop it awkwardly and repeat it underneath on overview cards;
-    // show the full prompt below the Task Type pill, and use a clean short title only in tight breadcrumbs.
-    return { title: null, shortTitle: typeInfo.label, body: brief, bodyLabel }
+    const head = firstSentence(brief)
+    return { title: null, shortTitle: head && head.length <= maxLen ? head : typeInfo.label, body: brief, bodyLabel }
   }
-
   const fallback = taskTitle(situation.name, situation.title)
   return { title: fallback, shortTitle: fallback, body: "", bodyLabel }
 }
