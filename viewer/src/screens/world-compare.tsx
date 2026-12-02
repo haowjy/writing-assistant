@@ -34,7 +34,6 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
-  findingActor,
   findingResultText,
   findingScoreBadgeClass,
   isRoleplay,
@@ -427,7 +426,7 @@ export function WorldCompare({
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-foreground">
                             {readable(f.criterion ?? f.metric)}
-                            {findingActor(f) ? ` · ${actorName(findingActor(f)!, ep.actor_names)}` : ""}
+                            {f.actor ? ` · ${actorName(f.actor!, ep.actor_names)}` : ""}
                           </span>
                           <Badge
                             variant="outline"

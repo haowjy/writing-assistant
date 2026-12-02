@@ -100,8 +100,6 @@ export type Judgment = {
   criterion?: string
   covers?: "task" | { turn: number }
   actor?: string | null
-  /** legacy name of `actor`, in records written before the rename */
-  seat?: string | null
   turn_cites?: { turn: number; note: string }[]
 }
 
@@ -250,12 +248,6 @@ export const tasksQuery = (suite: string, heldOut: boolean) =>
     queryFn: () => get<{ suites: string[]; tasks: TaskItem[] }>("tasks", { suite, test: heldOut ? "held-out" : undefined }),
   })
 
-export const taskQuery = (suite: string, id: string, heldOut: boolean) =>
-  queryOptions({
-    queryKey: ["task", suite, id, heldOut],
-    queryFn: () => get<TaskRow>("task", { suite, id, test: heldOut ? "held-out" : undefined }),
-  })
-
 export const suitesQuery = queryOptions({ queryKey: ["suites"], queryFn: () => get<string[]>("suites", {}) })
 
 export type KindInfo = {
@@ -399,11 +391,7 @@ export type WorldSituation = {
   request: string | null
   parent_ep: string | null
   extra_files: string[]
-  /** actor -> cast ("subject", "scripted", or an endpoint) */
-  actors?: Record<string, string>
-  /** legacy name of `actors` */
-  seats?: Record<string, string>
-  actors_info?: SituationActor[]
+  actors_info: SituationActor[]
   actor_names: Record<string, string>
   file_acl: Record<string, string[]>
   max_turns: number | null

@@ -13,7 +13,6 @@ import { fmt, readable } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
-  findingActor,
   findingResultText,
   findingScoreBadgeClass,
   metricLabel,
@@ -223,7 +222,7 @@ function FindingCard({
       : "Whole task"
   const turnCites = finding.turn_cites ?? []
   const fileRefs = (finding.evidence_refs ?? []).filter((r) => typeof r.path === "string" && r.path)
-  const actor = findingActor(finding)
+  const actor = finding.actor
 
   return (
     <li

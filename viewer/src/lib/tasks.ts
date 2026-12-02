@@ -33,7 +33,7 @@ export function choices(byRun: Map<string, EpisodeItem[]>, kind: string, armOrde
   return { arms: armList, arm: chosenArm, metrics: metricList }
 }
 
-export const valueOf = (e: EpisodeItem | undefined, metric: string) => (e ? e.metrics[metric] : undefined)
+const valueOf = (e: EpisodeItem | undefined, metric: string) => (e ? e.metrics[metric] : undefined)
 
 export function taskRows(
   byRun: Map<string, EpisodeItem[]>,

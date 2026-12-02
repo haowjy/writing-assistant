@@ -18,7 +18,6 @@ import { readable, toolLabel } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
-  findingActor,
   basename,
   findingResultText,
   findingScoreBadgeClass,
@@ -209,7 +208,7 @@ export function TrajectoryTimeline({
             const turnFindings =
               item.turnIdx !== null
                 ? (findingsByTurn.get(item.turnIdx) ?? []).filter(
-                    (f) => (findingActor(f) ?? item.actor) === item.actor,
+                    (f) => (f.actor ?? item.actor) === item.actor,
                   )
                 : []
             return (

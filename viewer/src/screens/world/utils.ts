@@ -76,11 +76,6 @@ export function actorName(actor: string, actorNames?: Record<string, string> | n
   return alias ? alias : readable(actor)
 }
 
-export function actorShortName(actor: string, actorNames?: Record<string, string> | null): string {
-  const full = actorName(actor, actorNames)
-  return full.split(/\s+/)[0] || full
-}
-
 export function actorWithRole(actor: string, actorNames?: Record<string, string> | null): string {
   const alias = actorNames?.[actor]
   const role = readable(actor)
@@ -194,13 +189,6 @@ export function formatTokens(n: number | null | undefined): string {
   return n.toLocaleString("en")
 }
 
-export function formatTokensCompact(n: number | null | undefined): string {
-  if (n === null || n === undefined || Number.isNaN(n)) return "–"
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`
-  return n.toLocaleString("en")
-}
-
 export function formatCharsCompact(n: number): string {
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
   return String(n)
@@ -304,11 +292,6 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
 }
 
-/** The actor a finding judged; older records name it `seat`. */
-export function findingActor(finding: Judgment): string | null {
-  return finding.actor ?? finding.seat ?? null
-}
-
 export function findingResultText(finding: Judgment): string {
   if (finding.model === null) return finding.unscored ? readable(finding.unscored) : "Unscored"
   if (typeof finding.model === "boolean") return finding.model ? "Yes" : "No"
@@ -353,7 +336,7 @@ const KNOWN_CRITERIA: Record<string, { short: string; full: string; description:
 }
 
 /** A metric key `dimension.criterion[.actor]` split into its parts; a bare key is the criterion. */
-export function parseMetricKey(metric: string): { dimension: string | null; criterion: string; actor: string | null } {
+function parseMetricKey(metric: string): { dimension: string | null; criterion: string; actor: string | null } {
   const parts = metric.split(".")
   if (parts.length < 2) return { dimension: null, criterion: metric, actor: null }
   return { dimension: parts[0], criterion: parts[1], actor: parts.length >= 3 ? parts.slice(2).join(".") : null }

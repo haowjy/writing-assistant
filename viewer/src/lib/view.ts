@@ -7,10 +7,6 @@ import { runsQuery, type RunSummary } from "@/lib/api"
 
 export type Run = RunSummary & { suite: string; split: string; endpoint: string }
 
-/** The colour slot of a run: its place among its scope's runs, in the order they were loaded.
- * A run keeps its colour when another is hidden (colour follows the run, not its rank). */
-export const runColor = (slot: number) => `var(--run-${(slot % 8) + 1})`
-
 export function useScopeRuns(suite: string, split: string) {
   const { data = [] } = useQuery(runsQuery)
   const hidden = useHidden()
@@ -19,7 +15,8 @@ export function useScopeRuns(suite: string, split: string) {
   return {
     all,
     visible: all.filter((r) => !hidden.has(r.name)),
-    color: (name: string) => runColor(slot.get(name) ?? 0),
+    // a run keeps its colour when another is hidden: colour follows the run, not its rank
+    color: (name: string) => `var(--run-${((slot.get(name) ?? 0) % 8) + 1})`,
   }
 }
 

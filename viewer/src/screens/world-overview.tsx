@@ -40,7 +40,6 @@ import {
   worldQuery,
   worldsQuery,
   type RubricDoc,
-  type SituationActor,
   type WorldGroup,
   type WorldRollout,
   type WorldRolloutScore,
@@ -1112,18 +1111,7 @@ const CAST_LABEL: Record<string, string> = { subject: "Model under test", script
 
 /** Who is in the scene before it starts: each actor, who plays them, and what only they can read. */
 function SituationSetup({ situation }: { situation: WorldSituation }) {
-  const actors: SituationActor[] =
-    situation.actors_info ??
-    Object.entries(situation.actors ?? situation.seats ?? {}).map(([id, cast]) => ({
-      id,
-      name: null,
-      cast,
-      reads: Object.entries(situation.file_acl)
-        .filter(([, readers]) => readers.includes(id))
-        .map(([path]) => path),
-      heard_by: null,
-      brief_preview: null,
-    }))
+  const actors = situation.actors_info
   if (actors.length === 0) return null
 
   const names = { ...situation.actor_names }
