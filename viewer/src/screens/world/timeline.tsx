@@ -6,7 +6,6 @@ import {
   FileCode2,
   FilePenLine,
   LockKeyhole,
-  Terminal,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
@@ -97,19 +96,34 @@ function privateAudience(ev: EventView, allActors: string[]): string[] {
   return allActors.filter((a) => a !== ev.actor && ev.seen_by.includes(a))
 }
 
-function breakingCallOf(episode: Episode): Call | null {
-  const all = episode.turns.flatMap((t) => t.calls)
-  for (let i = all.length - 1; i >= 0; i--) {
-    const c = all[i]
-    if (
-      c.finish_reason === "unparseable_tool_call" ||
-      c.finish_reason === "length" ||
-      (c.error !== null && c.error !== undefined && c.error !== "")
-    ) {
-      return c
+function breakingInfoOf(episode: Episode): { call: Call; turnIdx: number | null } | null {
+  let fallback: { call: Call; turnIdx: number | null } | null = null
+  for (let ti = episode.turns.length - 1; ti >= 0; ti--) {
+    const t = episode.turns[ti]
+    for (let ci = t.calls.length - 1; ci >= 0; ci--) {
+      const c = t.calls[ci]
+      if (!fallback) fallback = { call: c, turnIdx: t.turn_idx }
+      if (
+        c.finish_reason === "unparseable_tool_call" ||
+        c.finish_reason === "length" ||
+        (c.error !== null && c.error !== undefined && c.error !== "")
+      ) {
+        return { call: c, turnIdx: t.turn_idx }
+      }
     }
   }
-  return all.at(-1) ?? null
+  return fallback
+}
+
+function topAlertMessage(episode: Episode, breakingCall: Call | null): string {
+  const limitMatch = episode.failure?.match(/max_tokens=(\d+)/)
+  if (breakingCall?.finish_reason === "length" || limitMatch) {
+    const tokens = limitMatch ? Number(limitMatch[1]) : breakingCall?.usage?.output_tokens
+    return tokens
+      ? `Cut off at the ${tokens.toLocaleString("en")}-token output limit`
+      : "Cut off at the output limit"
+  }
+  return `${statusLabel(episode.status)}: ${episode.failure || "Rollout did not complete."}`
 }
 
 /** Normal single-message conversation timeline: no Call # cards, no Delivered input, no "seat" jargon.
@@ -123,6 +137,7 @@ export function TrajectoryTimeline({
   onSelectFile,
   onInspectCall,
   onSelectFinding,
+  onJumpToTurn,
 }: {
   family: WorldFamily
   episode: Episode
@@ -132,11 +147,12 @@ export function TrajectoryTimeline({
   onSelectFile?: (path: string) => void
   onInspectCall?: (callIdx: number) => void
   onSelectFinding?: (findingId: string) => void
+  onJumpToTurn?: (turnIdx: number) => void
 }) {
   const items = useMemo(() => buildTimeline(episode), [episode])
   const allActors = useMemo(() => Object.keys(episode.actors), [episode.actors])
-  const breakingCall = useMemo(
-    () => (episode.status !== "completed" ? breakingCallOf(episode) : null),
+  const breakingInfo = useMemo(
+    () => (episode.status !== "completed" ? breakingInfoOf(episode) : null),
     [episode],
   )
 
@@ -166,19 +182,17 @@ export function TrajectoryTimeline({
           className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/35 bg-destructive/8 px-3 py-1.5 text-xs text-destructive"
         >
           <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="font-semibold">{statusLabel(episode.status)}:</span>
-          <span className="min-w-0 flex-1 break-words">
-            {episode.failure || "Rollout did not complete."}
+          <span className="min-w-0 flex-1 font-medium break-words">
+            {topAlertMessage(episode, breakingInfo?.call ?? null)}
           </span>
-          {breakingCall && onInspectCall && (
+          {breakingInfo && breakingInfo.turnIdx !== null && onJumpToTurn && (
             <Button
               variant="ghost"
               size="xs"
-              className="h-6 shrink-0 gap-1 px-2 font-mono text-[11px] text-destructive hover:bg-destructive/15 hover:text-destructive"
-              onClick={() => onInspectCall(breakingCall.call_idx)}
+              className="h-6 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/15 hover:text-destructive"
+              onClick={() => onJumpToTurn(breakingInfo.turnIdx!)}
             >
-              <Terminal className="size-3" aria-hidden="true" />
-              Open call {breakingCall.call_idx + 1}
+              Go to turn {breakingInfo.turnIdx + 1}
             </Button>
           )}
         </div>
@@ -365,6 +379,7 @@ function ActorTurnMessage({
     const editedPaths: string[] = []
     const otherTools: ToolEntry[] = []
     const failedTools: ToolEntry[] = []
+    const cutoffs: { callIdx: number; toolName?: string }[] = []
     const callAlerts: { callIdx: number; label: string; detail?: string }[] = []
 
     for (const c of calls) {
@@ -372,11 +387,9 @@ function ActorTurnMessage({
         thoughts.push({ callIdx: c.call_idx, text: c.reasoning })
       }
       if (c.finish_reason === "length") {
-        callAlerts.push({
+        cutoffs.push({
           callIdx: c.call_idx,
-          label: `Stopped at the output limit (${c.usage?.output_tokens?.toLocaleString("en") ?? "?"} tokens)${
-            c.tool_calls.length > 0 ? ` while writing ${toolLabel(c.tool_calls[0].name)}` : ""
-          }`,
+          toolName: c.tool_calls.length > 0 ? c.tool_calls[0].name : undefined,
         })
       }
       if (c.error) {
@@ -411,7 +424,7 @@ function ActorTurnMessage({
     }
 
     const thoughtChars = thoughts.reduce((s, t) => s + t.text.length, 0)
-    return { thoughts, thoughtChars, readPaths, listed, editedPaths, otherTools, failedTools, callAlerts }
+    return { thoughts, thoughtChars, readPaths, listed, editedPaths, otherTools, failedTools, cutoffs, callAlerts }
   }, [calls, writeEvents])
 
   // Public reply text (prefer recorded public say events; fallback to non-empty final call response).
@@ -613,6 +626,27 @@ function ActorTurnMessage({
           </div>
         )
       })}
+
+      {showInternals && summary.cutoffs.map((co, i) => (
+        <div
+          key={`co-${i}`}
+          className="flex flex-wrap items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
+          <span>
+            Cut off at output limit{co.toolName ? ` while writing ${toolLabel(co.toolName)}` : ""}
+          </span>
+          {onInspectCall && (
+            <button
+              type="button"
+              onClick={() => onInspectCall(co.callIdx)}
+              className="font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
+            >
+              Open call {co.callIdx + 1}
+            </button>
+          )}
+        </div>
+      ))}
 
       {showInternals && summary.callAlerts.map((al, i) => (
         <div

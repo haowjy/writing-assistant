@@ -437,6 +437,7 @@ export function WorldWorkbench({
                     onSelectFile={handleSelectFile}
                     onInspectCall={handleInspectCall}
                     onSelectFinding={handleSelectFinding}
+                    onJumpToTurn={handleJumpToTurn}
                   />
                 </div>
               </ResizablePanel>
