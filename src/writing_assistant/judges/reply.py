@@ -35,7 +35,7 @@ class Prompt:
         ]
 
 
-Reason = Literal["refusal", "unparseable", "truncated", "unavailable", "local_only"]
+Reason = Literal["refusal", "unparseable", "truncated", "unavailable", "local_only", "tool_failure"]
 
 
 class Unscored(Exception):
@@ -43,8 +43,8 @@ class Unscored(Exception):
     declined), "unparseable" (no answer in the expected form, including an empty reply),
     "truncated" (cut off at max_tokens before answering), "unavailable" (models.toml names
     no endpoint for this use) or "local_only" (the item is local_dev text and the judge's
-    endpoint is hosted); `records` are the calls that produced it, for storing beside
-    the unscored item."""
+    endpoint is hosted), or "tool_failure" (a judge tool ran out of retries). `records` are
+    the calls that produced it, for storing beside the unscored item."""
 
     def __init__(self, reason: Reason, records: list[CallRecord]) -> None:
         self.reason = reason

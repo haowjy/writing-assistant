@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
 
@@ -20,13 +21,15 @@ from writing_assistant.judges.citations import check_cite
 from writing_assistant.judges.reply import TEMPERATURE, Unscored, why_unanswered
 from writing_assistant.judges.rollout_tools import RolloutTools
 from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
-from writing_assistant.llm.models import build_model
+from writing_assistant.llm.models import agent_settings, build_model
 
 if TYPE_CHECKING:
     from writing_assistant.episode import CallRecord, RolloutEvidence
     from writing_assistant.llm.client import LLMClient
 
 MAX_TOKENS = 8192
+REQUEST_LIMIT = 16
+TOOL_RETRIES = 2
 _CREDIT = "Only credit file changes confirmed by diff_file/read_file and lines actually delivered; never credit failed or unapplied tool calls."
 PROMPTS = {path.stem: path.read_text(encoding="utf-8") for path in sorted((Path(__file__).parent / "rubrics").glob("*.md"))}
 _SUMMARIZE = "Retain which turns and file revisions were inspected, the evidence they supplied, and draft findings with citations. Do not reread inspected material unless needed."
@@ -74,8 +77,12 @@ class Findings[Scope](_Output):
     findings: list[ScoredFinding[Scope] | UnscoredFinding[Scope]] = Field(min_length=1)
 
 
+def _system_prompt(use: str) -> str:
+    return PROMPTS[use] + "\n" + _CREDIT
+
+
 def version(use: str) -> str:
-    return f"{use}-{hashlib.sha256(PROMPTS[use].encode()).hexdigest()[:8]}"
+    return f"{use}-{hashlib.sha256(_system_prompt(use).encode()).hexdigest()[:8]}"
 
 
 async def findings(
@@ -84,10 +91,41 @@ async def findings(
     model = build_model(client, endpoint)
     tools = RolloutTools(ev, turn)
     records: list[CallRecord] = []
+    requests = 0
+
+    def count_judge_request(ctx, request_context):
+        # The summarizer runs its own agent. Keep its usage and trace, but count only
+        # steps of this agent toward the judgment limit.
+        nonlocal requests
+        if requests >= REQUEST_LIMIT:
+            raise UsageLimitExceeded(f"Judge exceeded {REQUEST_LIMIT} model requests.")
+        requests += 1
+        return request_context
+
+    def fail_tool(ctx, name, error):
+        if ctx.last_attempt:
+            records[-1].ext["tool_failure"] = {"name": name, "error": str(error)}
+            raise Unscored("tool_failure", records) from error
+        raise error
+
+    def invalid_arguments(ctx, *, call, tool_def, args, error):
+        fail_tool(ctx, call.tool_name, error)
+
+    async def call_tool(ctx, call, name, args):
+        try:
+            return await call(name, args)
+        except ModelRetry as error:
+            fail_tool(ctx, name, error)
+
     agent = Agent(
-        model, system_prompt=PROMPTS[use] + "\n" + _CREDIT, toolsets=[MCPToolset(tools.server)],
-        capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, records.append, summary_instructions=_SUMMARIZE, keep_messages=4)],
-        output_type=Findings[Literal["task"]] if turn is None else Findings[TurnScope], retries=2, model_settings={"temperature": TEMPERATURE, "max_tokens": MAX_TOKENS},
+        model, system_prompt=_system_prompt(use),
+        toolsets=[MCPToolset(tools.server, max_retries=TOOL_RETRIES, process_tool_call=call_tool)],
+        capabilities=[
+            Hooks(before_model_request=count_judge_request, tool_validate_error=invalid_arguments),
+            traced_compaction(client, endpoint, model, MAX_TOKENS, records.append, summary_instructions=_SUMMARIZE, keep_messages=4),
+        ],
+        output_type=Findings[Literal["task"]] if turn is None else Findings[TurnScope], retries=2,
+        model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=TEMPERATURE),
     )
     scope = "task" if turn is None else TurnScope(turn=turn)
 
@@ -98,8 +136,10 @@ async def findings(
             issues = []
             for cite in row["cites"]:
                 turn_idx = cite["turn"]
-                cite.update(check_cite(tools.turns.get(turn_idx), cite["quote"], cite["note"],
-                                       thinking=finding.dimension == "thinking"))
+                cited_turn = tools.turns.get(turn_idx)
+                cite.update(check_cite(cited_turn, cite["quote"], cite["note"],
+                                       thinking=finding.dimension == "thinking"
+                                       or (cited_turn is not None and cited_turn.actor != ev.actor)))
                 if not cite["turn_exists"]:
                     issues.append(f"Turn {turn_idx} does not exist in this judgment. Replace or remove that citation.")
                 issues.extend(
@@ -137,7 +177,7 @@ async def findings(
     try:
         await agent.run(
             f"Judge {ev.actor!r} on " + ("the whole task." if turn is None else f"turn {turn} (turn_idx)."),
-            usage_limits=UsageLimits(request_limit=16),
+            usage_limits=UsageLimits(request_limit=None),
         )
     except DeliveryCutoff:
         reason = "unparseable" if records[-1].finish_reason == "unparseable_tool_call" else "truncated"

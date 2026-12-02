@@ -4,9 +4,8 @@
 the models.toml the client parsed; every value there is an endpoint name. A use the profile
 does not name is unavailable: its judge raises `Unscored("unavailable")` when called.
 
-A model judge that cannot score an item raises `Unscored` (`reason` "refusal",
-"unparseable", "truncated" or "unavailable"); catch it and leave the item unscored, never
-default it. Each model field is a `Judge` whose `stamp` ({use, endpoint, model, prompt}) is
+A model judge that cannot score an item raises `Unscored`; catch it and leave the item
+unscored, never default it. Each model field is a `Judge` whose `stamp` ({use, endpoint, model, prompt}) is
 what a stored judgment is traced to: `await judge(*args)` gives the value, and
 `await judge.judge(*args)` a `Judgment` with the model calls behind it and, for the uses a
 human can label, the item in `label_ui.py`'s shape (question, evidence or a/b/context).
