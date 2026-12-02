@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import numpy as np
+from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, wait_retry_after
+from tenacity import before_sleep_log, retry_if_exception, stop_after_attempt, wait_exponential
 
 from writing_assistant.episode import CallRecord
 from writing_assistant.episode.store import LocalOnly, under_local_only
@@ -37,6 +40,25 @@ _FINISH = {
     "content_filter": "refusal", "refusal": "refusal",
 }
 
+def _retry_agent_request(error: BaseException) -> bool:
+    return isinstance(error, (httpx2.NetworkError, httpx2.RemoteProtocolError)) or (
+        isinstance(error, httpx2.HTTPStatusError) and error.response.status_code in (429, 503)
+    )
+
+
+def _check_retry_status(response: httpx2.Response) -> None:
+    if response.status_code in (429, 503):
+        response.raise_for_status()
+
+
+def _agent_retry_exhausted(state):
+    # Hand a final HTTP error back to the provider SDK. Connection errors have no response.
+    error = state.outcome.exception()
+    if isinstance(error, httpx2.HTTPStatusError):
+        return error.response
+    raise error
+
+
 class AccountError(RuntimeError):
     """The host refused the account (401, 402, 403): every later call would fail the same
     way, so a run stops instead of playing its remaining tasks into the error."""
@@ -48,11 +70,10 @@ class LLMClient:
         self.config: dict[str, Any] = tomllib.loads(Path(models_toml).read_text())
         self.endpoints: dict[str, dict[str, Any]] = self.config["endpoints"]
         self._http: httpx.AsyncClient | None = None
+        self._agent_http: httpx2.AsyncClient | None = None
         self._slots: dict[str, asyncio.Semaphore] = {}
         self.spent: dict[str, float] = {}  # endpoint -> USD the host reported for this client's calls
-        # endpoint -> the builds that answered: the response's `model` and `system_fingerprint`.
-        # A local llama.cpp server names the weights file it loaded and its build there, so a
-        # run records which quantisation and engine its numbers hold for.
+        # Endpoint -> the names returned by the provider, not the requested model names.
         self.served: dict[str, set[str]] = {}
 
     async def chat(
@@ -92,6 +113,23 @@ class LLMClient:
         if self._http is not None:
             await self._http.aclose()
             self._http = None
+        if self._agent_http is not None:
+            await self._agent_http.aclose()
+            self._agent_http = None
+
+    def agent_http(self) -> httpx2.AsyncClient:
+        if self._agent_http is None:
+            self._agent_http = httpx2.AsyncClient(transport=AsyncHTTPX2TenacityTransport(
+                {
+                    "retry": retry_if_exception(_retry_agent_request),
+                    "wait": wait_retry_after(wait_exponential(multiplier=2, max=60)),
+                    "stop": stop_after_attempt(RETRIES),
+                    "before_sleep": before_sleep_log(log, logging.WARNING),
+                    "retry_error_callback": _agent_retry_exhausted,
+                },
+                validate_response=_check_retry_status,
+            ))
+        return self._agent_http
 
     def _guard(self, name: str) -> dict[str, Any]:
         ep = self._endpoint(name)

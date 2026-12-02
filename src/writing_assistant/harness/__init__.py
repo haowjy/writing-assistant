@@ -1,4 +1,4 @@
-"""One PydanticAI session per episode and model actor, rebuilt from the episode at open."""
+"""One PydanticAI session per episode and model actor, with history rebuilt before each delivery."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.usage import UsageLimits
 
 from writing_assistant.episode import CallRecord, Episode
@@ -17,7 +17,7 @@ from writing_assistant.episode.replay import replay
 from writing_assistant.episode.tools import ToolFactory, tool_server
 from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, DeliveryCutoff, traced_compaction
 from writing_assistant.llm.client import LLMClient
-from writing_assistant.llm.models import build_model
+from writing_assistant.llm.models import agent_settings, build_model
 
 REQUEST_LIMIT = 64
 _SCENE_SUMMARY = (
@@ -35,7 +35,6 @@ class Session:
     ep: Episode
     actor: str
     agent: Agent
-    history: list[ModelMessage]
 
 
 class Harness:
@@ -63,9 +62,10 @@ class Harness:
                 if call["name"] not in record.tools_advertised:
                     refused(call["name"], call["arguments"], f"tool '{call['name']}' is not available to you")
 
-        settings = {"max_tokens": self.max_tokens, "parallel_tool_calls": False}
-        if self.client.endpoints[endpoint]["kind"] != "anthropic":
-            settings["temperature"] = ep.meta.get("temperature", 0.7)
+        settings = agent_settings(
+            self.client, endpoint, max_tokens=self.max_tokens, temperature=ep.meta.get("temperature", 0.7),
+        )
+        settings["parallel_tool_calls"] = False
         agent = Agent(
             model,
             system_prompt=ep.state.get("system_prompts", {}).get(actor, ""),
@@ -76,25 +76,19 @@ class Harness:
                 Hooks(tool_validate_error=invalid_arguments),
             ],
         )
-        return Session(ep, actor, agent, _history(ep, actor))
+        return Session(ep, actor, agent)
 
     async def turn(self, session: Session, message: str) -> None:
         try:
-            result = await session.agent.run(
-                message, message_history=session.history, usage_limits=UsageLimits(request_limit=REQUEST_LIMIT),
-            )
+            history = ModelMessagesTypeAdapter.validate_python(replay(session.ep.calls, session.actor))
+            await session.agent.run(message, message_history=history, usage_limits=UsageLimits(request_limit=REQUEST_LIMIT))
         except _SilentReply:
-            session.history = _history(session.ep, session.actor)
+            pass
         except UsageLimitExceeded:
             _truncate(session, f"exceeded {REQUEST_LIMIT} model calls in one turn")
         except DeliveryCutoff as exc:
             _truncate(session, str(exc))
-        else:
-            session.history = result.all_messages()
 
-
-def _history(ep: Episode, actor: str) -> list[ModelMessage]:
-    return ModelMessagesTypeAdapter.validate_python(replay(ep.calls, actor))
 
 def _truncate(session: Session, reason: str) -> None:
     if session.ep.status == "running":

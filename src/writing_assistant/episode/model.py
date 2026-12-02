@@ -76,6 +76,9 @@ class CallRecord:
         cls, response: ModelResponse, *, request: list[ModelMessage], history: list[ModelMessage] | None = None, **fields: Any,
     ) -> CallRecord:
         """Capture the PydanticAI exchange and its reader fields."""
+        usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+        if (cost := (response.provider_details or {}).get("cost_usd")) is not None:
+            usage["cost_usd"] = cost
         return cls(
             **fields,
             request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
@@ -87,8 +90,8 @@ class CallRecord:
                 {"id": part.tool_call_id, "name": part.tool_name, "arguments": part.typed_args if part.typed_args is not None else part.args}
                 for part in response.tool_calls
             ],
-            usage={"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens},
-            finish_reason=response.finish_reason or "",
+            usage=usage,
+            finish_reason="refusal" if response.finish_reason == "content_filter" else response.finish_reason or "",
             ext={"served": response.model_name} if response.model_name else {},
         )
 

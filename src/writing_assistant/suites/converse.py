@@ -147,9 +147,8 @@ def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
         return {"ok": True}
 
     def say_to(actors: list[str], text: Nonempty) -> dict:
-        """Say a line privately to one or more other characters by name; do not name yourself.
-        Use an unambiguous name. Your final reply is public; leave it empty if the private line
-        is all you want to say."""
+        """Say something privately to one or more characters by name. Your final reply is public.
+        Leave it empty if the private line is all you want to say."""
         recipients = actors
         if names := ep.state.get("actor_names"):
             recipients = []
