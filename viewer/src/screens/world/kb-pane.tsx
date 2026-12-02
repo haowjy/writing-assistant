@@ -13,6 +13,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { DiffLine, WorkspaceHistory } from "@/lib/api"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
@@ -120,91 +121,110 @@ export function FinalKbPane({
     return <div className="p-4 text-xs text-muted-foreground">No workspace files in this rollout.</div>
   }
 
+  const showChangedStrip = changedFiles.length > 1
+  const visibleChangedTabs = changedFiles.slice(0, 5)
+  const activeInChangedTabs =
+    showChangedStrip && Boolean(activeFile && visibleChangedTabs.some((f) => f.path === activeFile.path))
+
+  const allFilesPicker = (
+    <Select
+      value={activeFile?.path ?? ""}
+      onValueChange={(p) => onSelectPath(p)}
+    >
+      <SelectTrigger
+        size="sm"
+        className="h-6 w-36 shrink-0 font-mono text-[11px]"
+        aria-label="Choose workspace file"
+      >
+        <SelectValue placeholder={`All files (${files.length})`}>
+          {`All files (${files.length})`}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent align="end">
+        {grouped.map(([dir, items]) => (
+          <SelectGroup key={dir}>
+            <SelectLabel className="font-mono text-[10px]">{dir}</SelectLabel>
+            {items.map((f) => {
+              const locked = Boolean(
+                actorLens &&
+                  workspace.readable_by[f.path] !== undefined &&
+                  !workspace.readable_by[f.path].includes(actorLens),
+              )
+              return (
+                <SelectItem key={f.path} value={f.path} className="font-mono text-xs">
+                  <span className="flex items-center gap-1.5">
+                    <span>{basename(f.path)}</span>
+                    {f.status === "created" && (
+                      <span className="text-[10px] text-emerald-600 dark:text-emerald-400">new</span>
+                    )}
+                    {f.status === "modified" && (
+                      <span className="text-[10px] text-amber-600 dark:text-amber-400">edited</span>
+                    )}
+                    {locked && <LockKeyhole className="size-3 text-destructive" aria-hidden="true" />}
+                  </span>
+                </SelectItem>
+              )
+            })}
+          </SelectGroup>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Compact changed-files tab strip + All files picker */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b bg-muted/20 px-3 py-1.5">
-        {changedFiles.length > 0 ? (
+      {/* Changed-files tab strip only when 2+ files changed */}
+      {showChangedStrip && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b bg-muted/20 px-3 py-1.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-            {changedFiles.slice(0, 5).map((f) => {
+            {visibleChangedTabs.map((f) => {
               const active = activeFile?.path === f.path
               return (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => onSelectPath(f.path)}
-                  title={f.path}
-                  className={`inline-flex h-6 max-w-44 items-center gap-1 rounded-md border px-2 font-mono text-[11px] transition-colors ${
-                    active
-                      ? "border-foreground/30 bg-background font-medium text-foreground shadow-2xs"
-                      : "border-transparent bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
-                  }`}
-                >
-                  {f.status === "created" ? (
-                    <FilePlus2 className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                  ) : (
-                    <FilePenLine className="size-3 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                  )}
-                  <span className="truncate">{basename(f.path)}</span>
-                </button>
+                <Tooltip key={f.path}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={() => onSelectPath(f.path)}
+                      className={`inline-flex h-6 max-w-44 items-center gap-1 rounded-md border px-2 font-mono text-[11px] transition-colors ${
+                        active
+                          ? "border-foreground/30 bg-background font-medium text-foreground shadow-2xs"
+                          : "border-transparent bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                      }`}
+                    >
+                      {f.status === "created" ? (
+                        <FilePlus2 className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                      ) : (
+                        <FilePenLine className="size-3 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                      )}
+                      <span className="truncate">{basename(f.path)}</span>
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent className="font-mono text-[11px]">{f.path}</TooltipContent>
+                </Tooltip>
               )
             })}
           </div>
-        ) : (
-          <span className="min-w-0 flex-1 text-xs text-muted-foreground">No files edited</span>
-        )}
-
-        <Select
-          value={activeFile?.path ?? ""}
-          onValueChange={(p) => onSelectPath(p)}
-        >
-          <SelectTrigger
-            size="sm"
-            className="h-6 w-40 shrink-0 font-mono text-[11px]"
-            aria-label="Choose workspace file"
-          >
-            <SelectValue placeholder={`All files (${files.length})`}>
-              {`All files (${files.length})`}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent align="end">
-            {grouped.map(([dir, items]) => (
-              <SelectGroup key={dir}>
-                <SelectLabel className="font-mono text-[10px]">{dir}</SelectLabel>
-                {items.map((f) => {
-                  const locked = Boolean(
-                    actorLens &&
-                      workspace.readable_by[f.path] !== undefined &&
-                      !workspace.readable_by[f.path].includes(actorLens),
-                  )
-                  return (
-                    <SelectItem key={f.path} value={f.path} className="font-mono text-xs">
-                      <span className="flex items-center gap-1.5">
-                        <span>{basename(f.path)}</span>
-                        {f.status === "created" && (
-                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400">new</span>
-                        )}
-                        {f.status === "modified" && (
-                          <span className="text-[10px] text-amber-600 dark:text-amber-400">edited</span>
-                        )}
-                        {locked && <LockKeyhole className="size-3 text-destructive" aria-hidden="true" />}
-                      </span>
-                    </SelectItem>
-                  )
-                })}
-              </SelectGroup>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+          {allFilesPicker}
+        </div>
+      )}
 
       {/* Selected file header + Read / Diff / Raw switch */}
       {activeFile && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs">
             <div className="flex min-w-0 items-center gap-2">
-              <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="truncate font-mono font-medium text-foreground">{activeFile.path}</span>
+              {!activeInChangedTabs && (
+                <>
+                  {activeFile.status === "created" ? (
+                    <FilePlus2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  ) : activeFile.status === "modified" ? (
+                    <FilePenLine className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  ) : (
+                    <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  )}
+                  <span className="truncate font-mono font-medium text-foreground">{activeFile.path}</span>
+                </>
+              )}
               {activeFile.status === "created" && (
                 <Badge
                   variant="outline"
@@ -236,6 +256,7 @@ export function FinalKbPane({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {!showChangedStrip && allFilesPicker}
               <ToggleGroup
                 type="single"
                 variant="outline"

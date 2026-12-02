@@ -251,18 +251,21 @@ export function WorldWorkbench({
             </Link>
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
 
-            {pillSituation && <TaskTypePill situation={pillSituation} />}
+            {pillSituation && (
+              <div className="shrink-0">
+                <TaskTypePill situation={pillSituation} />
+              </div>
+            )}
 
             {world && world.situations.length > 1 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    className="inline-flex h-7 min-w-0 max-w-60 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
-                    title={title}
+                    className="inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
                   >
                     <span className="truncate">{title}</span>
-                    <span className="text-[10px] text-muted-foreground">▾</span>
+                    <span className="shrink-0 text-[10px] text-muted-foreground">▾</span>
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-72">
@@ -290,7 +293,7 @@ export function WorldWorkbench({
             {siblings.length > 1 && (
               <nav
                 aria-label="Sibling rollouts"
-                className="ml-1 flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
+                className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
               >
                 {siblings.map((r, i) => {
                   const active = r.ep_id === ep
