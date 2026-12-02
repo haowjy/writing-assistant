@@ -55,7 +55,7 @@ def judge(messages, info):
                  {"covers": "task", "dimension": "output", "criterion": "visibility", "unscored": "not_applicable"}]
     else:
         found = [{"covers": "task", "dimension": "output", "criterion": "voice_consistency", "value": 0, "cites": [], "evidence": []}]
-    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"findings": found})])
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"findings": [f | {"summary": "Judged from the turn."} for f in found]})])
 
 
 @pytest.fixture

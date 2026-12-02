@@ -41,7 +41,7 @@ class TurnScope(_Output):
 
 
 class TurnCitation(TurnScope):
-    quote: str = Field(min_length=1, description="A short verbatim excerpt from this turn.")
+    quote: str = Field(min_length=1, description="A 5–25 word verbatim excerpt from the turn’s reply, thinking, or tool call.")
     note: str = Field(description="Explain how the quote supports the finding.")
 
 
@@ -55,7 +55,7 @@ class _Finding[Scope](_Output):
     actor: str | None = None
     dimension: Literal["output", "thinking"]
     criterion: str
-    summary: str | None = Field(default=None, description="One sentence stating the decision and its decisive reason.")
+    summary: str = Field(description="One sentence stating the score decision and its decisive reason.")
     cites: list[TurnCitation] = Field(default_factory=list)
     evidence: list[FileReference] = Field(default_factory=list)
 
