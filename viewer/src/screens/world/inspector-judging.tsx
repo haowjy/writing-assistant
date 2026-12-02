@@ -24,6 +24,41 @@ import {
   rubricPath,
 } from "@/screens/world/utils"
 
+export function JudgeProfilePicker({
+  profile,
+  profiles,
+  onSelect,
+}: {
+  profile: string | null | undefined
+  profiles: string[]
+  onSelect: (profile: string) => void
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        <Scale className="size-3.5" aria-hidden="true" />
+        <span>Judge profile</span>
+      </div>
+      {profiles.length > 1 ? (
+        <Select value={profile || profiles[0]} onValueChange={onSelect}>
+          <SelectTrigger size="sm" className="h-7 w-40 font-mono text-xs" aria-label="Judge profile">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {profiles.map((p) => (
+              <SelectItem key={p} value={p} className="font-mono text-xs">
+                {p}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <span className="font-mono text-xs text-foreground">{profile || "unscored"}</span>
+      )}
+    </div>
+  )
+}
+
 export function InspectorJudging({
   worldName,
   epId,
@@ -40,8 +75,9 @@ export function InspectorJudging({
   epId: string
   family: WorldFamily
   episode: Episode
-  profiles: string[]
-  onSelectProfile: (profile: string) => void
+  /** the judge-profile picker; left out where one picker drives several panes (Compare) */
+  profiles?: string[]
+  onSelectProfile?: (profile: string) => void
   highlightedFindingId: string | null
   highlightedRubric: string | null
   onJumpToTurn: (turnIdx: number) => void
@@ -64,29 +100,9 @@ export function InspectorJudging({
 
   return (
     <div className="space-y-5 p-3">
-      {/* Profile switcher */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <Scale className="size-3.5" aria-hidden="true" />
-          <span>Judge profile</span>
-        </div>
-        {profiles.length > 1 ? (
-          <Select value={family.profile || profiles[0]} onValueChange={onSelectProfile}>
-            <SelectTrigger size="sm" className="h-7 w-40 font-mono text-xs" aria-label="Judge profile">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {profiles.map((p) => (
-                <SelectItem key={p} value={p} className="font-mono text-xs">
-                  {p}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <span className="font-mono text-xs text-foreground">{family.profile || "unscored"}</span>
-        )}
-      </div>
+      {profiles && onSelectProfile && (
+        <JudgeProfilePicker profile={family.profile} profiles={profiles} onSelect={onSelectProfile} />
+      )}
 
       {/* Rubric score cards */}
       <section className="space-y-2.5">

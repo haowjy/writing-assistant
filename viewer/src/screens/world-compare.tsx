@@ -26,7 +26,7 @@ import {
 } from "@/lib/api"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
-import { InspectorJudging } from "@/screens/world/inspector-judging"
+import { InspectorJudging, JudgeProfilePicker } from "@/screens/world/inspector-judging"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
@@ -348,8 +348,19 @@ export function WorldCompare({
           </TabsContent>
 
           {(["conversation", "judging"] as const).map((pane) => (
-            <TabsContent key={pane} value={pane} className="mt-0 min-h-0 flex-1 overflow-hidden">
-              <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+            <TabsContent key={pane} value={pane} className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+              {pane === "judging" && (
+                <div className="border-b px-4 py-1.5">
+                  <JudgeProfilePicker
+                    profile={famA.profile}
+                    profiles={famA.profiles ?? world?.profiles ?? []}
+                    onSelect={(p) =>
+                      void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
+                    }
+                  />
+                </div>
+              )}
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                 {[
                   { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA },
                   { side: "B", label: labelB, id: epB, fam: famB, ep: episodeB },
@@ -367,10 +378,6 @@ export function WorldCompare({
                           epId={id}
                           family={fam}
                           episode={ep}
-                          profiles={fam.profiles ?? world?.profiles ?? []}
-                          onSelectProfile={(p) =>
-                            void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
-                          }
                           highlightedFindingId={null}
                           highlightedRubric={null}
                           onJumpToTurn={() => setUserTab("conversation")}

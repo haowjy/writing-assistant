@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   ChevronDown,
@@ -905,6 +906,7 @@ function GroupTable({
                   }
                   const total = group.rollouts.length
                   const partial = stat.n < total
+                  const few = stat.n * 2 < total
                   const hasSpread = Math.abs(stat.max - stat.min) > 1e-6
                   const saturated = total >= 2 && stat.n === total && !hasSpread && stat.mean >= 1
                   return (
@@ -912,7 +914,10 @@ function GroupTable({
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <div className="ml-auto inline-flex cursor-help flex-col items-end leading-tight">
-                            <span className="font-medium text-foreground">{fmt(stat.mean, 2)}</span>
+                            <span className={`inline-flex items-center gap-1 font-medium ${few ? "text-amber-700 dark:text-amber-400" : "text-foreground"}`}>
+                              {few && <AlertTriangle className="size-3" aria-label={`only ${stat.n} of ${total} judged`} />}
+                              {fmt(stat.mean, 2)}
+                            </span>
                             {(hasSpread || partial || saturated) && (
                               <span className="text-[10px] text-muted-foreground">
                                 {hasSpread
@@ -928,8 +933,9 @@ function GroupTable({
                           <div>
                             Mean {fmt(stat.mean, 2)} · range {fmt(stat.min, 2)}–{fmt(stat.max, 2)}
                           </div>
-                          <div className="opacity-80">
-                            Scored {stat.n} of {total} {total === 1 ? "rollout" : "rollouts"}
+                          <div className={few ? "font-medium text-amber-300" : "opacity-80"}>
+                            {few ? "Only " : "Scored "}
+                            {stat.n} of {total} {total === 1 ? "rollout" : "rollouts"} judged
                           </div>
                         </TooltipContent>
                       </Tooltip>
