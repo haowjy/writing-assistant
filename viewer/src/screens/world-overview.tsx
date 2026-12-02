@@ -318,12 +318,7 @@ export function WorldOverview({
                     <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
                   </Tooltip>
                   <DropdownMenuContent align="start" className="w-72">
-                    <DropdownMenuLabel className="space-y-0.5">
-                      <div>World states</div>
-                      <p className="text-[11px] font-normal text-muted-foreground">
-                        Saved KB checkpoints that situations branch from.
-                      </p>
-                    </DropdownMenuLabel>
+                    <DropdownMenuLabel>World states</DropdownMenuLabel>
                     <DropdownMenuSeparator />
                       {states.map((st) => {
                         const isCur = st.ep_id === activeState.ep_id
