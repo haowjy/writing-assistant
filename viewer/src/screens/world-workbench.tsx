@@ -414,7 +414,7 @@ export function WorldWorkbench({
                   className="h-7 gap-1 px-2 text-xs"
                   onClick={() => setDetailsOpen((o) => !o)}
                   aria-pressed={detailsOpen}
-                  aria-label="Toggle details and raw call sidebar"
+                  aria-label="Toggle details and raw call drawer"
                 >
                   <PanelRight className="size-3.5" aria-hidden="true" />
                   <span className="hidden sm:inline">Details</span>
@@ -426,7 +426,7 @@ export function WorldWorkbench({
         }
       />
 
-      {/* Full-height main workspace + optional docked Details sidebar */}
+      {/* Full-height main workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {error ? (
           <div className="p-6 text-sm text-destructive">{String(error.message)}</div>
@@ -531,21 +531,19 @@ export function WorldWorkbench({
               </ResizablePanel>
             </ResizablePanelGroup>
 
-            {/* Docked non-modal Details & Raw sidebar */}
-            {detailsOpen && (
-              <DetailsSidebar
-                key={`details-${ep}`}
-                worldName={worldName}
-                epId={ep}
-                family={family}
-                episode={episode}
-                activeTab={detailsTab}
-                onTabChange={setDetailsTab}
-                selectedCallIdx={selectedCallIdx}
-                onSelectCallIdx={setSelectedCallIdx}
-                onClose={() => setDetailsOpen(false)}
-              />
-            )}
+            <DetailsSidebar
+              key={`details-${ep}`}
+              open={detailsOpen}
+              onOpenChange={setDetailsOpen}
+              worldName={worldName}
+              epId={ep}
+              family={family}
+              episode={episode}
+              activeTab={detailsTab}
+              onTabChange={setDetailsTab}
+              selectedCallIdx={selectedCallIdx}
+              onSelectCallIdx={setSelectedCallIdx}
+            />
           </>
         )}
       </div>

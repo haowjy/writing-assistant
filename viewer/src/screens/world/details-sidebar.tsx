@@ -4,6 +4,14 @@ import { useMemo } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import {
+  Sheet,
+  SheetClose,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
@@ -11,9 +19,11 @@ import { actorName, actorWithRole, humanEndedBy, statusBadgeClass, statusLabel }
 
 export type DetailsTab = "run" | "calls"
 
-/** Docked, non-modal right sidebar for deep technical inspection (GGUF, max_tokens, briefs,
+/** Non-modal right drawer for deep technical inspection (GGUF, max_tokens, briefs,
  * ACLs, raw HTTP calls, and exact chat-template messages). */
 export function DetailsSidebar({
+  open,
+  onOpenChange,
   worldName,
   epId,
   family,
@@ -22,8 +32,9 @@ export function DetailsSidebar({
   onTabChange,
   selectedCallIdx,
   onSelectCallIdx,
-  onClose,
 }: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
   worldName: string
   epId: string
   family: WorldFamily
@@ -32,7 +43,6 @@ export function DetailsSidebar({
   onTabChange: (tab: DetailsTab) => void
   selectedCallIdx: number | null
   onSelectCallIdx: (idx: number) => void
-  onClose: () => void
 }) {
   const callCount = useMemo(
     () => episode.turns.reduce((sum, t) => sum + t.calls.length, 0),
@@ -40,58 +50,68 @@ export function DetailsSidebar({
   )
 
   return (
-    <aside
-      aria-label="Details and raw call inspector"
-      className="flex h-full w-[420px] max-w-[44vw] shrink-0 flex-col border-l bg-background"
-    >
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-3">
-        <span className="text-xs font-semibold tracking-tight text-foreground">Details &amp; Raw</span>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          className="size-6 text-muted-foreground hover:text-foreground"
-          onClick={onClose}
-          aria-label="Close details sidebar"
-        >
-          <X className="size-3.5" />
-        </Button>
-      </div>
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => onTabChange(v as DetailsTab)}
-        className="flex min-h-0 flex-1 flex-col gap-0"
+    <Sheet open={open} onOpenChange={onOpenChange} modal={false}>
+      <SheetContent
+        side="right"
+        showCloseButton={false}
+        onInteractOutside={(e) => e.preventDefault()}
+        className="gap-0 bg-background p-0 data-[side=right]:w-[440px] data-[side=right]:max-w-[90vw] data-[side=right]:sm:max-w-[90vw]"
       >
-        <TabsList
-          variant="line"
-          className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2"
+        <SheetHeader className="flex h-10 shrink-0 flex-row items-center justify-between gap-2 border-b bg-muted/20 px-3 py-0">
+          <SheetTitle className="font-sans text-xs font-semibold tracking-tight text-foreground">
+            Details &amp; Raw
+          </SheetTitle>
+          <SheetDescription className="sr-only">
+            Run metadata, actor briefs, and raw model calls.
+          </SheetDescription>
+          <SheetClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="size-6 text-muted-foreground hover:text-foreground"
+              aria-label="Close details drawer"
+            >
+              <X className="size-3.5" />
+            </Button>
+          </SheetClose>
+        </SheetHeader>
+
+        <Tabs
+          value={activeTab}
+          onValueChange={(v) => onTabChange(v as DetailsTab)}
+          className="flex min-h-0 flex-1 flex-col gap-0"
         >
-          <TabsTrigger value="run" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <FileText className="size-3.5" aria-hidden="true" />
-            Run &amp; Briefs
-          </TabsTrigger>
-          <TabsTrigger value="calls" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <Terminal className="size-3.5" aria-hidden="true" />
-            Raw Calls
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
-          </TabsTrigger>
-        </TabsList>
+          <TabsList
+            variant="line"
+            className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2"
+          >
+            <TabsTrigger value="run" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+              <FileText className="size-3.5" aria-hidden="true" />
+              Run &amp; Briefs
+            </TabsTrigger>
+            <TabsTrigger value="calls" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+              <Terminal className="size-3.5" aria-hidden="true" />
+              Raw Calls
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
+            </TabsTrigger>
+          </TabsList>
 
-        <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
-          <RunAndBriefsPanel family={family} episode={episode} />
-        </TabsContent>
+          <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
+            <RunAndBriefsPanel family={family} episode={episode} />
+          </TabsContent>
 
-        <TabsContent value="calls" className="mt-0 min-h-0 flex-1 overflow-hidden">
-          <InspectorCall
-            worldName={worldName}
-            epId={epId}
-            episode={episode}
-            selectedCallIdx={selectedCallIdx}
-            onSelectCallIdx={onSelectCallIdx}
-          />
-        </TabsContent>
-      </Tabs>
-    </aside>
+          <TabsContent value="calls" className="mt-0 min-h-0 flex-1 overflow-hidden">
+            <InspectorCall
+              worldName={worldName}
+              epId={epId}
+              episode={episode}
+              selectedCallIdx={selectedCallIdx}
+              onSelectCallIdx={onSelectCallIdx}
+            />
+          </TabsContent>
+        </Tabs>
+      </SheetContent>
+    </Sheet>
   )
 }
 
