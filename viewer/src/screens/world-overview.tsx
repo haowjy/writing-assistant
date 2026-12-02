@@ -14,6 +14,7 @@ import { useMemo, useState, type ReactNode } from "react"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -618,6 +619,33 @@ function SituationBlock({
   const singleGroup = situation.groups.length === 1 ? situation.groups[0] : null
   const multipleRounds = new Set(situation.groups.map((g) => g.round).filter((r) => r !== null && r !== undefined)).size > 1
   const allRollouts = situation.groups.flatMap((g) => g.rollouts)
+  const canCompare = allRollouts.length >= 2
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const validSelected = selectedIds.filter((id) => allRollouts.some((r) => r.ep_id === id))
+
+  const toggleSelect = (epId: string) => {
+    setSelectedIds((prev) => {
+      const cur = prev.filter((id) => allRollouts.some((r) => r.ep_id === id))
+      if (cur.includes(epId)) return cur.filter((id) => id !== epId)
+      if (cur.length >= 2) return [cur[1], epId]
+      return [...cur, epId]
+    })
+  }
+
+  const handleCompare = () => {
+    if (validSelected.length === 2) {
+      onOpenCompare(validSelected[0], validSelected[1])
+      return
+    }
+    if (validSelected.length === 1) {
+      const other = allRollouts.find((r) => r.ep_id !== validSelected[0])
+      if (other) {
+        onOpenCompare(validSelected[0], other.ep_id)
+        return
+      }
+    }
+    onOpenCompare(allRollouts[0].ep_id, allRollouts[1].ep_id)
+  }
 
   return (
     <section className="overflow-hidden rounded-lg border bg-card">
@@ -653,15 +681,15 @@ function SituationBlock({
             {singleGroup && (
               <GroupSummaryMeta group={singleGroup} showRound={multipleRounds} showEndpoint={showEndpoint} />
             )}
-            {allRollouts.length >= 2 && (
+            {canCompare && (
               <Button
-                variant="outline"
+                variant={validSelected.length === 2 ? "secondary" : "outline"}
                 size="xs"
-                className="h-6 gap-1 text-xs"
-                onClick={() => onOpenCompare(allRollouts[0].ep_id, allRollouts[1].ep_id)}
+                className="h-6 gap-1 text-xs tabular-nums"
+                onClick={handleCompare}
               >
                 <Columns2 className="size-3" aria-hidden="true" />
-                Compare
+                {validSelected.length === 2 ? "Compare (2)" : "Compare"}
               </Button>
             )}
           </div>
@@ -688,6 +716,9 @@ function SituationBlock({
               showRound={multipleRounds}
               showEndpoint={showEndpoint}
               filter={filter}
+              canCompare={canCompare}
+              selectedIds={validSelected}
+              onToggleSelect={toggleSelect}
               onOpenRollout={onOpenRollout}
             />
           ))}
@@ -707,6 +738,9 @@ function GroupTable({
   showRound,
   showEndpoint,
   filter,
+  canCompare,
+  selectedIds,
+  onToggleSelect,
   onOpenRollout,
 }: {
   worldName: string
@@ -718,8 +752,12 @@ function GroupTable({
   showRound: boolean
   showEndpoint: boolean
   filter: StatusFilter
+  canCompare: boolean
+  selectedIds: string[]
+  onToggleSelect: (epId: string) => void
   onOpenRollout: (epId: string) => void
 }) {
+  const leadingCols = canCompare ? 4 : 3
   const columns = useMemo(() => groupMetricColumns(group), [group])
   const [rubricOpen, setRubricOpen] = useState<string | null>(null)
 
@@ -788,7 +826,7 @@ function GroupTable({
           <TableHeader>
             {actorGroups && (
               <TableRow className="border-b-0 bg-muted/20 hover:bg-muted/20">
-                <TableHead colSpan={3} className="h-6 py-0" />
+                <TableHead colSpan={leadingCols} className="h-6 py-0" />
                 {actorGroups.map((span, idx) => (
                   <TableHead
                     key={`${span.actor ?? "other"}-${idx}`}
@@ -801,7 +839,12 @@ function GroupTable({
               </TableRow>
             )}
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-16 pl-4 pr-2">Rollout</TableHead>
+              {canCompare && (
+                <TableHead className="w-9 pl-4 pr-1">
+                  <span className="sr-only">Select to compare</span>
+                </TableHead>
+              )}
+              <TableHead className={canCompare ? "w-14 px-2" : "w-16 pl-4 pr-2"}>Rollout</TableHead>
               <TableHead className="px-2">Status</TableHead>
               <TableHead className="px-2 text-right">Output</TableHead>
               {columns.map((col, colIdx) => {
@@ -859,13 +902,28 @@ function GroupTable({
           <TableBody>
             {visibleRows.map(({ r, idx }) => {
               const label = rolloutLabel(r.ep_id, idx)
+              const isSelected = selectedIds.includes(r.ep_id)
               return (
                 <TableRow
                   key={r.ep_id}
+                  data-state={isSelected ? "selected" : undefined}
                   onClick={() => onOpenRollout(r.ep_id)}
                   className="cursor-pointer"
                 >
-                  <TableCell className="pl-4 pr-2 font-mono text-xs font-semibold">
+                  {canCompare && (
+                    <TableCell
+                      className="w-9 pl-4 pr-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Checkbox
+                        checked={isSelected}
+                        onCheckedChange={() => onToggleSelect(r.ep_id)}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={`Select ${label} to compare`}
+                      />
+                    </TableCell>
+                  )}
+                  <TableCell className={`${canCompare ? "px-2" : "pl-4 pr-2"} font-mono text-xs font-semibold`}>
                     <Link
                       from={FROM}
                       to={FROM}
@@ -982,7 +1040,7 @@ function GroupTable({
           {group.rollouts.length > 0 && columns.length > 0 && (
             <TableFooter>
               <TableRow className="text-xs hover:bg-transparent">
-                <TableCell colSpan={3} className="pl-4 font-normal text-muted-foreground">
+                <TableCell colSpan={leadingCols} className="pl-4 font-normal text-muted-foreground">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span className="cursor-help border-b border-dotted border-muted-foreground/50">
