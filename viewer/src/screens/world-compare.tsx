@@ -46,7 +46,9 @@ const FROM = "/world/$world" as const
 
 type FileMode = "read" | "diff"
 
-function compactRolloutChip(ep: Episode, family: WorldFamily) {
+type RolloutStats = { turns: number; changed: number; judgeErr: number }
+
+function compactRolloutChip(ep: Episode, family: WorldFamily): RolloutStats {
   const ws = family.workspace
   const changed = ws
     ? Object.keys(ws.final_files).filter((p) => ws.initial_files[p] !== ws.final_files[p]).length
@@ -54,6 +56,66 @@ function compactRolloutChip(ep: Episode, family: WorldFamily) {
   const judgeErr = Object.values(family.rubric_scores ?? {}).filter((s) => s.error).length
   const turns = ep.turns.filter((t) => t.turn_idx !== null).length
   return { turns, changed, judgeErr }
+}
+
+function CompareColumnHeader({
+  side,
+  label,
+  status,
+  stats,
+  fileName,
+  fileStatus,
+}: {
+  side: string
+  label: string
+  status: string
+  stats: RolloutStats
+  fileName?: string
+  fileStatus?: "new" | "modified" | "unchanged"
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/15 px-4 py-1.5 text-xs">
+      <div className="flex min-w-0 items-center gap-1.5 font-mono font-semibold">
+        <span className="truncate">
+          {side} · {label}
+          {fileName ? ` · ${fileName}` : ""}
+        </span>
+        {fileStatus && (
+          <span
+            className={`font-sans text-[11px] font-normal ${
+              fileStatus === "new"
+                ? "text-emerald-700 dark:text-emerald-400"
+                : fileStatus === "modified"
+                  ? "text-amber-700 dark:text-amber-400"
+                  : "text-muted-foreground"
+            }`}
+          >
+            {fileStatus}
+          </span>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+        <Badge variant="outline" className={`h-4.5 px-1.5 font-sans text-[10px] font-normal ${statusBadgeClass(status)}`}>
+          {statusLabel(status)}
+        </Badge>
+        <span>
+          {stats.turns} {stats.turns === 1 ? "turn" : "turns"}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span>
+          {stats.changed} {stats.changed === 1 ? "file" : "files"}
+        </span>
+        {stats.judgeErr > 0 && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="text-destructive">
+              {stats.judgeErr} {stats.judgeErr === 1 ? "judge failure" : "judge failures"}
+            </span>
+          </>
+        )}
+      </div>
+    </div>
+  )
 }
 
 export function WorldCompare({
@@ -230,7 +292,7 @@ export function WorldCompare({
           onValueChange={(v) => setUserTab(v as "kb" | "conversation" | "judging")}
           className="flex min-h-0 flex-1 flex-col gap-0"
         >
-          {/* Compact 1-line summary + mode bar */}
+          {/* Compact 1-line mode bar */}
           <div className="flex flex-wrap items-center gap-3 border-b bg-muted/20 px-4 py-1.5">
             <TabsList variant="line" className="h-7 gap-1 border-0 p-0">
               <TabsTrigger value="kb" className="h-7 gap-1.5 px-2.5 text-xs">
@@ -246,22 +308,6 @@ export function WorldCompare({
                 Judging
               </TabsTrigger>
             </TabsList>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-              <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeA.status)}`}>
-                A {labelA}: {statusLabel(episodeA.status)} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
-                {statsA && statsA.judgeErr > 0
-                  ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge failure" : "judge failures"}`
-                  : ""}
-              </Badge>
-              <span className="text-muted-foreground">vs</span>
-              <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeB.status)}`}>
-                B {labelB}: {statusLabel(episodeB.status)} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
-                {statsB && statsB.judgeErr > 0
-                  ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge failure" : "judge failures"}`
-                  : ""}
-              </Badge>
-            </div>
 
             <div className="ml-auto flex items-center gap-2">
               {tab === "kb" && allPaths.length > 0 && (
@@ -317,22 +363,24 @@ export function WorldCompare({
             ) : (
               <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                 {[
-                  { side: "A", label: labelA, ws: famA.workspace },
-                  { side: "B", label: labelB, ws: famB.workspace },
-                ].map(({ side, label, ws }) => {
+                  { side: "A", label: labelA, ws: famA.workspace, ep: episodeA, stats: statsA! },
+                  { side: "B", label: labelB, ws: famB.workspace, ep: episodeB, stats: statsB! },
+                ].map(({ side, label, ws, ep, stats }) => {
+                  const isNew = !(activePath in ws.initial_files)
                   const init = ws.initial_files[activePath] ?? ""
                   const final = ws.final_files[activePath] ?? ""
-                  const changed = init !== final
+                  const changed = isNew || init !== final
+                  const fileStatus = isNew ? "new" : changed ? "modified" : "unchanged"
                   return (
                     <div key={side} className="flex min-h-0 flex-col overflow-hidden">
-                      <div className="flex items-center justify-between border-b bg-muted/15 px-4 py-1.5 text-xs">
-                        <span className="font-mono font-semibold">
-                          {side} · {label} · {basename(activePath)}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {changed ? "modified" : "unchanged"}
-                        </span>
-                      </div>
+                      <CompareColumnHeader
+                        side={side}
+                        label={label}
+                        status={ep.status}
+                        stats={stats}
+                        fileName={basename(activePath)}
+                        fileStatus={fileStatus}
+                      />
                       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
                         {fileMode === "diff" && changed ? (
                           <DiffView lines={computeUnifiedDiff(init, final, 3)} />
@@ -347,13 +395,15 @@ export function WorldCompare({
             )}
           </TabsContent>
 
-          {(["conversation", "judging"] as const).map((pane) => (
+          {(["conversation", "judging"] as const).map((pane) => {
+            const compareProfiles = famA.profiles ?? world?.profiles ?? []
+            return (
             <TabsContent key={pane} value={pane} className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
-              {pane === "judging" && (
+              {pane === "judging" && compareProfiles.length > 1 && (
                 <div className="border-b px-4 py-1.5">
                   <JudgeProfilePicker
                     profile={famA.profile}
-                    profiles={famA.profiles ?? world?.profiles ?? []}
+                    profiles={compareProfiles}
                     onSelect={(p) =>
                       void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
                     }
@@ -362,13 +412,11 @@ export function WorldCompare({
               )}
               <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                 {[
-                  { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA },
-                  { side: "B", label: labelB, id: epB, fam: famB, ep: episodeB },
-                ].map(({ side, label, id, fam, ep }) => (
+                  { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA, stats: statsA! },
+                  { side: "B", label: labelB, id: epB, fam: famB, ep: episodeB, stats: statsB! },
+                ].map(({ side, label, id, fam, ep, stats }) => (
                   <div key={side} className="flex min-h-0 flex-col overflow-hidden">
-                    <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                      {side} · {label}
-                    </div>
+                    <CompareColumnHeader side={side} label={label} status={ep.status} stats={stats} />
                     <div className="min-h-0 flex-1 overflow-y-auto">
                       {pane === "conversation" ? (
                         <TrajectoryTimeline family={fam} episode={ep} showThinking={showThinking} compact />
@@ -392,7 +440,8 @@ export function WorldCompare({
                 ))}
               </div>
             </TabsContent>
-          ))}
+            )
+          })}
         </Tabs>
       )}
     </div>
