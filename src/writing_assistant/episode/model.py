@@ -68,7 +68,7 @@ class CallRecord:
     # (the server could not parse its tool call), or the host's own word;
     # "" when the host did not say. A refusal or a length cut-off is not an empty reply.
     finish_reason: str = ""
-    reasoning: str = ""  # thinking the host returned beside the reply; saved, never scored or replayed
+    reasoning: str = ""  # thinking the host returned beside the reply; saved; replayed only within its delivery
     ext: dict[str, Any] = field(default_factory=dict)
 
     @classmethod

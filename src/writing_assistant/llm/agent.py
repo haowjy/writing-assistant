@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from sys import maxsize
 
+from pydantic_ai._output import are_tool_call_args_cut_off, incomplete_tool_call_message
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ThinkingPart
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
@@ -20,16 +22,12 @@ from writing_assistant.episode import CallRecord
 from writing_assistant.llm.client import LLMClient
 
 DEFAULT_MAX_TOKENS = 32768
+# PydanticAI requires an integer retry budget and serializes it in tool errors.
+UNBOUNDED_TOOL_RETRIES = maxsize
 
 
 class DeliveryCutoff(RuntimeError):
-    """A model could not finish its answer; do not run partial tool calls."""
-
-
-def without_thinking(response):
-    if response.thinking is not None:
-        return replace(response, parts=[part for part in response.parts if not isinstance(part, ThinkingPart)])
-    return response
+    """A provider error or an incomplete tool call stopped this delivery."""
 
 
 @dataclass(kw_only=True)
@@ -54,13 +52,23 @@ class _TracedCompaction(TieredCompaction):
         # The provider adds framing to the outbound request. Persist the agent's messages
         # so restoring history does not add a second copy of that framing.
         messages = ctx.messages
-        self.save(CallRecord.from_response(
+        record = CallRecord.from_response(
             response, request=messages[-1:], history=messages[:-1] if self._rewrote else None,
             **self._fields(request_context),
-        ))
-        if response.finish_reason == "length":
-            raise DeliveryCutoff(f"was cut off at max_tokens={self.max_tokens}")
-        return without_thinking(response)
+        )
+        # PydanticAI's own cutoff check runs when retries are exhausted. Tool retries
+        # are effectively unbounded here, so detect incomplete calls before any run.
+        if (
+            response.finish_reason == "length"
+            and response.parts
+            and isinstance(last := response.parts[-1], ToolCallPart)
+            and are_tool_call_args_cut_off(last)
+        ):
+            record.ext["error"] = incomplete_tool_call_message(self.max_tokens)
+        self.save(record)
+        if "error" in record.ext:
+            raise DeliveryCutoff(record.ext["error"])
+        return response
 
     async def on_model_request_error(self, ctx, *, request_context, error):
         if isinstance(error, ModelContextWindowExceededError) or (
@@ -92,7 +100,7 @@ def traced_compaction(
         record = CallRecord.from_response(response, request=request_context.messages, endpoint=endpoint)
         record.ext["purpose"] = "compaction"
         save(record)
-        return without_thinking(response)
+        return response
 
     return _TracedCompaction(
         tiers=[

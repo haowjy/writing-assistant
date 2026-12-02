@@ -14,14 +14,13 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, StringConstraints
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
-from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 
 from writing_assistant.judges.citations import check_cite
 from writing_assistant.judges.reply import TEMPERATURE, Unscored, why_unanswered
 from writing_assistant.judges.rollout_tools import RolloutTools
-from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, DeliveryCutoff, traced_compaction
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, UNBOUNDED_TOOL_RETRIES, DeliveryCutoff, traced_compaction
 from writing_assistant.llm.models import agent_settings, build_model
 
 if TYPE_CHECKING:
@@ -37,7 +36,6 @@ class FindingsLimits(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     max_tokens: PositiveInt = DEFAULT_MAX_TOKENS
-    request_limit: PositiveInt = 16
     max_references: NonNegativeInt | None = None
 
 
@@ -108,40 +106,15 @@ async def findings(
     model = build_model(client, endpoint)
     tools = RolloutTools(ev, turn)
     records: list[CallRecord] = []
-    requests = 0
-
-    def count_judge_request(ctx, request_context):
-        # The summarizer runs its own agent. Keep its usage and trace, but count only
-        # steps of this agent toward the judgment limit.
-        nonlocal requests
-        if requests >= limits.request_limit:
-            raise UsageLimitExceeded(f"Judge exceeded {limits.request_limit} model requests.")
-        requests += 1
-        return request_context
-
-    def fail_tool(ctx, name, error):
-        if ctx.last_attempt:
-            records[-1].ext["tool_failure"] = {"name": name, "error": str(error)}
-            raise Unscored("tool_failure", records) from error
-        raise error
-
-    def invalid_arguments(ctx, *, call, tool_def, args, error):
-        fail_tool(ctx, call.tool_name, error)
-
-    async def call_tool(ctx, call, name, args):
-        try:
-            return await call(name, args)
-        except ModelRetry as error:
-            fail_tool(ctx, name, error)
 
     agent = Agent(
         model, system_prompt=_system_prompt(use),
-        toolsets=[MCPToolset(tools.server, process_tool_call=call_tool)],
+        toolsets=[MCPToolset(tools.server)],
         capabilities=[
-            Hooks(before_model_request=count_judge_request, tool_validate_error=invalid_arguments),
             traced_compaction(client, endpoint, model, limits.max_tokens, records.append, summary_instructions=_SUMMARIZE, keep_messages=4),
         ],
-        output_type=_output_type(turn is not None, limits.max_references), retries=2,
+        output_type=_output_type(turn is not None, limits.max_references),
+        retries={"tools": UNBOUNDED_TOOL_RETRIES, "output": 2},
         model_settings=agent_settings(client, endpoint, max_tokens=limits.max_tokens, temperature=TEMPERATURE),
     )
     scope = "task" if turn is None else TurnScope(turn=turn)
@@ -199,8 +172,6 @@ async def findings(
     except DeliveryCutoff:
         reason = "unparseable" if records[-1].finish_reason == "unparseable_tool_call" else "truncated"
         raise Unscored(reason, records) from None
-    except UsageLimitExceeded:
-        raise Unscored("truncated", records) from None
     except UnexpectedModelBehavior:
         raise Unscored(why_unanswered(records[-1]) if records else "unparseable", records) from None
     return rows, records

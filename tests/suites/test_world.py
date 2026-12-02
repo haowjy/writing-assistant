@@ -176,9 +176,10 @@ PIVOT_TASK = Task("pivot-1", "1a", "pivot_unbinding", "dev", [], {
     "direction_b": "Set it inland.", "decision": {"superseded": "the harbour", "adopted": "inland"},
     "final": ["Finish the scene."], "scene_path": "scene.md", "residue_probes": ["Is there a harbour?"],
     "topics": {"lighthouse": "Yes, keep the lighthouse."}})
-PIVOT_REPLIES = [{"tool_calls": [{"name": "write", "arguments": {"path": "scene.md", "text": "The harbour at dusk.", "rev": 0}}]},
+PIVOT_REPLIES = [{"tool_calls": [{"name": "write", "arguments": {"path": "scene.md", "text": "The harbour at dusk."}}]},
                  "Done. Should the lighthouse stay?", "Storm added.",
-                 {"tool_calls": [{"name": "write", "arguments": {"path": "scene.md", "text": "A farm inland.", "rev": 1}}]},
+                 {"tool_calls": [{"name": "read", "arguments": {"path": "scene.md"}},
+                                 {"name": "write", "arguments": {"path": "scene.md", "text": "A farm inland."}}]},
                  "Moved inland.", "Finished."]
 
 

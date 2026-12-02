@@ -55,8 +55,8 @@ async def test_acl_hides_files_from_every_workspace_tool():
         assert [m["path"] for m in grep["matches"]] == ["notes.md"]
         listing = await call("list_files", {})
         assert [f["path"] for f in listing["files"]] == ["notes.md"]
-        for tool, args in [("write", {"path": "secrets.json", "text": "x", "rev": 1}),
-                           ("edit", {"path": "secrets.json", "old": "red", "new": "blue", "rev": 1})]:
+        for tool, args in [("write", {"path": "secrets.json", "text": "x"}),
+                           ("edit", {"path": "secrets.json", "old": "red", "new": "blue"})]:
             assert not (await call(tool, args))["ok"]
     assert ep.files["secrets.json"] == "the key is red"
 
@@ -95,7 +95,8 @@ async def test_fork_tool_calls_never_reach_parent():
     child = parent.fork("twin")
     async with Client(tool_server(child, "w", _world_tools)) as client:
         await client.call_tool("hurt", {"who": "orc"})
-        await client.call_tool("write", {"path": "ch0.md", "text": "new", "rev": 1})
+        await client.call_tool("read", {"path": "ch0.md"})
+        await client.call_tool("write", {"path": "ch0.md", "text": "new"})
     child.deliver("w", "go on")
     child.calls.append(CallRecord(actor="w", turn_idx=0))
     child.actor_tools["w"].append("grep")

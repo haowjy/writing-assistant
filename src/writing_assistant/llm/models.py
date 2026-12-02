@@ -64,7 +64,7 @@ def _adapter(ep: dict, api_key: str | None, *, settings: ModelSettings | None = 
     match ep["kind"]:
         case "openai":
             provider = OpenAIProvider(base_url=ep["base_url"], api_key=api_key or "unused", http_client=http_client)
-            profile.update(openai_chat_thinking_field="reasoning_content", openai_chat_send_back_thinking_parts=False)
+            profile["openai_chat_thinking_field"] = "reasoning_content"
             return _CostedOpenAIChatModel(ep["model"], provider=provider, settings=settings, profile=profile)
         case "anthropic":
             base_url = ep.get("base_url")

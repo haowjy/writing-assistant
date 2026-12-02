@@ -68,14 +68,16 @@ Two rules live in `run/`:
   binds (`meta["cast"]`, `subject` included); who really answered a call is
   `CallRecord.endpoint`. An endpoint's entry there carries `thinking` (`trace` or `summary`)
   when models.toml gives one, which is where a judge that reads thinking learns whose it is.
-  Thinking is never replayed to a model and never counted as the reply. `report --baseline`
+  Thinking goes back only within the same delivery and never counts as the reply. `report --baseline`
   refuses two runs whose episodes used a cast name, other than `subject`, played by
   different models; the page's side-by-side screen does not check.
 - Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server is
   in process and exposes only that actor's tools. All actors use the task kind's temperature
   (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
   context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
-  Request or output cutoffs truncate the episode.
+  A cutoff in text keeps the partial reply; an incomplete tool call stops the episode.
+  Workspace writes and edits of existing files require a read by that actor at the current
+  revision. The checkpoint keeps each actor's reads so resume and fork enforce the same rule.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it
@@ -170,9 +172,9 @@ rows are in `store.db` (SQLite; `episode/segments.py` has the model and the rule
 `design/branch-store.md` and `design/buildout.md` in the work item `project-reorientation`
 the reasons).
 
-- The store uses format 4. Regenerate older stores: this build cannot read them. A call
+- The store uses format 5. Regenerate older stores: this build cannot read them. A call
   holds its new request and response in PydanticAI's message format, and a replacement
-  history only when compaction changed it. Thinking stays on the trace, not in the replay.
+  history only when compaction changed it. Replay drops thinking between deliveries.
 - An episode is a **segment**: its own part of a log, stored after a parent segment or none.
   `Episode.parent` means only that; `Episode` itself keeps no history.
 - `run` saves each episode before play and every time a delivery returns (**turn

@@ -194,19 +194,19 @@ async def test_an_actor_ends_the_conversation_by_calling_conversation_end(fake_t
 
 async def test_another_actor_cut_off_fails_the_episode_so_the_subject_is_not_scored_on_it(fake_turn):
     actors = {"author": "scripted", "writer": SUBJECT, "critic": "counterpart"}
-    turn = fake_turn({"subject-endpoint": ["A first draft."], "other-endpoint": [{"text": "It could be", "finish": "length"}]},
+    turn = fake_turn({"subject-endpoint": ["A first draft."], "other-endpoint": [{"tool_calls": [{"name": "say_to", "arguments": '{"to":'}], "finish": "length"}]},
                      converse.tools, CAST, max_tokens=64)
     ep = await played(talk(actors, 50, lines=10), turn)
-    assert (ep.status, ep.failure_reason) == ("failed", "critic: critic was cut off at max_tokens=64")
+    assert ep.status == "failed" and ep.failure_reason.startswith("critic: critic ") and "64" in ep.failure_reason
     [(row, _)] = (await score_episode(suite, ep, None, None, ["counts"])).values()
     assert row["skipped"] == ep.failure_reason and row["rubric"] == "counts" and "metrics" not in row
 
 
 async def test_a_model_cut_off_in_the_middle_of_a_tool_call_ends_the_turn_without_running_it(fake_turn):
     """Practice Run 1: the call was run and its broken arguments sent back, and the server answered HTTP 500."""
-    turn = fake_turn([{"tool_calls": [say_to(["author"], "We sail")], "finish": "length"}], converse.tools, max_tokens=64)
+    turn = fake_turn([{"tool_calls": [{"name": "say_to", "arguments": '{"to":'}], "finish": "length"}], converse.tools, max_tokens=64)
     ep = await played(talk(TWO, 50, lines=10), turn)
-    assert (ep.status, ep.failure_reason) == ("truncated", "writer was cut off at max_tokens=64")
+    assert ep.status == "truncated" and "64" in ep.calls[-1].ext["error"]
     assert [e for e in ep.events if e.kind == "tool"] == [] and len(turn.llm.requests) == 1
 
 
@@ -277,7 +277,7 @@ async def test_a_stored_rollouts_evidence_is_one_actors_turns_with_the_whole_rec
             return f"{actor} speaks"
         if messages[-1]["role"] == "user":
             return {"text": f"<think>ana thinks {n}</think>", "tool_calls": [
-                {"name": "write", "arguments": {"path": f"ana-{n}.md", "rev": 0, "text": f"note {n}"}}]}
+                {"name": "write", "arguments": {"path": f"ana-{n}.md", "text": f"note {n}"}}]}
         return f"<think>ana decides {n}</think>ana says {n}"
 
     async def play_out(store, ep):

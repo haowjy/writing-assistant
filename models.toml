@@ -172,10 +172,9 @@ world_coherence = "qwen3-14b-mini"
 character_voice_consistency = "qwen3-14b-mini"
 thinking_about_prose = "qwen3-14b-mini"
 
-# Findings defaults: max_tokens = 32768, request_limit = 16, no reference bound.
+# Findings defaults: max_tokens = 32768, no reference bound.
 [judges.practice.limits]
 max_tokens = 8192
-request_limit = 16
 max_references = 8       # cap each of cites and evidence in a finding
 
 [cast.bench]            # benchmark: the other actors are the same model for every subject

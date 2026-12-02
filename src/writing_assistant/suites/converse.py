@@ -39,8 +39,8 @@ None when the episode stopped running instead.
 The step keeps its place in `state` and reads the rest from the log, so an episode saved
 when a delivery returns, or forked there, goes on exactly as the original would have.
 
-A delivery that leaves the episode truncated ends play (a model call cut off at
-`max_tokens`, an actor past the request cap). When the actor was not the subject's, the step
+A delivery that leaves the episode truncated ends play (for example, an incomplete tool
+call). When the actor was not the subject's, the step
 fails the episode with `<actor>: <reason>`: a failed episode is never scored, so the subject
 is not marked down for what another actor did.
 """

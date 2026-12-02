@@ -10,14 +10,13 @@ import regex
 from fastmcp import FastMCP
 from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
 from fastmcp.server.middleware import Middleware
-from pydantic import Field, StrictInt, StrictStr
+from pydantic import Field, StrictStr
 
 from writing_assistant.episode.model import Episode, norm_path
 
 ToolFactory = Callable[[Episode, str], tuple[Callable, ...]]
 Nonempty = Annotated[StrictStr, Field(min_length=1)]
 PathArg = Annotated[StrictStr, Field(min_length=1, description="Relative workspace path, separated by '/'; cannot leave the workspace.")]
-Rev = Annotated[StrictInt, Field(ge=0, description="Current revision from read or list_files; 0 to create.")]
 WORKSPACE_TOOLS = ("read", "write", "edit", "grep", "list_files")
 GREP_LIMIT = 50
 GREP_SECONDS = 2.0
@@ -68,40 +67,47 @@ def _reachable(ep: Episode, actor: str, path: str) -> tuple[str | None, dict | N
 
 
 def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
+    def require_read(path: str) -> dict | None:
+        seen = ep.state.get("file_reads", {}).get(actor, {}).get(path)
+        if seen is None:
+            return _err(f"read {path} before writing it")
+        if seen != ep.file_revs[path]:
+            return _err(f"{path} changed since you last read it; read it again")
+        return None
+
     def read(path: PathArg) -> dict:
-        """Read a workspace file. Returns its text and current revision."""
+        """Read a workspace file. Returns its text."""
         path, error = _reachable(ep, actor, path)
         if error:
             return error
-        return {"ok": True, "path": path, "text": ep.files[path], "rev": ep.file_revs[path]}
+        ep.state.setdefault("file_reads", {}).setdefault(actor, {})[path] = ep.file_revs[path]
+        return {"ok": True, "path": path, "text": ep.files[path]}
 
 
-    def write(path: PathArg, text: str, rev: Rev) -> dict:
-        """Create or replace a whole workspace file with text. Use the current revision (0 to
-        create); stale revisions and paths blocked by a file or directory are refused.
+    def write(path: PathArg, text: str) -> dict:
+        """Create or replace a whole workspace file with text. Read an existing file before
+        replacing it, and read it again if it changes. Paths blocked by a file or directory are refused.
         Returns the new revision."""
         try:
             path = norm_path(path)
         except ValueError as e:
             return _err(str(e))
-        hidden = not ep.readable(actor, path)
-        current = 0 if hidden else ep.file_revs.get(path, 0)
-        if rev != current:
-            return _err(f"stale revision for {path}: it is at rev {current}, you sent {rev}; read it again")
         parents = {path[:i] for i, c in enumerate(path) if c == "/"}
-        if hidden or parents & ep.files.keys() or any(p.startswith(path + "/") for p in ep.files):
+        if not ep.readable(actor, path) or parents & ep.files.keys() or any(p.startswith(path + "/") for p in ep.files):
             return _err(f"cannot create {path}: a file or directory is in the way")
+        if path in ep.files and (error := require_read(path)):
+            return error
         return {"ok": True, "path": path, "rev": ep.write_file(actor, path, text)}
 
 
-    def edit(path: PathArg, old: Nonempty, new: str, rev: Rev) -> dict:
-        """Replace old with new in an existing file. The old text must occur exactly once and
-        rev must equal the file's current revision. Returns the new revision."""
+    def edit(path: PathArg, old: Nonempty, new: str) -> dict:
+        """Replace old with new in an existing file. Read the file first, and read it again
+        if it changes. The old text must occur exactly once. Returns the new revision."""
         path, error = _reachable(ep, actor, path)
         if error:
             return error
-        if rev != ep.file_revs[path]:
-            return _err(f"stale revision for {path}: it is at rev {ep.file_revs[path]}, you sent {rev}; read it again")
+        if error := require_read(path):
+            return error
         text = ep.files[path]
         n = text.count(old)
         if n != 1:

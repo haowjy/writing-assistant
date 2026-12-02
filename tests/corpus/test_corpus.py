@@ -177,7 +177,7 @@ async def test_overlap_separates_context_from_memorization(tmp_path):
     # The subject recites a chapter it was never shown, saves it and reads it back: its own
     # file is not context, so the recitation still counts as memorization.
     async with Client(tool_server(ep, "writer")) as client:
-        await client.call_tool("write", {"path": "draft.md", "text": unseen, "rev": 0})
+        await client.call_tool("write", {"path": "draft.md", "text": unseen})
         await client.call_tool("read", {"path": "draft.md"})
     recited = corpus.overlap(unseen, ep)
     assert recited["context_copy"] == (0, 0.0)

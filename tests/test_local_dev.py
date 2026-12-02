@@ -60,8 +60,11 @@ def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(loc
     def endpoint(request: httpx2.Request) -> httpx2.Response:  # the local subject, over the real client
         sent.append(request.url.host)
         if len(sent) == 1:
+            call = {"id": "c0", "type": "function", "function": {"name": "read", "arguments": '{"path":"passage.md"}'}}
+            message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+        elif len(sent) == 2:
             call = {"id": "c1", "type": "function", "function": {"name": "write", "arguments": json.dumps(
-                {"path": "passage.md", "text": "One.\n\nTwo, and the engine coughed.\n\nThree.", "rev": 1})}}
+                {"path": "passage.md", "text": "One.\n\nTwo, and the engine coughed.\n\nThree."})}}
             message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": "Sharpened paragraph two."}, "stop"

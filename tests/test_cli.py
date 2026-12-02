@@ -191,8 +191,9 @@ def test_a_collab_round_the_writer_skips_loses_its_metrics_and_keeps_the_earlier
         "brief": "A ferry crossing.", "path": "draft.md", "text": text,
         "rounds": [{"request": "Tighten the second paragraph.", "scope": ["Nadia counted"]},
                    {"request": "Make the engine scarier.", "scope": ["engine coughed"]}]}}
-    replies = iter([{"text": "", "tool_calls": [{"name": "write", "arguments": {
-                        "path": "draft.md", "rev": 1, "text": text.replace("Nadia counted the passengers.", "Nadia counted nine.")}}]},
+    replies = iter([{"tool_calls": [{"name": "read", "arguments": {"path": "draft.md"}}]},
+                    {"tool_calls": [{"name": "write", "arguments": {
+                        "path": "draft.md", "text": text.replace("Nadia counted the passengers.", "Nadia counted nine.")}}]},
                     "Done.", "I would leave the engine as it is."])
     out = bench([row], lambda m, t, e: next(replies))
     run_and_score(capsys, out)

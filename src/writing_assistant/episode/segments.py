@@ -100,7 +100,7 @@ class Unreadable(Exception):
     the person at the command line: `wa-bench` exits with it and no traceback."""
 
 # Format 4 stores each call as one exchange, not a prefix of legacy chat messages.
-FORMAT = 4
+FORMAT = 5
 _SCHEMA = (
     """CREATE TABLE segments (
         seg TEXT PRIMARY KEY, parent TEXT, parent_events INTEGER, parent_calls INTEGER,

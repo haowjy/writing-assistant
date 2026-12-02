@@ -65,7 +65,7 @@ def notes(tmp_path, monkeypatch, fake_llm, capsys):
 
     def writer(messages, tools, endpoint):
         if messages[-1]["role"] == "user" and tools:
-            return {"tool_calls": [{"name": "write", "arguments": {"path": "draft.md", "rev": 0, "text": "A line."}}]}
+            return {"tool_calls": [{"name": "write", "arguments": {"path": "draft.md", "text": "A line."}}]}
         return "Done."
 
     llm = fake_llm({"gemma-4-26b": [writer] * 100, "qwen3.5-9b": [writer] * 100, "qwen3-32b-mini": ["It reads well."] * 100})
