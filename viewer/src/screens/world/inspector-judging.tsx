@@ -361,20 +361,13 @@ export function JudgeInputInspector({
   const parsedTurn = scope === "all" ? undefined : Number(scope)
 
   const { data, isFetching, error, refetch } = useQuery({
-    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined),
+    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined, family.profile),
     enabled: requested && !!actor,
   })
 
-  const tokenWarningClass =
-    data && data.approx_tokens > 28_000
-      ? "border-destructive/40 bg-destructive/10 text-destructive"
-      : data && data.approx_tokens > 16_000
-        ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-        : "border-border bg-muted/50 text-foreground"
-
   const copyRecord = () => {
     if (!data) return
-    void navigator.clipboard.writeText(data.record).then(() => {
+    void navigator.clipboard.writeText(JSON.stringify(data.calls, null, 2)).then(() => {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     })
@@ -441,7 +434,7 @@ export function JudgeInputInspector({
           else setRequested(true)
         }}
       >
-        {isFetching ? "Loading judge input…" : requested ? "Reload judge input" : "Load judge input"}
+        {isFetching ? "Loading judge calls…" : requested ? "Reload judge calls" : "Load judge calls"}
       </Button>
 
       {error && (
@@ -452,47 +445,32 @@ export function JudgeInputInspector({
 
       {isFetching && !data && <Skeleton className="h-32 w-full" />}
 
-      {data && (
+      {data && (data.calls.length ? (
         <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="outline" className={`font-mono text-[11px] ${tokenWarningClass}`}>
-                ~{data.approx_tokens.toLocaleString("en")} tok
-              </Badge>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {data.chars.toLocaleString("en")} record chars ({data.total_chars.toLocaleString("en")} total)
-              </span>
-            </div>
-            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge record">
+          <div className="flex items-center justify-between text-xs">
+            <span>{data.calls.length} model {data.calls.length === 1 ? "call" : "calls"}</span>
+            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge calls" title="Copy judge calls">
               {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
             </Button>
           </div>
-
-          {data.prompt && (
-            <Collapsible className="group/prompt rounded-md border">
+          {data.calls.map((call, i) => (
+            <Collapsible key={i} className="group/call rounded-md border">
               <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium hover:bg-muted/50">
                 <ChevronDown
-                  className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/prompt:rotate-0"
+                  className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/call:rotate-0"
                   aria-hidden="true"
                 />
-                <span>Rubric system prompt</span>
-                <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {data.prompt.length.toLocaleString("en")} chars
-                </span>
+                Call {i + 1}: {call.tool_calls.map((tool) => tool.name).join(", ") || call.endpoint}
               </CollapsibleTrigger>
               <CollapsibleContent className="border-t p-2.5">
                 <pre className="max-h-72 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-                  {data.prompt}
+                  {JSON.stringify(call, null, 2)}
                 </pre>
               </CollapsibleContent>
             </Collapsible>
-          )}
-
-          <pre className="max-h-[28rem] overflow-auto rounded-md border bg-muted/30 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-            {data.record}
-          </pre>
+          ))}
         </div>
-      )}
+      ) : <p className="text-xs text-muted-foreground">No judge calls were stored for this selection.</p>)}
     </section>
   )
 }

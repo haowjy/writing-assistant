@@ -2,7 +2,6 @@
 who speaks, what each actor is delivered, how a conversation ends, and that one saved at any
 delivery goes on as the original did."""
 
-import re
 import shutil
 from itertools import count
 from types import SimpleNamespace
@@ -215,8 +214,8 @@ async def test_an_actor_with_fewer_turns_than_a_rubric_needs_is_unavailable_and_
     """Practice Run 1: a judge asked about a courier who never spoke scored its voice 2 of 2."""
     asked = []
 
-    async def judge(record):
-        asked.append(re.search(r"^# Actor under judgment: (\w+)", record, re.MULTILINE)[1])
+    async def judge(record, turn):
+        asked.append(record.actor)
         return [{"covers": "task", "dimension": "output", "criterion": c, "value": 2, "cites": [], "evidence": []}
                 for c in ("continuity", "visibility", "voice_consistency")], []
 

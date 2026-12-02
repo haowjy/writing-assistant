@@ -331,13 +331,13 @@ profile's first rubric only.
 
 **A rubric a judge scores by reading the rollout** (`judges/findings.py`): one judge use
 per prompt file in `judges/rubrics/` (the file name is the use; the prompt version is a
-hash of the text, so editing a prompt starts a new version). The judge is given the stored
-rollout rendered for one actor (`episode.rollout_evidence`, `judges.findings.render`) and
-replies with a JSON `findings` array; a reply in any other shape is unscored, never read
-leniently. A finding is stored as `covers`, `actor`, `dimension` (`output` or `thinking`),
-`criterion`, `value` 0/1/2 or `unscored` with the reason, and references: no text of the
-rollout, since the record can be rendered again. The situations suite registers three
-(`READS`): `world_coherence` and `character_voice_consistency` cover the task,
+hash of the text, so editing a prompt starts a new version). A PydanticAI agent reads the
+rollout through read-only tools over `episode.rollout_evidence`, scoped to the target turn
+when applicable. It returns typed findings and retries invalid output. A stored finding
+names its scope, actor, dimension (`output` or `thinking`), criterion, and either a value
+of 0/1/2 or an unscored reason. Citations point to turns and file revisions. The judgment's
+`calls` hold the requests and responses that show what the judge read. The situations suite
+registers three (`READS`): `world_coherence` and `character_voice_consistency` cover the task,
 `thinking_about_prose` each turn. Each is asked once per actor the subject held; metrics are
 `<dimension>.<criterion>` on 0 to 1. A criterion about thinking is not asked where none was
 recorded and is stored as `no_thinking`. Scoring one of these under a profile that names
@@ -350,9 +350,8 @@ there is none, it says the scorer raised, or a judge stamped on it (use, endpoin
 prompt version) is not the one the profile names now. So a second `score` adds nothing,
 and an edited prompt or another endpoint under the same profile name is scored again,
 once. `--all` scores every listed rubric again, `--pending` only rows that say the scorer
-raised. Known limit: the stamp covers the prompt text, and neither the code that renders
-the record a judge reads nor the scoring code; a row's `code` is the only trace, so after
-a scorer fix run `score --all`.
+raised. The stamp covers the prompt text, not the evidence tools or scoring code: the row's
+`code` identifies those. After a scorer fix, run `score --all`.
 
 Score rows live in the store, per judging, each with the judge items behind it in
 `label_ui.py`'s format; a row says which code scored it (`code`), when (`scored_at`) and by
@@ -374,9 +373,7 @@ templates; `--build-checks` adds the `1a` build's later-event `fact` checks). `a
 --agreement --judge <model>` scores them against the same labels. For a judge that reads a
 rollout, `sample --use <rubric> --worlds NAME [--runs DIR]` turns each scored finding into
 a yes/no item: the question states the judge's score and what it cited, the evidence is
-the record the judge read, rendered again from the stored rollout, and "yes" agrees with
-the score. So label files hold the text and stored findings do not. Label files are not
-committed.
+the stored judge calls, and "yes" agrees with the score. Label files are not committed.
 
 Project knowledge lives in the Meridian KB, not in this repo: run `meridian context --name kb`
 and start at its `index.md` (goals, vocabulary, evaluation principles, training lessons). Work

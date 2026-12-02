@@ -41,7 +41,6 @@ from dataclasses import dataclass
 from writing_assistant.episode import Episode, rollout_evidence
 from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
-from writing_assistant.judges.findings import render
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 
 ABOUT = {"converse": KindAbout(
@@ -149,7 +148,7 @@ async def _read(ep: Episode, services: Services, rubric: str, tally: Tally) -> N
         for turn in [None] if reads.covers == "task" else [t.turn_idx for t in own]:
             thought = any(t.thinking for t in own if turn in (None, t.turn_idx))
             ask = [(d, c) for d, c in reads.criteria if d == "output" or thought]
-            calls.append((actor, turn, ask, "no_thinking", judge.judge(render(ev, turn)) if ask else None))
+            calls.append((actor, turn, ask, "no_thinking", judge.judge(ev, turn) if ask else None))
     answers = await asyncio.gather(*(call or asyncio.sleep(0) for *_, call in calls))
     for (actor, turn, ask, unasked, _), j in zip(calls, answers, strict=True):
         about = {"covers": "task" if turn is None else {"turn": turn}, "actor": actor}
@@ -158,7 +157,7 @@ async def _read(ep: Episode, services: Services, rubric: str, tally: Tally) -> N
             got = {} if j.unscored else {(f["dimension"], f["criterion"]): f for f in j.value if f.get("actor", actor) == actor}
             tally.found([got[d, c] | about if (d, c) in got else
                          empty | {"dimension": d, "criterion": c, "unscored": j.unscored or "unparseable"} for d, c in ask],
-                        judge, j.replies, by_actor=len(actors) > 1)
+                        judge, j.calls, by_actor=len(actors) > 1)
         tally.found([empty | {"dimension": d, "criterion": c, "unscored": unasked} for d, c in reads.criteria if (d, c) not in ask],
                     by_actor=len(actors) > 1)
 

@@ -15,10 +15,9 @@ of `scripts/build_seed_tasks.py`: per SRD world, does any event after the hidden
 the secret? They are replayed from the judge cache with no model call, as their own group.
 
 A judge that reads a whole rollout (`judges/findings.py`; `--use` is its rubric's name)
-stores findings that hold references and no text. Each scored finding becomes a yes/no
-item: the question states the judge's score and what it cited, the evidence is the record
-the judge read, built again from the stored rollout (`rollout_evidence`), and a "yes" label
-agrees with the score. Its share is spread over the scores 0, 1 and 2. `--worlds` reads
+stores the model calls alongside its findings. Each scored finding becomes a yes/no
+item: the question states the judge's score and what it cited, the evidence is the stored model
+calls, and a "yes" label agrees with the score. Its share is spread over the scores 0, 1 and 2. `--worlds` reads
 library worlds, where such rollouts live; `add-judge` does not take these files. An item
 from a `local_dev` rollout holds personal text like the world it came from and says so
 (`source.split`); it stays on this machine with the other label files.
@@ -44,13 +43,12 @@ from types import SimpleNamespace
 from typing import Any
 
 from writing_assistant.cli import load_dotenv
-from writing_assistant.episode import rollout_evidence
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import Store, closed_episodes, read_run
 from writing_assistant.episode.store import read_jsonl
 from writing_assistant.judges import judges_from
 from writing_assistant.judges.extract import FACT
-from writing_assistant.judges.findings import PROMPTS, render
+from writing_assistant.judges.findings import PROMPTS
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.suites.world import tasks_1a, worlds
 
@@ -102,13 +100,13 @@ def finding_items(store: Store, where: str, use: str, profile: str) -> list[dict
                 continue
             ep = episodes.get(j["scored"]) or episodes.setdefault(j["scored"], store.load(j["scored"]))
             turn = None if j["covers"] == "task" else j["covers"]["turn"]
-            actor = j.get("actor") or j["seat"]  # findings stored before actors were called seats
+            actor = j["actor"]
             cited = "; ".join(f"turn {c['turn']}: {c['note']}" for c in j["cites"])
             out.append({
                 "question": f"{use}: for actor {actor}, on {'the whole task' if turn is None else f'turn {turn}'}, the judge "
                             f"scored {j['dimension']}.{j['criterion']} at {j['value']} of 2"
                             + (f", citing {cited}" if cited else "") + ". Is that the right score under the rubric?",
-                "evidence": render(rollout_evidence(ep, actor), turn),
+                "evidence": json.dumps(j["calls"], ensure_ascii=False, indent=2),
                 "model": True, "answers": {j["judge"]["model"]: True}, "judge": j["judge"],
                 "source": {"run": where, "subject": ep.meta.get("endpoint"), "ep_id": ep.ep_id, "metric": j["metric"],
                            "kind": ep.meta.get("row", {}).get("kind"), "stratum": f"scored {j['value']}", "finding": j["id"], "split": ep.split}})

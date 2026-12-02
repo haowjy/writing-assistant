@@ -2,12 +2,14 @@
 rubrics their situations list, by judges that read the stored record and nothing else."""
 
 import asyncio
+import importlib
 import json
-import re
 import threading
 from pathlib import Path
 
 import pytest
+from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
 
 from writing_assistant import cli
 from writing_assistant.episode import Episode
@@ -16,8 +18,6 @@ from writing_assistant.episode.segments import judging
 from writing_assistant.run import directory, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import services_for
-from writing_assistant.run.scoring import score_episode
-from writing_assistant.suites import SUITES
 
 MODELS_TOML = Path(__file__).resolve().parents[1] / "models.toml"
 JUDGE = "qwen3-14b-mini"
@@ -33,12 +33,19 @@ def subject(messages, tools, endpoint):
     return ("<think>Short clauses, for the tide.</think>" if "think" in messages[0]["content"] else "") + "We sail at dawn."
 
 
-def judge(messages, tools, endpoint):
-    """Answers each prompt as it asks, citing turns it was shown."""
-    prompt, record = messages[0]["content"], messages[1]["content"]
-    turns = [int(n) for n in re.findall(r"^## Turn (\d+)", record, re.MULTILINE)]
+def judge(messages, info):
+    """Inspect the rollout through the same tools as the real judge."""
+    prompt = messages[0].parts[0].content
+    summary = next((p.content for m in messages for p in m.parts
+                    if isinstance(p, ToolReturnPart) and p.tool_name == "rollout_summary"), None)
+    if summary is None:
+        return ModelResponse(parts=[ToolCallPart("rollout_summary", {})])
+    turns = [t["turn_idx"] for t in summary["turns"]]
+    target = summary["target_turn"]
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart("read_turn", {"turn_idx": target if target is not None else turns[-1]}),
+                                    ToolCallPart("read_file", {"path": "kb.md", "revision": 1})])
     if prompt.startswith("# Thinking about prose"):
-        target = int(re.search(r"^Target: turn (\d+)", record, re.MULTILINE)[1])
         found = [{"covers": {"turn": target}, "dimension": "thinking", "criterion": "writing_decision", "value": 1,
                   "cites": [{"turn": target, "note": "chose short clauses"}], "evidence": []}]
     elif prompt.startswith("# World coherence"):
@@ -48,7 +55,7 @@ def judge(messages, tools, endpoint):
                  {"covers": "task", "dimension": "output", "criterion": "visibility", "unscored": "not_applicable"}]
     else:
         found = [{"covers": "task", "dimension": "output", "criterion": "voice_consistency", "value": 0, "cites": [], "evidence": []}]
-    return "```json\n" + json.dumps({"findings": found}) + "\n```"
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"findings": found})])
 
 
 @pytest.fixture
@@ -58,7 +65,15 @@ def world(tmp_path, monkeypatch, fake_llm, capsys):
     `judged` lists two judge-read rubrics and a name no rubric answers to, and `quiet` is
     played without thinking. The profile `j` names an endpoint for every rubric's judge."""
     monkeypatch.setenv("WA_LIBRARY", str(tmp_path / "library"))
-    llm = fake_llm({"gemma-4-26b": [subject] * 400, JUDGE: [judge] * 400})
+    llm = fake_llm({"gemma-4-26b": [subject] * 400})
+    judges = importlib.import_module("writing_assistant.judges.findings")
+    requests, models = [], {}
+
+    def build_model(client, endpoint):
+        requests.append(endpoint)
+        return FunctionModel(models.get(endpoint, judge))
+
+    monkeypatch.setattr(judges, "build_model", build_model)
     llm.config["judges"]["j"] = dict.fromkeys(("world_coherence", "thinking_about_prose", "character_voice_consistency"), JUDGE)
     monkeypatch.setattr(directory, "LLMClient", lambda models: llm)
     lib = Library()
@@ -79,7 +94,7 @@ def world(tmp_path, monkeypatch, fake_llm, capsys):
         assert cli.main(["--models", str(MODELS_TOML), "score", "--world", "sel", "--judges", "j", *argv]) == code
         return capsys.readouterr().out
 
-    lib.llm, lib.score = llm, score
+    lib.llm, lib.score, lib.judge_requests, lib.judge_models = llm, score, requests, models
     return lib
 
 
@@ -123,12 +138,10 @@ def test_each_rollout_gets_its_situations_rubrics_once_and_findings_of_a_task_an
     assert quiet and all(j["unscored"] == "no_thinking" and "judge" not in j for j in quiet)
     assert all(r["metrics"] == {"n_unscored.thinking.writing_decision.no_thinking": float(len(turns))}
                for ep_id, r in rows["thinking_about_prose"].items() if name_of[ep_id] == "quiet")
-    # An item holds references and what the judge answered, never the text it was shown.
-    assert all("tide turns at six" not in json.dumps(j) and "We sail at dawn" not in json.dumps(j) for j in items)
     # A second pass has nothing to do: no row and no judge call.
-    before, calls = all_rows(world), len(world.llm.requests)
+    before, calls = all_rows(world), len(world.judge_requests)
     assert ": nothing to score" in world.score()
-    assert all_rows(world) == before and len(world.llm.requests) == calls
+    assert all_rows(world) == before and len(world.judge_requests) == calls
 
 
 def test_another_rubric_run_over_a_judged_world_adds_its_rows_and_changes_none(world):
@@ -148,17 +161,17 @@ def test_another_rubric_run_over_a_judged_world_adds_its_rows_and_changes_none(w
 
 
 def test_a_judge_that_is_down_leaves_pending_rows_which_pending_scores_again(world):
-    def down(messages, tools, endpoint):
+    def down(messages, info):
         raise ConnectionError("judge down")
 
-    world.llm.replies[JUDGE] = [down] * 50
+    world.judge_models[JUDGE] = down
     assert "scorer errors" in world.score(code=1)
     rows = stored(world)
     assert all("error" in r for r in rows["world_coherence"].values()) and all("metrics" in r for r in rows["counts"].values())
     with world.open("sel") as home:
         assert home.judged("j")[next(iter(rows["world_coherence"]))][2]["world_coherence"] is None
         assert not home.settled(judging("j", "world_coherence"))[world.groups["judged"]]["settled"]
-    world.llm.replies[JUDGE] = [judge] * 50
+    del world.judge_models[JUDGE]
     out = world.score("--pending")
     rows = stored(world)
     assert "2 episodes" in out and all("metrics" in r for found in rows.values() for r in found.values())
@@ -198,41 +211,8 @@ def test_a_pass_beside_a_run_that_is_pushing_scores_what_is_closed_and_the_next_
     assert ": nothing to score" in world.score()
 
 
-class Shared:
-    """Two rubrics a suite answers from one judge call: the call's findings are split
-    between them by what each covers."""
-
-    rubrics = {"whole": (), "turns": ()}
-    needs: dict = {}
-
-    async def score(self, ep, services, tallies, twin=None):
-        judge_ = services.judges.findings["world_coherence"]
-        j = await judge_.judge("the record")
-        for rubric, tally in tallies.items():
-            tally.found([f for f in j.value if (f["covers"] == "task") == (rubric == "whole")], judge_, j.replies)
-        return {rubric: tally.rates() for rubric, tally in tallies.items()}
-
-
-async def test_two_rubrics_may_share_one_judge_call_and_each_gets_its_own_row(world):
-    both = json.dumps({"findings": [
-        {"covers": "task", "dimension": "output", "criterion": "arc", "value": 2},
-        {"covers": {"turn": 1}, "dimension": "output", "criterion": "line", "value": 1},
-        {"covers": {"turn": 3}, "dimension": "output", "criterion": "line", "value": 2}]})
-    world.llm.replies[JUDGE] = [both]
-    with world.open("sel") as home:
-        ep = home.load(home.names()[0])
-    calls = len(world.llm.requests)
-    scored = await score_episode(Shared(), ep, None, services_for(MODELS_TOML, "j"), ["whole", "turns"])
-    assert len(world.llm.requests) == calls + 1
-    assert scored["whole"][0]["metrics"] == {"output.arc": 1.0, "n_judged.output.arc": 1.0}
-    assert scored["turns"][0]["metrics"] == {"output.line": 0.75, "n_judged.output.line": 2.0}
-    assert [j["covers"] for j in scored["turns"][1]] == [{"turn": 1}, {"turn": 3}]
-    assert SUITES["situations"].rubrics.keys() >= {"counts", "world_coherence", "character_voice_consistency", "thinking_about_prose"}
-
-
 def test_a_label_file_holds_the_record_the_judge_read_and_the_labelling_page_shows_it(world, tmp_path, monkeypatch):
-    """Stored findings hold references only (asserted above); the sampler builds the text
-    again from the stored rollout, so the standalone labelling page needs nothing else."""
+    """The sampler embeds the stored calls so the labelling page needs nothing else."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import build_calibration
 
@@ -250,7 +230,7 @@ def test_a_label_file_holds_the_record_the_judge_read_and_the_labelling_page_sho
     assert "The tide turns at six." in shown["evidence"] and "We sail at dawn." in shown["evidence"]
     # A turn's finding is shown the record up to that turn and no further.
     first = min(per_turn, key=lambda item: len(item["evidence"]))
-    assert "Target: turn" in first["evidence"] and "# Files when the rollout ended" not in first["evidence"]
+    assert "target_turn" in first["evidence"] and "read_turn" in first["evidence"]
 
 
 def test_a_profile_that_names_no_judge_for_a_listed_rubric_is_refused_before_any_row_is_written(world):
@@ -284,14 +264,13 @@ def test_a_row_stands_only_while_its_judges_are_the_ones_the_profile_names_now(w
     assert ": nothing to score" in world.score() and ": nothing to score" in world.score("--rubric", "character_voice_consistency")
 
     monkeypatch.setitem(PROMPTS, "world_coherence", PROMPTS["world_coherence"] + "\nBe strict.")
-    calls = len(world.llm.requests)
+    calls = len(world.judge_requests)
     out = world.score()
-    assert "2 episodes" in out and "rubrics world_coherence:" in out and len(world.llm.requests) == calls + 2
+    assert "2 episodes" in out and "rubrics world_coherence:" in out and len(world.judge_requests) == calls + 2
     assert {r["judges"][0]["prompt"] for r in stored(world)["world_coherence"].values()} == {version("world_coherence")}
     assert ": nothing to score" in world.score()
 
     world.llm.config["judges"]["j"]["thinking_about_prose"] = "qwen3-32b-mini"  # another judge under the same profile name
-    world.llm.replies["qwen3-32b-mini"] = [judge] * 20
     out = world.score()
     assert "2 episodes" in out and "rubrics thinking_about_prose:" in out  # `quiet` asked no judge, so its rows stand
     # --all scores everything listed again, whatever stands.

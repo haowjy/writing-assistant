@@ -566,11 +566,7 @@ export type JudgeInputRecord = {
   actor?: string
   turn: number | null
   rubric: string | null
-  prompt: string | null
-  record: string
-  chars: number
-  total_chars: number
-  approx_tokens: number
+  calls: Omit<RawCallRecord, "ep_id" | "call_idx">[]
 }
 
 export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => get<WorldSummary[]>("worlds", {}) })
@@ -593,9 +589,9 @@ export const callQuery = (world: string, ep: string, call: number) =>
     queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call) }),
   })
 
-export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string) =>
+export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string, judges?: string) =>
   queryOptions({
-    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null],
+    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null, judges ?? null],
     queryFn: () =>
       get<JudgeInputRecord>("judge-record", {
         world,
@@ -603,5 +599,6 @@ export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?
         actor,
         turn: turn !== undefined ? String(turn) : undefined,
         rubric: rubric || undefined,
+        judges: judges || undefined,
       }),
   })

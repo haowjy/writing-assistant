@@ -49,11 +49,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
-from writing_assistant.episode import CallRecord, Episode, rollout_evidence, strings
+from writing_assistant.episode import CallRecord, Episode, strings
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
-from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS, render as render_judge_record
+from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run import ERRORS_FILE, row_meta
 from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
@@ -325,7 +325,7 @@ def _judgments(items: list[dict], about: dict[str, tuple[Episode, str]], scene: 
             texts.setdefault(scene[name].get("text", "").strip(), label)
     out = []
     for j in items:
-        v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge", "replies")}
+        v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge")} | {"replies": [c["response"] for c in j.get("calls", []) if c["response"]]}
         v["about"] = j.get("ep_id")
         if "evidence" in j:
             src = texts.get(j["evidence"].strip())
@@ -832,7 +832,7 @@ def _workspace(ep: Episode) -> dict[str, Any]:
 def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
     """A stored judge item as the episode screen's verdict: a finding of a rubric-reading
     judge (a value on a criterion, with the turns it cites) or a question a judge answered."""
-    v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge", "replies")} | {
+    v = {k: j.get(k) for k in ("id", "metric", "question", "model", "unscored", "judge")} | {
         "about": j.get("ep_id"),
         "rubric": rubric,
     }
@@ -932,26 +932,18 @@ def world_call(world: World, ep_id: str, call_idx: int) -> dict[str, Any] | None
     }
 
 
-def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None) -> dict[str, Any] | None:
-    """Re-render the exact input record a rollout-reading judge receives for one actor (and optional turn)."""
+def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None,
+                       asked: str | None = None) -> dict[str, Any] | None:
+    """The stored model calls behind a finding, including the evidence the tools returned."""
     ep = world.rollouts().get(ep_id)
     if ep is None or actor not in ep.actors:
         return None
-    ev = rollout_evidence(ep, actor)
-    record = render_judge_record(ev, turn=turn)
-    prompt = RUBRIC_PROMPTS.get(rubric) if rubric else None
-    total_chars = len(record) + (len(prompt) if prompt else 0)
-    return {
-        "ep_id": ep.ep_id,
-        "actor": actor,
-        "turn": turn,
-        "rubric": rubric,
-        "prompt": prompt,
-        "record": record,
-        "chars": len(record),
-        "total_chars": total_chars,
-        "approx_tokens": round(total_chars / 4),
-    }
+    profile = world.profile(asked)
+    covers = "task" if turn is None else {"turn": turn}
+    calls = next((j["calls"] for name in ([rubric] if rubric else world.rubrics(profile))
+                  for j in world.judgments(judging(profile, name), ep_id)
+                  if j.get("actor") == actor and j.get("covers") == covers and "calls" in j), [])
+    return {"ep_id": ep_id, "actor": actor, "turn": turn, "rubric": rubric, "calls": calls}
 
 
 def world_kb(world: World, at: str | None) -> dict[str, Any] | None:

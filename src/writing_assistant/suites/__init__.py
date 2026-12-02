@@ -45,10 +45,10 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from writing_assistant.episode import Episode
+from writing_assistant.episode import CallRecord, Episode
 
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
@@ -189,7 +189,7 @@ class Tally:
     `into(out)` writes `n_judged.<metric>` and `n_unscored.<metric>.<reason>` beside the
     metrics, so a report can give the refused rate beside each metric. A metric with no
     judged item is absent, never 0.0. `judgments` holds every labelable item (question,
-    evidence or a/b/context, the judge's stamp, answer or unscored reason, and replies);
+    evidence or a/b/context, the judge's stamp, answer or unscored reason, and model calls);
     `about` names the episode whose text was judged when it is not the one being scored.
     `stamps` holds the stamp of every judge asked, by use: what a score row says it was
     judged by.
@@ -217,24 +217,25 @@ class Tally:
             self.judgments.append(slot)
         j = await judge.judge(*args)
         if item:
-            slot |= {"model": j.value, "unscored": j.unscored, "judge": judge.stamp, "replies": j.replies}
+            slot |= {"model": j.value, "unscored": j.unscored, "judge": judge.stamp, "calls": [asdict(c) for c in j.calls]}
         if j.unscored:
             self.unscored[(metric, j.unscored)] += 1
             return None
         self.judged[metric] += 1
         return j.value
 
-    def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, replies: list[str] | None = None,
+    def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, calls: list[CallRecord] | None = None,
               by_actor: bool = False) -> None:
-        """Record findings in the order given. With `judge`, all of them came from one call
-        of it: each carries its stamp and `replies`. With none, nobody was asked: each says
+        """Record findings in the order given. With `judge`, all of them came from one judgment:
+        each carries its stamp and `calls`. With none, nobody was asked: each says
         why in `unscored` (`no_thinking`, `not_applicable`). `by_actor` keeps a metric per
         actor (`<dimension>.<criterion>.<actor>`), for a rollout whose subject holds several."""
         if judge:
             self.stamps[judge.stamp["use"]] = judge.stamp
+        trace = [asdict(c) for c in calls] if calls else []
         for finding in findings:
             metric = ".".join([finding["dimension"], finding["criterion"], *([finding["actor"]] if by_actor else [])])
-            self.judgments.append({"metric": metric, **finding, **({"judge": judge.stamp, "replies": replies or []} if judge else {})})
+            self.judgments.append({"metric": metric, **finding, **({"judge": judge.stamp, "calls": trace} if judge else {})})
             if finding.get("unscored"):
                 self.unscored[(metric, finding["unscored"])] += 1
             else:
