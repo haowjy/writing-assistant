@@ -1,8 +1,9 @@
 """Judges keyed by calibrated use: calibration is per use (200 yes/no, 40/60/80 pairs).
 
 `judges_from(client, profile)` builds a `Judges` from `[judges.eval]` or `[judges.train]` in
-the models.toml the client parsed; every value there is an endpoint name. A use the profile
-does not name is unavailable: its judge raises `Unscored("unavailable")` when called.
+the models.toml the client parsed. A profile maps uses to endpoints and can set findings
+limits in a nested table. A use the profile does not name is unavailable: its judge raises
+`Unscored("unavailable")` when called.
 
 A model judge that cannot score an item raises `Unscored`; catch it and leave the item
 unscored, never default it. Each model field is a `Judge` whose `stamp` ({use, endpoint, model, prompt}) is
@@ -26,7 +27,7 @@ from writing_assistant.episode.store import LocalOnly
 from writing_assistant.judges import readability
 from writing_assistant.judges.embed import ReferenceIndex, cosine, embed
 from writing_assistant.judges.extract import FACT, OUTLINE, outline, yes_no
-from writing_assistant.judges.findings import PROMPTS, findings, version
+from writing_assistant.judges.findings import PROMPTS, FindingsLimits, findings, version
 from writing_assistant.judges.generate import FORECAST, forecasts
 from writing_assistant.judges.pairwise import AUTHOR, CRAFT, EDIT, SECRET, ab
 from writing_assistant.judges.reply import Unscored
@@ -112,7 +113,9 @@ PASSAGE_BREAK = "\n\n* * *\n\n"
 
 
 def judges_from(client: LLMClient, profile: str) -> Judges:
-    uses: dict[str, str] = client.config["judges"][profile]
+    config = client.config["judges"][profile]
+    limits = FindingsLimits.model_validate(config.get("limits", {}))
+    uses = {use: ep for use, ep in config.items() if use != "limits"}
     model_uses = {f.name for f in fields(Judges)} - {"readability", "findings"} | PROMPTS.keys()
     if unknown := uses.keys() - model_uses:
         raise KeyError(f"[judges.{profile}] names unknown uses {sorted(unknown)}")
@@ -151,7 +154,11 @@ def judges_from(client: LLMClient, profile: str) -> Judges:
             readability.profile,
             {"use": "readability", "endpoint": "", "model": readability.SPACY_MODEL, "prompt": readability.VERSION},
         ),
-        findings={use: judge(use, version(use), lambda ep, evidence, turn=None, use=use: findings(client, ep, use, evidence, turn)) for use in PROMPTS},
+        findings={
+            use: judge(use, version(use, limits),
+                       lambda ep, evidence, turn=None, use=use: findings(client, ep, use, evidence, turn, limits=limits))
+            for use in PROMPTS
+        },
     )
 
 

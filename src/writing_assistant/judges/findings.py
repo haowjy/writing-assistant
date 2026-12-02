@@ -8,10 +8,11 @@ and file revisions. The judgment stores the model calls that contain their text.
 from __future__ import annotations
 
 import hashlib
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, StringConstraints
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
@@ -20,19 +21,24 @@ from pydantic_ai.mcp import MCPToolset
 from writing_assistant.judges.citations import check_cite
 from writing_assistant.judges.reply import TEMPERATURE, Unscored, why_unanswered
 from writing_assistant.judges.rollout_tools import RolloutTools
-from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS, DeliveryCutoff, traced_compaction
 from writing_assistant.llm.models import agent_settings, build_model
 
 if TYPE_CHECKING:
     from writing_assistant.episode import CallRecord, RolloutEvidence
     from writing_assistant.llm.client import LLMClient
 
-MAX_TOKENS = 8192
-REQUEST_LIMIT = 16
-TOOL_RETRIES = 2
 _CREDIT = "Only credit file changes confirmed by diff_file/read_file and lines actually delivered; never credit failed or unapplied tool calls."
 PROMPTS = {path.stem: path.read_text(encoding="utf-8") for path in sorted((Path(__file__).parent / "rubrics").glob("*.md"))}
 _SUMMARIZE = "Retain which turns and file revisions were inspected, the evidence they supplied, and draft findings with citations. Do not reread inspected material unless needed."
+
+
+class FindingsLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    max_tokens: PositiveInt = DEFAULT_MAX_TOKENS
+    request_limit: PositiveInt = 16
+    max_references: NonNegativeInt | None = None
 
 
 class _Output(BaseModel):
@@ -53,40 +59,51 @@ class FileReference(_Output):
     revision: int
 
 
-class _Finding[Scope](_Output):
+class _Finding[Scope, Cites, Evidence](_Output):
     covers: Scope
     actor: str | None = None
     dimension: Literal["output", "thinking"]
     criterion: str
     summary: str = Field(description="One sentence stating the score decision and its decisive reason.")
-    cites: list[TurnCitation] = Field(default_factory=list)
-    evidence: list[FileReference] = Field(default_factory=list)
+    cites: Cites = Field(default_factory=list)
+    evidence: Evidence = Field(default_factory=list)
 
 
-class ScoredFinding[Scope](_Finding[Scope]):
+class ScoredFinding[Scope, Cites, Evidence](_Finding[Scope, Cites, Evidence]):
     value: Annotated[int, Field(strict=True, ge=0, le=2)]
 
 
-class UnscoredFinding[Scope](_Finding[Scope]):
+class UnscoredFinding[Scope, Cites, Evidence](_Finding[Scope, Cites, Evidence]):
     unscored: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-class Findings[Scope](_Output):
+class Findings[Scope, Cites, Evidence](_Output):
     """Each finding has a score or an unscored reason, never both."""
 
-    findings: list[ScoredFinding[Scope] | UnscoredFinding[Scope]] = Field(min_length=1)
+    findings: list[ScoredFinding[Scope, Cites, Evidence] | UnscoredFinding[Scope, Cites, Evidence]] = Field(min_length=1)
+
+
+@cache
+def _output_type(for_turn: bool, max_references: int | None) -> type[Findings]:
+    limit = Field(max_length=max_references)
+    return Findings[
+        TurnScope if for_turn else Literal["task"],
+        Annotated[list[TurnCitation], limit],
+        Annotated[list[FileReference], limit],
+    ]
 
 
 def _system_prompt(use: str) -> str:
     return PROMPTS[use] + "\n" + _CREDIT
 
 
-def version(use: str) -> str:
-    return f"{use}-{hashlib.sha256(_system_prompt(use).encode()).hexdigest()[:8]}"
+def version(use: str, limits: FindingsLimits = FindingsLimits()) -> str:
+    fingerprint = _system_prompt(use) + "\n" + limits.model_dump_json()
+    return f"{use}-{hashlib.sha256(fingerprint.encode()).hexdigest()[:8]}"
 
 
 async def findings(
-    client: LLMClient, endpoint: str, use: str, ev: RolloutEvidence, turn: int | None = None,
+    client: LLMClient, endpoint: str, use: str, ev: RolloutEvidence, turn: int | None = None, *, limits: FindingsLimits,
 ) -> tuple[list[dict[str, Any]], list[CallRecord]]:
     model = build_model(client, endpoint)
     tools = RolloutTools(ev, turn)
@@ -97,8 +114,8 @@ async def findings(
         # The summarizer runs its own agent. Keep its usage and trace, but count only
         # steps of this agent toward the judgment limit.
         nonlocal requests
-        if requests >= REQUEST_LIMIT:
-            raise UsageLimitExceeded(f"Judge exceeded {REQUEST_LIMIT} model requests.")
+        if requests >= limits.request_limit:
+            raise UsageLimitExceeded(f"Judge exceeded {limits.request_limit} model requests.")
         requests += 1
         return request_context
 
@@ -119,13 +136,13 @@ async def findings(
 
     agent = Agent(
         model, system_prompt=_system_prompt(use),
-        toolsets=[MCPToolset(tools.server, max_retries=TOOL_RETRIES, process_tool_call=call_tool)],
+        toolsets=[MCPToolset(tools.server, process_tool_call=call_tool)],
         capabilities=[
             Hooks(before_model_request=count_judge_request, tool_validate_error=invalid_arguments),
-            traced_compaction(client, endpoint, model, MAX_TOKENS, records.append, summary_instructions=_SUMMARIZE, keep_messages=4),
+            traced_compaction(client, endpoint, model, limits.max_tokens, records.append, summary_instructions=_SUMMARIZE, keep_messages=4),
         ],
-        output_type=Findings[Literal["task"]] if turn is None else Findings[TurnScope], retries=2,
-        model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=TEMPERATURE),
+        output_type=_output_type(turn is not None, limits.max_references), retries=2,
+        model_settings=agent_settings(client, endpoint, max_tokens=limits.max_tokens, temperature=TEMPERATURE),
     )
     scope = "task" if turn is None else TurnScope(turn=turn)
 

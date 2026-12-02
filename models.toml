@@ -131,7 +131,8 @@ base_url = "https://api.deepinfra.com/v1/openai"
 model = "Qwen/Qwen3-Embedding-0.6B"
 api_key_env = "DEEPINFRA_API_KEY"
 
-# Every value is an endpoint name. A use with no entry (embed_style: no style-embedding
+# A judge use names an endpoint. A profile may also set findings limits in its limits table.
+# A use with no entry (embed_style: no style-embedding
 # model is served anywhere yet) is unavailable: its judge raises Unscored("unavailable"),
 # so whatever needs it reports itself unavailable instead of failing the run.
 [judges.none]           # no judge at all: `run --judges none` plays now and scores what needs
@@ -166,10 +167,16 @@ embed_semantic = "qwen3-embed-mini"
 # The resolved cast is part of a run's identity, and `report --baseline` compares two runs
 # only when the names their episodes used resolve to the same endpoint and model.
 
-[judges.practice]       # practice run 1 (work item plan/practice-run.md): any local judge, uncalibrated
+[judges.practice]       # local practice profile, uncalibrated
 world_coherence = "qwen3-14b-mini"
 character_voice_consistency = "qwen3-14b-mini"
 thinking_about_prose = "qwen3-14b-mini"
+
+# Findings defaults: max_tokens = 32768, request_limit = 16, no reference bound.
+[judges.practice.limits]
+max_tokens = 8192
+request_limit = 16
+max_references = 8       # cap each of cites and evidence in a finding
 
 [cast.bench]            # benchmark: the other actors are the same model for every subject
 counterpart = "qwen3-32b-mini"

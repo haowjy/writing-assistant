@@ -330,8 +330,8 @@ judge call. A gate stays per judge use (`<profile>.<use>`). The page's front end
 profile's first rubric only.
 
 **A rubric a judge scores by reading the rollout** (`judges/findings.py`): one judge use
-per prompt file in `judges/rubrics/` (the file name is the use; the prompt version is a
-hash of the text, so editing a prompt starts a new version). A PydanticAI agent reads the
+per prompt file in `judges/rubrics/`. The prompt version includes the prompt text and
+the effective findings limits from `[judges.<profile>.limits]`. A PydanticAI agent reads the
 rollout through read-only tools over `episode.rollout_evidence`, scoped to the target turn
 when applicable. It returns typed findings and retries invalid output. A stored finding
 names its scope, actor, dimension (`output` or `thinking`), criterion, and either a value
@@ -351,9 +351,9 @@ no endpoint for it is refused before any row is written (`Suite.needs`,
 (`run.scoring.to_score`). An episode's rubric is scored when its row does not **stand**:
 there is none, it says the scorer raised, or a judge stamped on it (use, endpoint, model,
 prompt version) is not the one the profile names now. So a second `score` adds nothing,
-and an edited prompt or another endpoint under the same profile name is scored again,
-once. `--all` scores every listed rubric again, `--pending` only rows that say the scorer
-raised. The stamp covers the prompt text, not the evidence tools or scoring code: the row's
+and changing a prompt, findings limits, or an endpoint under the same profile name
+scores the affected rows again, once. `--all` scores every listed rubric again, `--pending` only rows that say the scorer
+raised. The stamp does not cover the evidence tools or scoring code: the row's
 `code` identifies those. After a scorer fix, run `score --all`.
 
 Score rows live in the store, per judging, each with the judge items behind it in
