@@ -47,10 +47,10 @@ def judge(messages, info):
                                     ToolCallPart("read_file", {"path": "kb.md", "revision": 1})])
     if prompt.startswith("# Thinking about prose"):
         found = [{"covers": {"turn": target}, "dimension": "thinking", "criterion": "writing_decision", "value": 1,
-                  "cites": [{"turn": target, "note": "chose short clauses"}], "evidence": []}]
+                  "cites": [{"turn": target, "quote": "We sail at dawn.", "note": "chose short clauses"}], "evidence": []}]
     elif prompt.startswith("# World coherence"):
         found = [{"covers": "task", "dimension": "output", "criterion": "continuity", "value": 2,
-                  "cites": [{"turn": turns[0], "note": "names the tide"}, {"turn": turns[-1], "note": "keeps to it"}],
+                  "cites": [{"turn": turns[0], "quote": "We sail at dawn.", "note": "names the tide"}, {"turn": turns[-1], "quote": "We sail at dawn.", "note": "keeps to it"}],
                   "evidence": [{"path": "kb.md", "revision": 1}]},
                  {"covers": "task", "dimension": "output", "criterion": "visibility", "unscored": "not_applicable"}]
     else:

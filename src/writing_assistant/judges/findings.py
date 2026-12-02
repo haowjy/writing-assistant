@@ -41,7 +41,8 @@ class TurnScope(_Output):
 
 
 class TurnCitation(TurnScope):
-    note: str
+    quote: str = Field(min_length=1, description="A short verbatim excerpt from this turn.")
+    note: str = Field(description="Explain how the quote supports the finding.")
 
 
 class FileReference(_Output):
@@ -54,6 +55,7 @@ class _Finding[Scope](_Output):
     actor: str | None = None
     dimension: Literal["output", "thinking"]
     criterion: str
+    summary: str | None = Field(default=None, description="One sentence stating the decision and its decisive reason.")
     cites: list[TurnCitation] = Field(default_factory=list)
     evidence: list[FileReference] = Field(default_factory=list)
 
@@ -96,15 +98,21 @@ async def findings(
             issues = []
             for cite in row["cites"]:
                 turn_idx = cite["turn"]
-                cite.update(check_cite(tools.turns.get(turn_idx), cite["note"], thinking=finding.dimension == "thinking"))
+                cite.update(check_cite(tools.turns.get(turn_idx), cite["quote"], cite["note"],
+                                       thinking=finding.dimension == "thinking"))
                 if not cite["turn_exists"]:
-                    issues.append(f"Missing turn_idx {turn_idx}.")
-                issues.extend(f"Unverified quote in turn_idx {turn_idx}: {q['quote']!r}." for q in cite["unbacked"])
+                    issues.append(f"Turn {turn_idx} does not exist in this judgment. Replace or remove that citation.")
+                issues.extend(
+                    f"Quote {q['quote']!r} in turn {turn_idx} "
+                    + ("appears only in private thinking. Cite delivered lines or file text." if q["in_thinking"]
+                       else "does not match that turn. Replace it with an exact excerpt.")
+                    for q in cite["unbacked"]
+                )
             for ref in finding.evidence:
                 if ref.path not in tools.opened:
-                    issues.append(f"File {ref.path!r} was never opened with read_file or diff_file.")
+                    issues.append(f"You cited {ref.path!r} without opening it. Call read_file or diff_file on it, or remove the citation.")
                 elif (ref.path, ref.revision) not in tools.revisions:
-                    issues.append(f"No revision {ref.revision} of {ref.path!r} in this judgment.")
+                    issues.append(f"Revision {ref.revision} of {ref.path!r} is unavailable. Cite an available revision or remove the citation.")
             if issues:
                 row.pop("value", None)
                 row["unscored"] = "unverified_citation"
@@ -117,7 +125,9 @@ async def findings(
     @agent.output_validator
     def validate(ctx: RunContext[None], output: Findings) -> Findings:
         if any(f.covers != scope or f.actor not in (None, ev.actor) for f in output.findings):
-            raise ModelRetry("Score only the requested actor and scope.")
+            expected = scope if turn is None else {"turn": turn}
+            raise ModelRetry(f"Every finding must set covers={expected!r} and actor={ev.actor!r} (or omit actor). "
+                             "Do not score other actors or emit individual turn findings for a task.")
         nonlocal rows
         rows, problems = checked(output)
         if problems and not ctx.last_attempt:

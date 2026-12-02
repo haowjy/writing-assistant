@@ -16,7 +16,7 @@ def _squash(value: str) -> str:
     return re.sub(r"\s+", " ", value.lower().translate(_QUOTES_TO_ASCII))
 
 
-def check_cite(turn: Turn | None, note: str, *, thinking: bool) -> dict[str, Any]:
+def check_cite(turn: Turn | None, quote: str, note: str, *, thinking: bool) -> dict[str, Any]:
     """The viewer's quote rule: match long quotes sentence by sentence."""
     output = []
     if turn is not None:
@@ -30,8 +30,9 @@ def check_cite(turn: Turn | None, note: str, *, thinking: bool) -> dict[str, Any
     written = _squash("\n".join(output))
     thought = _squash(turn.thinking or "") if turn else ""
     unbacked = []
-    for match in _QUOTES.finditer(note):
-        quote = next(group for group in match.groups() if group is not None).strip()
+    quoted = [quote.strip(), *(next(group for group in m.groups() if group is not None).strip()
+                              for m in _QUOTES.finditer(note))]
+    for quote in dict.fromkeys(quoted):
         if len(quote.split()) < 4:
             continue
         pieces = [p.strip().rstrip(".,;:!?") for p in _BREAKS.split(_squash(quote))]

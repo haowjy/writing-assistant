@@ -851,6 +851,7 @@ def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
         v |= {"id": f"{rubric}:{j['id']}", "model": j.get("value"), "metric": f"{rubric}: {j.get('metric')}",  # as the score names it
               "question": f"{j['criterion']}, of {where}" + (f", actor {actor}" if actor else ""),
               "criterion": j["criterion"], "dimension": j.get("dimension"), "covers": covers, "actor": actor,
+              "summary": j.get("summary"),
               "turn_cites": j.get("cites", []),
               "evidence_refs": [e for e in j.get("evidence", []) if isinstance(e, dict)],
               "cites": [f"turn {c['turn'] + 1}: {c.get('note', '')}" for c in j.get("cites", [])]
