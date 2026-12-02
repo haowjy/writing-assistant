@@ -9,7 +9,7 @@ import {
   FileText,
   GitBranch,
 } from "lucide-react"
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
@@ -64,7 +64,6 @@ import {
   rubricExcerpt,
   rolloutHasJudgeError,
   rolloutLabel,
-  shortErrorBadge,
   unscoredLabel,
   unscoredProblems,
   situationHeadline,
@@ -170,6 +169,18 @@ export function WorldOverview({
       }
     }
     return { all, cutoff, judgeErr }
+  }, [activeSituations])
+
+  const sharedEndpoint = useMemo(() => {
+    const endpoints = new Set<string>()
+    let hasMissing = false
+    for (const s of activeSituations) {
+      for (const g of s.groups) {
+        if (g.endpoint) endpoints.add(g.endpoint)
+        else hasMissing = true
+      }
+    }
+    return !hasMissing && endpoints.size === 1 ? [...endpoints][0] : null
   }, [activeSituations])
 
   const openCompare = (a: string, b: string) => {
@@ -338,6 +349,16 @@ export function WorldOverview({
         }
         right={
           <>
+            {sharedEndpoint && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="mr-1 cursor-help border-b border-dotted border-muted-foreground/40 text-xs text-muted-foreground">
+                    Model under test: <span className="font-mono text-foreground">{sharedEndpoint}</span>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>Played the subject actor(s) in every rollout at this state.</TooltipContent>
+              </Tooltip>
+            )}
             {data && data.profiles.length > 1 && (
               <Select
                 value={data.profile || data.profiles[0]}
@@ -448,6 +469,7 @@ export function WorldOverview({
                           situation={situation}
                           rubricDocs={data.rubric_docs}
                           filter={filter}
+                          showEndpoint={!sharedEndpoint}
                           onOpenRollout={openRollout}
                           onOpenCompare={openCompare}
                           onOpenStartKb={() => openSituationStartKb(situation.name)}
@@ -495,39 +517,52 @@ export function WorldOverview({
   )
 }
 
-function GroupSummaryMeta({ group, showRound }: { group: WorldGroup; showRound: boolean }) {
+function GroupSummaryMeta({
+  group,
+  showRound,
+  showEndpoint,
+}: {
+  group: WorldGroup
+  showRound: boolean
+  showEndpoint: boolean
+}) {
   const parts = groupSummaryParts(group, showRound)
+  const items: ReactNode[] = []
+  if (showEndpoint && parts.endpoint) {
+    items.push(
+      <Tooltip key="endpoint">
+        <TooltipTrigger asChild>
+          <span className="cursor-help border-b border-dotted border-muted-foreground/40">
+            Model under test: <span className="font-mono text-foreground/90">{parts.endpoint}</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-64 flex-col items-start gap-0.5 p-2 text-left leading-relaxed">
+          <div className="font-semibold">Model under test</div>
+          <p className="text-[11px] opacity-90">
+            Played the subject actor(s) in every rollout of this group.
+          </p>
+        </TooltipContent>
+      </Tooltip>,
+    )
+  }
+  if (parts.round) items.push(<span key="round">{parts.round}</span>)
+  items.push(<span key="completed">{parts.completed}</span>)
+  if (parts.judgeErr) {
+    items.push(
+      <span key="judge-err" className="text-destructive">
+        {parts.judgeErr}
+      </span>,
+    )
+  }
+
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-      {parts.endpoint && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="cursor-help border-b border-dotted border-muted-foreground/40">
-              Model under test: <span className="font-mono text-foreground/90">{parts.endpoint}</span>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-64 flex-col items-start gap-0.5 p-2 text-left leading-relaxed">
-            <div className="font-semibold">Model under test</div>
-            <p className="text-[11px] opacity-90">
-              Played the subject actor(s) in every rollout of this group.
-            </p>
-          </TooltipContent>
-        </Tooltip>
-      )}
-      {parts.round && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span>{parts.round}</span>
-        </>
-      )}
-      <span aria-hidden="true">·</span>
-      <span>{parts.completed}</span>
-      {parts.judgeErr && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span className="text-destructive">{parts.judgeErr}</span>
-        </>
-      )}
+      {items.map((item, i) => (
+        <span key={i} className="inline-flex items-center gap-x-2">
+          {i > 0 && <span aria-hidden="true">·</span>}
+          {item}
+        </span>
+      ))}
     </span>
   )
 }
@@ -537,6 +572,7 @@ function SituationBlock({
   situation,
   rubricDocs,
   filter,
+  showEndpoint,
   onOpenRollout,
   onOpenCompare,
   onOpenStartKb,
@@ -545,13 +581,13 @@ function SituationBlock({
   situation: WorldSituation
   rubricDocs?: Record<string, RubricDoc>
   filter: StatusFilter
+  showEndpoint: boolean
   onOpenRollout: (epId: string) => void
   onOpenCompare: (a: string, b: string) => void
   onOpenStartKb: () => void
 }) {
-  const [expandedBrief, setExpandedBrief] = useState(false)
   const { title, body, bodyLabel } = situationHeadline(situation)
-  const isLongBody = body.length > 520 || body.split("\n").length > 4
+  const headerText = title || body.replace(/\s+/g, " ")
   const extraCount = situation.extra_files?.length ?? 0
   const singleGroup = situation.groups.length === 1 ? situation.groups[0] : null
   const multipleRounds = new Set(situation.groups.map((g) => g.round).filter((r) => r !== null && r !== undefined)).size > 1
@@ -559,18 +595,21 @@ function SituationBlock({
 
   return (
     <section className="overflow-hidden rounded-lg border bg-card">
-      <div className="space-y-2 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Task Type front & center first, right beside the specific Situation headline (when distinct) */}
-          <TaskTypePill situation={situation} />
+      <div className="space-y-2 px-4 py-2.5">
+        <div className="flex items-center gap-2">
+          <div className="shrink-0">
+            <TaskTypePill situation={situation} />
+          </div>
 
-          {title && <h2 className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>}
+          {headerText && (
+            <h2 className="min-w-0 truncate text-xs font-medium text-foreground">{headerText}</h2>
+          )}
 
           {extraCount > 0 && (
             <Button
               variant="secondary"
               size="xs"
-              className="h-5 gap-1 px-1.5 font-mono text-[10px] font-normal"
+              className="h-5 shrink-0 gap-1 px-1.5 font-mono text-[10px] font-normal"
               onClick={onOpenStartKb}
               title="Inspect the extra starting files added for this situation"
             >
@@ -578,8 +617,10 @@ function SituationBlock({
             </Button>
           )}
 
-          <div className="ml-auto flex flex-wrap items-center gap-2.5">
-            {singleGroup && <GroupSummaryMeta group={singleGroup} showRound={multipleRounds} />}
+          <div className="ml-auto flex shrink-0 items-center gap-2.5">
+            {singleGroup && (
+              <GroupSummaryMeta group={singleGroup} showRound={multipleRounds} showEndpoint={showEndpoint} />
+            )}
             {allRollouts.length >= 2 && (
               <Button
                 variant="outline"
@@ -594,25 +635,7 @@ function SituationBlock({
           </div>
         </div>
 
-        {body && (
-          <div className="text-xs leading-relaxed text-muted-foreground">
-            <p className={isLongBody && !expandedBrief ? "line-clamp-4 whitespace-pre-line" : "whitespace-pre-line"}>
-              <span className="mr-1.5 font-medium text-foreground/75">{bodyLabel}:</span>
-              {body}
-            </p>
-            {isLongBody && (
-              <button
-                type="button"
-                onClick={() => setExpandedBrief((v) => !v)}
-                className="mt-0.5 text-[11px] font-medium text-foreground/75 hover:text-foreground"
-              >
-                {expandedBrief ? "Show less" : "Show full prompt"}
-              </button>
-            )}
-          </div>
-        )}
-
-        <SituationSetup situation={situation} />
+        <SituationSetup situation={situation} body={body} bodyLabel={bodyLabel} />
       </div>
 
       {situation.groups.length === 0 ? (
@@ -631,6 +654,7 @@ function SituationBlock({
               rubricDocs={rubricDocs}
               showGroupSubheader={situation.groups.length > 1}
               showRound={multipleRounds}
+              showEndpoint={showEndpoint}
               filter={filter}
               onOpenRollout={onOpenRollout}
             />
@@ -649,6 +673,7 @@ function GroupTable({
   rubricDocs,
   showGroupSubheader,
   showRound,
+  showEndpoint,
   filter,
   onOpenRollout,
 }: {
@@ -659,11 +684,20 @@ function GroupTable({
   rubricDocs?: Record<string, RubricDoc>
   showGroupSubheader: boolean
   showRound: boolean
+  showEndpoint: boolean
   filter: StatusFilter
   onOpenRollout: (epId: string) => void
 }) {
   const columns = useMemo(() => groupMetricColumns(group), [group])
   const [rubricOpen, setRubricOpen] = useState<string | null>(null)
+
+  const firstColIdxByRubric = useMemo(() => {
+    const map = new Map<string, number>()
+    columns.forEach((col, i) => {
+      if (!map.has(col.rubric)) map.set(col.rubric, i)
+    })
+    return map
+  }, [columns])
 
   // Build actor super-header groups when multiple actors are scored side-by-side (e.g. Clerk | Courier).
   const actorGroups = useMemo(() => {
@@ -709,7 +743,7 @@ function GroupTable({
     <div>
       {showGroupSubheader && (
         <div className="flex items-center justify-between border-b bg-muted/25 px-4 py-1.5">
-          <GroupSummaryMeta group={group} showRound={showRound} />
+          <GroupSummaryMeta group={group} showRound={showRound} showEndpoint={showEndpoint} />
         </div>
       )}
 
@@ -848,6 +882,13 @@ function GroupTable({
                     const uniformPass = Boolean(
                       stat && stat.n === group.rollouts.length && stat.min >= 1 && stat.max >= 1,
                     )
+                    if (sc?.error && firstColIdxByRubric.get(col.rubric) !== colIdx) {
+                      return (
+                        <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs text-muted-foreground`}>
+                          –
+                        </TableCell>
+                      )
+                    }
                     if (sc && (sc.error || val !== undefined || (col.metric && sc.unscored[col.metric]))) {
                       return (
                         <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
@@ -905,14 +946,14 @@ function GroupTable({
                     )
                   }
                   const total = group.rollouts.length
-                  const few = stat.n * 2 < total
+                  const partial = stat.n < total
                   return (
                     <TableCell key={col.key} className={`${cellPad} text-right font-mono text-xs`}>
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <div className="ml-auto inline-flex cursor-help flex-col items-end leading-tight">
-                            <span className={`inline-flex items-center gap-1 font-medium ${few ? "text-amber-700 dark:text-amber-400" : "text-foreground"}`}>
-                              {few && <AlertTriangle className="size-3" aria-label={`only ${stat.n} of ${total} judged`} />}
+                            <span className={`inline-flex items-center gap-1 font-medium ${partial ? "text-amber-700 dark:text-amber-400" : "text-foreground"}`}>
+                              {partial && <AlertTriangle className="size-3" aria-label={`${stat.n} of ${total} rollouts judged`} />}
                               {fmt(stat.mean, 2)}
                             </span>
                           </div>
@@ -921,8 +962,7 @@ function GroupTable({
                           <div>
                             Mean {fmt(stat.mean, 2)} · range {fmt(stat.min, 2)}–{fmt(stat.max, 2)}
                           </div>
-                          <div className={few ? "font-medium text-amber-300" : "opacity-80"}>
-                            {few ? "Only " : "Scored "}
+                          <div className={partial ? "font-medium text-amber-300" : "opacity-80"}>
                             {stat.n} of {total} {total === 1 ? "rollout" : "rollouts"} judged
                           </div>
                         </TooltipContent>
@@ -1024,8 +1064,8 @@ function ScoreCard({
           }`}
         >
           {sc.error ? (
-            <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
-              {shortErrorBadge(sc.not_scored)}
+            <Badge variant="destructive" className="h-4 px-1.5 font-sans text-[10px] font-medium">
+              Judge error
             </Badge>
           ) : value === undefined ? (
             <span className={`font-sans ${problems.length ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
@@ -1099,10 +1139,18 @@ function ScoreCard({
 
 const CAST_LABEL: Record<string, string> = { subject: "Model under test", scripted: "Scripted" }
 
-/** Who is in the scene before it starts: each actor, who plays them, and what only they can read. */
-function SituationSetup({ situation }: { situation: WorldSituation }) {
+/** Who is in the scene before it starts: prompt/opening line, each actor, who plays them, and what only they can read. */
+function SituationSetup({
+  situation,
+  body,
+  bodyLabel,
+}: {
+  situation: WorldSituation
+  body: string
+  bodyLabel: string
+}) {
   const actors = situation.actors_info
-  if (actors.length === 0) return null
+  if (actors.length === 0 && !body) return null
 
   const names = { ...situation.actor_names }
   for (const a of actors) if (a.name) names[a.id] = a.name
@@ -1111,7 +1159,7 @@ function SituationSetup({ situation }: { situation: WorldSituation }) {
   const restricted = restrictedEntries.length
   const closedFiles = restrictedEntries.filter(([, readers]) => readers.length === 0).map(([path]) => path)
   const summary = [
-    `${actors.length} ${actors.length === 1 ? "actor" : "actors"}`,
+    actors.length > 0 && `${actors.length} ${actors.length === 1 ? "actor" : "actors"}`,
     modelPlayed > 0 && `${modelPlayed} played by the model under test`,
     restricted > 0 && `${restricted} restricted ${restricted === 1 ? "file" : "files"}`,
   ]
@@ -1123,40 +1171,48 @@ function SituationSetup({ situation }: { situation: WorldSituation }) {
       <AccordionItem value="setup">
         <AccordionTrigger className="py-1.5 text-xs font-normal hover:no-underline">
           <span>
-            <span className="font-medium text-foreground">Setup</span>{" "}
-            <span className="ml-1 text-muted-foreground">{summary}</span>
+            <span className="font-medium text-foreground">Setup</span>
+            {summary && <span className="ml-1.5 text-muted-foreground">{summary}</span>}
           </span>
         </AccordionTrigger>
         <AccordionContent className="space-y-3 pb-3">
-          <ul className="grid gap-x-6 gap-y-3 text-xs sm:grid-cols-2">
-            {actors.map((a) => (
-              <li key={a.id} className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-foreground">{actorWithRole(a.id, names)}</span>
-                  <Badge
-                    variant={a.cast === "subject" ? "secondary" : "outline"}
-                    className="h-4.5 px-1.5 text-[10px] font-normal"
-                  >
-                    {CAST_LABEL[a.cast] ?? a.cast}
-                  </Badge>
-                </div>
-                {a.reads.length > 0 && (
-                  <div className="text-muted-foreground">
-                    Can read <span className="font-mono text-foreground/85">{a.reads.join(", ")}</span>
+          {body && (
+            <div className="space-y-1 text-xs">
+              <div className="font-medium text-foreground">{bodyLabel}</div>
+              <p className="leading-relaxed whitespace-pre-line text-muted-foreground">{body}</p>
+            </div>
+          )}
+          {actors.length > 0 && (
+            <ul className={`grid gap-x-6 gap-y-3 text-xs sm:grid-cols-2 ${body ? "border-t pt-3" : ""}`}>
+              {actors.map((a) => (
+                <li key={a.id} className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-foreground">{actorWithRole(a.id, names)}</span>
+                    <Badge
+                      variant={a.cast === "subject" ? "secondary" : "outline"}
+                      className="h-4.5 px-1.5 text-[10px] font-normal"
+                    >
+                      {CAST_LABEL[a.cast] ?? a.cast}
+                    </Badge>
                   </div>
-                )}
-                {a.heard_by && (
-                  <div className="text-muted-foreground">
-                    Heard by{" "}
-                    {a.heard_by.length > 0 ? a.heard_by.map((h) => actorName(h, names)).join(", ") : "no one"}
-                  </div>
-                )}
-                {a.brief_preview && (
-                  <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{a.brief_preview}</p>
-                )}
-              </li>
-            ))}
-          </ul>
+                  {a.reads.length > 0 && (
+                    <div className="text-muted-foreground">
+                      Can read <span className="font-mono text-foreground/85">{a.reads.join(", ")}</span>
+                    </div>
+                  )}
+                  {a.heard_by && (
+                    <div className="text-muted-foreground">
+                      Heard by{" "}
+                      {a.heard_by.length > 0 ? a.heard_by.map((h) => actorName(h, names)).join(", ") : "no one"}
+                    </div>
+                  )}
+                  {a.brief_preview && (
+                    <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{a.brief_preview}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
           {closedFiles.length > 0 && (
             <div className="border-t pt-2 text-xs text-muted-foreground">
               Restricted (no actor can read):{" "}
