@@ -1,18 +1,18 @@
-import { FileText, LockKeyhole, Scale, Terminal, X } from "lucide-react"
+import { ChevronDown, FileText, LockKeyhole, Terminal, X } from "lucide-react"
 import { useMemo } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
-import { JudgeInputInspector } from "@/screens/world/inspector-judging"
-import { actorName, actorWithRole, humanEndedBy, statusBadgeClass } from "@/screens/world/utils"
+import { actorName, actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
-export type DetailsTab = "run" | "calls" | "judge-input"
+export type DetailsTab = "run" | "calls"
 
 /** Docked, non-modal right sidebar for deep technical inspection (GGUF, max_tokens, briefs,
- * ACLs, raw HTTP calls, exact chat-template messages, and judge input records). */
+ * ACLs, raw HTTP calls, and exact chat-template messages). */
 export function DetailsSidebar({
   worldName,
   epId,
@@ -75,10 +75,6 @@ export function DetailsSidebar({
             Raw Calls
             <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
           </TabsTrigger>
-          <TabsTrigger value="judge-input" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <Scale className="size-3.5" aria-hidden="true" />
-            Judge input
-          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
@@ -94,10 +90,6 @@ export function DetailsSidebar({
             onSelectCallIdx={onSelectCallIdx}
           />
         </TabsContent>
-
-        <TabsContent value="judge-input" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
-          <JudgeInputInspector worldName={worldName} epId={epId} family={family} episode={episode} />
-        </TabsContent>
       </Tabs>
     </aside>
   )
@@ -110,7 +102,17 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
   )
   const briefs = Object.entries(episode.system ?? {})
   const aclEntries = Object.entries(wm?.file_acl ?? {})
-  const castEntries = Object.entries(wm?.cast ?? {})
+  const extraCastEntries = Object.entries(wm?.cast ?? {}).filter(([role, entry]) => {
+    if (role === "scripted" && entry === "scripted") return false
+    if (role === "subject" && (wm?.endpoint || wm?.model)) {
+      if (typeof entry === "object" && entry !== null) {
+        const sameEndpoint = !entry.endpoint || entry.endpoint === wm?.endpoint
+        const sameModel = !entry.model || entry.model === wm?.model
+        if (sameEndpoint && sameModel) return false
+      }
+    }
+    return true
+  })
 
   return (
     <div className="space-y-4 text-xs">
@@ -118,12 +120,10 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Rollout</span>
           <Badge variant="outline" className={`h-5 text-[11px] ${statusBadgeClass(episode.status)}`}>
-            {episode.status}
+            {statusLabel(episode.status)}
           </Badge>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
-          <dt className="text-muted-foreground">Rollout ID</dt>
-          <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
           {wm?.endpoint && (
             <>
               <dt className="text-muted-foreground">Model server</dt>
@@ -136,25 +136,16 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <dd className="break-all font-mono text-[11px] text-foreground">{wm.model}</dd>
             </>
           )}
-          {wm?.group && (
+          {wm?.round !== null && wm?.round !== undefined && wm?.round !== "" && (
             <>
-              <dt className="text-muted-foreground">Rollout group</dt>
-              <dd className="font-mono text-foreground">
-                {wm.group}
-                {wm.round !== null && wm.round !== undefined && wm.round !== "" ? ` · Round ${wm.round}` : ""}
-              </dd>
+              <dt className="text-muted-foreground">Round</dt>
+              <dd className="font-mono text-foreground">{String(wm.round)}</dd>
             </>
           )}
           {wm?.ended_by && (
             <>
               <dt className="text-muted-foreground">Ended by</dt>
               <dd className="text-foreground">{humanEndedBy(wm.ended_by)}</dd>
-            </>
-          )}
-          {episode.meta?.code !== undefined && episode.meta?.code !== null && (
-            <>
-              <dt className="text-muted-foreground">Benchmark commit</dt>
-              <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
             </>
           )}
         </dl>
@@ -186,11 +177,11 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
         </section>
       )}
 
-      {castEntries.length > 0 && (
+      {extraCastEntries.length > 0 && (
         <section className="space-y-1.5">
-          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Cast</h3>
+          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Other cast</h3>
           <div className="space-y-1 rounded-md border bg-card p-2.5 font-mono text-[11px]">
-            {castEntries.map(([role, entry]) => {
+            {extraCastEntries.map(([role, entry]) => {
               const label =
                 typeof entry === "string"
                   ? entry
@@ -203,7 +194,7 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
                   <span className="shrink-0 text-foreground">
                     {role === "subject" ? "Model under test" : role === "scripted" ? "Scripted" : role}
                   </span>
-                  <span className="truncate text-right text-muted-foreground" title={label}>
+                  <span className="break-all text-right text-muted-foreground">
                     {label}
                   </span>
                 </div>
@@ -258,6 +249,34 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           </div>
         </section>
       )}
+
+      <Collapsible className="group/ids rounded-md border bg-card">
+        <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground">
+          <ChevronDown
+            className="size-3 -rotate-90 transition-transform group-data-[state=open]/ids:rotate-0"
+            aria-hidden="true"
+          />
+          <span>Technical IDs</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t px-3 py-2.5">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
+            <dt className="text-muted-foreground">Rollout ID</dt>
+            <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
+            {wm?.group && (
+              <>
+                <dt className="text-muted-foreground">Rollout group</dt>
+                <dd className="font-mono text-[11px] text-foreground">{wm.group}</dd>
+              </>
+            )}
+            {episode.meta?.code !== undefined && episode.meta?.code !== null && (
+              <>
+                <dt className="text-muted-foreground">Benchmark commit</dt>
+                <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
+              </>
+            )}
+          </dl>
+        </CollapsibleContent>
+      </Collapsible>
     </div>
   )
 }
