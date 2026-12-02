@@ -518,18 +518,14 @@ export function formatMetricColHeader(
   const known = col.criterion ? KNOWN_CRITERIA[col.criterion] : undefined
   const rubricTitle = readable(col.rubric)
   const actorDisplay = col.actor ? actorName(col.actor, actorNames) : null
-  const dimDisplay = col.dimension ? readable(col.dimension) : null
-
   const scopeParts = [rubricTitle]
   if (actorDisplay) scopeParts.push(actorDisplay)
-  if (dimDisplay && dimDisplay.toLowerCase() !== rubricTitle.toLowerCase()) {
-    scopeParts.push(dimDisplay)
-  }
+  if (col.dimension) scopeParts.push(`from the ${col.dimension}`)
 
   if (known) {
     return {
       top: known.short,
-      sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+      sub: groupedByActor ? null : actorDisplay,
       fullTitle: known.full,
       scope: scopeParts.join(" · "),
       description: known.description,
@@ -549,7 +545,7 @@ export function formatMetricColHeader(
   const top = col.criterion ? readable(col.criterion) : readable(col.metric)
   return {
     top,
-    sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+    sub: groupedByActor ? null : actorDisplay,
     fullTitle: top,
     scope: scopeParts.join(" · "),
     description: `Normalized [0, 1] judge score for ${top} (${rubricTitle}).`,
