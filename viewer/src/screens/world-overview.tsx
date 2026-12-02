@@ -278,9 +278,18 @@ export function WorldOverview({
             )}
 
             {data?.split && (
-              <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px] font-normal">
-                {data.split}
-              </Badge>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge variant="outline" className="h-5 cursor-help px-1.5 font-mono text-[10px] font-normal">
+                    {data.split}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {data.split === "dev"
+                    ? "Development split used for iteration, not held-out evaluation."
+                    : "Evaluation split for this world."}
+                </TooltipContent>
+              </Tooltip>
             )}
 
             {data && states.length > 0 && activeState && (
@@ -291,20 +300,30 @@ export function WorldOverview({
 
                 {/* Clean lineage breadcrumb + quick state switcher */}
                 <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
-                        aria-label="Switch world state"
-                      >
-                        <span className="truncate">{lineageText}</span>
-                        <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="start" className="w-72">
-                      <DropdownMenuLabel>World states</DropdownMenuLabel>
-                      <DropdownMenuSeparator />
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
+                          aria-label="Switch world state"
+                        >
+                          <span className="truncate">{lineageText}</span>
+                          <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                    </TooltipTrigger>
+                    <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
+                  </Tooltip>
+                  <DropdownMenuContent align="start" className="w-72">
+                    <DropdownMenuLabel className="space-y-0.5">
+                      <div>World states</div>
+                      <p className="text-[11px] font-normal text-muted-foreground">
+                        Saved KB checkpoints that situations branch from.
+                      </p>
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
                       {states.map((st) => {
                         const isCur = st.ep_id === activeState.ep_id
                         const name = st.kind === "root" ? "Initial state" : stateLabel(st, data)
@@ -360,27 +379,34 @@ export function WorldOverview({
               </Tooltip>
             )}
             {data && data.profiles.length > 1 && (
-              <Select
-                value={data.profile || data.profiles[0]}
-                onValueChange={(p) =>
-                  navigate({
-                    to: FROM,
-                    params: { world: worldName },
-                    search: (prev) => ({ ...prev, judges: p }),
-                  })
-                }
-              >
-                <SelectTrigger size="sm" className="h-7 w-auto font-mono text-xs" aria-label="Judge profile">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {data.profiles.map((p) => (
-                    <SelectItem key={p} value={p} className="font-mono text-xs">
-                      {p}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <div>
+                    <Select
+                      value={data.profile || data.profiles[0]}
+                      onValueChange={(p) =>
+                        navigate({
+                          to: FROM,
+                          params: { world: worldName },
+                          search: (prev) => ({ ...prev, judges: p }),
+                        })
+                      }
+                    >
+                      <SelectTrigger size="sm" className="h-7 w-auto font-mono text-xs" aria-label="Judge profile">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {data.profiles.map((p) => (
+                          <SelectItem key={p} value={p} className="font-mono text-xs">
+                            {p}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </TooltipTrigger>
+                <TooltipContent>Named set of judge models and rubrics run over these rollouts.</TooltipContent>
+              </Tooltip>
             )}
           </>
         }
@@ -606,15 +632,21 @@ function SituationBlock({
           )}
 
           {extraCount > 0 && (
-            <Button
-              variant="secondary"
-              size="xs"
-              className="h-5 shrink-0 gap-1 px-1.5 font-mono text-[10px] font-normal"
-              onClick={onOpenStartKb}
-              title="Inspect the extra starting files added for this situation"
-            >
-              +{extraCount} {extraCount === 1 ? "file" : "files"}
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className="h-5 shrink-0 gap-1 px-1.5 font-mono text-[10px] font-normal"
+                  onClick={onOpenStartKb}
+                >
+                  +{extraCount} {extraCount === 1 ? "file" : "files"}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">
+                Extra starting files added to this situation: {situation.extra_files.join(", ")}.
+              </TooltipContent>
+            </Tooltip>
           )}
 
           <div className="ml-auto flex shrink-0 items-center gap-2.5">
@@ -848,25 +880,55 @@ function GroupTable({
                   <TableCell className={columns.length >= 5 ? "max-w-sm px-2" : "max-w-md px-2"}>
                     {r.status === "completed" ? (
                       <span className="text-xs text-muted-foreground">
-                        Completed{r.ended_by === "turn_budget" && " (turn limit)"}
+                        {r.ended_by === "turn_budget" ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="cursor-help">Completed (turn limit)</span>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              The scene reached its configured turn limit and ended normally.
+                            </TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          "Completed"
+                        )}
                         {r.tool_errors > 0 && (
-                          <span className="ml-1.5 text-amber-700 dark:text-amber-400">
-                            · {r.tool_errors} {r.tool_errors === 1 ? "tool error" : "tool errors"}
-                          </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="ml-1.5 cursor-help text-amber-700 dark:text-amber-400">
+                                · {r.tool_errors} {r.tool_errors === 1 ? "tool error" : "tool errors"}
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              Tool calls that failed during this rollout; the model kept going.
+                            </TooltipContent>
+                          </Tooltip>
                         )}
                       </span>
                     ) : (
                       <div className="flex min-w-0 items-center gap-2">
-                        <Badge
-                          variant="outline"
-                          className={`h-5 shrink-0 px-1.5 text-[11px] font-normal ${statusBadgeClass(r.status)}`}
-                        >
-                          {r.status === "truncated" ? "Cut off" : r.status === "failed" ? "Failed" : r.status}
-                        </Badge>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Badge
+                              variant="outline"
+                              className={`h-5 shrink-0 cursor-help px-1.5 text-[11px] font-normal ${statusBadgeClass(r.status)}`}
+                            >
+                              {r.status === "truncated" ? "Cut off" : r.status === "failed" ? "Failed" : r.status}
+                            </Badge>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {r.status === "truncated"
+                              ? "A model call hit its output token limit or returned an invalid tool call."
+                              : "The rollout stopped early due to an error."}
+                          </TooltipContent>
+                        </Tooltip>
                         {r.failure && (
-                          <span title={r.failure} className="truncate text-xs text-muted-foreground">
-                            {r.failure}
-                          </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="truncate text-xs text-muted-foreground">{r.failure}</span>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-sm font-mono text-[11px]">{r.failure}</TooltipContent>
+                          </Tooltip>
                         )}
                       </div>
                     )}
@@ -930,7 +992,7 @@ function GroupTable({
                     <TooltipContent className="max-w-72 flex-col items-start gap-1 p-2.5 text-left leading-relaxed">
                       <div className="font-semibold">Group average (0.00–1.00)</div>
                       <p className="text-[11px] opacity-90">
-                        Mean score across scored rollouts in this group (1.00 = 2/2 pass, 0.50 = 1/2 partial, 0.00 = 0/2 fail). Scores the judge failed to give are left out.
+                        Mean score across scored rollouts in this group (1.00 = 2/2 pass, 0.50 = 1/2 partial, 0.00 = 0/2 fail). Scores the judge failed to give are left out. Uniform 1.00 rows are dimmed.
                       </p>
                     </TooltipContent>
                   </Tooltip>
@@ -1007,10 +1069,15 @@ function OutputSummary({ rollout: r, roleplay }: { rollout: WorldRollout; rolepl
     <span className="text-foreground tabular-nums">
       {turns}
       {r.private_lines ? (
-        <span className="text-muted-foreground">
-          {" "}
-          · {r.private_lines} {r.private_lines === 1 ? "private line" : "private lines"}
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="cursor-help text-muted-foreground">
+              {" "}
+              · {r.private_lines} {r.private_lines === 1 ? "private line" : "private lines"}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>Message sent only to named actors, hidden from others.</TooltipContent>
+        </Tooltip>
       ) : null}
     </span>
   )
@@ -1115,6 +1182,9 @@ function ScoreCard({
           </ul>
         )}
         {note && <p className="line-clamp-4 leading-relaxed text-foreground/85">{note}</p>}
+        {muted && (
+          <p className="text-[11px] text-muted-foreground">Dimmed because every rollout in this group passed.</p>
+        )}
         <div className="flex items-center gap-3 border-t pt-2">
           <Link
             from={FROM}
@@ -1158,13 +1228,29 @@ function SituationSetup({
   const restrictedEntries = Object.entries(situation.file_acl)
   const restricted = restrictedEntries.length
   const closedFiles = restrictedEntries.filter(([, readers]) => readers.length === 0).map(([path]) => path)
-  const summary = [
-    actors.length > 0 && `${actors.length} ${actors.length === 1 ? "actor" : "actors"}`,
-    modelPlayed > 0 && `${modelPlayed} played by the model under test`,
-    restricted > 0 && `${restricted} restricted ${restricted === 1 ? "file" : "files"}`,
-  ]
-    .filter(Boolean)
-    .join(" · ")
+  const summaryParts: ReactNode[] = []
+  if (actors.length > 0) {
+    summaryParts.push(
+      <span key="actors">
+        {actors.length} {actors.length === 1 ? "actor" : "actors"}
+      </span>,
+    )
+  }
+  if (modelPlayed > 0) {
+    summaryParts.push(<span key="model">{modelPlayed} played by the model under test</span>)
+  }
+  if (restricted > 0) {
+    summaryParts.push(
+      <Tooltip key="restricted">
+        <TooltipTrigger asChild>
+          <span className="cursor-help border-b border-dotted border-muted-foreground/50">
+            {restricted} restricted {restricted === 1 ? "file" : "files"}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>Only listed actors may read restricted files.</TooltipContent>
+      </Tooltip>,
+    )
+  }
 
   return (
     <Accordion type="single" collapsible className="rounded-md border bg-muted/20 px-3">
@@ -1172,7 +1258,16 @@ function SituationSetup({
         <AccordionTrigger className="py-1.5 text-xs font-normal hover:no-underline">
           <span>
             <span className="font-medium text-foreground">Setup</span>
-            {summary && <span className="ml-1.5 text-muted-foreground">{summary}</span>}
+            {summaryParts.length > 0 && (
+              <span className="ml-1.5 text-muted-foreground">
+                {summaryParts.map((part, i) => (
+                  <span key={i}>
+                    {i > 0 && " · "}
+                    {part}
+                  </span>
+                ))}
+              </span>
+            )}
           </span>
         </AccordionTrigger>
         <AccordionContent className="space-y-3 pb-3">
@@ -1188,12 +1283,21 @@ function SituationSetup({
                 <li key={a.id} className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-foreground">{actorWithRole(a.id, names)}</span>
-                    <Badge
-                      variant={a.cast === "subject" ? "secondary" : "outline"}
-                      className="h-4.5 px-1.5 text-[10px] font-normal"
-                    >
-                      {CAST_LABEL[a.cast] ?? a.cast}
-                    </Badge>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Badge
+                          variant={a.cast === "subject" ? "secondary" : "outline"}
+                          className="h-4.5 cursor-help px-1.5 text-[10px] font-normal"
+                        >
+                          {CAST_LABEL[a.cast] ?? a.cast}
+                        </Badge>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {a.cast === "scripted"
+                          ? "Fixed lines played by the harness, not a model."
+                          : "Played by the model being evaluated."}
+                      </TooltipContent>
+                    </Tooltip>
                   </div>
                   {a.reads.length > 0 && (
                     <div className="text-muted-foreground">

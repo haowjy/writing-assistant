@@ -242,10 +242,17 @@ export function FinalKbPane({
                 </Badge>
               )}
               {activeFile.readCount > 0 && (
-                <span className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground tabular-nums">
-                  <Eye className="size-3" aria-hidden="true" />
-                  {activeFile.readCount}
-                </span>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex cursor-help items-center gap-0.5 text-[11px] text-muted-foreground tabular-nums">
+                      <Eye className="size-3" aria-hidden="true" />
+                      {activeFile.readCount}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    Read {activeFile.readCount} {activeFile.readCount === 1 ? "time" : "times"} during this rollout.
+                  </TooltipContent>
+                </Tooltip>
               )}
               {activeLocked && actorLens && (
                 <Badge variant="destructive" className="h-4 gap-1 px-1.5 text-[10px]">

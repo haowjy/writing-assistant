@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { judgeRecordQuery, type Episode, type Judgment, type WorldFamily } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
@@ -36,10 +37,15 @@ export function JudgeProfilePicker({
 }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <Scale className="size-3.5" aria-hidden="true" />
-        <span>Judge profile</span>
-      </div>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="flex cursor-help items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <Scale className="size-3.5" aria-hidden="true" />
+            <span>Judge profile</span>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>Named set of judge models and rubrics run over these rollouts.</TooltipContent>
+      </Tooltip>
       {profiles.length > 1 ? (
         <Select value={profile || profiles[0]} onValueChange={onSelect}>
           <SelectTrigger size="sm" className="h-7 w-40 font-mono text-xs" aria-label="Judge profile">
@@ -314,9 +320,27 @@ function FindingCard({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-            <span>{scope}</span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="cursor-help">{scope}</span>
+              </TooltipTrigger>
+              <TooltipContent>
+                {scope === "Whole task" ? "Scored once across the rollout." : "Scored on this turn alone."}
+              </TooltipContent>
+            </Tooltip>
             {actor && <span>· {actorName(actor, actorNames)}</span>}
-            {finding.dimension && <span>· from the {finding.dimension.replace(/_/g, " ")}</span>}
+            {finding.dimension && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="cursor-help">· from the {finding.dimension.replace(/_/g, " ")}</span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {finding.dimension === "thinking"
+                    ? "Graded on the model's hidden reasoning."
+                    : "Graded on the model's visible dialogue or saved prose."}
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
         </div>
 
@@ -344,12 +368,28 @@ function FindingCard({
               <span className="min-w-0 flex-1 space-y-1 leading-relaxed text-foreground/85 wrap-break-word">
                 <span className="block">{cite.note}</span>
                 {!evidence.turns.has(cite.turn) && (
-                  <span className="block text-amber-700 dark:text-amber-400">This rollout has no turn {cite.turn + 1}</span>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="block cursor-help text-amber-700 dark:text-amber-400">
+                        This rollout has no turn {cite.turn + 1}
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Automated check flagging a judge citation error, not a model error.
+                    </TooltipContent>
+                  </Tooltip>
                 )}
                 {unbackedQuotes(cite.note, evidence).map(({ quote, inThinking }) => (
-                  <span key={quote} className="block text-amber-700 dark:text-amber-400">
-                    {inThinking ? "Only in the thinking, not the output" : "Not in this rollout"}: “{quote}”
-                  </span>
+                  <Tooltip key={quote}>
+                    <TooltipTrigger asChild>
+                      <span className="block cursor-help text-amber-700 dark:text-amber-400">
+                        {inThinking ? "Only in the thinking, not the output" : "Not in this rollout"}: “{quote}”
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Automated check flagging a judge citation error, not a model error.
+                    </TooltipContent>
+                  </Tooltip>
                 ))}
               </span>
             </li>

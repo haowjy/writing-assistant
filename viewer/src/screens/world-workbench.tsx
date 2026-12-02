@@ -298,21 +298,26 @@ export function WorldWorkbench({
                 {siblings.map((r, i) => {
                   const active = r.ep_id === ep
                   return (
-                    <button
-                      key={r.ep_id}
-                      type="button"
-                      onClick={() => goRollout(r.ep_id)}
-                      className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors ${
-                        active
-                          ? "bg-background font-semibold text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                      aria-current={active ? "page" : undefined}
-                      title={`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
-                    >
-                      <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                      <span>{rolloutLabel(r.ep_id, i)}</span>
-                    </button>
+                    <Tooltip key={r.ep_id}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => goRollout(r.ep_id)}
+                          className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors ${
+                            active
+                              ? "bg-background font-semibold text-foreground shadow-2xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                          aria-current={active ? "page" : undefined}
+                        >
+                          <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
+                          <span>{rolloutLabel(r.ep_id, i)}</span>
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
+                      </TooltipContent>
+                    </Tooltip>
                   )
                 })}
               </nav>
@@ -322,31 +327,36 @@ export function WorldWorkbench({
         right={
           <>
             {showActorLens && episode && (
-              <div className="flex items-center gap-1">
-                <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                <Select
-                  value={actorLens ?? "__all__"}
-                  onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    className="h-7 w-36 text-xs"
-                    aria-label="View conversation as actor"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    <SelectItem value="__all__" className="text-xs">
-                      All actors
-                    </SelectItem>
-                    {allActors.map((a) => (
-                      <SelectItem key={a} value={a} className="text-xs">
-                        {actorName(a, episode.actor_names)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <div className="flex items-center gap-1">
+                    <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <Select
+                      value={actorLens ?? "__all__"}
+                      onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        className="h-7 w-36 text-xs"
+                        aria-label="View conversation as actor"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent align="end">
+                        <SelectItem value="__all__" className="text-xs">
+                          All actors
+                        </SelectItem>
+                        {allActors.map((a) => (
+                          <SelectItem key={a} value={a} className="text-xs">
+                            {actorName(a, episode.actor_names)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </TooltipTrigger>
+                <TooltipContent>Filter the transcript and KB to what this actor could perceive.</TooltipContent>
+              </Tooltip>
             )}
 
             {hasAnyThinking && (
