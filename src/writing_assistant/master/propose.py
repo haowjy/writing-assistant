@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, PromptedOutput
 from pydantic_ai.mcp import MCPToolset
 
-from writing_assistant.episode import Episode
+from writing_assistant.episode import Episode, norm_path
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
@@ -58,7 +58,9 @@ class _Draft(_DraftModel):
     request: _Text = Field(description="The opening line spoken to the other actors.")
     opening: _ActorId = Field(description="ID of the actor who speaks the request.")
     actors: list[_Actor] = Field(min_length=2)
-    script: list[_Line] = Field(default_factory=list)
+    script: list[_Line] = Field(default_factory=list, description="Scripted follow-up lines; do not repeat the request.")
+    requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
+    save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and scripted lines.")
     rubrics: list[str] = Field(min_length=1)
 
@@ -151,12 +153,21 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
             raise ValueError(f"{name_id}: reads names missing files: {', '.join(sorted(missing))}")
         if bad := set(spec.tools or []) - set((*WORKSPACE_TOOLS, *SCENE_TOOLS)):
             raise ValueError(f"{name_id}: unknown tools: {', '.join(sorted(bad))}")
-    if continuation and not any(actors[a].tools is None or _WRITES.intersection(actors[a].tools) for a in subjects):
-        raise ValueError("a continuation needs a subject who can write files")
-    payload = draft.model_dump(exclude_none=True, exclude={"actors"}) | {
+    if missing := set(draft.requires) - at.files.keys():
+        raise ValueError(f"requires names missing files: {', '.join(sorted(missing))}")
+    if continuation and (not draft.save_to or (at.files and not draft.requires)):
+        raise ValueError("a continuation must specify save_to and name the existing files it uses in requires")
+    if draft.save_to:
+        path = norm_path(draft.save_to)
+        if not any((actors[a].tools is None or _WRITES.intersection(actors[a].tools))
+                   and (path not in at.state.get("file_acl", {}) or path in actors[a].reads) for a in subjects):
+            raise ValueError("at least one subject must be able to write the save_to path")
+    payload = draft.model_dump(exclude_none=True, exclude={"actors", "save_to"}) | {
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
         "source_group": world,
     }
+    if draft.save_to:
+        payload["request"] += f" Save the result in `{path}` before replying."
     row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
     Situations().setup(row, None, at)
     return row
@@ -212,7 +223,7 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
                     continuation: bool) -> Task:
     agent = Agent(build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31)),
                   output_type=PromptedOutput(_Draft), retries=3,
-                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.7))
+                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     row: Task
 
@@ -225,16 +236,15 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
             raise ModelRetry(str(exc)) from exc
         return output
 
-    mode = ("Ask the subject to save a concrete story consequence in the workspace. "
-            "Have the first response save the change and the follow-up build on it. "
-            "Continue from what the checkpoint already changed."
+    mode = ("Have an author ask a writer to save a concrete story consequence on the first turn. "
+            "Set save_to and list the files the writer needs in requires."
             if continuation else "Make a playable multi-turn assignment.")
     await agent.run(
-        f"Create one {kind} situation in {world}, at {ep.ep_id}. "
-        f"Files: {', '.join(sorted(ep.files)) or 'none'}. "
-        f"Adapt the prompts that fit: {hint}. {mode}\n"
+        f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
+        f"Create one {kind} situation in {world}. {ABOUT[kind].tests} "
+        f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
         "Use actor IDs in opening and script addresses. With one subject, use a scripted author "
         "or scene partner with a follow-up. Leave reads empty except for restricted files that actor should know. "
-        f"Rubrics: {', '.join(Situations.rubrics)}.\n\nCheckpoint notes:\n{context}"
+        f"Rubrics: {', '.join(Situations.rubrics)}."
     )
     return row
