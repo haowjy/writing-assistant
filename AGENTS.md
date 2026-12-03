@@ -269,7 +269,10 @@ uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/ad
 uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
-uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot]
+uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world]
+uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
+uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
+uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
 uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
@@ -280,7 +283,18 @@ uv run wa-bench view --world alder-quay                                        #
 
 - `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
   outline, and KB notes, including a closed file for private knowledge. The seed fixes the
-  creative prompts, not the endpoint's replies.
+  creative prompts (`master/taxonomy.py` `world_prime`), not the endpoint's replies. The
+  prompts come from the vocabularies in `$WA_DATA/taxonomy/` (read at run time, never
+  copied into git; a missing file falls back to a few built-in terms): `original` mixes a
+  fiction genre, trope and conflict with two real-world facets, `real-world` draws era,
+  occupation, craft, institution, topic and conflict with no genre. Each facet picks a
+  branch before a term, so large branches do not crowd out small ones. Cast names come from
+  the SSA, ONS, Census and Wikidata name lists, never from `ai-slop-names.csv`.
+  `--inspire`/`--inspire-file` blend one or two works into the prompts (more than two are a
+  pool the seed draws from); `--world-premise` sets the story in an existing world with a
+  conflict and one real-world twist, and takes no `--mode` or inspirations. The whole prime
+  is saved in the root's `meta["prime"]`; the tags record `mode:<mode>` or `existing-world`,
+  and `inspired`. `taxonomy-view` shows the same primes and `propose`'s draws for any seed.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It
   logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
   It prints JSONL unless `--out` names a file and saves rows to the world only with
