@@ -469,25 +469,27 @@ export function WorldCompare({
                 <>
                   {showActorLens && (
                     <div className="flex items-center gap-1">
-                      <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex cursor-help items-center p-0.5 text-muted-foreground">
+                            <Eye className="size-3.5" aria-hidden="true" />
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">
+                          Filter both transcripts to what this actor could perceive.
+                        </TooltipContent>
+                      </Tooltip>
                       <Select
                         value={activeActorLens ?? "__all__"}
                         onValueChange={(v) => setActorLens(v === "__all__" ? undefined : v)}
                       >
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <SelectTrigger
-                              size="sm"
-                              className="h-7 w-36 text-xs"
-                              aria-label="View conversation as actor"
-                            >
-                              <SelectValue />
-                            </SelectTrigger>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">
-                            Filter both transcripts to what this actor could perceive.
-                          </TooltipContent>
-                        </Tooltip>
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-36 text-xs"
+                          aria-label="View conversation as actor"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
                         <SelectContent align="end">
                           <SelectItem value="__all__" className="text-xs">
                             All actors

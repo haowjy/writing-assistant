@@ -571,22 +571,17 @@ export function WorldOverview({
 
                 {states.length > 1 ? (
                   <DropdownMenu>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
-                            aria-label="Switch world state"
-                          >
-                            <span className="truncate">{lineageText}</span>
-                            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                      </TooltipTrigger>
-                      <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
-                    </Tooltip>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
+                        aria-label="Switch world state"
+                      >
+                        <span className="truncate">{lineageText}</span>
+                        <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
                     <DropdownMenuContent align="start" className="w-72">
                       <DropdownMenuLabel>World states</DropdownMenuLabel>
                       <DropdownMenuSeparator />
@@ -652,34 +647,27 @@ export function WorldOverview({
               </Tooltip>
             )}
             {data && data.profiles.length > 1 && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div>
-                    <Select
-                      value={data.profile || data.profiles[0]}
-                      onValueChange={(p) =>
-                        navigate({
-                          to: FROM,
-                          params: { world: worldName },
-                          search: (prev) => ({ ...prev, judges: p }),
-                        })
-                      }
-                    >
-                      <SelectTrigger size="sm" className="h-7 w-auto font-mono text-xs" aria-label="Judge profile">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {data.profiles.map((p) => (
-                          <SelectItem key={p} value={p} className="font-mono text-xs">
-                            {p}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent>Named set of judge models and rubrics run over these rollouts.</TooltipContent>
-              </Tooltip>
+              <Select
+                value={data.profile || data.profiles[0]}
+                onValueChange={(p) =>
+                  navigate({
+                    to: FROM,
+                    params: { world: worldName },
+                    search: (prev) => ({ ...prev, judges: p }),
+                  })
+                }
+              >
+                <SelectTrigger size="sm" className="h-7 w-auto font-mono text-xs" aria-label="Judge profile">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {data.profiles.map((p) => (
+                    <SelectItem key={p} value={p} className="font-mono text-xs">
+                      {p}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             )}
           </>
         }

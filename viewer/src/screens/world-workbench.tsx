@@ -328,36 +328,38 @@ export function WorldWorkbench({
         right={
           <>
             {showActorLens && episode && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="flex items-center gap-1">
-                    <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                    <Select
-                      value={actorLens ?? "__all__"}
-                      onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
-                    >
-                      <SelectTrigger
-                        size="sm"
-                        className="h-7 w-36 text-xs"
-                        aria-label="View conversation as actor"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent align="end">
-                        <SelectItem value="__all__" className="text-xs">
-                          All actors
-                        </SelectItem>
-                        {allActors.map((a) => (
-                          <SelectItem key={a} value={a} className="text-xs">
-                            {actorName(a, episode.actor_names)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent>Filter the transcript and KB to what this actor could perceive.</TooltipContent>
-              </Tooltip>
+              <div className="flex items-center gap-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex cursor-help items-center p-0.5 text-muted-foreground">
+                      <Eye className="size-3.5" aria-hidden="true" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Filter the transcript and KB to what this actor could perceive.</TooltipContent>
+                </Tooltip>
+                <Select
+                  value={actorLens ?? "__all__"}
+                  onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="h-7 w-36 text-xs"
+                    aria-label="View conversation as actor"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value="__all__" className="text-xs">
+                      All actors
+                    </SelectItem>
+                    {allActors.map((a) => (
+                      <SelectItem key={a} value={a} className="text-xs">
+                        {actorName(a, episode.actor_names)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             )}
 
             {hasAnyThinking && (
