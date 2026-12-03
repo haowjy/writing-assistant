@@ -8,6 +8,8 @@ tree and needs `seg`, `parent` and `forked_from` here for that.
 Conventions other packages rely on:
 - `state["file_acl"]`: `{path or "dir/": [actor, ...]}`. A covered path is reachable only by
   the listed actors (the longest matching key wins); uncovered paths are open to everyone.
+- `state["file_reads"]`: `{actor: {path: revision}}` for files the actor last read or
+  changed through workspace tools; checked before replacing or editing an existing file.
 - `state["system_prompts"]`: `{actor: prompt}`, read by the harness at `open()`.
 - An event's `data["redacted"]`, when present, is what a `redacted` perceiver sees.
 - `rollout_evidence(ep, actor)` is what a judge is given of a stored rollout: the timeline's

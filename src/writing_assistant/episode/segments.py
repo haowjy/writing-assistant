@@ -99,7 +99,7 @@ class Unreadable(Exception):
     """A run directory or store file this build will not read or write. The message is for
     the person at the command line: `wa-bench` exits with it and no traceback."""
 
-# Format 4 stores each call as one exchange, not a prefix of legacy chat messages.
+# Format 5 keeps thinking within each delivery and tracks the revisions actors have seen.
 FORMAT = 5
 _SCHEMA = (
     """CREATE TABLE segments (

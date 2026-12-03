@@ -77,7 +77,8 @@ Two rules live in `run/`:
   context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
   A cutoff in text keeps the partial reply; an incomplete tool call stops the episode.
   Workspace writes and edits of existing files require a read by that actor at the current
-  revision. The checkpoint keeps each actor's reads so resume and fork enforce the same rule.
+  revision (or that actor's own last write or edit). The checkpoint keeps these revisions
+  so resume and fork enforce the same rule.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it

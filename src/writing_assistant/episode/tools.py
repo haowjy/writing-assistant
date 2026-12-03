@@ -67,6 +67,9 @@ def _reachable(ep: Episode, actor: str, path: str) -> tuple[str | None, dict | N
 
 
 def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
+    def mark_read(path: str, rev: int) -> None:
+        ep.state.setdefault("file_reads", {}).setdefault(actor, {})[path] = rev
+
     def require_read(path: str) -> dict | None:
         seen = ep.state.get("file_reads", {}).get(actor, {}).get(path)
         if seen is None:
@@ -80,14 +83,14 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
         path, error = _reachable(ep, actor, path)
         if error:
             return error
-        ep.state.setdefault("file_reads", {}).setdefault(actor, {})[path] = ep.file_revs[path]
+        mark_read(path, ep.file_revs[path])
         return {"ok": True, "path": path, "text": ep.files[path]}
 
 
     def write(path: PathArg, text: str) -> dict:
         """Create or replace a whole workspace file with text. Read an existing file before
-        replacing it, and read it again if it changes. Paths blocked by a file or directory are refused.
-        Returns the new revision."""
+        replacing it unless you wrote or edited its current contents. Paths blocked by a
+        file or directory are refused."""
         try:
             path = norm_path(path)
         except ValueError as e:
@@ -97,12 +100,13 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
             return _err(f"cannot create {path}: a file or directory is in the way")
         if path in ep.files and (error := require_read(path)):
             return error
-        return {"ok": True, "path": path, "rev": ep.write_file(actor, path, text)}
+        mark_read(path, ep.write_file(actor, path, text))
+        return {"ok": True, "path": path}
 
 
     def edit(path: PathArg, old: Nonempty, new: str) -> dict:
-        """Replace old with new in an existing file. Read the file first, and read it again
-        if it changes. The old text must occur exactly once. Returns the new revision."""
+        """Replace old with new in an existing file. Read the file first unless you wrote
+        or edited its current contents. The old text must occur exactly once."""
         path, error = _reachable(ep, actor, path)
         if error:
             return error
@@ -112,7 +116,8 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
         n = text.count(old)
         if n != 1:
             return _err(f"'old' occurs {n} times in {path}; it must occur exactly once")
-        return {"ok": True, "path": path, "rev": ep.write_file(actor, path, text.replace(old, new, 1))}
+        mark_read(path, ep.write_file(actor, path, text.replace(old, new, 1)))
+        return {"ok": True, "path": path}
 
 
     def grep(pattern: Nonempty, prefix: str = "") -> dict:
@@ -140,9 +145,9 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
 
 
     def list_files(prefix: str = "") -> dict:
-        """List paths starting with prefix, with revision and length in characters."""
+        """List paths starting with prefix, with length in characters."""
         files = [
-            {"path": p, "rev": ep.file_revs[p], "chars": len(ep.files[p])}
+            {"path": p, "chars": len(ep.files[p])}
             for p in sorted(ep.files)
             if p.startswith(prefix) and ep.readable(actor, p)
         ]

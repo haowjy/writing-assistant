@@ -317,7 +317,7 @@ async def test_a_stored_rollouts_evidence_is_one_actors_turns_with_the_whole_rec
     for n, t in enumerate(ana.turns, 1):
         assert [c.finish_reason for c in t.calls] == ["tool_call", "stop"] and not t.inherited
         assert (t.thinking, t.reply) == (f"ana thinks {n}\n\nana decides {n}", f"ana says {n}")
-        assert [e.data["result"] for e in t.events if e.kind == "tool"] == [{"ok": True, "path": f"ana-{n}.md", "rev": 1}]
+        assert [e.data["result"] for e in t.events if e.kind == "tool"] == [{"ok": True, "path": f"ana-{n}.md"}]
         assert [e.data for e in t.events if e.kind == "file_write"] == [
             {"path": f"ana-{n}.md", "rev": 1, "before": None, "after": f"note {n}"}]
     assert [(t.thinking, len(t.calls), t.reply) for t in bo.turns] == [(None, 1, "the other speaks")] * len(bo.turns)
