@@ -1,10 +1,9 @@
-import threading
 from dataclasses import MISSING, fields
 
 import pytest
 
 from writing_assistant.episode import CallRecord, Episode
-from writing_assistant.episode.segments import FORMAT, Store, Unreadable
+from writing_assistant.episode.segments import FORMAT, JudgmentBatch, Store, Unreadable
 
 
 def test_a_saved_episode_loads_back_whole(tmp_path):
@@ -18,13 +17,15 @@ def test_a_saved_episode_loads_back_whole(tmp_path):
     ep.files["a.md"], ep.file_revs["a.md"] = "Zoë «x»", 2
     ep.state = {"world": {"secrets": {"s": {"text": "x", "known_by": ["npc"]}}}, "pov": {"arm": "pov_view"}}
     ep.actors = {"writer": "gemma-4-26b", "author": "scripted"}
-    ep.actor_tools = {"writer": ["episode_read"]}
+    ep.actor_tools = {"writer": ["read"]}
     ep.status, ep.failure_reason = "truncated", "writer was cut off at max_tokens=10"
     ep.deliver("writer", "write it")
     ep.calls.append(CallRecord(
-        actor="writer", turn_idx=0, at_event=2, endpoint="gemma-4-26b", messages=[{"role": "user", "content": "write it"}],
-        response="It was dark.", tool_calls=[{"id": "c1", "name": "episode_read", "arguments": {"path": "a.md"}}],
-        tools_advertised=["episode_read"], usage={"input_tokens": 9, "output_tokens": 4, "cost_usd": 1.5e-05},
+        actor="writer", turn_idx=0, at_event=2, endpoint="gemma-4-26b",
+        request=[{"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "write it"}]}],
+        history=[], model_response={"kind": "response", "parts": [{"part_kind": "text", "content": "It was dark."}]},
+        response="It was dark.", tool_calls=[{"id": "c1", "name": "read", "arguments": {"path": "a.md"}}],
+        tools_advertised=["read"], usage={"input_tokens": 9, "output_tokens": 4, "cost_usd": 1.5e-05},
         ext={"logprobs": [-0.1]}, finish_reason="length", reasoning="Thinking about the dark.",
     ))
     # Every field carries a non-default value, so a field added later must be added here too.
@@ -98,8 +99,8 @@ def _items(ep_id, n):
 def test_a_re_score_with_fewer_judged_items_leaves_no_judgment_of_the_old_row(tmp_path):
     with Store(tmp_path / "store.db") as store:
         _closed(store, "a", "b")
-        store.put_scores("eval", [_row("a", "1"), _row("b", "1")], _items("a", 3) + _items("b", 2))
-        store.put_scores("eval", [_row("a", "2")], _items("a", 1))
+        store.put_scores("eval", [(_row("a", "1"), JudgmentBatch(_items("a", 3))), (_row("b", "1"), JudgmentBatch(_items("b", 2)))])
+        store.put_scores("eval", [(_row("a", "2"), JudgmentBatch(_items("a", 1)))])
         assert [j["id"] for j in store.judgments("eval")] == ["b#0", "b#1", "a#0"]
         assert store.judgments("eval", scored="a") == _items("a", 1)
 
@@ -123,7 +124,7 @@ def test_which_row_of_an_episode_is_read_does_not_depend_on_the_order_rows_arriv
                 _closed(one, "a")
                 one.copy(["a"], two)
                 for store, row in zip((one, two), order):
-                    store.put_scores("eval", [row], _items("a", 2 if row is read else 3))
+                    store.put_scores("eval", [(row, JudgmentBatch(_items("a", 2 if row is read else 3)))])
                     store.copy(["a"], third)
                 seen.append((third.scores("eval"), third.judgments("eval"), len(third.judgments("eval", superseded=True))))
         assert seen[0] == seen[1] == ({"a": read}, _items("a", 2), 5), case
@@ -142,47 +143,13 @@ def test_rows_from_two_judges_under_one_profile_name_do_not_settle_a_group_toget
         for ep in members:
             ep.meta = {"group_size": 2}
         store.close(*members)
-        store.put_scores("eval", [_row("s@0.g.0", "1", judges=[stamp("here")]), _row("s@0.g.1", "1", judges=[stamp("there")])])
+        store.put_scores("eval", [(_row("s@0.g.0", "1", judges=[stamp("here")]), JudgmentBatch()),
+                                  (_row("s@0.g.1", "1", judges=[stamp("there")]), JudgmentBatch())])
         assert store.groups() == {"g": {"size": 2, "sources": {"s": 2}, "played": True}}
         assert store.settled("none")["g"] == {"size": 2, "sources": {"s": 0}, "settled": False}
         assert store.settled("eval") == {"g": {"size": 2, "sources": {"s": 2}, "settled": False}}
-        store.put_scores("eval", [_row("s@0.g.1", "2", judges=[stamp("here")])])
+        store.put_scores("eval", [(_row("s@0.g.1", "2", judges=[stamp("here")]), JudgmentBatch())])
         assert store.settled("eval")["g"]["settled"]
-
-
-def test_a_format_1_store_is_brought_up_to_date_by_a_writer_and_refused_by_a_reader(tmp_path):
-    """A store file outlives formats, and the steps between them only add. Two writers that
-    open an old file together must not both apply a step."""
-    path = tmp_path / "store.db"
-    with Store(path) as store:
-        base = Episode(ep_id="a", task_id="t", suite="1a", split="dev", files={"a.md": "one"}, file_revs={"a.md": 1})
-        base.log("dm", "say", {"text": "hello"}, {"*": "full"})
-        store.close(base, base.fork("twin", baseline=True))
-        before = list(store.episodes())
-        for undo in ("ALTER TABLE episodes DROP COLUMN start", "DROP TABLE judgments", "DROP TABLE scores",
-                     "DROP INDEX segments_rollout", "ALTER TABLE segments DROP COLUMN grp", "PRAGMA user_version = 1"):  # format 1, as it was written
-            store.db.execute(undo)
-    with pytest.raises(Unreadable, match="store format 1.*upgrades it in place"):
-        Store(path, readonly=True)
-
-    together, failed = threading.Barrier(2), []
-
-    def writer():
-        together.wait()
-        try:
-            Store(path).db.close()
-        except Exception as e:
-            failed.append(e)
-
-    threads = [threading.Thread(target=writer) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert failed == []
-    with Store(path, readonly=True) as store:
-        assert store.db.execute("PRAGMA user_version").fetchone()[0] == FORMAT == 3
-        assert list(store.episodes()) == before and store.scores("eval") == {}
 
 
 def test_settled_answers_from_one_state_of_a_store_a_group_is_arriving_in(tmp_path, monkeypatch):
@@ -200,7 +167,7 @@ def test_settled_answers_from_one_state_of_a_store_a_group_is_arriving_in(tmp_pa
                 ep = source.rollout(0, 0, group)
                 ep.meta = {"group_size": 1}
                 other.close(ep)
-                other.put_scores("eval", [_row(ep.ep_id, "1")])
+                other.put_scores("eval", [(_row(ep.ep_id, "1"), JudgmentBatch())])
 
         arrives("g")
         groups = Store.groups

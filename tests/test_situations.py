@@ -37,13 +37,12 @@ class Notes:
 
     def setup(self, task, services, at=None):
         ep = at.begin(task.task_id, task.task_id, task.suite)
-        ep.actors, ep.actor_tools = {"writer": SUBJECT}, {"writer": ["episode_read", "episode_write"]}
+        ep.actors, ep.actor_tools = {"writer": SUBJECT}, {"writer": ["read", "write"]}
         ep.meta["temperature"] = 0.7
         for path in task.payload.get("grant", []):
             ep.state["file_acl"][path] = ["writer"]
         if task.payload.get("review"):
             ep.actors["reviewer"] = "counterpart"
-            ep.state["sampling"] = {"reviewer": {"max_tokens": 300, "temperature": 0.2}}
         return [ep]
 
     async def next_delivery(self, ep, last_reply):
@@ -66,7 +65,7 @@ def notes(tmp_path, monkeypatch, fake_llm, capsys):
 
     def writer(messages, tools, endpoint):
         if messages[-1]["role"] == "user" and tools:
-            return {"tool_calls": [{"name": "episode_write", "arguments": {"path": "draft.md", "rev": 0, "text": "A line."}}]}
+            return {"tool_calls": [{"name": "write", "arguments": {"path": "draft.md", "text": "A line."}}]}
         return "Done."
 
     llm = fake_llm({"gemma-4-26b": [writer] * 100, "qwen3.5-9b": [writer] * 100, "qwen3-32b-mini": ["It reads well."] * 100})
@@ -193,8 +192,7 @@ def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_pl
     """Three runs of one stored situation: two subjects against the benchmark cast, and one
     subject with itself as the other actor. An actor keeps its cast name in every one, each
     episode is stamped with the models that played (and whether an endpoint's recorded
-    thinking is a trace or a summary, when models.toml says), the reviewer keeps the situation's
-    limits whatever `--max-tokens` the run has, and `report --baseline` compares only the
+    thinking is a trace or a summary, when models.toml says), and `report --baseline` compares only the
     runs whose reviewer was the same model."""
     [name] = notes.situate("sel", payload={"review": True})
     monkeypatch.setitem(notes.llm.endpoints["qwen3.5-9b"], "thinking", "summary")  # what models.toml says its reasoning is
@@ -215,8 +213,8 @@ def test_one_situation_is_played_by_whichever_cast_the_run_names_and_says_who_pl
     infos = [json.loads((run / "run.json").read_text()) for run in (a, b, own)]
     assert len({info["id"] for info in infos}) == 3 and infos[0]["cast"] == infos[1]["cast"] != infos[2]["cast"]
     asked = {(r["endpoint"], r["max_tokens"], r["temperature"]) for r in notes.llm.requests}
-    assert asked == {("gemma-4-26b", 1000, 0.7), ("qwen3.5-9b", 2000, 0.7), ("qwen3-32b-mini", 300, 0.2),
-                     ("gemma-4-26b", 16384, 0.7), ("gemma-4-26b", 300, 0.2)}
+    assert asked == {("gemma-4-26b", 1000, 0.7), ("qwen3.5-9b", 2000, 0.7), ("qwen3-32b-mini", 1000, 0.7),
+                     ("qwen3-32b-mini", 2000, 0.7), ("gemma-4-26b", 32768, 0.7)}
     for run in (a, b, own):
         notes("score", "--run", str(run), "--judges", "none")
     cli.main(["report", "--run", str(b), "--judges", "none", "--baseline", str(a)])
@@ -243,25 +241,9 @@ def test_a_run_killed_at_the_reviewers_turn_is_resumed_by_the_same_cast_and_by_n
 
     notes.llm.replies["qwen3-32b-mini"].insert(0, dies)
     run = tmp_path / "a"
-    killed(*notes.argv(f"{name}@0", run, "--cast", "bench"))
+    killed(*notes.argv(f"{name}@0", run, "--cast", "bench", "--max-tokens", "1000"))
     with pytest.raises(SystemExit, match="holds a different run"):
-        notes.play(f"{name}@0", run, "--cast", "self")
-    assert "1 open episodes to continue" in notes.play(f"{name}@0", run, "--cast", "bench")
+        notes.play(f"{name}@0", run, "--cast", "self", "--max-tokens", "1000")
+    assert "1 open episodes to continue" in notes.play(f"{name}@0", run, "--cast", "bench", "--max-tokens", "1000")
     [member] = members(run, name)
     assert member.status == "completed" and played_by(member) == {"writer": {"gemma-4-26b"}, "reviewer": {"qwen3-32b-mini"}}
-
-
-def test_a_rollout_of_an_episode_stored_with_its_subject_on_an_endpoint_is_played_by_this_runs_subject(notes):
-    """The ten base-* stores were written when a run overwrote its subject's actors with its
-    endpoint and listed them in `meta["subject_actors"]`. A rollout of such an episode onto
-    another endpoint re-points those actors and no other."""
-    with Store(notes.out / "store.db") as store:
-        old = Episode(ep_id="old", task_id="old", suite="notes", split="dev", actors={"writer": "gemma-4-26b", "author": "scripted"},
-                      actor_tools={"writer": ["episode_write"]},
-                      meta={"temperature": 0.7, "endpoint": "gemma-4-26b", "subject_actors": ["writer"]})
-        store.append(old)
-        store.close(old)
-    notes.play("old@0", endpoint="qwen3.5-9b")
-    [member] = members(notes.out, "old")
-    assert member.actors == {"writer": SUBJECT, "author": "scripted"} and "subject_actors" not in member.meta
-    assert played_by(member)["writer"] == {"qwen3.5-9b"} and member.meta["cast"]["subject"]["endpoint"] == "qwen3.5-9b"

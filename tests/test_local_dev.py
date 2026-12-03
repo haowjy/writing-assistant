@@ -6,7 +6,7 @@ the episode its other metrics."""
 import json
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from writing_assistant import cli
@@ -57,20 +57,24 @@ def test_wa_bench_run_refuses_a_hosted_subject_for_local_dev(local_dev_row):
 def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(local_dev_row, monkeypatch):
     sent = []
 
-    def endpoint(request: httpx.Request) -> httpx.Response:  # the local subject, over the real client
+    def endpoint(request: httpx2.Request) -> httpx2.Response:  # the local subject, over the real client
         sent.append(request.url.host)
         if len(sent) == 1:
-            call = {"id": "c1", "type": "function", "function": {"name": "episode_write", "arguments": json.dumps(
-                {"path": "passage.md", "text": "One.\n\nTwo, and the engine coughed.\n\nThree.", "rev": 1})}}
+            call = {"id": "c0", "type": "function", "function": {"name": "read", "arguments": '{"path":"passage.md"}'}}
+            message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+        elif len(sent) == 2:
+            call = {"id": "c1", "type": "function", "function": {"name": "write", "arguments": json.dumps(
+                {"path": "passage.md", "text": "One.\n\nTwo, and the engine coughed.\n\nThree."})}}
             message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": "Sharpened paragraph two."}, "stop"
-        return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": finish}], "usage": {}})
+        return httpx2.Response(200, json={"id": "local", "model": "local", "created": 0, "object": "chat.completion",
+                                         "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
 
     models = local_dev_row / "models.toml"  # the eval profile's edit_pair judge on a hosted endpoint
     models.write_text(MODELS_TOML.read_text().replace('edit_pair = "qwen3-32b-mini"', 'edit_pair = "hy4"', 1))
     client = LLMClient(models)
-    client._http = httpx.AsyncClient(transport=httpx.MockTransport(endpoint))
+    client._agent_http = httpx2.AsyncClient(transport=httpx2.MockTransport(endpoint))
     monkeypatch.setattr(directory, "LLMClient", lambda models: client)
     out = local_dev_row / "run"
     cli.main(["--models", str(models), "run", "--suite", "3", "--split", "local_dev",

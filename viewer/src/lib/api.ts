@@ -1,65 +1,29 @@
 // The JSON the server (`src/writing_assistant/cli/view.py`) answers with, and one query per
-// endpoint. The page asks for one thing at a time: a run is never fetched whole.
+// endpoint. The page asks for one thing at a time: call records load on demand.
 import { queryOptions } from "@tanstack/react-query"
 
-export type RunSummary = {
-  name: string
-  suite?: string
-  endpoint?: string
-  model?: string
-  split?: string
-  started?: string
-  profiles?: string[]
-  episodes?: number
-  twins?: number
-  /** episodes a run is still playing, or a killed run left: shown nowhere, counted here */
-  open?: number
-  judged?: string[]
-  guardrails?: string
-}
-
 export type DiffLine = [op: " " | "-" | "+" | "@", text: string]
-
-export type Shown = {
-  against: string | null
-  lines: DiffLine[]
-  files: { path: string; lines: DiffLine[] }[]
-  removed: string[]
-  added: string[]
-}
-
-export type EvidenceRef = {
-  path?: string
-  revision?: number
-  [k: string]: unknown
-}
 
 export type Judgment = {
   id: string
   metric: string
-  question: string
   /** the judge's answer: yes/no, or a probability for A/B items, or 0/1/2 for criterion; null when unscored */
   model: boolean | number | null
   unscored: string | null
-  judge: { use?: string; endpoint?: string; model?: string; prompt_version?: string; [k: string]: unknown } | null
-  replies: string[] | null
-  about: string
-  evidence?: string | null
-  evidence_is?: string | null
-  context?: string[]
-  a?: string
-  b?: string
-  a_is?: string | null
-  b_is?: string | null
-  /** a finding of a judge that read the whole rollout: the turns and files it cites */
   rubric?: string
   dimension?: string | null
-  evidence_refs?: EvidenceRef[]
-  cites?: string[]
+  evidence_refs?: { path: string; revision: number }[]
   criterion?: string
   covers?: "task" | { turn: number }
   actor?: string | null
-  turn_cites?: { turn: number; note: string }[]
+  summary?: string | null
+  turn_cites?: {
+    turn: number
+    quote: string
+    note: string
+    turn_exists: boolean
+    unbacked: { quote: string; in_thinking: boolean }[]
+  }[]
 }
 
 export type ToolCall = {
@@ -80,7 +44,6 @@ export type Call = {
   tool_calls: ToolCall[]
   served: string | null
   error: unknown
-  message_count: number
   reasoning_chars: number
   response_chars: number
 }
@@ -108,48 +71,18 @@ export type Score = {
   code?: string
 }
 
-export type Scene = {
-  mode?: string
-  k?: number
-  exemplars?: { text: string; [k: string]: unknown }[]
-  y_star?: { text: string; [k: string]: unknown }
-  beat_sheet?: unknown
-}
-
 export type Episode = {
   ep_id: string
-  condition: string
-  twin_of: string | null
   status: string
   failure: string | null
   actors: Record<string, string>
   actor_names: Record<string, string>
   meta: Record<string, unknown>
   system: Record<string, string>
-  written: { label: string; text: string }[]
   turns: Turn[]
-  files: { path: string; chars: number; final?: string; initial?: string | null; writers?: string[]; diff?: DiffLine[] | null }[]
   events: EventView[]
   score: Score
-  judgments: Judgment[] | null
-  shown: Shown
-  scene?: Scene
-  edit?: { path: string; objection: string | null; diff: DiffLine[] }
-}
-
-export type Family = {
-  title?: string | null
-  description?: string | null
-  request?: string | null
-  run: RunSummary
-  profile: string
-  profiles: string[]
-  task_id: string
-  kind: string
-  row: Record<string, string | number>
-  split: string
-  episodes: Episode[]
-  elsewhere: string[]
+  judgments: Judgment[]
 }
 
 async function get<T>(path: string, params: Record<string, string | undefined>): Promise<T> {
@@ -243,14 +176,13 @@ export type SituationActor = {
   cast: string
   reads: string[]
   heard_by: string[] | null
-  brief_preview: string | null
+  brief: string | null
 }
 
 export type WorldSituation = {
   name: string
   suite: string
   kind: string
-  task_type?: string | null
   title?: string | null
   description?: string | null
   request: string | null
@@ -260,7 +192,6 @@ export type WorldSituation = {
   actor_names: Record<string, string>
   file_acl: Record<string, string[]>
   max_turns: number | null
-  sampling: Record<string, unknown>
   rubrics: string[]
   files: string[]
   groups: WorldGroup[]
@@ -375,15 +306,24 @@ export type WorldEpisodeMeta = {
   model: string | null
   run: string | null
   cast: Record<string, CastEntry>
-  sampling: Record<string, unknown>
   ended_by: string | null
   max_turns: number | null
   rollout_of: [string, number] | null
   heard_by: Record<string, string[]>
   file_acl: Record<string, string[]>
+  max_tokens: number | null
+  temperature: number | null
 }
 
-export type WorldFamily = Family & {
+export type WorldFamily = {
+  task_id: string
+  kind: string
+  title: string | null
+  description: string | null
+  request: string | null
+  profile: string
+  profiles: string[]
+  episodes: Episode[]
   rubrics: string[]
   rubric_docs?: Record<string, RubricDoc>
   rubric_scores: Record<string, RubricScore>
@@ -391,14 +331,17 @@ export type WorldFamily = Family & {
   world_meta: WorldEpisodeMeta
 }
 
-export type RawCallMessage = {
-  role: string
+export type RawCallPart = {
+  part_kind: string
   content?: unknown
-  tool_calls?: unknown[]
   tool_call_id?: string
-  name?: string
-  reasoning_content?: string
-  [k: string]: unknown
+  tool_name?: string
+  args?: unknown
+}
+
+export type RawCallMessage = {
+  kind: "request" | "response"
+  parts: RawCallPart[]
 }
 
 export type RawCallRecord = {
@@ -411,23 +354,22 @@ export type RawCallRecord = {
   finish_reason: string | null
   usage: Record<string, number> | null
   tools_advertised: string[]
-  messages: RawCallMessage[]
+  request: RawCallMessage[]
+  model_response: RawCallMessage | null
+  history: RawCallMessage[] | null
+  context?: RawCallMessage[]
   reasoning: string | null
   response: string
   tool_calls: { id?: string; name?: string; arguments?: unknown }[]
   ext: Record<string, unknown>
 }
 
-export type JudgeInputRecord = {
+export type JudgeRecord = {
   ep_id: string
   actor?: string
   turn: number | null
   rubric: string | null
-  prompt: string | null
-  record: string
-  chars: number
-  total_chars: number
-  approx_tokens: number
+  calls: Omit<RawCallRecord, "ep_id" | "call_idx">[]
 }
 
 export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => get<WorldSummary[]>("worlds", {}) })
@@ -444,21 +386,22 @@ export const worldKbQuery = (world: string, at?: string) =>
 export const rolloutQuery = (world: string, ep: string, judges?: string) =>
   queryOptions({ queryKey: ["rollout", world, ep, judges], queryFn: () => get<WorldFamily>("episode", { world, ep, judges }) })
 
-export const callQuery = (world: string, ep: string, call: number) =>
+export const callQuery = (world: string, ep: string, call: number, full = false) =>
   queryOptions({
-    queryKey: ["call", world, ep, call],
-    queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call) }),
+    queryKey: ["call", world, ep, call, full],
+    queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call), full: full ? "1" : undefined }),
   })
 
-export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string) =>
+export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string, judges?: string) =>
   queryOptions({
-    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null],
+    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null, judges ?? null],
     queryFn: () =>
-      get<JudgeInputRecord>("judge-record", {
+      get<JudgeRecord>("judge-record", {
         world,
         ep,
         actor,
         turn: turn !== undefined ? String(turn) : undefined,
         rubric: rubric || undefined,
+        judges: judges || undefined,
       }),
   })

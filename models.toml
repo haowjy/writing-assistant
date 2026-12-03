@@ -3,23 +3,26 @@
 # kind: "openai" (chat completions), "openai-embeddings", "anthropic".
 # Optional per endpoint: local = true (may receive local_dev text; absent means hosted),
 # cutoff (training cutoff, for post-cutoff familiarity at report time), timeout (s),
-# concurrency (requests in flight, default 16), params (extra request-body fields),
+# concurrency (requests in flight, default 16), context_window (usable tokens), budget_tokens (compaction budget, default 400000),
+# params (extra request-body fields),
 # thinking ("trace" when the reasoning the host returns is the model's own, "summary" when
 # it is the host's summary of it; absent when it returns none or nobody has looked). It is
-# stamped on every episode the endpoint plays a seat of (`meta["cast"]`), for judges.
+# stamped on every episode the endpoint plays an actor in (`meta["cast"]`), for judges.
 # Keys come from the environment; `wa-bench` loads `.env` from the working directory.
 
 # -- subjects: local on the RTX 3090 (DECISIONS #13) ---------------------------------------
 # Served through `llmpick` (one at a time; profiles in ~/.config/llmpick/profiles.toml), each on
 # its own port so a call never reaches another model. A llama.cpp server ignores `model`; it is
 # the weights file, so a run's identity names the quantisation, and run.json `served` records
-# the file and engine build that answered. `concurrency` is the server's slot count: a request
-# queued behind a full server would spend its timeout waiting.
+# the served weights file. A request queued behind a full server would spend its timeout
+# waiting. The Gemma and Qwen profiles
+# share a unified 131072-token cache; limit each to two in-flight requests for headroom.
 
 [endpoints.inkling-2-mini]          # llmpick start inkling-nvfp4q8
 kind = "openai"
 base_url = "http://127.0.0.1:18080/v1"
 model = "Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf"
+context_window = 262144
 api_key_env = ""
 local = true
 # One slot: llamAmpere's 24ink preset refuses more, and with its flags spelled out and four
@@ -30,17 +33,19 @@ concurrency = 1
 kind = "openai"
 base_url = "http://127.0.0.1:18083/v1"
 model = "Qwen3.5-9B-Q8_0.gguf"
+context_window = 131072
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 2
 
 [endpoints.gemma-4-26b]             # llmpick start gemma-4-26b-qat
 kind = "openai"
 base_url = "http://127.0.0.1:18084/v1"
 model = "gemma-4-26B_q4_0-it.gguf"
+context_window = 131072
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 2
 
 # -- subjects on DeepInfra: fallbacks only (DECISIONS #11, #13) ----------------------------
 
@@ -70,6 +75,7 @@ api_key_env = "DEEPINFRA_API_KEY"
 kind = "openai"
 base_url = "http://j-mini48:8400/v1"
 model = "qwen3-32b"
+context_window = 24576
 api_key_env = ""
 local = true
 # One in flight: the position-swapped second call then reuses the first call's cached
@@ -81,9 +87,10 @@ params = { chat_template_kwargs = { enable_thinking = false } }
 kind = "openai"
 base_url = "http://j-mini48:8400/v1"
 model = "qwen3-14b"
+context_window = 24576
 api_key_env = ""
 local = true
-concurrency = 4
+concurrency = 1
 params = { chat_template_kwargs = { enable_thinking = false } }
 
 [endpoints.qwen3-embed-mini]
@@ -124,7 +131,8 @@ base_url = "https://api.deepinfra.com/v1/openai"
 model = "Qwen/Qwen3-Embedding-0.6B"
 api_key_env = "DEEPINFRA_API_KEY"
 
-# Every value is an endpoint name. A use with no entry (embed_style: no style-embedding
+# A judge use names an endpoint. A profile may also set findings limits in its limits table.
+# A use with no entry (embed_style: no style-embedding
 # model is served anywhere yet) is unavailable: its judge raises Unscored("unavailable"),
 # so whatever needs it reports itself unavailable instead of failing the run.
 [judges.none]           # no judge at all: `run --judges none` plays now and scores what needs
@@ -153,21 +161,26 @@ embed_semantic = "qwen3-embed-mini"
 # "<profile>.<use>" entries whose human-label gate has passed (benchmark.md, judge stack).
 # `wa-bench report` marks every metric that depends on any other model judge as ungated.
 # -- casts ----------------------------------------------------------------------------------
-# `wa-bench run --cast <name>`: who plays each model seat that is not the subject's. A seat
-# names a cast name (`counterpart`, ...) and the run maps it to an endpoint here;
+# `wa-bench run --cast <name>`: who plays each model actor that is not the subject's. An actor
+# has a cast name (`counterpart`, ...) and the run maps it to an endpoint here;
 # `subject` is always the run's --endpoint and `scripted` is no model, so neither is defined.
 # The resolved cast is part of a run's identity, and `report --baseline` compares two runs
 # only when the names their episodes used resolve to the same endpoint and model.
 
-[judges.practice]       # practice run 1 (work item plan/practice-run.md): any local judge, uncalibrated
+[judges.practice]       # local practice profile, uncalibrated
 world_coherence = "qwen3-14b-mini"
 character_voice_consistency = "qwen3-14b-mini"
 thinking_about_prose = "qwen3-14b-mini"
 
-[cast.bench]            # benchmark: the other seats are the same model for every subject
+# Findings defaults: max_tokens = 32768, no reference bound.
+[judges.practice.limits]
+max_tokens = 8192
+max_references = 8       # cap each of cites and evidence in a finding
+
+[cast.bench]            # benchmark: the other actors are the same model for every subject
 counterpart = "qwen3-32b-mini"
 
-[cast.self]             # training: one served model in every seat (the subject's server)
+[cast.self]             # training: one served model for every actor (the subject's server)
 counterpart = "gemma-4-26b"
 
 

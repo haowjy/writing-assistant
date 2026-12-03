@@ -24,6 +24,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+import pydantic_ai
+
 from writing_assistant.cli.common import close, episode_row, folder_files, played_here, scored, selected
 from writing_assistant.cli.library import add_parser as add_library_parser
 from writing_assistant.cli.library import cmd_library
@@ -34,7 +36,7 @@ from writing_assistant.cli.world import run_world, score_world
 from writing_assistant.corpus import Corpus
 from writing_assistant.corpus.collect import collect
 from writing_assistant.corpus.release import PERMISSIVE, export_public, stage_sync
-from writing_assistant.drivers import DRIVERS
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store, Unreadable, has_store, split_judging
@@ -44,7 +46,7 @@ from writing_assistant.run import LOG_FILE, ROOT, Log, Runner, cast_from, code_v
 from writing_assistant.run import now as _now
 from writing_assistant.run.directory import Refused, open_run, record_usage, services_for
 from writing_assistant.run.directory import identity as run_identity
-from writing_assistant.run.scoring import refuse, score_into
+from writing_assistant.run.scoring import refuse, required_judges, score_into
 from writing_assistant.suites import SUITES, listed_rubrics, rubrics_of
 
 # task kind -> payload fields that carry work text (the licence rule in corpus/release.py)
@@ -79,7 +81,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
         cast = cast_from(services.llm.config, args.cast) if args.cast else {}
     except ValueError as e:
         sys.exit(f"--cast {args.cast}: {e}")
-    identity = run_identity(services, suite=args.suite, driver=args.driver, endpoint=args.endpoint, split=args.split,
+    identity = run_identity(services, suite=args.suite, endpoint=args.endpoint, split=args.split,
                             max_tokens=args.max_tokens, cast=cast)
     if args.split == "test" and not args.held_out_test:  # `open_run` refuses it too; said here before anything else is looked at
         sys.exit(f"--split test is held out: pass --held-out-test to run it (logged in {TEST_USES})")
@@ -108,7 +110,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     opened = open_run(run_dir, identity, held_out_test=args.held_out_test, note={"where": args.where, "limit": args.limit})
     store, alone = opened.store, opened.alone
     log = Log(run_dir / LOG_FILE)
-    runner = Runner(suite, services, store, run_dir, run_id=opened.run_id, endpoint=args.endpoint, driver=args.driver,
+    runner = Runner(suite, services, store, run_dir, run_id=opened.run_id, endpoint=args.endpoint,
                     max_tokens=args.max_tokens, concurrency=args.concurrency, cast=cast, round=args.round, log=log)
     stopped: AccountError | None = None
     counts = runner.counts  # this command adds what its scoring did to what the runner played
@@ -152,8 +154,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         if (missing := [r for r in rubrics if ep_id not in have.get(r, ())])}
         if not args.no_score:  # a rubric this profile has no judge for stops the run before it plays, not after
             to_play = listed([ep for eps in unfinished.values() for ep in eps]).values()
-            refuse(suite, {r for t in tasks for r in rubrics_of(suite, t.kind, t.payload)}
-                   | {r for rubrics in [*unscored.values(), *to_play] for r in rubrics}, services.judges, args.judges)
+            rubrics = ({r for t in tasks for r in rubrics_of(suite, t.kind, t.payload)}
+                       | {r for names in [*unscored.values(), *to_play] for r in names})
+            refuse(services, args.judges, required_judges(suite, rubrics))
         with run_info(run_dir) as info:  # every refusal is behind: this invocation plays
             info.setdefault("invocations", []).append(
                 {"at": _now(), "code": code, "where": args.where, "limit": args.limit}
@@ -341,7 +344,6 @@ def parser() -> argparse.ArgumentParser:
                                    "the world; nothing is scored (`score --world` does that)")
     r.add_argument("--endpoint", required=True, help="models.toml endpoint name of the subject")
     r.add_argument("--cast", help="[cast.<name>] in models.toml: the endpoint of every model actor that is not the subject's")
-    r.add_argument("--driver", default="direct", choices=sorted(DRIVERS))
     r.add_argument("--split", default="dev", choices=["train", "dev", "test", LOCAL_DEV], help="with --world, the world's is used")
     r.add_argument("--held-out-test", action="store_true",
                    help="required with --split test; each such run is appended to $WA_DATA/test-split-uses.jsonl")
@@ -360,7 +362,7 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--judges", default="eval", help="[judges.<profile>] in models.toml; `none` scores only what needs no model judge")
     r.add_argument("--no-score", action="store_true", help="play and save only; score later")
     r.add_argument("--concurrency", type=int, default=8, help="tasks in flight")
-    r.add_argument("--max-tokens", type=int, default=16384, help="per model call, thinking included")
+    r.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="per model call, thinking included")
 
     st = sub.add_parser("situate", help="set a new task up on the files a closed episode ended with, and store it")
     where = st.add_mutually_exclusive_group(required=True)
@@ -419,13 +421,12 @@ def parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="public release: permissive text inline, the rest hashed")
     e.add_argument("--public", required=True)
 
-    v = sub.add_parser("view", help="a local read-only page: task rows, and runs' scores, episodes and judges")
-    v.add_argument("--run", nargs="+", action="extend", default=[], help="run directories (several to compare)")
+    v = sub.add_parser("view", help="a local read-only page for library worlds, rollouts and findings")
     v.add_argument("--world", nargs="+", action="extend", default=[], metavar="NAME",
                    help="library worlds: each one's situations, their rollouts and the judges' findings "
                         "(default: every world in the library)")
     v.add_argument("--port", type=int, default=8766)
-    v.add_argument("--host", default="127.0.0.1", help="address to bind; not loopback refuses runs with local_dev text")
+    v.add_argument("--host", default="127.0.0.1", help="address to bind; worlds with local_dev text require loopback")
 
     y = sub.add_parser("sync", help="stage and rsync to the private gs:// bucket")
     y.add_argument("--runs", default="runs")
@@ -440,6 +441,7 @@ COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report"
 
 
 def main(argv: list[str] | None = None) -> int:
+    pydantic_ai.BANNER_ENABLED = False
     load_dotenv(Path(".env"))
     args = parser().parse_args(argv)
     try:

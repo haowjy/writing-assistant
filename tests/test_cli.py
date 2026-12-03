@@ -191,8 +191,9 @@ def test_a_collab_round_the_writer_skips_loses_its_metrics_and_keeps_the_earlier
         "brief": "A ferry crossing.", "path": "draft.md", "text": text,
         "rounds": [{"request": "Tighten the second paragraph.", "scope": ["Nadia counted"]},
                    {"request": "Make the engine scarier.", "scope": ["engine coughed"]}]}}
-    replies = iter([{"text": "", "tool_calls": [{"name": "episode_write", "arguments": {
-                        "path": "draft.md", "rev": 1, "text": text.replace("Nadia counted the passengers.", "Nadia counted nine.")}}]},
+    replies = iter([{"tool_calls": [{"name": "read", "arguments": {"path": "draft.md"}}]},
+                    {"tool_calls": [{"name": "write", "arguments": {
+                        "path": "draft.md", "text": text.replace("Nadia counted the passengers.", "Nadia counted nine.")}}]},
                     "Done.", "I would leave the engine as it is."])
     out = bench([row], lambda m, t, e: next(replies))
     run_and_score(capsys, out)
@@ -295,8 +296,7 @@ def test_a_twins_rollouts_are_in_its_bases_group_which_is_settled_when_each_has_
         assert (stored.names(closed=False), stored.rollouts(twin, 0, group)) == (names[1:3], names[:3])
     capsys.readouterr()
     cli.main([*again, "--rollouts", "4"])
-    assert ("1 rollouts of pov-1~full_view~twin_swap@0 to run (1 tasks already stored, 2 open episodes to continue, "
-            "1 closed episodes to score first)") in capsys.readouterr().out
+    assert "1 rollouts of pov-1~full_view~twin_swap@0 to run (1 tasks already stored, 2 open episodes to continue" in capsys.readouterr().out
     assert settled(out, "none") == {group: {"size": 4, "sources": {"pov-1~full_view": 4, twin: 4}, "settled": True}}
     with Store(out / "store.db", readonly=True) as stored:
         members = [stored.load(name) for name in stored.rollouts(twin, 0)]

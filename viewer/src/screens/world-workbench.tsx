@@ -229,9 +229,7 @@ export function WorldWorkbench({
   }
 
   const pillSituation = situation ?? (family ? {
-    name: family.task_id,
     kind: family.kind,
-    task_type: null,
     rubrics: family.rubrics ?? [],
   } : null)
 

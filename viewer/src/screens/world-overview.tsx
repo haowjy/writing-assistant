@@ -59,7 +59,6 @@ import {
   formatMetricColHeader,
   groupMetricColumns,
   type GroupMetricColumn,
-  isRoleplay,
   metricValueClass,
   pointsText,
   rubricExcerpt,
@@ -705,7 +704,7 @@ function SituationBlock({
               worldName={worldName}
               group={group}
               actorNames={situation.actor_names}
-              roleplay={isRoleplay(situation)}
+              roleplay={situation.kind === "roleplay"}
               rubricDocs={rubricDocs}
               showGroupSubheader={situation.groups.length > 1}
               showRound={multipleRounds}
@@ -1363,8 +1362,8 @@ function SituationSetup({
                       {a.heard_by.length > 0 ? a.heard_by.map((h) => actorName(h, names)).join(", ") : "no one"}
                     </div>
                   )}
-                  {a.brief_preview && (
-                    <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{a.brief_preview}</p>
+                  {a.brief && (
+                    <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{a.brief}</p>
                   )}
                 </li>
               ))}

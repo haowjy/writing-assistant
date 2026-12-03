@@ -3,7 +3,7 @@
 A suite keeps no state outside the episode. Its `next_delivery()` is one step of the turn
 schedule: given the reply to the last delivery, it does what that reply calls for and names
 the next delivery. `play()` here is the only loop over it, and makes each delivery through
-`Turn`; `run.Binding` binds the drivers to that, so suites never import drivers. Because the step
+`Turn`; `run.Binding` binds the harness to that, so suites never import it. Because the step
 reads its place from the episode (`ep.state`, the log), an episode copied when a delivery
 returns continues, through the same `play()`, exactly as the original would have. A suite
 package never imports another suite package; a module file directly in this directory
@@ -45,22 +45,23 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from writing_assistant.episode import Episode
+from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.segments import judge_trace_key
 
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
     from writing_assistant.episode.store import Task
-    from writing_assistant.episode.tools import ToolTable
+    from writing_assistant.episode.tools import ToolFactory
     from writing_assistant.judges import Judge, Judges
     from writing_assistant.judges.embed import ReferenceIndex
     from writing_assistant.llm.client import LLMClient
     from writing_assistant.search.gateway import SearchGateway
 
 # (episode, actor, message): one delivery, made and answered. `run.Binding` appends
-# the `deliver` event (`Episode.deliver`) before the driver runs, so every delivery is on the
+# the `deliver` event (`Episode.deliver`) before the harness runs, so every delivery is on the
 # record; the reply is read back from the episode (`Episode.last_reply`), never returned.
 Turn = Callable[[Episode, str, str], Awaitable[None]]
 
@@ -94,7 +95,7 @@ class KindAbout:
 
 
 class Suite(Protocol):
-    tools: ToolTable  # the suite's static tool table; `run.Runner` hands it to the drivers
+    tools: ToolFactory | None  # suite tools added to an actor's MCP server
     judged_by: dict[str, str]  # metric -> judge use it depends on
     about: dict[str, KindAbout]  # task kind -> what it is, in plain words
     metric_about: dict[str, str]  # metric -> what a value means, in a sentence
@@ -189,7 +190,7 @@ class Tally:
     `into(out)` writes `n_judged.<metric>` and `n_unscored.<metric>.<reason>` beside the
     metrics, so a report can give the refused rate beside each metric. A metric with no
     judged item is absent, never 0.0. `judgments` holds every labelable item (question,
-    evidence or a/b/context, the judge's stamp, answer or unscored reason, and replies);
+    evidence or a/b/context, the judge's stamp, answer or unscored reason, and model calls);
     `about` names the episode whose text was judged when it is not the one being scored.
     `stamps` holds the stamp of every judge asked, by use: what a score row says it was
     judged by.
@@ -201,10 +202,12 @@ class Tally:
     not text). Its metric is `<dimension>.<criterion>`, and `rates()` gives each one's mean
     on 0 to 1."""
 
+    actor_finished: Callable[[str, list[dict[str, Any]]], None] | None = None
     judged: Counter[str] = field(default_factory=Counter)
     unscored: Counter[tuple[str, str]] = field(default_factory=Counter)
     judgments: list[dict[str, Any]] = field(default_factory=list)
     stamps: dict[str, dict[str, str]] = field(default_factory=dict)
+    traces: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     async def ask(self, metric: str, judge: Judge, *args: Any, about: str | None = None) -> Any:
         # The slot is taken before the await: judgments keep the order the items were asked
@@ -217,24 +220,30 @@ class Tally:
             self.judgments.append(slot)
         j = await judge.judge(*args)
         if item:
-            slot |= {"model": j.value, "unscored": j.unscored, "judge": judge.stamp, "replies": j.replies}
+            slot |= {"model": j.value, "unscored": j.unscored, "judge": judge.stamp, "calls": [asdict(c) for c in j.calls]}
         if j.unscored:
             self.unscored[(metric, j.unscored)] += 1
             return None
         self.judged[metric] += 1
         return j.value
 
-    def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, replies: list[str] | None = None,
+    def found(self, findings: list[dict[str, Any]], judge: Judge | None = None, calls: list[CallRecord] | None = None,
               by_actor: bool = False) -> None:
-        """Record findings in the order given. With `judge`, all of them came from one call
-        of it: each carries its stamp and `replies`. With none, nobody was asked: each says
+        """Record findings in the order given. With `judge`, all of them came from one judgment:
+        each carries its stamp and a reference to the trace. With none, nobody was asked: each says
         why in `unscored` (`no_thinking`, `not_applicable`). `by_actor` keeps a metric per
         actor (`<dimension>.<criterion>.<actor>`), for a rollout whose subject holds several."""
-        if judge:
-            self.stamps[judge.stamp["use"]] = judge.stamp
+        metadata = {}
+        if judge and findings:
+            use = judge.stamp["use"]
+            self.stamps[use] = judge.stamp
+            scope = findings[0]["covers"]
+            key = judge_trace_key(findings[0]["actor"], None if scope == "task" else scope["turn"], use)
+            self.traces[key] = [asdict(c) for c in calls or []]
+            metadata = {"judge": judge.stamp, "trace": key}
         for finding in findings:
             metric = ".".join([finding["dimension"], finding["criterion"], *([finding["actor"]] if by_actor else [])])
-            self.judgments.append({"metric": metric, **finding, **({"judge": judge.stamp, "replies": replies or []} if judge else {})})
+            self.judgments.append({"metric": metric, **finding, **metadata})
             if finding.get("unscored"):
                 self.unscored[(metric, finding["unscored"])] += 1
             else:

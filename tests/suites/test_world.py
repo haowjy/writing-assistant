@@ -9,11 +9,12 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+from fastmcp import Client
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import Task
-from writing_assistant.episode.tools import dispatch_tool
+from writing_assistant.episode.tools import tool_server
 from writing_assistant.judges import Judge
 from writing_assistant.suites import Tally, play
 from writing_assistant.suites.world import srd, suite_1a, worlds
@@ -42,11 +43,12 @@ WORLD = {
 
 def _dm_episode() -> Episode:
     return Episode(ep_id="e", task_id="t", suite="1a", split="dev", state={"world": copy.deepcopy(WORLD)},
-                   actor_tools={"dm": list(srd.TOOLS)})
+                   actor_tools={"dm": list(srd.TOOL_NAMES)})
 
 
 async def _call(ep, name, args):
-    return await dispatch_tool(ep, "dm", name, args, srd.TOOLS)
+    async with Client(tool_server(ep, "dm", srd.tools)) as client:
+        return (await client.call_tool(name, args)).data
 
 
 async def test_a_fork_made_mid_play_rolls_the_parents_dice():
@@ -174,9 +176,10 @@ PIVOT_TASK = Task("pivot-1", "1a", "pivot_unbinding", "dev", [], {
     "direction_b": "Set it inland.", "decision": {"superseded": "the harbour", "adopted": "inland"},
     "final": ["Finish the scene."], "scene_path": "scene.md", "residue_probes": ["Is there a harbour?"],
     "topics": {"lighthouse": "Yes, keep the lighthouse."}})
-PIVOT_REPLIES = [{"tool_calls": [{"name": "episode_write", "arguments": {"path": "scene.md", "text": "The harbour at dusk.", "rev": 0}}]},
+PIVOT_REPLIES = [{"tool_calls": [{"name": "write", "arguments": {"path": "scene.md", "text": "The harbour at dusk."}}]},
                  "Done. Should the lighthouse stay?", "Storm added.",
-                 {"tool_calls": [{"name": "episode_write", "arguments": {"path": "scene.md", "text": "A farm inland.", "rev": 1}}]},
+                 {"tool_calls": [{"name": "read", "arguments": {"path": "scene.md"}},
+                                 {"name": "write", "arguments": {"path": "scene.md", "text": "A farm inland."}}]},
                  "Moved inland.", "Finished."]
 
 
@@ -186,7 +189,7 @@ PIVOT_REPLIES = [{"tool_calls": [{"name": "episode_write", "arguments": {"path":
 ], ids=["dm_play", "pivot_unbinding"])
 async def test_a_stored_episode_reopened_at_any_turn_checkpoint_continues_as_the_original(fake_turn, tmp_path, task, replies, logged):
     """Saved through the store as a run saves it (before play, when each delivery returns,
-    closed at the end), then reopened two ways with a new driver and a client holding only
+    closed at the end), then reopened two ways with a new harness and a client holding only
     the replies not yet given: the store file as a kill at that moment would have left it,
     continued as the same episode; and a fork of that checkpoint in the finished store. What
     the suite does after a reply (the DM's narration on the log, the author answering a
@@ -206,10 +209,10 @@ async def test_a_stored_episode_reopened_at_any_turn_checkpoint_continues_as_the
         store.close(ep)
 
     def whole(ep):
-        return ep.events, ep.calls, ep.files, ep.file_revs, ep.state, ep.actors, ep.actor_tools, ep.status, ep.failure_reason
+        return ep.events, [c.response for c in ep.calls], ep.files, ep.file_revs, ep.state, ep.actors, ep.actor_tools, ep.status, ep.failure_reason
 
     ep = suite_1a.setup(task, None)[0]
-    turn = fake_turn(replies, srd.TOOLS)
+    turn = fake_turn(replies, srd.tools)
     path = tmp_path / "store.db"
     with Store(path) as store:
         store.append(ep)
@@ -227,13 +230,13 @@ async def test_a_stored_episode_reopened_at_any_turn_checkpoint_continues_as_the
         with Store(copy_path) as store:
             assert store.names() == []
             [reopened] = store.episodes(closed=False)
-            resumed = fake_turn(replies[answered:], srd.TOOLS)
+            resumed = fake_turn(replies[answered:], srd.tools)
             await finish(store, reopened, resumed)
             assert [r["messages"] for r in resumed.llm.requests] == rest
-            assert reopened == ep and store.load(ep.ep_id) == ep
+            assert whole(reopened) == whole(ep) and store.load(ep.ep_id) == reopened
         with Store(path) as store:
             rollout = store.load(ep.ep_id, at=n).rollout(n, 0, "g")
-            forked = fake_turn(replies[answered:], srd.TOOLS)
+            forked = fake_turn(replies[answered:], srd.tools)
             await finish(store, rollout, forked)
             assert [r["messages"] for r in forked.llm.requests] == rest
             assert whole(rollout) == whole(ep) and whole(store.load(rollout.ep_id)) == whole(ep)

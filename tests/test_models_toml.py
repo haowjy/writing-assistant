@@ -16,6 +16,8 @@ def test_models_toml_parses_and_judges_name_endpoints():
         assert ep.get("thinking") in (None, "trace", "summary"), name
     for profile, uses in cfg["judges"].items():
         for use, endpoint in uses.items():
+            if use == "limits":
+                continue
             assert endpoint in endpoints, f"judges.{profile}.{use} -> unknown endpoint {endpoint!r}"
             is_embed = endpoints[endpoint]["kind"] == "openai-embeddings"
             assert is_embed == (use in EMBED_USES), f"judges.{profile}.{use} -> {endpoint!r}"

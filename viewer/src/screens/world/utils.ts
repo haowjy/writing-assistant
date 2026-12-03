@@ -1,10 +1,8 @@
 import type {
   DiffLine,
-  Episode,
   Judgment,
   RubricDoc,
   World,
-  WorldFamily,
   WorldGroup,
   WorldRollout,
   WorldRolloutScore,
@@ -31,20 +29,20 @@ function firstSentence(text: string): string {
 /** A situation's headline and its prompt or opening line, each shown once: the headline is the
  * situation's own title, or none when it has only a prompt. `shortTitle` names it in tight places. */
 export function situationHeadline(
-  situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
+  situation: Pick<WorldSituation, "name" | "kind" | "title" | "description" | "request">,
   maxLen = 96,
 ): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
-  const typeInfo = taskTypeInfo(situation)
-  const bodyLabel = isRoleplay(situation) ? "Opening line" : "Prompt"
+  const kindLabel = TASK_KIND_INFO[situation.kind]?.label ?? readable(situation.kind)
+  const bodyLabel = situation.kind === "roleplay" ? "Opening line" : "Prompt"
   const explicit = situation.title?.trim() ?? ""
   const brief = (situation.description || situation.request || "").trim()
 
-  if (explicit && explicit.toLowerCase() !== typeInfo.label.toLowerCase()) {
+  if (explicit && explicit.toLowerCase() !== kindLabel.toLowerCase()) {
     return { title: explicit, shortTitle: explicit, body: brief, bodyLabel }
   }
   if (brief) {
     const head = firstSentence(brief)
-    return { title: null, shortTitle: head && head.length <= maxLen ? head : typeInfo.label, body: brief, bodyLabel }
+    return { title: null, shortTitle: head && head.length <= maxLen ? head : kindLabel, body: brief, bodyLabel }
   }
   const fallback = taskTitle(situation.name, situation.title)
   return { title: fallback, shortTitle: fallback, body: "", bodyLabel }
@@ -110,67 +108,22 @@ export function stateLineage(activeStateId: string | undefined, states: WorldSta
   return chain.reverse()
 }
 
-/** Multi-actor roleplay: its output is the conversation, not saved files. */
-export function isRoleplay(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): boolean {
-  const { slug } = taskTypeInfo(situation)
-  return slug.includes("play-several-seats") || slug === "converse"
-}
-
-export type TaskTypeInfo = {
-  slug: string
-  label: string
-  summary: string
-}
-
-const KNOWN_TASK_TYPES: Record<string, { label: string; summary: string }> = {
-  "play-several-seats": {
+export const TASK_KIND_INFO: Record<string, { label: string; summary: string }> = {
+  roleplay: {
     label: "Multi-actor roleplay",
     summary:
       "Plays multiple characters in a live scene with separate knowledge and file access, testing voice, continuity, and private-information boundaries.",
   },
-  "advance-scene": {
+  advance_scene: {
     label: "Advance scene",
     summary:
       "Continues a manuscript scene from the current world state while honoring established canon, character knowledge, and author direction.",
   },
-  "repair-sprawling-story": {
+  repair_story: {
     label: "Repair sprawling story",
     summary:
       "Refocuses a drifting outline, open threads, and scene draft around a tighter dramatic question without breaking canon.",
   },
-}
-
-/** Derive a human-readable benchmark Task Type + explanation from a situation. */
-export function taskTypeInfo(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): TaskTypeInfo {
-  const candidates = [
-    situation.task_type ?? "",
-    situation.name.split("/").at(-1) ?? "",
-    situation.kind,
-  ]
-    .map((s) => s.trim().toLowerCase().replace(/_/g, "-"))
-    .filter(Boolean)
-
-  for (const slug of candidates) {
-    if (slug in KNOWN_TASK_TYPES) {
-      return { slug, ...KNOWN_TASK_TYPES[slug] }
-    }
-    if (slug.includes("play-several-seats") || slug === "converse") {
-      return { slug, ...KNOWN_TASK_TYPES["play-several-seats"] }
-    }
-    if (slug.includes("advance-scene")) {
-      return { slug, ...KNOWN_TASK_TYPES["advance-scene"] }
-    }
-    if (slug.includes("repair-sprawling-story") || slug === "repair") {
-      return { slug, ...KNOWN_TASK_TYPES["repair-sprawling-story"] }
-    }
-  }
-
-  const fallbackSlug = candidates[0] || situation.kind || "task"
-  return {
-    slug: fallbackSlug,
-    label: readable(fallbackSlug),
-    summary: "Evaluates the actor's performance on this benchmark task against the listed rubrics.",
-  }
 }
 
 export function formatTokens(n: number | null | undefined): string {
@@ -279,47 +232,6 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   if (finding.model <= 0) return "border-destructive/30 bg-destructive/10 text-destructive"
   if (finding.model < 0.75) return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-}
-
-const squash = (s: string) =>
-  s.toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, " ")
-
-export type RolloutEvidence = { output: string; thinking: string; turns: Set<number> }
-
-/** What a judge's citations can point at: the turns that exist, and the text it could quote,
- * normalized for `unbackedQuotes`, the output (what was said, and every file before and after)
- * apart from the thinking. */
-export function rolloutEvidence(episode: Episode, family: WorldFamily): RolloutEvidence {
-  const ws = family.workspace
-  const calls = episode.turns.flatMap((t) => t.calls)
-  return {
-    output: squash(
-      [
-        ...episode.events.map((e) => e.text),
-        ...calls.map((c) => c.response),
-        ...Object.values(ws?.initial_files ?? {}),
-        ...Object.values(ws?.final_files ?? {}),
-      ].join("\n"),
-    ),
-    thinking: squash(calls.map((c) => c.reasoning ?? "").join("\n")),
-    turns: new Set(episode.turns.flatMap((t) => (t.turn_idx === null ? [] : [t.turn_idx]))),
-  }
-}
-
-/** Passages of four or more words a judge's note quotes that the rollout's output does not contain,
- * each with whether the model only thought it or never wrote it at all. Each sentence of a quote is
- * looked up on its own: judges join lines of dialogue and drop the "she says" between them. */
-export function unbackedQuotes(note: string, text: RolloutEvidence): { quote: string; inThinking: boolean }[] {
-  const pieces = (quote: string) =>
-    squash(quote)
-      .split(/(?<=[.!?])\s+|\.\.\.|\u2026/)
-      .map((s) => s.trim().replace(/[.,;:!?]+$/, ""))
-      .filter((s) => s.split(" ").length >= 3)
-  const within = (haystack: string, quote: string) => pieces(quote).every((s) => haystack.includes(s))
-  return [...note.matchAll(/"([^"]+)"|\u201c([^\u201d]+)\u201d|(?<=^|[\s(:,])['\u2018](.+?)['\u2019](?=[\s.,;:!?)]|$)/g)]
-    .map((m) => (m[1] ?? m[2] ?? m[3]).trim())
-    .filter((quote) => quote.split(/\s+/).length >= 4 && !within(text.output, quote))
-    .map((quote) => ({ quote, inThinking: within(text.thinking, quote) }))
 }
 
 const UNSCORED_LABELS: Record<string, string> = {

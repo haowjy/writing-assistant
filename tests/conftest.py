@@ -3,7 +3,7 @@
 - `fake_llm(replies, ...)` -> FakeLLM, the `LLMClient` surface (`config`, `endpoints`, `chat`,
   `embed`) over the repository's models.toml.
 - `fake_provider(...)` -> FakeProvider, a search `Provider`.
-- `fake_turn(replies, tools)` -> a `Turn` over the real direct driver and a FakeLLM.
+- `fake_turn(replies, tools)` -> a `Turn` over the actor harness and a FakeLLM.
 - `killed(*argv)` runs `wa-bench` until a scripted reply raises `killed.Killed`.
 """
 
@@ -17,12 +17,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from datetime import UTC, datetime
+
 import numpy as np
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import RequestUsage
 
-from writing_assistant.drivers.direct import DirectDriver
+
+from writing_assistant import harness
 from writing_assistant.episode import CallRecord
-from writing_assistant.episode.tools import ToolTable
+from writing_assistant.episode.tools import ToolFactory
 from writing_assistant.llm.client import split_reasoning
 from writing_assistant.run import Binding
 from writing_assistant.suites import SUBJECT
@@ -65,8 +71,11 @@ class FakeLLM:
         return queue.pop(0)
 
     async def chat(self, messages, tools=None, *, endpoint, temperature, max_tokens, seed=None) -> CallRecord:
+        return self.replies_for_model(messages, tools, endpoint, {"temperature": temperature, "max_tokens": max_tokens})
+
+    def replies_for_model(self, messages, tools, endpoint, settings) -> CallRecord:
         self.requests.append({"messages": list(messages), "tools": tools, "endpoint": endpoint,
-                              "temperature": temperature, "max_tokens": max_tokens})
+                              "temperature": settings.get("temperature"), "max_tokens": settings.get("max_tokens")})
         reply = self._next(endpoint)
         if callable(reply):
             reply = reply(messages, tools, endpoint)
@@ -79,7 +88,6 @@ class FakeLLM:
         text, reasoning = split_reasoning(reply.get("text", ""))
         return CallRecord(
             endpoint=endpoint,
-            messages=list(messages),
             response=text,
             tool_calls=calls,
             tools_advertised=[t["name"] for t in tools or []],
@@ -87,6 +95,31 @@ class FakeLLM:
             finish_reason=reply.get("finish", "tool_calls" if calls else "stop"),
             reasoning=reasoning,
         )
+
+    def model(self, endpoint: str) -> FunctionModel:
+        def complete(messages, info):
+            settings = info.model_settings or {}
+            sent = []
+            for message in messages:
+                for part in message.parts:
+                    role = {"system-prompt": "system", "user-prompt": "user", "text": "assistant",
+                            "tool-return": "tool", "retry-prompt": "tool"}.get(part.part_kind)
+                    if role:
+                        content = part.model_response_str() if isinstance(part, ToolReturnPart) else part.content
+                        sent.append({"role": role, "content": content})
+            tools = [{"name": t.name, "description": t.description, "parameters": t.parameters_json_schema}
+                     for t in info.function_tools]
+            rec = self.replies_for_model(sent, tools, endpoint, settings)
+            parts = [ThinkingPart(rec.reasoning)] if rec.reasoning else []
+            if rec.response or not rec.tool_calls:
+                parts.append(TextPart(rec.response))
+            parts += [ToolCallPart(c["name"], c["arguments"], c["id"]) for c in rec.tool_calls]
+            return ModelResponse(
+                parts=parts, finish_reason="tool_call" if rec.finish_reason == "tool_calls" else rec.finish_reason,
+                usage=RequestUsage(input_tokens=rec.usage["input_tokens"], output_tokens=rec.usage["output_tokens"]),
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        return FunctionModel(complete, profile={"context_window": self.endpoints[endpoint].get("context_window", 131072)})
 
     async def embed(self, texts: list[str], *, endpoint: str) -> np.ndarray:
         """`vectors[text]` when given, else a unit vector seeded by (endpoint, text): same text, same vector."""
@@ -129,22 +162,14 @@ class FakeProvider:
         return self.docs.get(canonical_id)
 
 
-def _fake_turn(replies: list[Reply] | dict[str, list[Reply]], tools: ToolTable | None = None,
-               cast: dict[str, str] | None = None, **driver_kw: Any):
-    """`run.Binding` over the real `DirectDriver` and a `FakeLLM`, so tool calls run
-    through `dispatch_tool` and every call is attested. `replies` follow FakeLLM: one queue,
-    or a dict keyed by endpoint; a tool-using turn takes one reply per model call. The
-    subject's actors are played by the endpoint "subject-endpoint", and `cast` maps any other
-    cast name the episodes use to an endpoint. `turn.llm` exposes the requests."""
-    llm = FakeLLM(replies)
-    driver = DirectDriver(llm, tools or {}, **driver_kw)
-    turn = Binding({SUBJECT: "subject-endpoint"} | (cast or {}), driver, driver)
-    turn.llm = llm
-    return turn
-
-
 @pytest.fixture
-def fake_llm():
+def fake_llm(monkeypatch):
+    real_builder = harness.build_model
+
+    def build(client, endpoint, *, seed=None):
+        return client.model(endpoint) if isinstance(client, FakeLLM) else real_builder(client, endpoint, seed=seed)
+
+    monkeypatch.setattr(harness, "build_model", build)
     return FakeLLM
 
 
@@ -154,8 +179,16 @@ def fake_provider():
 
 
 @pytest.fixture
-def fake_turn():
-    return _fake_turn
+def fake_turn(fake_llm):
+    def factory(replies, tools: ToolFactory | None = None, cast: dict[str, str] | None = None, **settings):
+        llm = fake_llm(replies)
+        for endpoint in ("subject-endpoint", *(cast or {}).values()):
+            llm.endpoints[endpoint] = {"kind": "openai"}
+        turn = Binding({SUBJECT: "subject-endpoint"} | (cast or {}), harness.Harness(llm, tools, **settings))
+        turn.llm = llm
+        return turn
+
+    return factory
 
 
 class Killed(BaseException):

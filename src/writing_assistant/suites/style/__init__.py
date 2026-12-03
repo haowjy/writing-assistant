@@ -12,7 +12,7 @@ from writing_assistant.suites.style import score, tasks
 
 
 class Style:
-    tools: dict = {}  # workspace tools only
+    tools = None  # workspace tools only
     judged_by = score.JUDGED_BY
     about = tasks.ABOUT
     metric_about = score.ABOUT

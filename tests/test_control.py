@@ -2,6 +2,7 @@
 played in the library, by play alone."""
 
 import asyncio
+from dataclasses import replace
 import json
 import sqlite3
 from dataclasses import replace
@@ -46,7 +47,7 @@ def world(tmp_path, monkeypatch, fake_llm):
                            file_revs={"kb.md": 1}))
         with lib.writing(name) as store:
             for n in (1, 2):
-                situate(store, services_for(MODELS_TOML, "none"), "situations", "converse", TALK, name, name=f"{name}/s{n}")
+                situate(store, services_for(MODELS_TOML, "none"), "situations", "roleplay", TALK, name, name=f"{name}/s{n}")
     lib.llm, lib.uses = llm, tmp_path / "test-split-uses.jsonl"
     lib.settings = Settings(endpoint="gemma-4-26b", cast=None, max_tokens=256, concurrency=4, models=MODELS_TOML,
                             runs=tmp_path / "runs")
@@ -113,7 +114,7 @@ async def test_a_member_that_raises_twice_is_reported_with_its_group_and_no_roun
 
     world.llm.replies["gemma-4-26b"] = ["We sail at dawn."] * 2 + [down] * 20  # one member plays; the others never can
     with pytest.raises(Unplayed) as e:
-        await play_groups(world, [Work("sel", "sel/s1", 3)], world.settings)
+        await play_groups(world, [Work("sel", "sel/s1", 3)], replace(world.settings, concurrency=1))
     [(w, group)] = e.value.groups.items()
     played = members(world, "sel", group)
     assert len(played) == 1 and group in str(e.value)

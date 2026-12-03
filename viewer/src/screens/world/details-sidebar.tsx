@@ -117,9 +117,6 @@ export function DetailsSidebar({
 
 function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
   const wm = family.world_meta
-  const actorSampling = Object.entries(wm?.sampling ?? {}).filter(
-    (entry): entry is [string, Record<string, unknown>] => typeof entry[1] === "object" && entry[1] !== null,
-  )
   const briefs = Object.entries(episode.system ?? {})
   const aclEntries = Object.entries(wm?.file_acl ?? {})
   const extraCastEntries = Object.entries(wm?.cast ?? {}).filter(([role, entry]) => {
@@ -170,32 +167,6 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           )}
         </dl>
       </section>
-
-      {actorSampling.length > 0 && (
-        <section className="space-y-1.5">
-          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-            Sampling limits
-          </h3>
-          <div className="space-y-1 rounded-md border bg-card p-2.5">
-            {actorSampling.map(([actor, cfg]) => (
-              <div key={actor} className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                <span className="font-sans font-medium text-foreground">
-                  {actorWithRole(actor, episode.actor_names)}
-                </span>
-                <span className="text-muted-foreground tabular-nums">
-                  {[
-                    typeof cfg.max_tokens === "number" ? `max_tokens=${cfg.max_tokens}` : null,
-                    typeof cfg.temperature === "number" ? `temp=${cfg.temperature}` : null,
-                    typeof cfg.max_steps === "number" ? `max_steps=${cfg.max_steps}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
 
       {extraCastEntries.length > 0 && (
         <section className="space-y-1.5">

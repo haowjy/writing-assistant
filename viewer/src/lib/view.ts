@@ -5,11 +5,11 @@ export function readable(value: string) {
 }
 
 const toolLabels: Record<string, string> = {
-  episode_list: "List workspace files",
-  episode_read: "Read file",
-  episode_write: "Write file",
-  episode_edit: "Edit file",
-  episode_grep: "Search workspace",
+  list_files: "List workspace files",
+  read: "Read file",
+  write: "Write file",
+  edit: "Edit file",
+  grep: "Search workspace",
   say_to: "Send private line",
   conversation_end: "End conversation",
 }

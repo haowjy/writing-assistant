@@ -1,29 +1,11 @@
-"""`LLMClient`: chat and embeddings over endpoints named in models.toml. Client only; the
-relay that harnesses call lives in drivers/serve.py.
+"""One-shot judge chat and embeddings over endpoints named in models.toml.
 
-Messages and tools use one neutral shape whatever the endpoint:
-- messages are OpenAI chat messages: `system` / `user` / `assistant` (optional
-  `tool_calls: [{id, type: "function", function: {name, arguments: <JSON text>}}]`) /
-  `tool` (`tool_call_id`, `content`). `assistant_message(record)` turns a CallRecord back
-  into the assistant message to append.
-- a tool is `{"name", "description", "parameters"}` (the schema in a tool table).
-A `CallRecord` comes back with `actor=""` and `turn_idx=None`; a driver fills them in.
-Server responses are untrusted: missing `usage` gives `{}`, tool-call arguments may arrive as
-JSON text or an object, and arguments that are not valid JSON are kept as the raw string (the
-tool's validator then refuses them).
-
-Thinking never reaches `CallRecord.response`: a host's `reasoning_content` and an inline
-`<think>...</think>` block both go to `CallRecord.reasoning`, so scorers, judges and the next
-actor see only the reply, and the saved call still has the thinking.
-
-Inside `episode.store.local_only()` (the guard on `local_dev` text), every chat and embed
-call to an endpoint without `local = true` raises `LocalOnly` before anything is sent.
+The local_only guard refuses to send local_dev text to hosted endpoints.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import tomllib
@@ -31,7 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import numpy as np
+from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, wait_retry_after
+from tenacity import before_sleep_log, retry_if_exception, stop_after_attempt, wait_exponential
 
 from writing_assistant.episode import CallRecord
 from writing_assistant.episode.store import LocalOnly, under_local_only
@@ -51,18 +36,27 @@ ACCOUNT_STATUSES = (401, 402, 403)  # the key or the account, not this request: 
 _FINISH = {
     "stop": "stop", "end_turn": "stop", "stop_sequence": "stop", "eos": "stop",
     "length": "length", "max_tokens": "length", "model_length": "length",
-    "tool_calls": "tool_calls", "tool_use": "tool_calls", "function_call": "tool_calls",
+    "tool_calls": "tool_call", "tool_use": "tool_call", "function_call": "tool_call",
     "content_filter": "refusal", "refusal": "refusal",
 }
 
-class UnparseableToolCall(RuntimeError):
-    """llama.cpp's server answers HTTP 500 when the model's tool-call arguments are not valid
-    JSON. That is the model's output, not a server fault, and the driver seeds sampling, so a
-    retry draws the same call: `_post` raises this at once and the chat adapter records the
-    call as ended with `unparseable_tool_call`."""
+def _retry_agent_request(error: BaseException) -> bool:
+    return isinstance(error, (httpx2.NetworkError, httpx2.RemoteProtocolError)) or (
+        isinstance(error, httpx2.HTTPStatusError) and error.response.status_code in (429, 503)
+    )
 
 
-UNPARSEABLE_TOOL_CALL = "Failed to parse tool call arguments"
+def _check_retry_status(response: httpx2.Response) -> None:
+    if response.status_code in (429, 503):
+        response.raise_for_status()
+
+
+def _agent_retry_exhausted(state):
+    # Hand a final HTTP error back to the provider SDK. Connection errors have no response.
+    error = state.outcome.exception()
+    if isinstance(error, httpx2.HTTPStatusError):
+        return error.response
+    raise error
 
 
 class AccountError(RuntimeError):
@@ -76,22 +70,19 @@ class LLMClient:
         self.config: dict[str, Any] = tomllib.loads(Path(models_toml).read_text())
         self.endpoints: dict[str, dict[str, Any]] = self.config["endpoints"]
         self._http: httpx.AsyncClient | None = None
+        self._agent_http: httpx2.AsyncClient | None = None
         self._slots: dict[str, asyncio.Semaphore] = {}
         self.spent: dict[str, float] = {}  # endpoint -> USD the host reported for this client's calls
-        # endpoint -> the builds that answered: the response's `model` and `system_fingerprint`.
-        # A local llama.cpp server names the weights file it loaded and its build there, so a
-        # run records which quantisation and engine its numbers hold for.
+        # Endpoint -> the names returned by the provider, not the requested model names.
         self.served: dict[str, set[str]] = {}
 
     async def chat(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
         *,
         endpoint: str,
         temperature: float,
         max_tokens: int,
-        seed: int | None = None,
     ) -> CallRecord:
         ep = self._guard(endpoint)
         if ep["kind"] == "openai":
@@ -101,13 +92,11 @@ class LLMClient:
         else:
             raise ValueError(f"endpoint {endpoint!r} is kind {ep['kind']!r}, not a chat endpoint")
         async with self._slot(endpoint):
-            rec = await adapter(self._client(), ep, self._headers(ep), messages, tools, temperature, max_tokens, seed)
+            rec = await adapter(self._client(), ep, self._headers(ep), messages, temperature, max_tokens)
         rec.endpoint = endpoint
-        rec.messages = list(messages)
         self.spent[endpoint] = self.spent.get(endpoint, 0.0) + rec.usage.get("cost_usd", 0.0)
         if served := rec.ext.get("served"):
             self.served.setdefault(endpoint, set()).add(served)
-        rec.tools_advertised = [t["name"] for t in tools or []]
         return rec
 
     async def embed(self, texts: list[str], *, endpoint: str) -> np.ndarray:
@@ -124,6 +113,23 @@ class LLMClient:
         if self._http is not None:
             await self._http.aclose()
             self._http = None
+        if self._agent_http is not None:
+            await self._agent_http.aclose()
+            self._agent_http = None
+
+    def agent_http(self) -> httpx2.AsyncClient:
+        if self._agent_http is None:
+            self._agent_http = httpx2.AsyncClient(transport=AsyncHTTPX2TenacityTransport(
+                {
+                    "retry": retry_if_exception(_retry_agent_request),
+                    "wait": wait_retry_after(wait_exponential(multiplier=2, max=60)),
+                    "stop": stop_after_attempt(RETRIES),
+                    "before_sleep": before_sleep_log(log, logging.WARNING),
+                    "retry_error_callback": _agent_retry_exhausted,
+                },
+                validate_response=_check_retry_status,
+            ))
+        return self._agent_http
 
     def _guard(self, name: str) -> dict[str, Any]:
         ep = self._endpoint(name)
@@ -159,35 +165,6 @@ class LLMClient:
         return {"Authorization": f"Bearer {key}"}
 
 
-def assistant_message(rec: CallRecord) -> dict[str, Any]:
-    """The assistant message a CallRecord adds to the conversation (neutral shape)."""
-    msg: dict[str, Any] = {"role": "assistant", "content": rec.response or None}
-    if rec.tool_calls:
-        msg["tool_calls"] = [
-            {
-                "id": c["id"],
-                "type": "function",
-                "function": {
-                    "name": c["name"],
-                    "arguments": c["arguments"] if isinstance(c["arguments"], str) else json.dumps(c["arguments"]),
-                },
-            }
-            for c in rec.tool_calls
-        ]
-    return msg
-
-
-def _parse_args(raw: Any) -> Any:
-    if not isinstance(raw, str):
-        return raw
-    if not raw.strip():
-        return {}
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-
-
 async def _post(http: httpx.AsyncClient, url: str, headers: dict, body: dict, timeout: float) -> dict[str, Any]:
     """POST with a slow retry on 429, 5xx and connection errors; a timeout, an account status
     (`AccountError`) or any other status raises at once. Errors name the URL and status only,
@@ -202,8 +179,6 @@ async def _post(http: httpx.AsyncClient, url: str, headers: dict, body: dict, ti
             log.warning("%s: %s; retry %d in %.0fs", url, type(e).__name__, attempt, wait)
             await asyncio.sleep(wait)
             continue
-        if resp.status_code == 500 and UNPARSEABLE_TOOL_CALL in resp.text:
-            raise UnparseableToolCall(f"HTTP 500 from {url}: {resp.text[:300]}")
         if resp.status_code == 429 or resp.status_code >= 500:
             if attempt == RETRIES:
                 resp.raise_for_status()
@@ -240,39 +215,23 @@ def _usage(usage: dict[str, Any], names: tuple[tuple[str, str], ...]) -> dict[st
     return out
 
 
-async def _openai_compat(http, ep, headers, messages, tools, temperature, max_tokens, seed) -> CallRecord:
+async def _openai_compat(http, ep, headers, messages, temperature, max_tokens) -> CallRecord:
     body: dict[str, Any] = {
         "model": ep["model"],
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if seed is not None:
-        body["seed"] = seed
-    if tools:
-        body["tools"] = [{"type": "function", "function": t} for t in tools]
     body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
-    try:
-        data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
-    except UnparseableToolCall as e:
-        return CallRecord(response="", finish_reason="unparseable_tool_call", ext={"error": str(e)})
+    data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0].get("message"), dict):
         raise ValueError(f"{ep['model']}: response has no message: {str(data)[:300]}")
     msg = choices[0]["message"]
-    calls = [
-        {
-            "id": c.get("id") or f"call_{i}",
-            "name": c["function"]["name"],
-            "arguments": _parse_args(c["function"].get("arguments")),
-        }
-        for i, c in enumerate(msg.get("tool_calls") or [])
-    ]
     reply, reasoning = split_reasoning(msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "")
     finish = choices[0].get("finish_reason") or ""
     return CallRecord(
         response=reply,
-        tool_calls=calls,
         usage=_usage(data.get("usage") or {}, (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"))),
         finish_reason=_FINISH.get(finish, finish),
         reasoning=reasoning,
@@ -289,38 +248,14 @@ async def _openai_embeddings(http, ep, headers, texts) -> list[list[float]]:
     return [r["embedding"] for r in rows]
 
 
-def _to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    """Neutral messages -> (system, Messages API messages); adjacent same-role turns merge,
-    so the tool results of one assistant turn travel in one user message."""
-    system, out = [], []
-    for m in messages:
-        if m["role"] == "system":
-            system.append(m["content"])
-            continue
-        if m["role"] == "tool":
-            role, blocks = "user", [{"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}]
-        else:
-            role, blocks = m["role"], [{"type": "text", "text": m["content"]}] if m.get("content") else []
-            for c in m.get("tool_calls") or []:
-                args = _parse_args(c["function"]["arguments"])
-                blocks.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
-                               "input": args if isinstance(args, dict) else {}})
-        if out and out[-1]["role"] == role:
-            out[-1]["content"] += blocks
-        else:
-            out.append({"role": role, "content": blocks})
-    return "\n\n".join(system), out
-
-
-async def _anthropic(http, ep, headers, messages, tools, temperature, max_tokens, seed) -> CallRecord:
+async def _anthropic(http, ep, headers, messages, temperature, max_tokens) -> CallRecord:
     # No temperature or seed: current Claude models reject sampling parameters (400), and the
     # Messages API has no seed. Claude runs are unpinned, as they are through Claude Code.
-    system, msgs = _to_anthropic(messages)
-    body: dict[str, Any] = {"model": ep["model"], "max_tokens": max_tokens, "messages": msgs}
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    body = {"model": ep["model"], "max_tokens": max_tokens,
+            "messages": [m for m in messages if m["role"] != "system"]}
     if system:
         body["system"] = system
-    if tools:
-        body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     url = ep.get("base_url", ANTHROPIC_URL).rstrip("/") + "/messages"
     data = await _post(http, url, headers | {"anthropic-version": ANTHROPIC_VERSION}, body, ep.get("timeout", TIMEOUT))
     if not isinstance(data.get("content"), list):
@@ -330,10 +265,5 @@ async def _anthropic(http, ep, headers, messages, tools, temperature, max_tokens
         response="".join(b.get("text", "") for b in data["content"] if b.get("type") == "text"),
         reasoning="".join(b.get("thinking", "") for b in data["content"] if b.get("type") == "thinking"),
         finish_reason=_FINISH.get(finish, finish),
-        tool_calls=[
-            {"id": b["id"], "name": b["name"], "arguments": b.get("input", {})}
-            for b in data["content"]
-            if b.get("type") == "tool_use"
-        ],
         usage=_usage(data.get("usage") or {}, (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"))),
     )

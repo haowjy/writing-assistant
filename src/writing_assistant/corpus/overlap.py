@@ -12,7 +12,7 @@ Three sets, defined by who wrote the text (design/benchmark.md, "The Corpus"):
 
 Nothing a model actor wrote is in any set: its file writes, its tool arguments, the results
 of workspace tools (which only return workspace files, already accounted for by who wrote
-them). So a recited target saved with `episode_write` and read back does not subtract itself.
+them). So a recited target saved with `write` and read back does not subtract itself.
 """
 
 from __future__ import annotations

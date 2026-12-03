@@ -14,9 +14,7 @@ separate pass over closed episodes (`run/scoring.py`), which this module does no
   stored episode is played by any cast, and a rollout onto another subject changes no
   other actor. The resolved cast is stamped on every episode a run binds (`meta["cast"]`:
   name -> endpoint and model).
-- `Binding` is the `Turn` that `suites.play()` delivers through. The subject's actors go
-  through the run's driver; every other model actor goes through `direct`, so it is the
-  same whatever harness the subject is run through (its limits in `state["sampling"]`).
+- `Binding` opens one harness session for each model actor in an episode.
 - `Runner.play` is the one way episodes are played: saved before play and each time a
   delivery returns, then closed together. A task's episodes are played as one
   (they close together, so a reader never sees an arm without its twin); a rollout alone.
@@ -48,8 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from writing_assistant.corpus.release import works_in
-from writing_assistant.drivers import DRIVERS, Driver, Session
-from writing_assistant.drivers.direct import DirectDriver
+from writing_assistant.harness import Harness, Session
 from writing_assistant.episode import Episode
 from writing_assistant.episode.model import norm_path
 from writing_assistant.episode.segments import Store
@@ -158,31 +155,22 @@ def cast_from(config: dict[str, Any], name: str) -> dict[str, str]:
 
 
 class Binding:
-    """The `Turn` that `suites.play()` makes each delivery through: (episode, actor, message).
-    Logs the delivery with `Episode.deliver`, then runs the actor's driver in the actor's
-    session, opening one on first use of each (episode, actor); a fork has its own ep_id, so
-    its own session. The session is opened on `cast[ep.actors[actor]]`: `driver` plays the
-    subject's actors and `direct` every other one (two drivers only while a run can choose a
-    harness for its subject)."""
+    """Route deliveries to one harness session per (episode, actor)."""
 
-    def __init__(self, cast: dict[str, str], driver: Driver, direct: Driver) -> None:
-        self.cast, self.driver, self.direct = cast, driver, direct
-        self.sessions: dict[tuple[str, str], tuple[Driver, Session]] = {}
+    def __init__(self, cast: dict[str, str], harness: Harness) -> None:
+        self.cast, self.harness = cast, harness
+        self.sessions: dict[tuple[str, str], Session] = {}
 
     async def __call__(self, ep: Episode, actor: str, message: str) -> None:
         key = (ep.ep_id, actor)
         if key not in self.sessions:
-            name = ep.actors[actor]
-            driver = self.driver if name == SUBJECT else self.direct
-            self.sessions[key] = driver, await driver.open(ep, actor, self.cast[name])
+            self.sessions[key] = self.harness.open(ep, actor, self.cast[ep.actors[actor]])
         ep.deliver(actor, message)
-        driver, session = self.sessions[key]
-        await driver.turn(session, message)
+        await self.harness.turn(self.sessions[key], message)
 
-    async def close(self, ep_ids: set[str]) -> None:
+    def close(self, ep_ids: set[str]) -> None:
         for key in [k for k in self.sessions if k[0] in ep_ids]:
-            driver, session = self.sessions.pop(key)
-            await driver.close(session)
+            del self.sessions[key]
 
 
 # -- the runner ----------------------------------------------------------------------------
@@ -257,17 +245,16 @@ class Runner:
     to report."""
 
     def __init__(self, suite: Suite, services: Services, store: Store, run_dir: Path, *, run_id: str, endpoint: str,
-                 driver: str, max_tokens: int, concurrency: int, cast: dict[str, str] | None = None,
+                 max_tokens: int, concurrency: int, cast: dict[str, str] | None = None,
                  round: str = "0", log: Log | None = None) -> None:
         self.suite, self.services, self.store, self.run_dir = suite, services, store, run_dir
         self.log = log or Log(run_dir / LOG_FILE)
         self.run_id, self.round = run_id, round
         self.cast = {SUBJECT: endpoint} | (cast or {})
-        self.binding = Binding(self.cast, DRIVERS[driver](services.llm, suite.tools, max_tokens=max_tokens),
-                               DirectDriver(services.llm, suite.tools, max_tokens=max_tokens))
+        self.binding = Binding(self.cast, Harness(services.llm, suite.tools, max_tokens=max_tokens))
         code = code_version()
         # Stamped on every episode this run binds, so a run resumed after a code change says which is which.
-        self.meta = {"driver": driver, "harness": f"{driver}@{code}", "code": code, "endpoint": endpoint,
+        self.meta = {"code": code, "endpoint": endpoint,
                      "model": services.llm.endpoints[endpoint]["model"], "max_tokens": max_tokens,
                      "cast": resolved(services.llm.endpoints, self.cast),
                      "run": run_dir.name, "run_id": run_id, "round": round}
@@ -283,6 +270,12 @@ class Runner:
                 if name != "scripted" and name not in self.cast:
                     raise ValueError(f"{ep.ep_id}: actor {actor!r} is played by {name!r}; the cast has "
                                      f"{', '.join(sorted(self.cast))} (--cast picks a [cast.<name>] table)")
+                if name != "scripted":
+                    endpoint = self.cast[name]
+                    window = self.services.llm.endpoints[endpoint].get("context_window")
+                    budget = self.meta["max_tokens"]
+                    if window is not None and window <= budget:
+                        raise ValueError(f"{endpoint}: context_window={window} must exceed max_tokens={budget}")
             ep.meta |= self.meta
         return eps
 
@@ -318,9 +311,6 @@ class Runner:
                                  f"{source.ep_id} (from another run's store); give these rollouts their own --out")
         new = [ep for ep in members if ep.ep_id not in stored]
         for ep in new:
-            # The base-* stores were written when a run overwrote its subject's actors with its
-            # endpoint and listed them here: give those actors their cast name back.
-            ep.actors |= dict.fromkeys(ep.meta.pop("subject_actors", []), SUBJECT)
             ep.meta |= {"group": group, "group_size": n}
         return self.bind(new)
 
@@ -363,7 +353,7 @@ class Runner:
                     raise
                 return None
             finally:
-                await self.binding.close({ep.ep_id for ep in eps})
+                self.binding.close({ep.ep_id for ep in eps})
             for ep in eps:
                 ep.complete()
                 self.counts[ep.status] += 1

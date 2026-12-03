@@ -35,7 +35,6 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
-  isRoleplay,
   rolloutLabel,
   situationHeadline,
   statusBadgeClass,
@@ -146,8 +145,9 @@ export function WorldCompare({
     return { situation: sit, siblings: list }
   }, [world, epA, epB])
 
+  const roleplaySituation = (situation?.kind ?? qA.data?.kind) === "roleplay"
   const defaultTab: "kb" | "conversation" | "judging" =
-    situation && isRoleplay(situation) ? "conversation" : "kb"
+    roleplaySituation ? "conversation" : "kb"
   const [userTab, setUserTab] = useState<"kb" | "conversation" | "judging" | null>(null)
   const tab = userTab ?? defaultTab
   const [userFileMode, setUserFileMode] = useState<FileMode | null>(null)
@@ -215,11 +215,6 @@ export function WorldCompare({
     [episodeA?.actor_names, episodeB?.actor_names],
   )
 
-  const roleplaySituation = Boolean(
-    situation
-      ? isRoleplay(situation)
-      : famA && isRoleplay({ name: famA.task_id, kind: famA.kind, task_type: null }),
-  )
   const showActorLens = roleplaySituation && allActors.length > 1
   const activeActorLens = actorLens && allActors.includes(actorLens) ? actorLens : undefined
 

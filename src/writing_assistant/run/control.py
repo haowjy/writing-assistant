@@ -9,8 +9,7 @@ It plays and nothing else. This module imports neither `judges` nor `run/scoring
 (`tests/test_layering.py`), its `Services` are built on the `none` judge profile, and it
 reads no score row: whether a group is played is `Store.groups`.
 
-A run directory belongs to one world, suite and run identity (endpoint, cast, token limit,
-driver), and its name is made from them, so the same work asked for again after a kill
+A run directory belongs to one world, suite and run identity (endpoint, cast, token limit), and its name is made from them, so the same work asked for again after a kill
 finds the directory, the run's id and so the same groups, and plays only what is missing.
 Its store holds the situations as positions (unlisted, so nothing reads them as episodes
 this run played) and the rollouts. Each rollout is pushed to the library as it closes, and
@@ -31,6 +30,7 @@ from pathlib import Path
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import LOG_FILE, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
 from writing_assistant.run.directory import Refused, identity, open_run, record_usage, services_for
@@ -57,9 +57,8 @@ class Settings:
 
     endpoint: str
     cast: str | None
-    max_tokens: int
-    concurrency: int
-    driver: str = "direct"
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    concurrency: int = 4
     models: Path = Path("models.toml")
     runs: Path = Path("runs")
     held_out_test: bool = False
@@ -110,7 +109,7 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings) -> dic
 async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[Work, Episode], cast: dict[str, str],
                 services: Services, settings: Settings) -> dict[Work, str]:
     """One world's work of one suite, through its run directory."""
-    ident = identity(services, suite=suite, driver=settings.driver, endpoint=settings.endpoint, split=split,
+    ident = identity(services, suite=suite, endpoint=settings.endpoint, split=split,
                      max_tokens=settings.max_tokens, cast=cast, world=world)
     run_dir = settings.runs / f"{world}-{suite}-{hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:10]}"
     # Alone for the whole call: the open rollouts in the directory are then this call's to continue.
@@ -138,7 +137,7 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
                 store = Store(run_dir / STORE_FILE)
             # One runner per round: a runner stamps its round on what it binds.
             runners = {round: Runner(SUITES[suite], services, store, run_dir, run_id=opened.run_id, endpoint=settings.endpoint,
-                                     driver=settings.driver, max_tokens=settings.max_tokens,
+                                     max_tokens=settings.max_tokens,
                                      concurrency=settings.concurrency, cast=cast, round=round, log=log)
                        for round in {w.round for w in sources}}
             short = _missing(store, sources, groups, runners)

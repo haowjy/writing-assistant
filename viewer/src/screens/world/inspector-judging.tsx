@@ -18,9 +18,6 @@ import {
   findingScoreBadgeClass,
   metricLabel,
   metricValueClass,
-  type RolloutEvidence,
-  unbackedQuotes,
-  rolloutEvidence,
   rubricBody,
   rubricPath,
   shortErrorBadge,
@@ -87,8 +84,7 @@ export function InspectorJudging({
   onJumpToTurn: (turnIdx: number) => void
   onSelectFile: (path: string) => void
 }) {
-  const findings = episode.judgments ?? []
-  const evidence = useMemo(() => rolloutEvidence(episode, family), [episode, family])
+  const findings = episode.judgments
   const rubricEntries = useMemo(() => Object.entries(family.rubric_scores ?? {}), [family.rubric_scores])
   const okRubricEntries = useMemo(() => rubricEntries.filter(([, sc]) => !sc.error), [rubricEntries])
   const errorGroups = useMemo(() => {
@@ -250,7 +246,6 @@ export function InspectorJudging({
               <FindingCard
                 key={finding.id}
                 finding={finding}
-                evidence={evidence}
                 multiCriteria={new Set(findings.filter((f) => f.rubric === finding.rubric).map((f) => f.criterion)).size > 1}
                 highlighted={highlightedFindingId === finding.id}
                 actorNames={episode.actor_names}
@@ -275,7 +270,6 @@ export function InspectorJudging({
 
 function FindingCard({
   finding,
-  evidence,
   multiCriteria,
   highlighted,
   actorNames,
@@ -283,7 +277,6 @@ function FindingCard({
   onSelectFile,
 }: {
   finding: Judgment
-  evidence: RolloutEvidence
   /** its rubric scores more than one criterion, so the criterion alone doesn't say which rubric */
   multiCriteria: boolean
   highlighted: boolean
@@ -296,7 +289,7 @@ function FindingCard({
       ? `Turn ${finding.covers.turn + 1}`
       : "Whole task"
   const turnCites = finding.turn_cites ?? []
-  const fileRefs = (finding.evidence_refs ?? []).filter((r) => typeof r.path === "string" && r.path)
+  const fileRefs = finding.evidence_refs ?? []
   const actor = finding.actor
 
   return (
@@ -349,6 +342,10 @@ function FindingCard({
         </Badge>
       </div>
 
+      {finding.summary && (
+        <p className="mt-2 leading-relaxed text-foreground/85 wrap-break-word">{finding.summary}</p>
+      )}
+
       {/* Turn citations */}
       {turnCites.length > 0 && (
         <ul className="mt-2 space-y-1.5 border-t pt-2">
@@ -356,15 +353,16 @@ function FindingCard({
             <li key={idx} className="flex items-start gap-2">
               <button
                 type="button"
-                disabled={!evidence.turns.has(cite.turn)}
+                disabled={!cite.turn_exists}
                 onClick={() => onJumpToTurn(cite.turn)}
                 className="mt-0.5 shrink-0 rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground hover:bg-muted tabular-nums disabled:pointer-events-none disabled:opacity-50"
               >
                 Turn {cite.turn + 1}
               </button>
               <span className="min-w-0 flex-1 space-y-1 leading-relaxed text-foreground/85 wrap-break-word">
-                <span className="block">{cite.note}</span>
-                {!evidence.turns.has(cite.turn) && (
+                <span className="block">“{cite.quote}”</span>
+                {cite.note && <span className="block text-muted-foreground">{cite.note}</span>}
+                {!cite.turn_exists && (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span className="block cursor-help text-amber-700 dark:text-amber-400">
@@ -376,11 +374,11 @@ function FindingCard({
                     </TooltipContent>
                   </Tooltip>
                 )}
-                {unbackedQuotes(cite.note, evidence).map(({ quote, inThinking }) => (
+                {cite.unbacked.map(({ quote, in_thinking }) => (
                   <Tooltip key={quote}>
                     <TooltipTrigger asChild>
                       <span className="block cursor-help text-amber-700 dark:text-amber-400">
-                        {inThinking ? "Only in the thinking, not the output" : "Not in this rollout"}: “{quote}”
+                        {in_thinking ? "Only in the thinking, not the output" : "Not in this rollout"}: “{quote}”
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
@@ -401,46 +399,21 @@ function FindingCard({
             <button
               key={idx}
               type="button"
-              onClick={() => ref.path && onSelectFile(ref.path)}
+              onClick={() => onSelectFile(ref.path)}
               className="inline-flex items-center gap-1 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground hover:bg-muted"
             >
               <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
               <span>{ref.path}</span>
-              {ref.revision !== undefined && (
-                <span className="text-muted-foreground">save {ref.revision}</span>
-              )}
+              <span className="text-muted-foreground">save {ref.revision}</span>
             </button>
           ))}
         </div>
-      )}
-
-      {/* Raw judge reply */}
-      {finding.replies && finding.replies.length > 0 && (
-        <Collapsible className="group/reply mt-2 border-t pt-1.5">
-          <CollapsibleTrigger className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground">
-            <ChevronDown
-              className="size-3 -rotate-90 transition-transform group-data-[state=open]/reply:rotate-0"
-              aria-hidden="true"
-            />
-            {finding.replies.length === 1 ? "Judge's full reply" : `Judge's full replies (${finding.replies.length})`}
-          </CollapsibleTrigger>
-          <CollapsibleContent className="mt-1.5 space-y-1.5">
-            {finding.replies.map((reply, i) => (
-              <pre
-                key={i}
-                className="max-h-60 overflow-auto rounded border bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word"
-              >
-                {reply}
-              </pre>
-            ))}
-          </CollapsibleContent>
-        </Collapsible>
       )}
     </li>
   )
 }
 
-export function JudgeInputInspector({
+function JudgeInputInspector({
   worldName,
   epId,
   family,
@@ -478,20 +451,13 @@ export function JudgeInputInspector({
   const parsedTurn = scope === "all" ? undefined : Number(scope)
 
   const { data, isFetching, error, refetch } = useQuery({
-    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined),
+    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined, family.profile),
     enabled: requested && !!actor,
   })
 
-  const tokenWarningClass =
-    data && data.approx_tokens > 28_000
-      ? "border-destructive/40 bg-destructive/10 text-destructive"
-      : data && data.approx_tokens > 16_000
-        ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-        : "border-border bg-muted/50 text-foreground"
-
   const copyRecord = () => {
     if (!data) return
-    void navigator.clipboard.writeText(data.record).then(() => {
+    void navigator.clipboard.writeText(JSON.stringify(data.calls, null, 2)).then(() => {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     })
@@ -534,7 +500,7 @@ export function JudgeInputInspector({
 
         {rubrics.length > 0 && (
           <Select value={rubric} onValueChange={(v) => setRubric(v)}>
-            <SelectTrigger size="sm" className="col-span-2 h-7 w-full text-xs" aria-label="Rubric for judge input">
+            <SelectTrigger size="sm" className="col-span-2 h-7 w-full text-xs" aria-label="Judge record rubric">
               <SelectValue placeholder="Rubric" />
             </SelectTrigger>
             <SelectContent>
@@ -558,7 +524,7 @@ export function JudgeInputInspector({
           else setRequested(true)
         }}
       >
-        {isFetching ? "Loading…" : requested ? "Reload" : "Show judge input"}
+        {isFetching ? "Loading judge calls…" : requested ? "Reload judge calls" : "Load judge calls"}
       </Button>
 
       {error && (
@@ -569,44 +535,32 @@ export function JudgeInputInspector({
 
       {isFetching && !data && <Skeleton className="h-32 w-full" />}
 
-      {data && (
+      {data && (data.calls.length ? (
         <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="outline" className={`font-mono text-[11px] ${tokenWarningClass}`}>
-                ~{data.approx_tokens.toLocaleString("en")} tokens
-              </Badge>
-            </div>
-            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge record">
+          <div className="flex items-center justify-between text-xs">
+            <span>{data.calls.length} model {data.calls.length === 1 ? "call" : "calls"}</span>
+            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge calls" title="Copy judge calls">
               {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
             </Button>
           </div>
-
-          {data.prompt && (
-            <Collapsible className="group/prompt rounded-md border">
+          {data.calls.map((call, i) => (
+            <Collapsible key={i} className="group/call rounded-md border">
               <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium hover:bg-muted/50">
                 <ChevronDown
-                  className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/prompt:rotate-0"
+                  className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/call:rotate-0"
                   aria-hidden="true"
                 />
-                <span>Rubric prompt</span>
-                <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {data.prompt.length.toLocaleString("en")} chars
-                </span>
+                Call {i + 1}: {call.tool_calls.map((tool) => tool.name).join(", ") || call.endpoint}
               </CollapsibleTrigger>
               <CollapsibleContent className="border-t p-2.5">
                 <pre className="max-h-72 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-                  {data.prompt}
+                  {JSON.stringify(call, null, 2)}
                 </pre>
               </CollapsibleContent>
             </Collapsible>
-          )}
-
-          <pre className="max-h-[28rem] overflow-auto rounded-md border bg-muted/30 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-            {data.record}
-          </pre>
+          ))}
         </div>
-      )}
+      ) : <p className="text-xs text-muted-foreground">No judge calls were stored for this selection.</p>)}
     </section>
   )
 }

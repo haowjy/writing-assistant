@@ -13,9 +13,9 @@ ALLOWED = {
     "judges": {"episode", "llm"},
     "corpus": {"episode", "llm", "search", "judges"},
     "suites": {"episode", "llm", "search", "judges", "corpus"},
-    "drivers": {"episode", "llm"},
-    "run": {"episode", "llm", "search", "judges", "corpus", "suites", "drivers"},
-    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "drivers", "run"},
+    "harness": {"episode", "llm"},
+    "run": {"episode", "llm", "search", "judges", "corpus", "suites", "harness"},
+    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run"},
     "label_ui": set(),
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads

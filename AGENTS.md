@@ -18,11 +18,10 @@ packages are layered and `tests/test_layering.py` enforces the direction; the la
 the four protocols are in `plan/benchmark-code.md` §2 of the work item
 `project-reorientation` (`meridian context --name work` gives its folder). The suite protocol
 changed since: a suite keeps no state outside the episode, and its `next_delivery(ep,
-last_reply)` is one step that `suites.play()`, the only loop, drives. A driver rebuilds its
-conversation from the episode at `open()`, so an episode saved when a delivery returns
-continues as the original would have.
+last_reply)` is one step that `suites.play()`, the only loop, drives. The harness rebuilds each actor's
+conversation from the episode, so play resumes or forks at a delivery checkpoint.
 
-`run/` sits between `suites`/`drivers` and `cli`. `Runner.play` saves a group of episodes
+`run/` sits between `suites`/`harness` and `cli`. `Runner.play` saves a group of episodes
 before play and each time a delivery returns, and closes them together; `run/directory.py`
 is the one way a run directory is claimed (`open_run`); `run/control.py` is the controller.
 Anything that needs episodes played (a generation loop, a trainer) calls `run`, never `cli`.
@@ -48,6 +47,8 @@ controller run directory loses the run's id: the same work then plays as new gro
 `pid` and the names that find the thing in the store) to `log.jsonl` in the run directory;
 `run --world` and `score --world` also to `<library>/worlds/<world>.log.jsonl`. A line holds
 no episode text, and a failure of a `local_dev` episode logs the error's type only.
+A findings rubric logs each actor when its judgments finish; the score row is saved once
+the rubric can report all actors.
 `wa-bench status --run DIR | --world NAME` reads the log and the store: what is running or
 last ran, how far it got, what failed, what the same command would do next. Log a new code
 path through the same writer.
@@ -67,16 +68,17 @@ Two rules live in `run/`:
   binds (`meta["cast"]`, `subject` included); who really answered a call is
   `CallRecord.endpoint`. An endpoint's entry there carries `thinking` (`trace` or `summary`)
   when models.toml gives one, which is where a judge that reads thinking learns whose it is.
-  Thinking is never replayed to a model and never counted as the reply. `report --baseline`
+  Thinking goes back only within the same delivery and never counts as the reply. `report --baseline`
   refuses two runs whose episodes used a cast name, other than `subject`, played by
   different models; the page's side-by-side screen does not check.
-- The ten `base-*` stores were written when a run overwrote its subject's actors with its
-  endpoint; `Runner.rollouts` puts `subject` back on those actors, and that line goes when
-  the stores do.
-- An actor that is not the subject's is driven through `direct` whatever `--driver` is. What
-  an actor samples with is the episode's when `setup` gave it (`state["sampling"][actor]`), so
-  the other actors keep their limits whatever `--max-tokens` a run has; otherwise the
-  temperature is the task kind's or 0.7, and the limits are the run's.
+- Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server is
+  in process and exposes only that actor's tools. All actors use the task kind's temperature
+  (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
+  context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
+  A cutoff in text keeps the partial reply; an incomplete tool call stops the episode.
+  Workspace writes and edits of existing files require a read by that actor at the current
+  revision (or that actor's own last write or edit). The checkpoint keeps these revisions
+  so resume and fork enforce the same rule.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it
@@ -88,12 +90,10 @@ the episode truncated fails it, so its row is `skipped`. Only round robin is bui
 keeps its own two schedules until it goes. A module file directly under `suites/` is shared
 by every suite package and imports none.
 
-`suites/situations/` is a placeholder suite with one kind, `converse`, built on that step
-(actors, each with a cast name, a brief, who hears it, the restricted files it may read; a
-request; a turn budget; scored with no judge on turns, the subject's lines and words, and how
-it ended). It is what later phases play until the benchmark's new kinds exist; its rows
-hold no book text and it declares no `text_fields`. It sets a task up at a position
-(`situate`) or from a row alone.
+`suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
+conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
+`counts` scores turns and the subject's lines and words without a judge. `situate` sets up
+a task on a world's files. The suite declares no book-text fields.
 
 Run tests with
 `CUDA_VISIBLE_DEVICES= uv run pytest` (no test may touch the network or a GPU); the fakes in
@@ -122,7 +122,7 @@ uv run wa-bench score --run runs/<id> --judges eval|train [--all|--pending]   # 
 uv run wa-bench report --run runs/<id> [--group-by kind,condition] [--baseline runs/<base>]
 uv run wa-bench status --run runs/<id> | --world NAME   # what ran, how far it got, what failed, what is next
 uv run wa-bench guardrails --endpoint gemma-4-26b [--run runs/<id>]  # IFEval, HumanEval+, BFCL; docker; hours locally (scripts/guardrails/.context)
-uv run wa-bench view [--run runs/<id> runs/<id2> ...] [--world NAME ...] [--port 8766]  # read-only page: task rows, scores, episodes, judges; a world's situations, rollouts and findings
+uv run wa-bench view [--world NAME ...] [--port 8766]  # read-only page: situations, rollouts and findings
 ```
 
 `run --suite` on task rows and `run --from` on a run directory are the older flow, and
@@ -139,19 +139,15 @@ cd viewer && bun run dev                    # live reload on :5173; API from `wa
 
 The Python tests do not need the page built; `view` refuses to start without it.
 
-`view` serves a read-only page on loopback (`--host` binds another address, refused while a
-run holds `local_dev` episodes) with a JSON API under `/api/`. A task row is shown by running
-the suite's own `setup` and `suites.play()` with a turn that answers nothing, so what the
-page shows is what a run would make; `test` rows appear only behind the page's switch,
-`local_dev` rows never. The words that say what a kind tests and a metric measures live in
-the suite (`ABOUT`). `view --world NAME` adds `/world/<name>`; it loads every rollout of the
-world, so it is for a world a person reads. Adding a shadcn component with `bunx shadcn add`
+The Rollout Viewer reads every library world by default; `--world NAME` limits the list.
+It loads every rollout of a world and fetches the detailed model calls on demand.
+It binds to loopback by default. `--host` can bind another address only if no selected world
+holds `local_dev` text. Adding a shadcn component with `bunx shadcn add`
 imports `cn` from an npm package named `cn`; point it back at `@/lib/utils` and `bun remove cn`.
 
 `--judges none` names no judge: with no judge served, `run` plays, saves and scores only what
 needs no model judge (the judged metrics print as unscored "unavailable"), and `score
---judges eval` judges the saved run once a judge is up. run.json `served` records the weights
-file and engine build that answered, so a number names the build it holds for.
+--judges eval` judges the saved run once a judge is up. run.json `served` records the model name returned by the endpoint (the weights file for llama.cpp).
 `GUARDRAILS_LIMIT=N` runs N items per guardrail tool and writes no `guardrails.json`: check
 a new endpoint with it before a full run.
 
@@ -162,24 +158,21 @@ the value, so `--where "author=Austen, Jane,mode=instruction"` works.
 `run` defaults to the `dev` split; `test` is held out and never used to choose anything, so
 `--split test` also needs `--held-out-test` and every such run is logged in
 `test-split-uses.jsonl` (in the data directory). A run directory is resumable (same
-`--out`); a resume with another identity (suite, driver, endpoint, model, split,
+`--out`); a resume with another identity (suite, endpoint, model, split,
 `--max-tokens`, `--cast`) is refused, and an HTTP 401/402/403 from a host stops the run
 with exit 1, what was saved staying resumable.
 
 ## How episodes are stored
 
 A run directory is `run.json` (the run's identity, its random `id`, one entry per
-invocation, the USD hosts reported, and `served`: the weights file and engine build that
-answered), `store.db`, `log.jsonl`, `errors.jsonl` and `run.lock`. Episodes and their score
+invocation, the USD hosts reported, and `served`: what the endpoint named in its replies), `store.db`, `log.jsonl`, `errors.jsonl` and `run.lock`. Episodes and their score
 rows are in `store.db` (SQLite; `episode/segments.py` has the model and the rules,
 `design/branch-store.md` and `design/buildout.md` in the work item `project-reorientation`
 the reasons).
 
-- The store's format is a count of steps that only add (`PRAGMA user_version`, now 3). A
-  writer that opens an older store brings it up to date in place, in one transaction; a
-  reader changes no file and refuses an older store, saying to `score` or `run` it once. A
-  change that cannot be made by adding is a new store with no reader for the old one.
-  Format 1 kept score rows in JSONL files beside the store: nothing reads those now.
+- The store uses format 5. Regenerate older stores: this build cannot read them. A call
+  holds its new request and response in PydanticAI's message format, and a replacement
+  history only when compaction changed it. Replay drops thinking between deliveries.
 - An episode is a **segment**: its own part of a log, stored after a parent segment or none.
   `Episode.parent` means only that; `Episode` itself keeps no history.
 - `run` saves each episode before play and every time a delivery returns (**turn
@@ -236,7 +229,8 @@ the reasons).
   `/data/jimyao/research/writing-assistant/baseline-stores/` (format 1, rows in JSONL) with
   the one-off converter; this build reads copies brought up to date by
   `reports/buildout-phase1-import-base-rows.py` in the work item, which reproduce
-  `report`, the page's API and calibration sampling exactly. No run directory is committed.
+  `report` and calibration sampling on the older build. The current viewer reads library worlds,
+  not run directories. No run directory is committed.
 
 ## The library
 
@@ -252,13 +246,15 @@ directories (default `runs/` in the working directory): keep it, since a killed 
 from it and a restore pushes from it again.
 
 ```
-export WA_LIBRARY=/cold/<scratch>/library
-uv run wa-bench library create alder-quay --files pack/world/base --closed kb/private-gate.md   # the world: its root holds the folder's files
-uv run wa-bench situate --world alder-quay --at alder-quay --row pack/tasks/advance-scene.json   # a task on the root's files; prints its name
-uv run wa-bench situate --world alder-quay --at alder-quay --row pack/tasks/repair.json --files pack/world/sprawling   # a start that adds or replaces files
+export WA_LIBRARY=/tmp/your-practice-2/library
+PACK=/home/jimyao/.meridian/git/haowjy-docs/writing-assistant/work/writing-benchmark/runtime/practice-2/pack
+uv run wa-bench library create alder-quay --files "$PACK/world/base" --closed kb/private-gate.md
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/play-several-seats.json"
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/advance-scene.json"
+uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
-uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
+uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
 uv run wa-bench score --world alder-quay --judges practice                     # each rollout under the rubrics its row lists
 uv run wa-bench report --world alder-quay --judges practice [--rubric world_coherence]
 uv run wa-bench view --world alder-quay                                        # the page: situations, rollouts, findings
@@ -270,7 +266,7 @@ uv run wa-bench view --world alder-quay                                        #
 - A row lists its rubrics in `payload.rubrics`. `counts` needs no judge;
   `world_coherence`, `character_voice_consistency` and `thinking_about_prose` each need the
   `--judges` profile to name an endpoint for the use of the same name, or `score` refuses
-  before writing a row. No profile in the checkout's `models.toml` names them yet.
+  before writing a row. The `practice` profile names all three.
 - Asked again, `run --world` plays only what is missing of the same groups (`--round R`
   makes new ones) and `score --world` scores only what no row stands for.
 - `report --run` on the run directory under `--out` shows those rollouts unscored: the
@@ -331,21 +327,24 @@ splits that name; every command takes `--judges PROFILE [--rubric NAME]`. With n
 `--rubric`, `score` covers each episode's listed rubrics, `score --pending` every rubric
 the profile has rows for, and `report` every such rubric as a block. `Suite.score(ep,
 services, tallies)` is handed one `Tally` per rubric wanted, so two rubrics may share one
-judge call. A gate stays per judge use (`<profile>.<use>`). The page's front end shows the
-profile's first rubric only.
+judge call. A gate stays per judge use (`<profile>.<use>`). The viewer shows every rubric
+under the selected judge profile.
 
 **A rubric a judge scores by reading the rollout** (`judges/findings.py`): one judge use
-per prompt file in `judges/rubrics/` (the file name is the use; the prompt version is a
-hash of the text, so editing a prompt starts a new version). The judge is given the stored
-rollout rendered for one actor (`episode.rollout_evidence`, `judges.findings.render`) and
-replies with a JSON `findings` array; a reply in any other shape is unscored, never read
-leniently. A finding is stored as `covers`, `actor`, `dimension` (`output` or `thinking`),
-`criterion`, `value` 0/1/2 or `unscored` with the reason, and references: no text of the
-rollout, since the record can be rendered again. The situations suite registers three
-(`READS`): `world_coherence` and `character_voice_consistency` cover the task,
+per prompt file in `judges/rubrics/`. The prompt version includes the prompt text and
+the effective findings limits from `[judges.<profile>.limits]`. A PydanticAI agent reads the
+rollout through read-only tools over `episode.rollout_evidence`, scoped to the target turn
+when applicable. It returns typed findings and retries invalid output. A stored finding
+names its scope, actor, dimension (`output` or `thinking`), criterion, and either a value
+of 0/1/2 or an unscored reason. Citations point to turns and file revisions. The judge retries missing turns, unsupported
+quotes and references to files it did not open. After two retries, an unsupported finding is
+stored as `unverified_citation` with its citation checks, not as a score. The judgment's
+`calls` hold the requests and responses that show what the judge read. The situations suite
+registers three (`READS`): `world_coherence` and `character_voice_consistency` cover the task,
 `thinking_about_prose` each turn. Each is asked once per actor the subject held; metrics are
 `<dimension>.<criterion>` on 0 to 1. A criterion about thinking is not asked where none was
-recorded and is stored as `no_thinking`. Scoring one of these under a profile that names
+recorded and is stored as `no_thinking`. Empty and cut-off turns do not count toward the
+rubric's minimum delivered turns. Scoring one of these under a profile that names
 no endpoint for it is refused before any row is written (`Suite.needs`,
 `run.scoring.refuse`): such a row would read as the rollout having been judged.
 
@@ -353,11 +352,10 @@ no endpoint for it is refused before any row is written (`Suite.needs`,
 (`run.scoring.to_score`). An episode's rubric is scored when its row does not **stand**:
 there is none, it says the scorer raised, or a judge stamped on it (use, endpoint, model,
 prompt version) is not the one the profile names now. So a second `score` adds nothing,
-and an edited prompt or another endpoint under the same profile name is scored again,
-once. `--all` scores every listed rubric again, `--pending` only rows that say the scorer
-raised. Known limit: the stamp covers the prompt text, and neither the code that renders
-the record a judge reads nor the scoring code; a row's `code` is the only trace, so after
-a scorer fix run `score --all`.
+and changing a prompt, findings limits, or an endpoint under the same profile name
+scores the affected rows again, once. `--all` scores every listed rubric again, `--pending` only rows that say the scorer
+raised. The stamp does not cover the evidence tools or scoring code: the row's
+`code` identifies those. After a scorer fix, run `score --all`.
 
 Score rows live in the store, per judging, each with the judge items behind it in
 `label_ui.py`'s format; a row says which code scored it (`code`), when (`scored_at`) and by
@@ -379,9 +377,7 @@ templates; `--build-checks` adds the `1a` build's later-event `fact` checks). `a
 --agreement --judge <model>` scores them against the same labels. For a judge that reads a
 rollout, `sample --use <rubric> --worlds NAME [--runs DIR]` turns each scored finding into
 a yes/no item: the question states the judge's score and what it cited, the evidence is
-the record the judge read, rendered again from the stored rollout, and "yes" agrees with
-the score. So label files hold the text and stored findings do not. Label files are not
-committed.
+the stored judge calls, and "yes" agrees with the score. Label files are not committed.
 
 Project knowledge lives in the Meridian KB, not in this repo: run `meridian context --name kb`
 and start at its `index.md` (goals, vocabulary, evaluation principles, training lessons). Work

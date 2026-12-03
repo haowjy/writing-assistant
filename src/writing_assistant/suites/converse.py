@@ -39,8 +39,8 @@ None when the episode stopped running instead.
 The step keeps its place in `state` and reads the rest from the log, so an episode saved
 when a delivery returns, or forked there, goes on exactly as the original would have.
 
-A delivery that leaves the episode truncated ends play (a model call cut off at
-`max_tokens`, an actor past `max_steps`). When the actor was not the subject's, the step
+A delivery that leaves the episode truncated ends play (for example, an incomplete tool
+call). When the actor was not the subject's, the step
 fails the episode with `<actor>: <reason>`: a failed episode is never scored, so the subject
 is not marked down for what another actor did.
 """
@@ -51,7 +51,7 @@ from collections.abc import Callable
 from typing import Any
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.tools import ToolTable, schema
+from writing_assistant.episode.tools import Nonempty
 from writing_assistant.suites import SUBJECT, script
 
 Hears = Callable[[Episode, str], list[str]]  # (episode, speaker) -> the actors that hear its public lines
@@ -62,22 +62,8 @@ def conversation(actors: list[str], opening: dict[str, Any], max_turns: int) -> 
     return {"actors": actors, "order": "round_robin", "opening": opening, "max_turns": max_turns, "turns": 0, "ended": None}
 
 
-def upgrade(state: dict[str, Any]) -> dict[str, Any]:
-    """`state` with the names an episode stored before actors were called seats renamed in
-    place (`converse.seats`, `opening.seat`, `seat_names`): a fork of such an episode plays on
-    here, and readers of a closed one find the names they expect. Returns `state`."""
-    if "seat_names" in state:
-        state["actor_names"] = state.pop("seat_names")
-    if conv := state.get("converse"):
-        if "seats" in conv:
-            conv["actors"] = conv.pop("seats")
-        if "seat" in conv["opening"]:
-            conv["opening"]["actor"] = conv["opening"].pop("seat")
-    return state
-
-
 async def converse(ep: Episode, last_reply: str, *, hears: Hears | None = None) -> tuple[str, str] | None:
-    conv = upgrade(ep.state)["converse"]
+    conv = ep.state["converse"]
     actors = conv["actors"]
     answering = next((e.actor for e in reversed(ep.events) if e.kind == "deliver"), None)  # whose reply `last_reply` is
     if ep.status != "running":
@@ -148,49 +134,36 @@ def _heard(ep: Episode, actor: str) -> str:
     return "\n\n".join(lines)
 
 
-def _end(ep: Episode, actor: str, args: dict[str, Any]) -> dict[str, Any]:
-    conv = ep.state["converse"]
-    if conv["ended"] is None:
-        conv["ended"] = actor
-    return {"ok": True}
+SCENE_TOOLS = ("say_to", "conversation_end")
 
 
-def _say_to(ep: Episode, actor: str, args: dict[str, Any]) -> dict[str, Any]:
-    recipients = args["actors"]
-    if names := ep.state.get("actor_names"):
-        recipients = []
-        for requested in args["actors"]:
-            name = " ".join(requested.split()).casefold()
-            matches = [named for named, full in names.items() if name in (full.casefold(), full.split()[0].casefold())]
-            if len(matches) != 1:
-                problem = f"Which {requested}? Use the full name" if matches else f"No character named {requested}"
-                choices = ", ".join(names[named] for named in matches) if matches else ", ".join(names.values())
-                return {"ok": False, "error": f"{problem}. Names: {choices}."}
-            recipients.append(matches[0])
-    to = list(dict.fromkeys(recipients))
-    if refused := _refused(ep.state["converse"]["actors"], actor, to):
-        return {"ok": False, "error": refused}
-    _say(ep, actor, args["text"], to)
-    return {"ok": True}
+def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
+    def conversation_end(reason: Nonempty) -> dict:
+        """End the conversation for everyone. Give the reason in a sentence. Your reply
+        after calling this is the last line spoken; nobody answers it."""
+        conv = ep.state["converse"]
+        if conv["ended"] is None:
+            conv["ended"] = actor
+        return {"ok": True}
 
+    def say_to(actors: list[str], text: Nonempty) -> dict:
+        """Say something privately to one or more characters by name. Your final reply is public.
+        Leave it empty if the private line is all you want to say."""
+        recipients = actors
+        if names := ep.state.get("actor_names"):
+            recipients = []
+            for requested in actors:
+                name = " ".join(requested.split()).casefold()
+                matches = [named for named, full in names.items() if name in (full.casefold(), full.split()[0].casefold())]
+                if len(matches) != 1:
+                    problem = f"Which {requested}? Use the full name" if matches else f"No character named {requested}"
+                    choices = ", ".join(names[named] for named in matches) if matches else ", ".join(names.values())
+                    return {"ok": False, "error": f"{problem}. Names: {choices}."}
+                recipients.append(matches[0])
+        to = list(dict.fromkeys(recipients))
+        if refused := _refused(ep.state["converse"]["actors"], actor, to):
+            return {"ok": False, "error": refused}
+        _say(ep, actor, text, to)
+        return {"ok": True}
 
-TOOLS: ToolTable = {
-    # An actor that holds this tool ends the conversation by calling it; the reason is on the tool event.
-    "conversation_end": (
-        schema("conversation_end",
-               "End the conversation for everyone. Your reply after calling it is the last line spoken; "
-               "nobody answers it.",
-               {"reason": {"type": "string", "minLength": 1, "description": "Why the conversation is over, in a sentence."}},
-               ["reason"]),
-        _end,
-    ),
-    "say_to": (
-        schema("say_to",
-               "Say something privately to one or more characters by name. Your final reply is public. "
-               "Leave it empty if the private line is all you want to say.",
-               {"actors": {"type": "array", "items": {"type": "string"}, "description": "Names of the characters who should hear the line."},
-                "text": {"type": "string", "minLength": 1, "description": "The line."}},
-               ["actors", "text"]),
-        _say_to,
-    ),
-}
+    return say_to, conversation_end

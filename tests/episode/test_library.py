@@ -15,7 +15,7 @@ import pytest
 from writing_assistant.episode import Episode
 from writing_assistant.episode import library as library_module
 from writing_assistant.episode.library import Damaged, Library
-from writing_assistant.episode.segments import Store
+from writing_assistant.episode.segments import JudgmentBatch, Store
 
 TABLES = ("segments", "checkpoints", "episodes", "scores", "judgments")
 NOTHING = Counter(episodes=0, segments=0, checkpoints=0, scores=0)
@@ -49,8 +49,9 @@ def played(lib: Library, path, group: str, n: int = 2, world: str = "sel", close
         if close:
             ep.complete()
             store.close(ep)
-            store.put_scores("eval", [{"ep_id": ep.ep_id, "scored_at": "2026-11-26T10:00:00.000000Z", "metrics": {"m": float(i)}}],
-                             [{"scored": ep.ep_id, "id": f"{ep.ep_id}#0", "metric": "m", "question": "q", "model": True}])
+            row = {"ep_id": ep.ep_id, "scored_at": "2026-11-26T10:00:00.000000Z", "metrics": {"m": float(i)}}
+            batch = JudgmentBatch([{"scored": ep.ep_id, "id": f"{ep.ep_id}#0", "metric": "m", "question": "q", "model": True}])
+            store.put_scores("eval", [(row, batch)])
     return store
 
 
@@ -193,7 +194,8 @@ def test_a_stale_push_after_a_rescore_adds_a_row_no_reader_takes(lib, tmp_path):
         [first, _] = a.names()
         with lib.writing("sel") as world:  # the world already holds the episode, scored again since
             a.copy([first], world)
-            world.put_scores("eval", [{"ep_id": first, "scored_at": "2026-11-26T12:00:00.000000Z", "metrics": {"m": 9.0}}])
+            row = {"ep_id": first, "scored_at": "2026-11-26T12:00:00.000000Z", "metrics": {"m": 9.0}}
+            world.put_scores("eval", [(row, JudgmentBatch())])
         assert lib.push(a)["scores"] == 1  # the second episode's row; the first's old row was there
         with lib.open("sel") as world:
             assert world.scores("eval")[first]["metrics"] == {"m": 9.0}
