@@ -133,13 +133,18 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
     subjects = {a for a, spec in actors.items() if spec.cast == "subject"}
     if not subjects:
         raise ValueError("at least one actor must have cast subject")
-    opening = next((a for a in actors if a not in subjects), next(iter(actors)))
+    scripted = [a for a in actors if a not in subjects]
+    opening = scripted[0] if scripted else next(iter(actors))
     if len(subjects) == 1 and len(draft.script) < 1:
         raise ValueError("a single subject needs a scripted follow-up")
-    for entry in draft.script:
-        if entry.to is not None and (not entry.to or set(entry.to) - actors.keys()
-                                     or any(actors[a].cast == "scripted" for a in entry.to)):
-            raise ValueError(f"scripted lines may only address these subject actor IDs: {', '.join(sorted(subjects))}")
+    for i, entry in enumerate(draft.script):
+        if entry.to is None:
+            continue
+        if not entry.to or set(entry.to) - actors.keys():
+            raise ValueError(f"scripted lines must address actor IDs from {', '.join(actors)} or omit to")
+        # The opening already spoke for the first scripted actor.
+        if scripted and (speaker := scripted[(i + 1) % len(scripted)]) in entry.to:
+            raise ValueError(f"script line {i + 1}: {speaker} cannot address itself")
     if set(draft.rubrics) - Situations.rubrics.keys():
         raise ValueError(f"rubrics must come from {', '.join(Situations.rubrics)}")
     if len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
@@ -243,7 +248,7 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
         f"Create one {kind} situation in {world}. {ABOUT[kind].tests} "
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
         "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
-        "Use subject IDs in script addresses. Use reads only for restricted files that actor should know. "
+        "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
         f"Rubrics: {', '.join(Situations.rubrics)}."
     )
     return row
