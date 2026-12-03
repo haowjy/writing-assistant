@@ -22,7 +22,8 @@ from writing_assistant.episode.store import LOCAL_DEV, local_only
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import Log, code_version
 from writing_assistant.run.directory import Refused
-from writing_assistant.suites import SUITES, Services, Suite, Tally, listed_rubrics
+from writing_assistant.suites import Services, Suite, Tally, listed_rubrics
+from writing_assistant.suites.registry import SUITES
 
 
 def to_score(store: Store, profile: str, services: Services, *, rubric: str | None = None, pending: bool = False,

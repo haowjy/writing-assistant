@@ -1,8 +1,7 @@
 import pytest
-from fastmcp import Client
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.tools import tool_server
+from writing_assistant.episode.tools import Tools
 
 TOOLS = ["read", "write", "edit", "grep"]
 
@@ -16,13 +15,13 @@ TOOLS = ["read", "write", "edit", "grep"]
     ("edit", {"path": "a.md", "old": "o", "new": "1"}, "occurs 2 times"),
     ("grep", {"pattern": "("}, "bad pattern"),
 ])
-async def test_refusals_return_errors_and_log_the_call(name, args, error):
+def test_refusals_return_errors_and_log_the_call(name, args, error):
     ep = Episode(ep_id="e", task_id="t", suite="1a", split="dev", files={"a.md": "one two"},
                  file_revs={"a.md": 2}, actor_tools={"w": TOOLS})
-    async with Client(tool_server(ep, "w")) as client:
-        if error.startswith("occurs"):
-            await client.call_tool("read", {"path": "a.md"})
-        result = (await client.call_tool(name, args)).data
+    tools = Tools(ep, "w")
+    if error.startswith("occurs"):
+        tools.call("read", {"path": "a.md"})
+    result = tools.call(name, args)
     assert result["ok"] is False and error in result["error"]
     assert ep.files == {"a.md": "one two"} and ep.file_revs == {"a.md": 2}
     ev = ep.events[-1]

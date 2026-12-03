@@ -60,7 +60,8 @@ from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import prepare_context
 from writing_assistant.run import ERRORS_FILE, row_meta
-from writing_assistant.suites import PROSE_ABOUT, SUITES, Services, listed_rubrics, play
+from writing_assistant.suites import PROSE_ABOUT, Services, listed_rubrics, play
+from writing_assistant.suites.registry import SUITES
 
 # The built page; any path that is not an API call or a built file is the page's own route.
 DIST = Path(__file__).with_name("view_dist")

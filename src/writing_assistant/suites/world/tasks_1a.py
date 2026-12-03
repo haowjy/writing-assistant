@@ -47,9 +47,7 @@ import copy
 import json
 
 from writing_assistant.episode import Episode, Event, norm_path, strings
-from fastmcp import Client
-
-from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
+from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
 from writing_assistant.suites import SUBJECT, KindAbout, one_message, paragraphs
 from writing_assistant.suites import script
 from writing_assistant.suites.world import srd
@@ -220,10 +218,12 @@ async def next_dm(ep: Episode, last_reply: str) -> tuple[str, str] | None:
         ep.log(entry["as"], "say", {"text": line}, srd.sees(world, speaker["location"]))
         if ep.actors[DM] != "scripted":
             return DM, line
-        if calls := entry["dm"]["calls"]:
-            async with Client(tool_server(ep, DM, srd.tools)) as client:
-                for call in calls:
-                    await client.call_tool(call["name"], call["arguments"], raise_on_error=False)
+        tools = Tools(ep, DM, srd.tools)
+        for call in entry["dm"]["calls"]:
+            try:
+                tools.call(call["name"], call["arguments"])
+            except ToolRefused:
+                pass  # logged; the scripted narration follows either way
         last_reply = entry["dm"]["narration"]
 
 

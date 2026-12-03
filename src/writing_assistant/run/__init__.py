@@ -52,7 +52,8 @@ from writing_assistant.episode.model import norm_path
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, Task, append_jsonl, local_only
 from writing_assistant.llm.client import AccountError
-from writing_assistant.suites import SUBJECT, SUITES, Services, Suite, play
+from writing_assistant.suites import SUBJECT, Services, Suite, play
+from writing_assistant.suites.registry import SUITES
 
 ROOT = Path(__file__).resolve().parents[3]
 ERRORS_FILE = "errors.jsonl"

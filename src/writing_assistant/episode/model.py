@@ -27,7 +27,6 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
 
 EventKind = Literal["tool", "say", "deliver", "file_write", "world", "decision", "swap"]
 Visibility = Literal["full", "redacted", "existence"]
@@ -72,30 +71,6 @@ class CallRecord:
     finish_reason: str = ""
     reasoning: str = ""  # thinking the host returned beside the reply; saved; replayed only within its delivery
     ext: dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_response(
-        cls, response: ModelResponse, *, request: list[ModelMessage], history: list[ModelMessage] | None = None, **fields: Any,
-    ) -> CallRecord:
-        """Capture the PydanticAI exchange and its reader fields."""
-        usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
-        if (cost := (response.provider_details or {}).get("cost_usd")) is not None:
-            usage["cost_usd"] = cost
-        return cls(
-            **fields,
-            request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
-            model_response=ModelMessagesTypeAdapter.dump_python([response], mode="json")[0],
-            history=None if history is None else ModelMessagesTypeAdapter.dump_python(history, mode="json"),
-            response=(response.text or "").strip(),
-            reasoning=response.thinking or "",
-            tool_calls=[
-                {"id": part.tool_call_id, "name": part.tool_name, "arguments": part.typed_args if part.typed_args is not None else part.args}
-                for part in response.tool_calls
-            ],
-            usage=usage,
-            finish_reason="refusal" if response.finish_reason == "content_filter" else response.finish_reason or "",
-            ext={"served": response.model_name} if response.model_name else {},
-        )
 
 
 @dataclass(frozen=True)

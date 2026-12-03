@@ -26,7 +26,8 @@ from writing_assistant.run import Log, code_version
 from writing_assistant.run.control import Settings, Unplayed, Work, play_groups
 from writing_assistant.run.directory import services_for
 from writing_assistant.run.scoring import judging_profiles, required_judges, score_into
-from writing_assistant.suites import SUITES, listed_rubrics
+from writing_assistant.suites import listed_rubrics
+from writing_assistant.suites.registry import SUITES
 
 
 async def run_world(args: argparse.Namespace) -> int:

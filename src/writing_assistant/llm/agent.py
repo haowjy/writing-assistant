@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from sys import maxsize
+from typing import Any
 
 from pydantic_ai._output import are_tool_call_args_cut_off, incomplete_tool_call_message
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
@@ -24,6 +25,30 @@ from writing_assistant.llm.client import LLMClient
 DEFAULT_MAX_TOKENS = 32768
 # PydanticAI requires an integer retry budget and serializes it in tool errors.
 UNBOUNDED_TOOL_RETRIES = maxsize
+
+
+def _call_record(
+    response: ModelResponse, *, request: list[ModelMessage], history: list[ModelMessage] | None = None, **fields: Any,
+) -> CallRecord:
+    """Capture the PydanticAI exchange and its reader fields."""
+    usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+    if (cost := (response.provider_details or {}).get("cost_usd")) is not None:
+        usage["cost_usd"] = cost
+    return CallRecord(
+        **fields,
+        request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
+        model_response=ModelMessagesTypeAdapter.dump_python([response], mode="json")[0],
+        history=None if history is None else ModelMessagesTypeAdapter.dump_python(history, mode="json"),
+        response=(response.text or "").strip(),
+        reasoning=response.thinking or "",
+        tool_calls=[
+            {"id": part.tool_call_id, "name": part.tool_name, "arguments": part.typed_args if part.typed_args is not None else part.args}
+            for part in response.tool_calls
+        ],
+        usage=usage,
+        finish_reason="refusal" if response.finish_reason == "content_filter" else response.finish_reason or "",
+        ext={"served": response.model_name} if response.model_name else {},
+    )
 
 
 class DeliveryCutoff(RuntimeError):
@@ -52,7 +77,7 @@ class _TracedCompaction(TieredCompaction):
         # The provider adds framing to the outbound request. Persist the agent's messages
         # so restoring history does not add a second copy of that framing.
         messages = ctx.messages
-        record = CallRecord.from_response(
+        record = _call_record(
             response, request=messages[-1:], history=messages[:-1] if self._rewrote else None,
             **self._fields(request_context),
         )
@@ -97,7 +122,7 @@ def traced_compaction(
     budget = client.endpoints[endpoint].get("budget_tokens", 400000)
     compact_at = min(budget, model.context_window or DEFAULT_CONTEXT_WINDOW) - min(max_tokens, 65536)
     def save_summary(ctx, *, request_context, response):
-        record = CallRecord.from_response(response, request=request_context.messages, endpoint=endpoint)
+        record = _call_record(response, request=request_context.messages, endpoint=endpoint)
         record.ext["purpose"] = "compaction"
         save(record)
         return response

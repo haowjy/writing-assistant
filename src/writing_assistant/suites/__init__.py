@@ -1,4 +1,5 @@
-"""Suites: the `Suite` protocol, `Turn`, `play`, `Services`, `Tally` and the `SUITES` registry.
+"""Suites: the `Suite` protocol, `Turn`, `play`, `Services` and `Tally`; `registry.SUITES`
+names every suite.
 
 A suite keeps no state outside the episode. Its `next_delivery()` is one step of the turn
 schedule: given the reply to the last delivery, it does what that reply calls for and names
@@ -8,7 +9,8 @@ reads its place from the episode (`ep.state`, the log), an episode copied when a
 returns continues, through the same `play()`, exactly as the original would have. A suite
 package never imports another suite package; a module file directly in this directory
 (`script.py`, the scripted actors' table; `converse.py`, the conversation step for any number
-of actors) is shared by every suite package and imports none.
+of actors) is shared by every suite package and imports none. Only `registry.py` imports
+them all, so importing one suite loads no other suite's dependencies.
 
 - An actor (an entry in `Episode.actors`) is `scripted`, which the suite's step speaks for,
   or names who plays it by a cast name: `SUBJECT` for the model under test, any other name
@@ -369,10 +371,3 @@ def file_output(ep: Episode, actor: str, path: str) -> str:
     if not text.strip():
         raise NoOutput("empty_output")
     return text
-
-
-# Last, so suite packages can import SUBJECT, Tally and one_message from here.
-from writing_assistant.suites import situations, style  # noqa: E402
-from writing_assistant.suites.world import suite_1a  # noqa: E402
-
-SUITES: dict[str, Suite] = {"1a": suite_1a, "3": style.suite, "situations": situations.suite}

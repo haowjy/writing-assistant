@@ -26,7 +26,8 @@ from writing_assistant.episode.segments import Store, closed_episodes, judging, 
 from writing_assistant.episode.store import RUN_FILE, matches, read_jsonl
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run import ERRORS_FILE
-from writing_assistant.suites import SUBJECT, SUITES, listed_rubrics, mean
+from writing_assistant.suites import SUBJECT, listed_rubrics, mean
+from writing_assistant.suites.registry import SUITES
 
 # The five metrics that get a familiarity gap column (benchmark.md, "The Corpus").
 FAMILIARITY_GAP = ("discriminator_fool_rate", "verifier_match", "pairwise_craft_win", "score_100_endings", "restraint_score")

@@ -1760,6 +1760,12 @@ name = "writing-assistant"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "pydantic" },
+    { name = "regex" },
+]
+
+[package.optional-dependencies]
+bench = [
     { name = "en-core-web-sm" },
     { name = "fastmcp" },
     { name = "httpx" },
@@ -1767,7 +1773,6 @@ dependencies = [
     { name = "numpy" },
     { name = "pydantic-ai-harness" },
     { name = "pydantic-ai-slim", extra = ["anthropic", "openai", "retries"] },
-    { name = "regex" },
     { name = "spacy" },
     { name = "tenacity" },
     { name = "wordfreq" },
@@ -1777,25 +1782,29 @@ dependencies = [
 dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "writing-assistant", extra = ["bench"] },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "en-core-web-sm", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" },
-    { name = "fastmcp", specifier = ">=4.2.6" },
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "httpx2", specifier = ">=2.17.0" },
-    { name = "numpy", specifier = ">=2.0" },
-    { name = "pydantic-ai-harness", specifier = ">=0.77.0" },
-    { name = "pydantic-ai-slim", extras = ["anthropic", "openai", "retries"], specifier = ">=2.77.0" },
+    { name = "en-core-web-sm", marker = "extra == 'bench'", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" },
+    { name = "fastmcp", marker = "extra == 'bench'", specifier = ">=4.2.6" },
+    { name = "httpx", marker = "extra == 'bench'", specifier = ">=0.27" },
+    { name = "httpx2", marker = "extra == 'bench'", specifier = ">=2.17.0" },
+    { name = "numpy", marker = "extra == 'bench'", specifier = ">=2.0" },
+    { name = "pydantic", specifier = ">=2.12" },
+    { name = "pydantic-ai-harness", marker = "extra == 'bench'", specifier = ">=0.77.0" },
+    { name = "pydantic-ai-slim", extras = ["anthropic", "openai", "retries"], marker = "extra == 'bench'", specifier = ">=2.77.0" },
     { name = "regex", specifier = ">=2024.11" },
-    { name = "spacy", specifier = ">=3.8,<3.9" },
-    { name = "tenacity", specifier = ">=9.2.1" },
-    { name = "wordfreq", specifier = ">=3.1" },
+    { name = "spacy", marker = "extra == 'bench'", specifier = ">=3.8,<3.9" },
+    { name = "tenacity", marker = "extra == 'bench'", specifier = ">=9.2.1" },
+    { name = "wordfreq", marker = "extra == 'bench'", specifier = ">=3.1" },
 ]
+provides-extras = ["bench"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
+    { name = "writing-assistant", extras = ["bench"] },
 ]

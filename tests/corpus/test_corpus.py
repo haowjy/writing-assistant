@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import httpx
 import numpy as np
 import pytest
-from fastmcp import Client
 
 from writing_assistant.corpus import Corpus, Work
 from writing_assistant.corpus.authors import K_VALUES, partition_author_corpus
@@ -19,7 +18,7 @@ from writing_assistant.corpus.release import export_public, stage_sync
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import JudgmentBatch, Store
 from writing_assistant.episode.store import local_only, split_of
-from writing_assistant.episode.tools import tool_server
+from writing_assistant.episode.tools import Tools
 
 VOCAB = [f"w{i}" for i in range(2000)]
 
@@ -176,9 +175,9 @@ async def test_overlap_separates_context_from_memorization(tmp_path):
 
     # The subject recites a chapter it was never shown, saves it and reads it back: its own
     # file is not context, so the recitation still counts as memorization.
-    async with Client(tool_server(ep, "writer")) as client:
-        await client.call_tool("write", {"path": "draft.md", "text": unseen})
-        await client.call_tool("read", {"path": "draft.md"})
+    tools = Tools(ep, "writer")
+    tools.call("write", {"path": "draft.md", "text": unseen})
+    tools.call("read", {"path": "draft.md"})
     recited = corpus.overlap(unseen, ep)
     assert recited["context_copy"] == (0, 0.0)
     assert recited["memorization"][1] == 1.0 and recited["memorization"][0] > 300 and corpus.flag(recited)

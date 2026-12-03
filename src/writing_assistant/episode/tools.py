@@ -1,18 +1,25 @@
-"""Per-actor MCP workspace. Paths hidden by the ACL look missing."""
+"""Per-actor workspace tools. Paths hidden by the ACL look missing.
+
+`Tools` serves an actor's allowed tools without MCP: OpenAI-style schemas from the
+functions' signatures, and calls validated and logged as `tool` events. `tool_server` puts
+the same `Tools` behind FastMCP for PydanticAI; only it imports `fastmcp`.
+"""
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import regex
-from fastmcp import FastMCP
-from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
-from fastmcp.server.middleware import Middleware
-from pydantic import Field, StrictStr
+from pydantic import Field, StrictStr, TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 
 from writing_assistant.episode.model import Episode, norm_path
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 ToolFactory = Callable[[Episode, str], tuple[Callable, ...]]
 Nonempty = Annotated[StrictStr, Field(min_length=1)]
@@ -22,32 +29,78 @@ GREP_LIMIT = 50
 GREP_SECONDS = 2.0
 
 
-class _ToolEvents(Middleware):
-    def __init__(self, ep: Episode, actor: str) -> None:
+class ToolRefused(Exception):
+    """A call that never ran: unknown tool or invalid arguments. Already logged."""
+
+
+class _Untitled(GenerateJsonSchema):
+    # Pydantic titles every parameter after its name; MCP schemas carry none.
+    def field_title_should_be_set(self, schema) -> bool:
+        return False
+
+
+class Tools:
+    """The tools `actor` is allowed: workspace tools plus a suite's `extra`."""
+
+    def __init__(self, ep: Episode, actor: str, extra: ToolFactory | None = None) -> None:
         self.ep, self.actor = ep, actor
+        allowed = set(ep.actor_tools.get(actor, ()))
+        fns = (*_workspace(ep, actor), *(extra(ep, actor) if extra else ()))
+        self._fns = {fn.__name__: fn for fn in fns if fn.__name__ in allowed}
+        self._args = {name: TypeAdapter(fn) for name, fn in self._fns.items()}
 
-    async def on_call_tool(self, context, call_next):
-        call = context.message
-        try:
-            result = await call_next(context)
-        except (NotFoundError, ToolError, ValidationError) as exc:
-            self._log(call, {"ok": False, "error": str(exc)})
-            raise
-        self._log(call, result.structured_content)
-        return result
+    def schemas(self) -> list[dict[str, Any]]:
+        """OpenAI function-tool schemas, in registration order."""
+        out = []
+        for name, fn in self._fns.items():
+            parameters = self._args[name].json_schema(schema_generator=_Untitled)
+            parameters.pop("title", None)
+            out.append({"type": "function", "function": {
+                "name": name, "description": inspect.getdoc(fn) or "", "parameters": parameters,
+            }})
+        return out
 
-    def _log(self, call, result: dict) -> None:
-        self.ep.log(self.actor, "tool", {
-            "name": call.name, "args": call.arguments or {}, "result": result,
-        }, {self.actor: "full"})
+    def call(self, name: str, arguments: Any) -> dict:
+        """Run one call and log it. A refusal the tool returns is a result; a call that
+        cannot run raises ToolRefused."""
+        if name not in self._fns:
+            error = f"Unknown tool: {name!r}"
+        elif not isinstance(arguments, dict):
+            error = "arguments must be a JSON object"
+        else:
+            try:
+                result = self._args[name].validate_python(arguments)
+            except ValidationError as exc:
+                error = f"Input validation error for {name!r}: {exc}"
+            else:
+                self._log(name, arguments, result)
+                return result
+        self._log(name, arguments, _err(error))
+        raise ToolRefused(error)
+
+    def _log(self, name: str, arguments: Any, result: dict) -> None:
+        self.ep.log(self.actor, "tool", {"name": name, "args": arguments or {}, "result": result}, {self.actor: "full"})
 
 
 def tool_server(ep: Episode, actor: str, extra: ToolFactory | None = None) -> FastMCP:
-    server = FastMCP("episode", middleware=[_ToolEvents(ep, actor)])
-    allowed = set(ep.actor_tools.get(actor, ()))
-    for fn in (*_workspace(ep, actor), *(extra(ep, actor) if extra else ())):
-        if fn.__name__ in allowed:
-            server.tool(fn)
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+    from fastmcp.tools import Tool, ToolResult
+
+    tools = Tools(ep, actor, extra)
+
+    class _Call(Tool):
+        async def run(self, arguments: dict[str, Any]) -> ToolResult:
+            try:
+                return ToolResult(structured_content=tools.call(self.name, arguments))
+            except ToolRefused as exc:
+                raise ToolError(str(exc)) from None
+
+    server = FastMCP("episode")
+    for schema in tools.schemas():
+        fn = schema["function"]
+        server.add_tool(_Call(name=fn["name"], description=fn["description"], parameters=fn["parameters"],
+                              output_schema={"type": "object", "additionalProperties": True}))
     return server
 
 

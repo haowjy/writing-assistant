@@ -71,8 +71,11 @@ Two rules live in `run/`:
   Thinking goes back only within the same delivery and never counts as the reply. `report --baseline`
   refuses two runs whose episodes used a cast name, other than `subject`, played by
   different models; the page's side-by-side screen does not check.
-- Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server is
-  in process and exposes only that actor's tools. All actors use the task kind's temperature
+- Every model actor uses one PydanticAI agent per episode and actor. Its FastMCP server
+  (`episode.tools.tool_server`) is in process and exposes only that actor's tools. The
+  server is a shell over `episode.tools.Tools`, which builds the schemas from the tool
+  functions' signatures and validates and logs every call; a trainer drives `Tools`
+  directly, without MCP. All actors use the task kind's temperature
   (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
   context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
   A cutoff in text keeps the partial reply; an incomplete tool call stops the episode.
@@ -88,7 +91,8 @@ on `conversation_end`, on an empty script or when every actor was passed over
 (`state["converse"]["ended"]`). A delivery to an actor that is not the subject's that leaves
 the episode truncated fails it, so its row is `skipped`. Only round robin is built. Suite 1a
 keeps its own two schedules until it goes. A module file directly under `suites/` is shared
-by every suite package and imports none.
+by every suite package and imports none, except `suites/registry.py` (`SUITES`), which
+imports them all.
 
 `suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
 conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
@@ -96,6 +100,13 @@ conversation step. A row names the actors, briefs, allowed files, request, and t
 a task on a world's files. The suite declares no book-text fields. `master/` proposes situations with read-only
 access to a checkpoint, and picks which played continuation to follow from its file changes
 and dialogue. It does not use `test` or `local_dev` worlds.
+
+**Packaging.** The core dependencies are `pydantic` and `regex` only, so a trainer (Halo
+pins `openai<2` and `mcp<2`) installs the package without conflicts. Everything else
+(PydanticAI, FastMCP, spaCy, httpx, numpy, ...) is the `bench` extra, which the `dev` group
+includes. Importing `episode`, `episode.store`, `suites.converse` or `suites.situations`
+must not load a `bench` dependency; import those lazily or from modules the core never
+reaches. `wa-bench` needs `bench`.
 
 Run tests with
 `CUDA_VISIBLE_DEVICES= uv run pytest` (no test may touch the network or a GPU); the fakes in

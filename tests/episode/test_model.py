@@ -2,10 +2,8 @@ import copy
 import time
 
 import pytest
-from fastmcp import Client
-
 from writing_assistant.episode import CallRecord, Episode
-from writing_assistant.episode.tools import tool_server
+from writing_assistant.episode.tools import Tools
 
 WS = ["read", "write", "edit", "grep", "list_files"]
 
@@ -39,25 +37,22 @@ def test_view_masks_events_and_hides_acl_files():
         assert not ep.readable("pc", alias)
 
 
-async def test_acl_hides_files_from_every_workspace_tool():
+def test_acl_hides_files_from_every_workspace_tool():
     ep = _ep(files={"notes.md": "the key", "secrets.json": "the key is red"},
              file_revs={"notes.md": 1, "secrets.json": 1},
              state={"file_acl": {"secrets.json": ["dm"]}}, actor_tools={"pc": WS})
-    async with Client(tool_server(ep, "pc")) as client:
-        async def call(name, args):
-            return (await client.call_tool(name, args)).data
-
-        missing = await call("read", {"path": "secrets.json"})
-        nofile = await call("read", {"path": "nope.json"})
-        assert missing == nofile | {"error": "no such file: secrets.json"}
-        assert not (await call("read", {"path": "./secrets.json"}))["ok"]
-        grep = await call("grep", {"pattern": "key"})
-        assert [m["path"] for m in grep["matches"]] == ["notes.md"]
-        listing = await call("list_files", {})
-        assert [f["path"] for f in listing["files"]] == ["notes.md"]
-        for tool, args in [("write", {"path": "secrets.json", "text": "x"}),
-                           ("edit", {"path": "secrets.json", "old": "red", "new": "blue"})]:
-            assert not (await call(tool, args))["ok"]
+    call = Tools(ep, "pc").call
+    missing = call("read", {"path": "secrets.json"})
+    nofile = call("read", {"path": "nope.json"})
+    assert missing == nofile | {"error": "no such file: secrets.json"}
+    assert not call("read", {"path": "./secrets.json"})["ok"]
+    grep = call("grep", {"pattern": "key"})
+    assert [m["path"] for m in grep["matches"]] == ["notes.md"]
+    listing = call("list_files", {})
+    assert [f["path"] for f in listing["files"]] == ["notes.md"]
+    for tool, args in [("write", {"path": "secrets.json", "text": "x"}),
+                       ("edit", {"path": "secrets.json", "old": "red", "new": "blue"})]:
+        assert not call(tool, args)["ok"]
     assert ep.files["secrets.json"] == "the key is red"
 
 
@@ -89,14 +84,14 @@ def _world_tools(ep, actor):
     return (hurt,)
 
 
-async def test_fork_tool_calls_never_reach_parent():
+def test_fork_tool_calls_never_reach_parent():
     parent = _big_episode(10)
     before = copy.deepcopy(parent)
     child = parent.fork("twin")
-    async with Client(tool_server(child, "w", _world_tools)) as client:
-        await client.call_tool("hurt", {"who": "orc"})
-        await client.call_tool("read", {"path": "ch0.md"})
-        await client.call_tool("write", {"path": "ch0.md", "text": "new"})
+    tools = Tools(child, "w", _world_tools)
+    tools.call("hurt", {"who": "orc"})
+    tools.call("read", {"path": "ch0.md"})
+    tools.call("write", {"path": "ch0.md", "text": "new"})
     child.deliver("w", "go on")
     child.calls.append(CallRecord(actor="w", turn_idx=0))
     child.actor_tools["w"].append("grep")

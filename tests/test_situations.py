@@ -10,7 +10,8 @@ from writing_assistant import cli
 from writing_assistant.run import directory
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import Store, _unpack
-from writing_assistant.suites import SUBJECT, SUITES, one_message
+from writing_assistant.suites import SUBJECT, one_message
+from writing_assistant.suites.registry import SUITES
 
 KB = "The harbour town of Sel. " * 400
 

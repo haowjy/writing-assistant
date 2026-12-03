@@ -34,7 +34,8 @@ from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import LOG_FILE, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
 from writing_assistant.run.directory import Refused, identity, open_run, record_usage, services_for
-from writing_assistant.suites import SUITES, Services
+from writing_assistant.suites import Services
+from writing_assistant.suites.registry import SUITES
 
 
 @dataclass(frozen=True)

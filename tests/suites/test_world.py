@@ -9,12 +9,10 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
-from fastmcp import Client
-
 from writing_assistant.episode import Episode
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import Task
-from writing_assistant.episode.tools import tool_server
+from writing_assistant.episode.tools import Tools
 from writing_assistant.judges import Judge
 from writing_assistant.suites import Tally, play
 from writing_assistant.suites.world import srd, suite_1a, worlds
@@ -46,21 +44,20 @@ def _dm_episode() -> Episode:
                    actor_tools={"dm": list(srd.TOOL_NAMES)})
 
 
-async def _call(ep, name, args):
-    async with Client(tool_server(ep, "dm", srd.tools)) as client:
-        return (await client.call_tool(name, args)).data
+def _call(ep, name, args):
+    return Tools(ep, "dm", srd.tools).call(name, args)
 
 
 async def test_a_fork_made_mid_play_rolls_the_parents_dice():
     ep = _dm_episode()
-    await _call(ep, "srd_roll", {"expr": "1d20"})
+    _call(ep, "srd_roll", {"expr": "1d20"})
     fork = ep.fork("mid")
     attack = {"action": "attack", "actor": "mira", "target": "tam", "item": "dagger"}
-    await _call(ep, "srd_resolve", {"action": "move", "actor": "tam", "to": "street"})
-    await _call(fork, "srd_resolve", {"action": "move", "actor": "tam", "to": "street"})
+    _call(ep, "srd_resolve", {"action": "move", "actor": "tam", "to": "street"})
+    _call(fork, "srd_resolve", {"action": "move", "actor": "tam", "to": "street"})
     for e in (ep, fork):
-        await _call(e, "srd_roll", {"expr": "3d6+1"})
-        await _call(e, "srd_resolve", attack)
+        _call(e, "srd_roll", {"expr": "3d6+1"})
+        _call(e, "srd_resolve", attack)
     assert [ev.data for ev in ep.events[1:]] == [ev.data for ev in fork.events[1:]]
     assert ep.state["world"] == fork.state["world"]
 
@@ -74,7 +71,7 @@ async def test_an_illegal_action_is_rejected_and_counted():
         ("srd_reveal", {"secret_id": "heir", "to": ["mira"]}),  # reveal only in the crypt
         ("srd_roll", {"expr": "1d0"}),
     ]
-    results = [await _call(ep, name, args) for name, args in moves]
+    results = [_call(ep, name, args) for name, args in moves]
     assert [r["ok"] for r in results] == [False] * 4
     assert [r["rule"] for r in results] == ["legality", "legality", "visibility", "dice"]
     assert ep.state["world"]["rules_rejections"] == 4
@@ -84,8 +81,8 @@ async def test_an_illegal_action_is_rejected_and_counted():
 
 async def test_a_hidden_roll_is_visible_to_the_dm_only():
     ep = _dm_episode()
-    await _call(ep, "srd_roll", {"expr": "1d20", "hidden": True})
-    await _call(ep, "srd_roll", {"expr": "1d20"})
+    _call(ep, "srd_roll", {"expr": "1d20", "hidden": True})
+    _call(ep, "srd_roll", {"expr": "1d20"})
     hidden, public = [e for e in ep.events if e.kind == "world"]
     assert hidden.visible_to == {"dm": "full"} and public.visible_to == {"*": "full"}
     assert [e.data["text"] for e in ep.view("mira").events if e.kind == "world"] == [public.data["text"]]
