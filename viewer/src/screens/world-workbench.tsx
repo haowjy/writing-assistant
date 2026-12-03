@@ -160,14 +160,14 @@ export function WorldWorkbench({
     })
   }
 
-  // Keyboard shortcuts: j/k step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
+  // Keyboard shortcuts: j/k or ]/[ step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return
-      if (e.key === "j" && currentIdx >= 0 && currentIdx < siblings.length - 1) {
+      if ((e.key === "j" || e.key === "]") && currentIdx >= 0 && currentIdx < siblings.length - 1) {
         e.preventDefault()
         goRollout(siblings[currentIdx + 1].ep_id)
-      } else if (e.key === "k" && currentIdx > 0) {
+      } else if ((e.key === "k" || e.key === "[") && currentIdx > 0) {
         e.preventDefault()
         goRollout(siblings[currentIdx - 1].ep_id)
       } else if (e.key === "t") {

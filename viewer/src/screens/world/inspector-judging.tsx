@@ -67,6 +67,61 @@ export function JudgeProfilePicker({
   )
 }
 
+function humanNotScored(text: string | null | undefined, profile: string | null | undefined): string {
+  if (!text) return profile ? `Not judged yet under '${profile}'.` : "Not judged yet."
+  const trimmed = text.trim()
+  if (/^no score row under the judge profile/i.test(trimmed)) {
+    return profile ? `Not judged yet under '${profile}'.` : "Not judged yet."
+  }
+  return trimmed
+}
+
+function unscoredExplanation(reason: string): string {
+  if (reason === "unverified_citation") {
+    return "Not scored: its citations could not be checked against the rollout."
+  }
+  return `Not scored: ${readable(reason).toLowerCase()}.`
+}
+
+function formatFindingForFeedback({
+  worldName,
+  epId,
+  rubricTitle,
+  rubricFilePath,
+  finding,
+  actorNames,
+}: {
+  worldName: string
+  epId: string
+  rubricTitle: string
+  rubricFilePath: string | null
+  finding: Judgment
+  actorNames: Record<string, string>
+}): string {
+  const lines: string[] = [
+    `**World:** ${worldName} · **Rollout:** \`${epId}\``,
+    `**Rubric:** ${rubricTitle}${rubricFilePath ? ` (\`${rubricFilePath}\`)` : ""}`,
+    `**Finding:** ${readable(finding.criterion ?? finding.metric)}${finding.actor ? ` (${actorName(finding.actor, actorNames)})` : ""} — **${findingResultText(finding)}**`,
+  ]
+  if (finding.unscored) {
+    lines.push(unscoredExplanation(finding.unscored))
+  }
+  if (finding.summary) {
+    lines.push(`> ${finding.summary}`)
+  }
+  for (const cite of finding.turn_cites ?? []) {
+    lines.push(`- Turn ${cite.turn + 1}: “${cite.quote}”${cite.note ? ` — ${cite.note}` : ""}`)
+    if (!cite.turn_exists) lines.push(`  - Warning: rollout has no turn ${cite.turn + 1}`)
+    for (const u of cite.unbacked) {
+      lines.push(`  - Warning (${u.in_thinking ? "only in thinking" : "not in rollout"}): “${u.quote}”`)
+    }
+  }
+  for (const ref of finding.evidence_refs ?? []) {
+    lines.push(`- File: \`${ref.path}\` (save ${ref.revision})`)
+  }
+  return lines.join("\n")
+}
+
 export function InspectorJudging({
   worldName,
   epId,
@@ -189,7 +244,7 @@ export function InspectorJudging({
 
       {rubricSections.length === 0 && errorGroups.length === 0 ? (
         <p className="rounded-md border border-dashed px-3 py-3 text-xs text-muted-foreground">
-          {episode.score.not_scored || "No findings recorded under this profile."}
+          {humanNotScored(episode.score.not_scored, family.profile)}
         </p>
       ) : (
         <div className="space-y-4">
@@ -248,6 +303,10 @@ export function InspectorJudging({
                     {rubricFindings.map((finding) => (
                       <FindingCard
                         key={finding.id}
+                        worldName={worldName}
+                        epId={epId}
+                        rubricTitle={title}
+                        rubricFilePath={doc ? rubricPath(rubric, doc) : null}
                         finding={finding}
                         highlighted={highlightedFindingId === finding.id}
                         actorNames={episode.actor_names}
@@ -289,6 +348,10 @@ function resolveFileRevision(workspace: WorkspaceHistory, path: string, revision
 }
 
 function FindingCard({
+  worldName,
+  epId,
+  rubricTitle,
+  rubricFilePath,
   finding,
   highlighted,
   actorNames,
@@ -296,6 +359,10 @@ function FindingCard({
   onJumpToTurn,
   onSelectFile,
 }: {
+  worldName: string
+  epId: string
+  rubricTitle: string
+  rubricFilePath: string | null
   finding: Judgment
   highlighted: boolean
   actorNames: Record<string, string>
@@ -304,6 +371,21 @@ function FindingCard({
   onSelectFile: (path: string) => void
 }) {
   const [openFileKey, setOpenFileKey] = useState<string | null>(null)
+  const [copiedFinding, setCopiedFinding] = useState(false)
+  const copyFeedback = () => {
+    const text = formatFindingForFeedback({
+      worldName,
+      epId,
+      rubricTitle,
+      rubricFilePath,
+      finding,
+      actorNames,
+    })
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedFinding(true)
+      window.setTimeout(() => setCopiedFinding(false), 1500)
+    })
+  }
   const scope =
     finding.covers && typeof finding.covers === "object" && "turn" in finding.covers
       ? `Turn ${finding.covers.turn + 1}`
@@ -355,12 +437,44 @@ function FindingCard({
           </div>
         </div>
 
-        <Badge
-          variant="outline"
-          className={`shrink-0 font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(finding)}`}
-        >
-          {findingResultText(finding)}
-        </Badge>
+        <div className="flex shrink-0 items-center gap-1">
+          {finding.unscored ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant="outline"
+                  className={`cursor-help font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(finding)}`}
+                >
+                  {findingResultText(finding)}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">
+                {unscoredExplanation(finding.unscored)}
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <Badge
+              variant="outline"
+              className={`font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(finding)}`}
+            >
+              {findingResultText(finding)}
+            </Badge>
+          )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="size-6 text-muted-foreground hover:text-foreground"
+                onClick={copyFeedback}
+                aria-label="Copy finding for rubric or environment feedback"
+              >
+                {copiedFinding ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Copy finding context for judge / env feedback</TooltipContent>
+          </Tooltip>
+        </div>
       </div>
 
       {finding.summary && (

@@ -932,6 +932,38 @@ export function WorldOverview({
                                     <TableCell onClick={(e) => e.stopPropagation()}>
                                       {rollouts.length === 0 ? (
                                         <span className="text-xs text-muted-foreground">Not run yet</span>
+                                      ) : rollouts.length > 8 ? (
+                                        (() => {
+                                          const completed = rollouts.filter((r) => r.status === "completed").length
+                                          const outliers = rollouts
+                                            .map((r, idx) => ({ r, idx }))
+                                            .filter(({ r }) => r.status !== "completed" || rolloutHasJudgeError(r))
+                                            .slice(0, 6)
+                                          return (
+                                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                              <span className="font-mono text-muted-foreground tabular-nums">
+                                                {completed}/{rollouts.length} ok
+                                              </span>
+                                              {outliers.map(({ r, idx }) => (
+                                                <Tooltip key={r.ep_id}>
+                                                  <TooltipTrigger asChild>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => openRollout(r.ep_id)}
+                                                      className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-[11px] transition-colors hover:bg-muted ${
+                                                        rolloutHasJudgeError(r) ? "border-destructive/50" : "border-border"
+                                                      }`}
+                                                    >
+                                                      <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
+                                                      <span>{rolloutLabel(r.ep_id, idx)}</span>
+                                                    </button>
+                                                  </TooltipTrigger>
+                                                  <TooltipContent>{rolloutTooltipText(r, idx)}</TooltipContent>
+                                                </Tooltip>
+                                              ))}
+                                            </div>
+                                          )
+                                        })()
                                       ) : (
                                         <div className="flex flex-wrap items-center gap-1">
                                           {rollouts.map((r, idx) => {
