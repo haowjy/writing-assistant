@@ -56,8 +56,7 @@ class _Draft(_DraftModel):
     title: _Text
     tags: list[_Text] = Field(min_length=1, max_length=5)
     request: _Text = Field(description="The opening line spoken to the other actors.")
-    opening: _ActorId = Field(description="ID of the actor who speaks the request.")
-    actors: list[_Actor] = Field(min_length=2)
+    actors: list[_Actor] = Field(min_length=2, description="Actors in speaking order; include a subject.")
     script: list[_Line] = Field(default_factory=list, description="Scripted follow-up lines; do not repeat the request.")
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
     save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
@@ -131,17 +130,16 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
     actors = {spec.id: spec for spec in draft.actors}
     if len(actors) != len(draft.actors):
         raise ValueError("actor IDs must be distinct")
-    if draft.opening not in actors:
-        raise ValueError("opening must name an actor ID")
     subjects = {a for a, spec in actors.items() if spec.cast == "subject"}
-    if not subjects - {draft.opening}:
-        raise ValueError("include a subject actor who can answer the opening")
+    if not subjects:
+        raise ValueError("at least one actor must have cast subject")
+    opening = next((a for a in actors if a not in subjects), next(iter(actors)))
     if len(subjects) == 1 and len(draft.script) < 1:
         raise ValueError("a single subject needs a scripted follow-up")
     for entry in draft.script:
         if entry.to is not None and (not entry.to or set(entry.to) - actors.keys()
                                      or any(actors[a].cast == "scripted" for a in entry.to)):
-            raise ValueError("scripted lines may only address subject actor IDs")
+            raise ValueError(f"scripted lines may only address these subject actor IDs: {', '.join(sorted(subjects))}")
     if set(draft.rubrics) - Situations.rubrics.keys():
         raise ValueError(f"rubrics must come from {', '.join(Situations.rubrics)}")
     if len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
@@ -164,6 +162,7 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
             raise ValueError("at least one subject must be able to write the save_to path")
     payload = draft.model_dump(exclude_none=True, exclude={"actors", "save_to"}) | {
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
+        "opening": opening,
         "source_group": world,
     }
     if draft.save_to:
@@ -243,8 +242,8 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
         f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
         f"Create one {kind} situation in {world}. {ABOUT[kind].tests} "
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
-        "Use actor IDs in opening and script addresses. With one subject, use a scripted author "
-        "or scene partner with a follow-up. Leave reads empty except for restricted files that actor should know. "
+        "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
+        "Use subject IDs in script addresses. Use reads only for restricted files that actor should know. "
         f"Rubrics: {', '.join(Situations.rubrics)}."
     )
     return row
