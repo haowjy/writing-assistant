@@ -718,14 +718,20 @@ function JudgeInputInspector({
                 </CollapsibleTrigger>
                 <CollapsibleContent className="space-y-2.5 border-t p-2.5 text-xs">
                   {call.reasoning?.trim() && (
-                    <details>
-                      <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground hover:text-foreground">
-                        Reasoning ({formatCharsCompact(call.reasoning.length)} chars)
-                      </summary>
-                      <pre className="mt-1.5 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
-                        {call.reasoning}
-                      </pre>
-                    </details>
+                    <Collapsible className="group/jreason">
+                      <CollapsibleTrigger className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                        <ChevronDown
+                          className="size-3 -rotate-90 transition-transform group-data-[state=open]/jreason:rotate-0"
+                          aria-hidden="true"
+                        />
+                        <span>Reasoning ({formatCharsCompact(call.reasoning.length)} chars)</span>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent>
+                        <pre className="mt-1.5 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
+                          {call.reasoning}
+                        </pre>
+                      </CollapsibleContent>
+                    </Collapsible>
                   )}
                   {call.tool_calls.length > 0 && (
                     <div className="space-y-1.5">
@@ -750,14 +756,20 @@ function JudgeInputInspector({
                       {call.response}
                     </pre>
                   )}
-                  <details>
-                    <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-                      Raw JSON
-                    </summary>
-                    <pre className="mt-1.5 max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-                      {JSON.stringify(call, null, 2)}
-                    </pre>
-                  </details>
+                  <Collapsible className="group/jraw">
+                    <CollapsibleTrigger className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground">
+                      <ChevronDown
+                        className="size-3 -rotate-90 transition-transform group-data-[state=open]/jraw:rotate-0"
+                        aria-hidden="true"
+                      />
+                      <span>Raw JSON</span>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent>
+                      <pre className="mt-1.5 max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+                        {JSON.stringify(call, null, 2)}
+                      </pre>
+                    </CollapsibleContent>
+                  </Collapsible>
                 </CollapsibleContent>
               </Collapsible>
             )

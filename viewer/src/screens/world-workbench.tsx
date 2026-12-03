@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
   Brain,
+  ChevronDown,
   ChevronRight,
   Columns2,
   Eye,
@@ -25,6 +26,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Toggle } from "@/components/ui/toggle"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { rolloutQuery, type World, type WorldRollout, type WorldSituation } from "@/lib/api"
 import type { WorldRolloutTab, WorldSearch } from "@/router"
@@ -258,13 +260,14 @@ export function WorldWorkbench({
             {world && world.situations.length > 1 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 min-w-0 gap-1 px-1.5 text-xs font-medium text-foreground"
                   >
                     <span className="truncate">{title}</span>
-                    <span className="shrink-0 text-[10px] text-muted-foreground">▾</span>
-                  </button>
+                    <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-72">
                   <DropdownMenuLabel className="text-xs">Switch situation</DropdownMenuLabel>
@@ -360,16 +363,17 @@ export function WorldWorkbench({
             {hasAnyThinking && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button
-                    variant={showThinking ? "secondary" : "outline"}
-                    size="xs"
+                  <Toggle
+                    variant="outline"
+                    size="sm"
                     className="h-7 gap-1 px-2 text-xs"
-                    onClick={() => setShowThinking((v) => !v)}
-                    aria-pressed={showThinking}
+                    pressed={showThinking}
+                    onPressedChange={setShowThinking}
+                    aria-label="Show thinking inline"
                   >
                     <Brain className="size-3.5" aria-hidden="true" />
                     <span className="hidden md:inline">Thinking</span>
-                  </Button>
+                  </Toggle>
                 </TooltipTrigger>
                 <TooltipContent>Show thinking inline (t)</TooltipContent>
               </Tooltip>

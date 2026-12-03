@@ -4,8 +4,10 @@ import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Toggle } from "@/components/ui/toggle"
 import { callQuery, type Episode, type RawCallPart } from "@/lib/api"
 import {
   actorName,
@@ -110,15 +112,17 @@ export function InspectorCall({
           </SelectContent>
         </Select>
 
-        <Button
-          variant={fullContext ? "secondary" : "outline"}
-          size="xs"
+        <Toggle
+          variant="outline"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          pressed={fullContext}
           disabled={activeIdx === null}
-          onClick={() => setFullContext((v) => !v)}
+          onPressedChange={setFullContext}
           title="Load the full replayed message history sent to the model on this call"
         >
           Full context
-        </Button>
+        </Toggle>
 
         <Button
           variant="outline"
@@ -219,14 +223,22 @@ export function InspectorCall({
               )
             })()}
             {data.history !== null && (
-              <details>
-                <summary className="cursor-pointer text-xs font-medium">Compacted history</summary>
-                <ol className="mt-2 space-y-2">
-                  {data.history.flatMap((message) => message.parts).map((part, i) => (
-                    <RawPartCard key={i} part={part} />
-                  ))}
-                </ol>
-              </details>
+              <Collapsible className="group/hist">
+                <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                  <ChevronDown
+                    className="size-3.5 -rotate-90 transition-transform group-data-[state=open]/hist:rotate-0"
+                    aria-hidden="true"
+                  />
+                  <span>Compacted history</span>
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <ol className="mt-2 space-y-2">
+                    {data.history.flatMap((message) => message.parts).map((part, i) => (
+                      <RawPartCard key={i} part={part} />
+                    ))}
+                  </ol>
+                </CollapsibleContent>
+              </Collapsible>
             )}
           </>
         )}
@@ -301,24 +313,24 @@ function ModelOutputSection({
       )}
 
       {reasoning?.trim() && (
-        <div className="rounded-md border bg-card text-xs">
-          <button
-            type="button"
-            onClick={() => setShowReasoning((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
-          >
+        <Collapsible
+          open={showReasoning}
+          onOpenChange={setShowReasoning}
+          className="rounded-md border bg-card text-xs"
+        >
+          <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground">
             <span>Reasoning ({formatCharsCompact(reasoning.length)} chars)</span>
             <ChevronDown
               className={`size-3.5 transition-transform ${showReasoning ? "rotate-180" : ""}`}
               aria-hidden="true"
             />
-          </button>
-          {showReasoning && (
+          </CollapsibleTrigger>
+          <CollapsibleContent>
             <pre className="max-h-72 overflow-auto border-t p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground">
               {reasoning}
             </pre>
-          )}
-        </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
     </div>
   )

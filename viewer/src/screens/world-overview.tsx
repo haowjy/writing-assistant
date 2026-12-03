@@ -251,7 +251,7 @@ export function WorldOverview({
       <WorldTopBar
         left={
           <>
-            {worlds.length > 0 ? (
+            {worlds.length > 1 ? (
               <Select
                 value={worldName}
                 onValueChange={(v) => navigate({ to: FROM, params: { world: v } })}
@@ -272,7 +272,7 @@ export function WorldOverview({
                 </SelectContent>
               </Select>
             ) : (
-              <span className="truncate text-sm font-semibold tracking-tight text-foreground">
+              <span className="truncate px-1 text-sm font-semibold tracking-tight text-foreground">
                 {worldName}
               </span>
             )}
@@ -298,27 +298,28 @@ export function WorldOverview({
                   /
                 </span>
 
-                {/* Clean lineage breadcrumb + quick state switcher */}
-                <DropdownMenu>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
-                          aria-label="Switch world state"
-                        >
-                          <span className="truncate">{lineageText}</span>
-                          <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                    </TooltipTrigger>
-                    <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
-                  </Tooltip>
-                  <DropdownMenuContent align="start" className="w-72">
-                    <DropdownMenuLabel>World states</DropdownMenuLabel>
-                    <DropdownMenuSeparator />
+                {/* Clean lineage breadcrumb + quick state switcher when > 1 state */}
+                {states.length > 1 ? (
+                  <DropdownMenu>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
+                            aria-label="Switch world state"
+                          >
+                            <span className="truncate">{lineageText}</span>
+                            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                      </TooltipTrigger>
+                      <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
+                    </Tooltip>
+                    <DropdownMenuContent align="start" className="w-72">
+                      <DropdownMenuLabel>World states</DropdownMenuLabel>
+                      <DropdownMenuSeparator />
                       {states.map((st) => {
                         const isCur = st.ep_id === activeState.ep_id
                         const name = st.kind === "root" ? "Initial state" : stateLabel(st, data)
@@ -344,6 +345,16 @@ export function WorldOverview({
                       })}
                     </DropdownMenuContent>
                   </DropdownMenu>
+                ) : (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="max-w-72 cursor-help truncate px-1 text-xs font-medium text-foreground">
+                        {lineageText}
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
+                  </Tooltip>
+                )}
 
                 {states.length > 1 && (
                   <Button

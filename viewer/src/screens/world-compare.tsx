@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -500,15 +501,17 @@ export function WorldCompare({
                       </Select>
                     </div>
                   )}
-                  <Button
-                    variant={showThinking ? "secondary" : "outline"}
-                    size="xs"
+                  <Toggle
+                    variant="outline"
+                    size="sm"
                     className="h-7 gap-1 px-2 text-xs"
-                    onClick={() => setShowThinking((v) => !v)}
+                    pressed={showThinking}
+                    onPressedChange={setShowThinking}
+                    aria-label="Show thinking inline"
                   >
                     <Brain className="size-3.5" aria-hidden="true" />
                     Thinking
-                  </Button>
+                  </Toggle>
                 </>
               )}
             </div>
