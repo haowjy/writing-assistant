@@ -35,6 +35,7 @@ export function JudgeProfilePicker({
   profiles: string[]
   onSelect: (profile: string) => void
 }) {
+  if (profiles.length <= 1) return null
   return (
     <div className="flex items-center justify-between gap-2">
       <Tooltip>
@@ -46,22 +47,18 @@ export function JudgeProfilePicker({
         </TooltipTrigger>
         <TooltipContent>Named set of judge models and rubrics run over these rollouts.</TooltipContent>
       </Tooltip>
-      {profiles.length > 1 ? (
-        <Select value={profile || profiles[0]} onValueChange={onSelect}>
-          <SelectTrigger size="sm" className="h-7 w-40 font-mono text-xs" aria-label="Judge profile">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {profiles.map((p) => (
-              <SelectItem key={p} value={p} className="font-mono text-xs">
-                {p}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      ) : (
-        <span className="font-mono text-xs text-foreground">{profile || "unscored"}</span>
-      )}
+      <Select value={profile || profiles[0]} onValueChange={onSelect}>
+        <SelectTrigger size="sm" className="h-7 w-40 font-mono text-xs" aria-label="Judge profile">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {profiles.map((p) => (
+            <SelectItem key={p} value={p} className="font-mono text-xs">
+              {p}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </div>
   )
 }
