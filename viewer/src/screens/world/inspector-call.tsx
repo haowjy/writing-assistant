@@ -49,6 +49,7 @@ export function InspectorCall({
   onSelectCallIdx: (idx: number) => void
 }) {
   const [copiedJson, setCopiedJson] = useState(false)
+  const [fullContext, setFullContext] = useState(false)
 
   const allCalls = useMemo(() => {
     const out: { call_idx: number; actor: string; turn_idx: number | null; finish_reason: string | null }[] = []
@@ -68,7 +69,7 @@ export function InspectorCall({
   const activeIdx = selectedCallIdx ?? allCalls[0]?.call_idx ?? null
 
   const { data, isPending, error } = useQuery({
-    ...callQuery(worldName, epId, activeIdx ?? 0),
+    ...callQuery(worldName, epId, activeIdx ?? 0, fullContext),
     enabled: activeIdx !== null,
   })
 
@@ -108,6 +109,16 @@ export function InspectorCall({
             ))}
           </SelectContent>
         </Select>
+
+        <Button
+          variant={fullContext ? "secondary" : "outline"}
+          size="xs"
+          disabled={activeIdx === null}
+          onClick={() => setFullContext((v) => !v)}
+          title="Load the full replayed message history sent to the model on this call"
+        >
+          Full context
+        </Button>
 
         <Button
           variant="outline"
@@ -186,21 +197,27 @@ export function InspectorCall({
             )}
 
             {/* Exact messages sent */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                  Request parts
-                </h3>
-                <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                  {data.request.flatMap((message) => message.parts).length}
-                </span>
-              </div>
-              <ol className="space-y-2">
-                {data.request.flatMap((message) => message.parts).map((part, i) => (
-                  <RawPartCard key={i} part={part} />
-                ))}
-              </ol>
-            </div>
+            {(() => {
+              const messages = fullContext && data.context ? data.context : data.request
+              const parts = messages.flatMap((message) => message.parts)
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                      {fullContext && data.context ? "Full context" : "Added in this call"}
+                    </h3>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {parts.length}
+                    </span>
+                  </div>
+                  <ol className="space-y-2">
+                    {parts.map((part, i) => (
+                      <RawPartCard key={i} part={part} />
+                    ))}
+                  </ol>
+                </div>
+              )
+            })()}
             {data.history !== null && (
               <details>
                 <summary className="cursor-pointer text-xs font-medium">Compacted history</summary>

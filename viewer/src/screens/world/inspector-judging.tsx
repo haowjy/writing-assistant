@@ -1,23 +1,30 @@
 import { useQuery } from "@tanstack/react-query"
-import { AlertCircle, Check, ChevronDown, Copy, FileCode2, Scale } from "lucide-react"
+import { AlertCircle, Check, ChevronDown, Copy, ExternalLink, FileCode2, Scale } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { judgeRecordQuery, type Episode, type Judgment, type WorldFamily } from "@/lib/api"
-import { fmt, readable } from "@/lib/view"
+import {
+  judgeRecordQuery,
+  type Episode,
+  type Judgment,
+  type RawCallRecord,
+  type RubricScore,
+  type WorkspaceHistory,
+  type WorldFamily,
+} from "@/lib/api"
+import { readable } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
   findingResultText,
   findingScoreBadgeClass,
-  metricLabel,
-  metricValueClass,
+  formatCharsCompact,
+  formatTokens,
   rubricBody,
   rubricPath,
   shortErrorBadge,
@@ -86,7 +93,6 @@ export function InspectorJudging({
 }) {
   const findings = episode.judgments
   const rubricEntries = useMemo(() => Object.entries(family.rubric_scores ?? {}), [family.rubric_scores])
-  const okRubricEntries = useMemo(() => rubricEntries.filter(([, sc]) => !sc.error), [rubricEntries])
   const errorGroups = useMemo(() => {
     const groups = new Map<string, { errorText: string; rubrics: string[] }>()
     for (const [rubric, sc] of rubricEntries) {
@@ -98,6 +104,30 @@ export function InspectorJudging({
     }
     return [...groups.values()]
   }, [rubricEntries])
+
+  const rubricSections = useMemo(() => {
+    const order: string[] = []
+    const byRubric = new Map<string, { score: RubricScore | null; findings: Judgment[] }>()
+    const ensure = (key: string, score: RubricScore | null = null) => {
+      let entry = byRubric.get(key)
+      if (!entry) {
+        entry = { score, findings: [] }
+        byRubric.set(key, entry)
+        order.push(key)
+      } else if (score && !entry.score) {
+        entry.score = score
+      }
+      return entry
+    }
+    for (const [rubric, sc] of rubricEntries) {
+      if (sc.error) continue
+      ensure(rubric, sc)
+    }
+    for (const f of findings) {
+      ensure(f.rubric || "__other__").findings.push(f)
+    }
+    return order.map((rubric) => ({ rubric, ...byRubric.get(rubric)! }))
+  }, [rubricEntries, findings])
 
   useEffect(() => {
     if (!highlightedFindingId) return
@@ -111,153 +141,134 @@ export function InspectorJudging({
   }, [highlightedRubric, highlightedFindingId])
 
   return (
-    <div className="space-y-5 p-3">
+    <div className="space-y-4 p-3">
       {profiles && onSelectProfile && (
         <JudgeProfilePicker profile={family.profile} profiles={profiles} onSelect={onSelectProfile} />
       )}
 
-      {/* Rubric score cards */}
-      <section className="space-y-2.5">
-        <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Rubrics</h3>
-        {rubricEntries.length === 0 ? (
-          <p className="rounded-md border border-dashed px-3 py-3 text-xs text-muted-foreground">
-            {episode.score.not_scored || "No rubric scores recorded."}
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {errorGroups.map((grp) => {
-              const titles = grp.rubrics
-                .map((r) => family.rubric_docs?.[r]?.title || readable(r))
-                .join(", ")
-              const code = shortErrorBadge(grp.errorText)
-              const summary = code !== "Judge error" ? `Judge error (${code})` : "Judge error"
-              const isHighlighted = Boolean(highlightedRubric && grp.rubrics.includes(highlightedRubric))
-              const anchorId = isHighlighted ? `rubric-${highlightedRubric}` : `rubric-${grp.rubrics[0]}`
-              return (
-                <Collapsible
-                  key={grp.rubrics.join(",")}
-                  id={anchorId}
-                  className={`group/jerr scroll-mt-3 rounded-md border border-destructive/40 bg-destructive/5 text-xs ${
-                    isHighlighted ? "ring-1 ring-ring" : ""
-                  }`}
-                >
-                  <CollapsibleTrigger className="flex w-full items-center gap-2 px-2.5 py-2 text-left">
-                    <AlertCircle className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                    <span className="min-w-0 truncate font-semibold text-foreground">{titles}</span>
-                    <span className="shrink-0 text-destructive">· {summary}</span>
-                    <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-                      <span>Error</span>
-                      <ChevronDown
-                        className="size-3 -rotate-90 transition-transform group-data-[state=open]/jerr:rotate-0"
-                        aria-hidden="true"
-                      />
-                    </span>
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="border-t border-destructive/20 px-2.5 py-2">
-                    <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
-                      {grp.errorText}
-                    </pre>
-                  </CollapsibleContent>
-                </Collapsible>
-              )
-            })}
-            {okRubricEntries.map(([rubric, sc]) => {
-              const metricPairs = Object.entries(sc.metrics ?? {})
-              const doc = family.rubric_docs?.[rubric]
-              return (
-                <div
-                  key={rubric}
-                  id={`rubric-${rubric}`}
-                  className={`scroll-mt-3 rounded-md border bg-card p-2.5 text-xs ${
-                    highlightedRubric === rubric ? "ring-1 ring-ring" : ""
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-foreground">{doc?.title || readable(rubric)}</span>
-                    {sc.judges.length > 0 && (
-                      <span className="truncate font-mono text-[11px] text-muted-foreground">
-                        judged by{" "}
-                        {sc.judges
-                          .map((j) => {
-                            const model = j.model || j.endpoint || j.use || ""
-                            const ver = j.prompt_version ? `@${String(j.prompt_version).slice(0, 7)}` : ""
-                            return `${model}${ver}`
-                          })
-                          .filter(Boolean)
-                          .join(", ")}
-                      </span>
+      {errorGroups.length > 0 && (
+        <div className="space-y-2">
+          {errorGroups.map((grp) => {
+            const titles = grp.rubrics
+              .map((r) => family.rubric_docs?.[r]?.title || readable(r))
+              .join(", ")
+            const code = shortErrorBadge(grp.errorText)
+            const summary = code !== "Judge error" ? `Judge error (${code})` : "Judge error"
+            const isHighlighted = Boolean(highlightedRubric && grp.rubrics.includes(highlightedRubric))
+            const anchorId = isHighlighted ? `rubric-${highlightedRubric}` : `rubric-${grp.rubrics[0]}`
+            return (
+              <Collapsible
+                key={grp.rubrics.join(",")}
+                id={anchorId}
+                className={`group/jerr scroll-mt-3 rounded-md border border-destructive/40 bg-destructive/5 text-xs ${
+                  isHighlighted ? "ring-1 ring-ring" : ""
+                }`}
+              >
+                <CollapsibleTrigger className="flex w-full items-center gap-2 px-2.5 py-2 text-left">
+                  <AlertCircle className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+                  <span className="min-w-0 truncate font-semibold text-foreground">{titles}</span>
+                  <span className="shrink-0 text-destructive">· {summary}</span>
+                  <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                    <span>Error</span>
+                    <ChevronDown
+                      className="size-3 -rotate-90 transition-transform group-data-[state=open]/jerr:rotate-0"
+                      aria-hidden="true"
+                    />
+                  </span>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="border-t border-destructive/20 px-2.5 py-2">
+                  <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
+                    {grp.errorText}
+                  </pre>
+                </CollapsibleContent>
+              </Collapsible>
+            )
+          })}
+        </div>
+      )}
+
+      {rubricSections.length === 0 && errorGroups.length === 0 ? (
+        <p className="rounded-md border border-dashed px-3 py-3 text-xs text-muted-foreground">
+          {episode.score.not_scored || "No findings recorded under this profile."}
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {rubricSections.map(({ rubric, score, findings: rubricFindings }) => {
+            const doc = rubric !== "__other__" ? family.rubric_docs?.[rubric] : undefined
+            const title = rubric === "__other__" ? "Findings" : doc?.title || readable(rubric)
+            const judgesText = (score?.judges ?? [])
+              .map((j) => {
+                const model = j.model || j.endpoint || j.use || ""
+                const ver = j.prompt_version ? `@${String(j.prompt_version).slice(0, 7)}` : ""
+                return `${model}${ver}`
+              })
+              .filter(Boolean)
+              .join(", ")
+
+            return (
+              <section
+                key={rubric}
+                id={`rubric-${rubric}`}
+                className={`scroll-mt-3 space-y-2 rounded-lg border bg-card/40 p-2.5 ${
+                  highlightedRubric === rubric ? "ring-1 ring-ring" : ""
+                }`}
+              >
+                <Collapsible className="group/rprompt">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <h3 className="text-xs font-semibold text-foreground">{title}</h3>
+                      {judgesText && (
+                        <span className="truncate font-mono text-[11px] text-muted-foreground">
+                          judged by {judgesText}
+                        </span>
+                      )}
+                    </div>
+                    {doc && (
+                      <CollapsibleTrigger className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground">
+                        <span>Rubric prompt</span>
+                        <ChevronDown
+                          className="size-3 -rotate-90 transition-transform group-data-[state=open]/rprompt:rotate-0"
+                          aria-hidden="true"
+                        />
+                      </CollapsibleTrigger>
                     )}
                   </div>
-
-                  {metricPairs.length > 0 ? (
-                    <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
-                      {metricPairs.map(([metric, val]) => (
-                        <div key={metric} className="contents">
-                          <dt className="truncate text-muted-foreground">{metricLabel(metric, episode.actor_names)}</dt>
-                          <dd className={`font-mono ${metricValueClass(val)}`}>
-                            {sc.points?.[metric] ? `${sc.points[metric].value}/${sc.points[metric].max}` : fmt(val, 2)}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  ) : sc.not_scored ? (
-                    <p className="mt-1.5 text-muted-foreground">{sc.not_scored}</p>
-                  ) : (
-                    <p className="mt-1.5 text-muted-foreground">No outcome metrics.</p>
-                  )}
-
                   {doc && (
-                    <Accordion type="single" collapsible className="mt-2 border-t">
-                      <AccordionItem value="prompt">
-                        <AccordionTrigger className="py-1.5 text-xs font-normal text-muted-foreground hover:text-foreground hover:no-underline">
-                          Rubric prompt
-                        </AccordionTrigger>
-                        <AccordionContent className="space-y-2 pb-1">
-                          <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] font-normal">
-                            {rubricPath(rubric, doc)}
-                          </Badge>
-                          <MarkdownView content={rubricBody(doc.markdown)} variant="note" />
-                        </AccordionContent>
-                      </AccordionItem>
-                    </Accordion>
+                    <CollapsibleContent className="mt-2 space-y-2 rounded-md border bg-background p-2.5 text-xs">
+                      <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] font-normal">
+                        {rubricPath(rubric, doc)}
+                      </Badge>
+                      <MarkdownView content={rubricBody(doc.markdown)} variant="note" />
+                    </CollapsibleContent>
                   )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </section>
+                </Collapsible>
 
-      {/* Findings list */}
-      <section className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-            Findings
-          </h3>
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">{findings.length}</span>
+                {rubricFindings.length > 0 ? (
+                  <ul className="space-y-2">
+                    {rubricFindings.map((finding) => (
+                      <FindingCard
+                        key={finding.id}
+                        finding={finding}
+                        highlighted={highlightedFindingId === finding.id}
+                        actorNames={episode.actor_names}
+                        workspace={family.workspace}
+                        onJumpToTurn={onJumpToTurn}
+                        onSelectFile={onSelectFile}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="rounded-md border border-dashed px-2.5 py-2 text-xs text-muted-foreground">
+                    {score?.not_scored || "No findings recorded for this rubric."}
+                  </p>
+                )}
+              </section>
+            )
+          })}
         </div>
-        {findings.length === 0 ? (
-          <p className="rounded-md border border-dashed px-3 py-3 text-xs text-muted-foreground">
-            No findings recorded under this profile.
-          </p>
-        ) : (
-          <ul className="space-y-2">
-            {findings.map((finding) => (
-              <FindingCard
-                key={finding.id}
-                finding={finding}
-                multiCriteria={new Set(findings.filter((f) => f.rubric === finding.rubric).map((f) => f.criterion)).size > 1}
-                highlighted={highlightedFindingId === finding.id}
-                actorNames={episode.actor_names}
-                onJumpToTurn={onJumpToTurn}
-                onSelectFile={onSelectFile}
-              />
-            ))}
-          </ul>
-        )}
-      </section>
+      )}
 
-      {/* What the judge saw */}
+      {/* Readable judge trace */}
       <JudgeInputInspector
         worldName={worldName}
         epId={epId}
@@ -268,22 +279,31 @@ export function InspectorJudging({
   )
 }
 
+function resolveFileRevision(workspace: WorkspaceHistory, path: string, revision: number): string | null {
+  if (revision === 0) {
+    return workspace.initial_files[path] ?? workspace.final_files[path] ?? null
+  }
+  const write = workspace.writes.find((w) => w.path === path && w.rev === revision)
+  if (write) return write.after
+  return workspace.final_files[path] ?? workspace.initial_files[path] ?? null
+}
+
 function FindingCard({
   finding,
-  multiCriteria,
   highlighted,
   actorNames,
+  workspace,
   onJumpToTurn,
   onSelectFile,
 }: {
   finding: Judgment
-  /** its rubric scores more than one criterion, so the criterion alone doesn't say which rubric */
-  multiCriteria: boolean
   highlighted: boolean
   actorNames: Record<string, string>
+  workspace: WorkspaceHistory
   onJumpToTurn: (turnIdx: number) => void
   onSelectFile: (path: string) => void
 }) {
+  const [openFileKey, setOpenFileKey] = useState<string | null>(null)
   const scope =
     finding.covers && typeof finding.covers === "object" && "turn" in finding.covers
       ? `Turn ${finding.covers.turn + 1}`
@@ -291,6 +311,10 @@ function FindingCard({
   const turnCites = finding.turn_cites ?? []
   const fileRefs = finding.evidence_refs ?? []
   const actor = finding.actor
+  const activeFileRef = fileRefs.find((r, idx) => `${r.path}#${r.revision}#${idx}` === openFileKey) ?? null
+  const activeFileText = activeFileRef
+    ? resolveFileRevision(workspace, activeFileRef.path, activeFileRef.revision)
+    : null
 
   return (
     <li
@@ -302,9 +326,6 @@ function FindingCard({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            {finding.rubric && multiCriteria && (
-              <span className="text-[11px] text-muted-foreground">{readable(finding.rubric)}</span>
-            )}
             <span className="font-medium text-foreground">
               {readable(finding.criterion ?? finding.metric)}
             </span>
@@ -392,25 +413,137 @@ function FindingCard({
         </ul>
       )}
 
-      {/* File evidence refs */}
+      {/* File evidence refs — clicking expands the cited revision inline under the finding */}
       {fileRefs.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5 border-t pt-2">
-          {fileRefs.map((ref, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => onSelectFile(ref.path)}
-              className="inline-flex items-center gap-1 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground hover:bg-muted"
-            >
-              <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
-              <span>{ref.path}</span>
-              <span className="text-muted-foreground">save {ref.revision}</span>
-            </button>
-          ))}
+        <div className="mt-2 space-y-2 border-t pt-2">
+          <div className="flex flex-wrap gap-1.5">
+            {fileRefs.map((ref, idx) => {
+              const key = `${ref.path}#${ref.revision}#${idx}`
+              const isOpen = openFileKey === key
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setOpenFileKey(isOpen ? null : key)}
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                    isOpen
+                      ? "border-foreground/50 bg-foreground text-background"
+                      : "bg-muted/40 text-foreground hover:bg-muted"
+                  }`}
+                >
+                  <FileCode2
+                    className={`size-3 ${isOpen ? "text-background/80" : "text-muted-foreground"}`}
+                    aria-hidden="true"
+                  />
+                  <span>{ref.path}</span>
+                  <span className={isOpen ? "text-background/75" : "text-muted-foreground"}>
+                    save {ref.revision}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+
+          {activeFileRef && (
+            <div className="overflow-hidden rounded-md border bg-muted/20">
+              <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+                <span className="truncate">
+                  {activeFileRef.path} · save {activeFileRef.revision}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectFile(activeFileRef.path)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-foreground hover:bg-muted"
+                  >
+                    <span>Final KB</span>
+                    <ExternalLink className="size-2.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOpenFileKey(null)}
+                    className="rounded px-1.5 py-0.5 font-sans text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    Hide
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-72 overflow-y-auto px-3 py-2.5">
+                {activeFileText !== null ? (
+                  <MarkdownView content={activeFileText} path={activeFileRef.path} />
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    Saved text for {activeFileRef.path} (save {activeFileRef.revision}) is not in this workspace snapshot.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </li>
   )
+}
+
+type JudgeCallItem = Omit<RawCallRecord, "ep_id" | "call_idx">
+
+function parseToolArgs(args: unknown): Record<string, unknown> | null {
+  if (!args) return null
+  if (typeof args === "object" && !Array.isArray(args)) return args as Record<string, unknown>
+  if (typeof args === "string") {
+    try {
+      const parsed = JSON.parse(args)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function formatJudgeToolCall(tc: { name?: string; arguments?: unknown }): string {
+  const name = tc.name || "tool"
+  const obj = parseToolArgs(tc.arguments)
+  if (!obj) return name
+  const path = obj.path ?? obj.file ?? obj.filename
+  if (typeof path === "string" && path) {
+    const rev = typeof obj.revision === "number" ? ` @${obj.revision}` : ""
+    return `${name}(${path}${rev})`
+  }
+  if (typeof obj.turn === "number") return `${name}(turn ${obj.turn + 1})`
+  if (typeof obj.turn_idx === "number") return `${name}(turn ${obj.turn_idx + 1})`
+  if (typeof obj.actor === "string" && obj.actor) return `${name}(${obj.actor})`
+  const keys = Object.keys(obj)
+  if (keys.length === 0) return `${name}()`
+  const first = obj[keys[0]]
+  if (typeof first === "string" && first.length <= 36) return `${name}(${first})`
+  if (typeof first === "number" || typeof first === "boolean") return `${name}(${String(first)})`
+  return name
+}
+
+function summarizeJudgeInspected(calls: JudgeCallItem[]): string[] {
+  const seen = new Set<string>()
+  const items: string[] = []
+  const add = (label: string) => {
+    if (!seen.has(label)) {
+      seen.add(label)
+      items.push(label)
+    }
+  }
+  for (const call of calls) {
+    for (const tc of call.tool_calls ?? []) {
+      const obj = parseToolArgs(tc.arguments)
+      if (!obj) continue
+      const path = obj.path ?? obj.file ?? obj.filename
+      if (typeof path === "string" && path) {
+        add(path)
+        continue
+      }
+      if (typeof obj.turn === "number") add(`turn ${obj.turn + 1}`)
+      else if (typeof obj.turn_idx === "number") add(`turn ${obj.turn_idx + 1}`)
+    }
+  }
+  return items
 }
 
 function JudgeInputInspector({
@@ -455,6 +588,8 @@ function JudgeInputInspector({
     enabled: requested && !!actor,
   })
 
+  const inspected = useMemo(() => (data ? summarizeJudgeInspected(data.calls) : []), [data])
+
   const copyRecord = () => {
     if (!data) return
     void navigator.clipboard.writeText(JSON.stringify(data.calls, null, 2)).then(() => {
@@ -466,7 +601,7 @@ function JudgeInputInspector({
   return (
     <section className="space-y-2.5 border-t pt-4">
       <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-        What the judge saw
+        Judge trace
       </h3>
       <div className="grid grid-cols-2 gap-2">
         <Select value={actor} onValueChange={(v) => setActor(v)}>
@@ -524,7 +659,7 @@ function JudgeInputInspector({
           else setRequested(true)
         }}
       >
-        {isFetching ? "Loading judge calls…" : requested ? "Reload judge calls" : "Load judge calls"}
+        {isFetching ? "Loading judge trace…" : requested ? "Reload judge trace" : "Load judge trace"}
       </Button>
 
       {error && (
@@ -533,32 +668,100 @@ function JudgeInputInspector({
         </p>
       )}
 
-      {isFetching && !data && <Skeleton className="h-32 w-full" />}
+      {isFetching && !data && <Skeleton className="h-28 w-full" />}
 
       {data && (data.calls.length ? (
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
-            <span>{data.calls.length} model {data.calls.length === 1 ? "call" : "calls"}</span>
-            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge calls" title="Copy judge calls">
+        <div className="space-y-2">
+          <div className="flex items-start justify-between gap-2 text-xs">
+            <div className="min-w-0 space-y-0.5">
+              {inspected.length > 0 && (
+                <p className="text-foreground/90">
+                  <span className="font-medium text-muted-foreground">Inspected: </span>
+                  <span className="font-mono text-[11px]">{inspected.join(", ")}</span>
+                </p>
+              )}
+              <p className="text-[11px] text-muted-foreground">
+                {data.calls.length} judge {data.calls.length === 1 ? "call" : "calls"}
+              </p>
+            </div>
+            <Button variant="ghost" size="icon-xs" onClick={copyRecord} aria-label="Copy judge trace JSON" title="Copy judge trace JSON">
               {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
             </Button>
           </div>
-          {data.calls.map((call, i) => (
-            <Collapsible key={i} className="group/call rounded-md border">
-              <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium hover:bg-muted/50">
-                <ChevronDown
-                  className="size-3.5 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/call:rotate-0"
-                  aria-hidden="true"
-                />
-                Call {i + 1}: {call.tool_calls.map((tool) => tool.name).join(", ") || call.endpoint}
-              </CollapsibleTrigger>
-              <CollapsibleContent className="border-t p-2.5">
-                <pre className="max-h-72 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
-                  {JSON.stringify(call, null, 2)}
-                </pre>
-              </CollapsibleContent>
-            </Collapsible>
-          ))}
+          {data.calls.map((call, i) => {
+            const callSummary =
+              call.tool_calls.length > 0
+                ? call.tool_calls.map(formatJudgeToolCall).join(", ")
+                : call.response?.trim()
+                  ? "Final judgment"
+                  : call.endpoint
+            const tokens =
+              call.usage && (call.usage.input_tokens || call.usage.output_tokens)
+                ? `${formatTokens(call.usage.input_tokens)} in · ${formatTokens(call.usage.output_tokens)} out`
+                : null
+            return (
+              <Collapsible key={i} className="group/call rounded-md border bg-card">
+                <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs hover:bg-muted/40">
+                  <ChevronDown
+                    className="size-3.5 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/call:rotate-0"
+                    aria-hidden="true"
+                  />
+                  <span className="shrink-0 font-mono text-[11px] text-muted-foreground">#{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
+                    {callSummary}
+                  </span>
+                  {tokens && (
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {tokens}
+                    </span>
+                  )}
+                </CollapsibleTrigger>
+                <CollapsibleContent className="space-y-2.5 border-t p-2.5 text-xs">
+                  {call.reasoning?.trim() && (
+                    <details>
+                      <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                        Reasoning ({formatCharsCompact(call.reasoning.length)} chars)
+                      </summary>
+                      <pre className="mt-1.5 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
+                        {call.reasoning}
+                      </pre>
+                    </details>
+                  )}
+                  {call.tool_calls.length > 0 && (
+                    <div className="space-y-1.5">
+                      {call.tool_calls.map((tc, tIdx) => (
+                        <div key={tc.id ?? tIdx} className="rounded border bg-muted/20 p-2">
+                          <div className="font-mono text-[11px] font-medium text-foreground">
+                            {formatJudgeToolCall(tc)}
+                          </div>
+                          {tc.arguments !== undefined && (
+                            <pre className="mt-1 max-h-40 overflow-auto font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
+                              {typeof tc.arguments === "string"
+                                ? tc.arguments
+                                : JSON.stringify(tc.arguments, null, 2)}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {call.response?.trim() && (
+                    <pre className="max-h-60 overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground/90 wrap-break-word">
+                      {call.response}
+                    </pre>
+                  )}
+                  <details>
+                    <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
+                      Raw JSON
+                    </summary>
+                    <pre className="mt-1.5 max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+                      {JSON.stringify(call, null, 2)}
+                    </pre>
+                  </details>
+                </CollapsibleContent>
+              </Collapsible>
+            )
+          })}
         </div>
       ) : <p className="text-xs text-muted-foreground">No judge calls were stored for this selection.</p>)}
     </section>

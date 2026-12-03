@@ -26,6 +26,7 @@ import {
   type WorldFamily,
   type WorldRollout,
 } from "@/lib/api"
+import { fmt } from "@/lib/view"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import { InspectorJudging, JudgeProfilePicker } from "@/screens/world/inspector-judging"
@@ -35,6 +36,7 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
+  metricLabel,
   rolloutLabel,
   situationHeadline,
   statusBadgeClass,
@@ -58,6 +60,104 @@ function compactRolloutChip(ep: Episode, family: WorldFamily): RolloutStats {
   const judgeErr = Object.values(family.rubric_scores ?? {}).filter((s) => s.error).length
   const turns = ep.turns.filter((t) => t.turn_idx !== null).length
   return { turns, changed, judgeErr }
+}
+
+function CompareScoreDiffBar({
+  famA,
+  famB,
+  actorNames,
+  activeRubric,
+  onSelectRubric,
+}: {
+  famA: WorldFamily
+  famB: WorldFamily
+  actorNames: Record<string, string>
+  activeRubric: string | null
+  onSelectRubric: (rubric: string) => void
+}) {
+  const rows = useMemo(() => {
+    const rubrics = [
+      ...new Set([
+        ...Object.keys(famA.rubric_scores ?? {}),
+        ...Object.keys(famB.rubric_scores ?? {}),
+      ]),
+    ]
+    const out: {
+      key: string
+      rubric: string
+      label: string
+      aVal: number | null
+      bVal: number | null
+      aErr: boolean
+      bErr: boolean
+    }[] = []
+    for (const rubric of rubrics) {
+      const scA = famA.rubric_scores?.[rubric]
+      const scB = famB.rubric_scores?.[rubric]
+      const metrics = [
+        ...new Set([
+          ...Object.keys(scA?.metrics ?? {}),
+          ...Object.keys(scB?.metrics ?? {}),
+        ]),
+      ]
+      if (metrics.length === 0) continue
+      for (const metric of metrics) {
+        out.push({
+          key: `${rubric}:${metric}`,
+          rubric,
+          label: metricLabel(metric, actorNames),
+          aVal: scA?.metrics?.[metric] ?? null,
+          bVal: scB?.metrics?.[metric] ?? null,
+          aErr: Boolean(scA?.error),
+          bErr: Boolean(scB?.error),
+        })
+      }
+    }
+    return out
+  }, [famA.rubric_scores, famB.rubric_scores, actorNames])
+
+  if (rows.length === 0) return null
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
+      <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+        Score diff (A → B)
+      </span>
+      {rows.map((row) => {
+        const aTxt = row.aErr ? "err" : row.aVal !== null ? fmt(row.aVal, 2) : "–"
+        const bTxt = row.bErr ? "err" : row.bVal !== null ? fmt(row.bVal, 2) : "–"
+        const delta = row.aVal !== null && row.bVal !== null ? row.bVal - row.aVal : null
+        const deltaEl =
+          delta === null ? null : Math.abs(delta) < 0.005 ? (
+            <span className="font-mono text-[11px] text-muted-foreground">=</span>
+          ) : delta > 0 ? (
+            <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+              +{fmt(delta, 2)}
+            </span>
+          ) : (
+            <span className="font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+              {fmt(delta, 2)}
+            </span>
+          )
+        return (
+          <button
+            key={row.key}
+            type="button"
+            onClick={() => onSelectRubric(row.rubric)}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 tabular-nums transition-colors hover:bg-muted ${
+              activeRubric === row.rubric ? "border-foreground/50 bg-muted" : "bg-background"
+            }`}
+          >
+            <span className="font-medium text-foreground">{row.label}</span>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {aTxt} → {bTxt}
+            </span>
+            {deltaEl}
+          </button>
+        )
+      })}
+    </div>
+  )
 }
 
 function CompareColumnHeader({
@@ -154,6 +254,7 @@ export function WorldCompare({
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [showThinking, setShowThinking] = useState(false)
   const [actorLens, setActorLens] = useState<string | undefined>(undefined)
+  const [highlightedRubric, setHighlightedRubric] = useState<string | null>(null)
 
   const idxA = siblings.findIndex((r) => r.ep_id === epA)
   const idxB = siblings.findIndex((r) => r.ep_id === epB)
@@ -467,6 +568,15 @@ export function WorldCompare({
                   />
                 </div>
               )}
+              {pane === "judging" && (
+                <CompareScoreDiffBar
+                  famA={famA}
+                  famB={famB}
+                  actorNames={{ ...episodeA.actor_names, ...episodeB.actor_names }}
+                  activeRubric={highlightedRubric}
+                  onSelectRubric={(r) => setHighlightedRubric(r)}
+                />
+              )}
               <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                 {[
                   { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA, stats: statsA! },
@@ -490,7 +600,7 @@ export function WorldCompare({
                           family={fam}
                           episode={ep}
                           highlightedFindingId={null}
-                          highlightedRubric={null}
+                          highlightedRubric={highlightedRubric}
                           onJumpToTurn={() => setUserTab("conversation")}
                           onSelectFile={(path) => {
                             setSelectedPath(path)

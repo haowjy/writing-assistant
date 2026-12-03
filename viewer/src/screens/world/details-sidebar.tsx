@@ -165,6 +165,18 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <dd className="text-foreground">{humanEndedBy(wm.ended_by)}</dd>
             </>
           )}
+          {wm?.max_tokens !== null && wm?.max_tokens !== undefined && (
+            <>
+              <dt className="text-muted-foreground">Output limit</dt>
+              <dd className="font-mono text-foreground">{wm.max_tokens.toLocaleString()} tokens</dd>
+            </>
+          )}
+          {wm?.temperature !== null && wm?.temperature !== undefined && (
+            <>
+              <dt className="text-muted-foreground">Temperature</dt>
+              <dd className="font-mono text-foreground">{wm.temperature}</dd>
+            </>
+          )}
         </dl>
       </section>
 
