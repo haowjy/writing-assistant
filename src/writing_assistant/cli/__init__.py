@@ -29,6 +29,8 @@ import pydantic_ai
 from writing_assistant.cli.common import close, episode_row, folder_files, played_here, scored, selected
 from writing_assistant.cli.library import add_parser as add_library_parser
 from writing_assistant.cli.library import cmd_library
+from writing_assistant.cli.master import add_parser as add_master_parser
+from writing_assistant.cli.master import cmd_master
 from writing_assistant.cli.report import cmd_report
 from writing_assistant.cli.status import cmd_status
 from writing_assistant.cli.view import cmd_view
@@ -433,11 +435,12 @@ def parser() -> argparse.ArgumentParser:
     y.add_argument("--stage", default="runs/.sync-stage")
     y.add_argument("--dry-run", action="store_true")
     add_library_parser(sub)
+    add_master_parser(sub)
     return p
 
 
 COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report": cmd_report, "status": cmd_status, "guardrails": cmd_guardrails,
-            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library}
+            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_master, "grow": cmd_master}
 
 
 def main(argv: list[str] | None = None) -> int:

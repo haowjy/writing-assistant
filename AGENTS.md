@@ -93,7 +93,9 @@ by every suite package and imports none.
 `suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
 conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
 `counts` scores turns and the subject's lines and words without a judge. `situate` sets up
-a task on a world's files. The suite declares no book-text fields.
+a task on a world's files. The suite declares no book-text fields. `master/` proposes situations with read-only
+access to a checkpoint, and picks which played continuation to follow from its file changes
+and dialogue. It does not use `test` or `local_dev` worlds.
 
 Run tests with
 `CUDA_VISIBLE_DEVICES= uv run pytest` (no test may touch the network or a GPU); the fakes in
@@ -256,12 +258,19 @@ uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/ad
 uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
+uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
+uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
 uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
 uv run wa-bench score --world alder-quay --judges practice                     # each rollout under the rubrics its row lists
 uv run wa-bench report --world alder-quay --judges practice [--rubric world_coherence]
 uv run wa-bench view --world alder-quay                                        # the page: situations, rollouts, findings
 ```
 
+- `propose` prints JSONL unless `--out` names a file and saves rows to the world only with
+  `--situate`. The seed fixes the creative prompts, not the endpoint's replies. `grow`
+  plays every candidate with the subject endpoint and follows one that changed files.
+  `--master-endpoint` can use a different model to propose and choose. Keep the output
+  directory and rerun the same command to resume; `growth.jsonl` records the winners.
 - `--at` is a closed episode of the world: its own name (the root), a situation, or a
   played rollout. A row that depends on added files should list them in
   `payload.requires`; situating it where one is missing is refused.

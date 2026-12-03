@@ -1,0 +1,240 @@
+"""Generate playable situations at a closed position, without changing its files."""
+
+from __future__ import annotations
+
+import difflib
+import random
+import re
+from collections.abc import Sequence
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic_ai import Agent, ModelRetry, PromptedOutput
+from pydantic_ai.mcp import MCPToolset
+
+from writing_assistant.episode import Episode
+from writing_assistant.episode.library import Library
+from writing_assistant.episode.model import files_at
+from writing_assistant.episode.store import Task
+from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
+from writing_assistant.llm.client import LLMClient
+from writing_assistant.llm.models import agent_settings, build_model
+from writing_assistant.master.taxonomy import draws
+from writing_assistant.run import situate
+from writing_assistant.run.directory import Refused
+from writing_assistant.suites import Services
+from writing_assistant.suites.converse import SCENE_TOOLS
+from writing_assistant.suites.situations import ABOUT, Situations
+
+KINDS = tuple(ABOUT)
+MAX_TOKENS = 8192
+READ_TOOLS = ("list_files", "read", "grep")
+_WRITES = {"write", "edit"}
+_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
+
+
+class _DraftModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _Actor(_DraftModel):
+    id: _ActorId
+    cast: Literal["scripted", "subject"]
+    name: _Text | None = None
+    brief: _Text | None = None
+    reads: list[str] = Field(default_factory=list, description="Restricted paths this actor may read.")
+    tools: list[str] | None = None
+
+
+class _Line(_DraftModel):
+    say: _Text
+    to: list[_ActorId] | None = None
+
+
+class _Draft(_DraftModel):
+    title: _Text
+    tags: list[_Text] = Field(min_length=1, max_length=5)
+    request: _Text = Field(description="The opening line spoken to the other actors.")
+    opening: _ActorId = Field(description="ID of the actor who speaks the request.")
+    actors: list[_Actor] = Field(min_length=2)
+    script: list[_Line] = Field(default_factory=list)
+    max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and scripted lines.")
+    rubrics: list[str] = Field(min_length=1)
+
+
+def checkpoint(lib: Library, world: str, at: str, services: Services, *endpoints: str) -> Episode:
+    with lib.open(world) as store, store.reading():
+        if not store.is_closed(at):
+            raise Refused(f"{world}: no closed episode named {at!r}")
+        ep = store.load(at)
+    # Growth chooses from these histories. The held-out split must never be used for that;
+    # personal text must not be written to generated datasets or a story-reason log.
+    if ep.split in {"test", "local_dev"}:
+        raise Refused(f"{world}: the master does not use {ep.split} worlds")
+    for endpoint in endpoints:
+        if endpoint not in services.llm.endpoints:
+            raise Refused(f"unknown endpoint {endpoint!r}; models.toml has {sorted(services.llm.endpoints)}")
+    return ep
+
+
+def changed_files(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+
+
+def diffs(before: dict[str, str], after: dict[str, str]) -> dict[str, str]:
+    return {p: "\n".join(difflib.unified_diff(before[p].split("\n") if p in before else [],
+                                               after[p].split("\n") if p in after else [],
+                                               "before", "after", lineterm=""))
+            for p in changed_files(before, after)}
+
+
+def transcript(ep: Episode, *, last: int | None = None) -> list[dict]:
+    names = ep.state.get("actor_names", {})
+    lines = [{"speaker": names.get(e.actor, e.actor), **e.data} for e in ep.events if e.kind == "say"]
+    return lines[-last:] if last is not None else lines
+
+
+async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> str:
+    view = at.begin(at.ep_id, at.task_id, at.suite)
+    # The master is the author, not one of the scene's actors. Change only its throwaway view.
+    view.state.pop("file_acl", None)
+    view.actor_tools = {"master": [*READ_TOOLS, "checkpoint_summary"]}
+
+    def checkpoint_summary() -> dict:
+        """List files, restricted paths, and the last scene's turns and file changes."""
+        return {"files": sorted(at.files), "restricted_paths": sorted(at.state.get("file_acl", {})),
+                "recent_turns": transcript(at, last=8),
+                "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items()}, at.files)}
+
+    agent = Agent(build_model(client, endpoint, seed=seed), retries=2,
+                  toolsets=[MCPToolset(tool_server(view, "master", lambda *_: (checkpoint_summary,)))],
+                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
+
+    @agent.output_validator
+    def grounded(output: str) -> str:
+        if at.files and not view.state.get("file_reads"):
+            raise ModelRetry("Use read on a checkpoint file before summarizing.")
+        return output
+
+    result = await agent.run(
+        f"Use checkpoint_summary and read the relevant files at {at.ep_id}. "
+        f"Files: {', '.join(sorted(at.files)) or 'none'}. "
+        "Summarize the latest events, open tensions, what each character knows, and the relevant file paths."
+    )
+    return result.output
+
+
+def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool) -> Task:
+    actors = {spec.id: spec for spec in draft.actors}
+    if len(actors) != len(draft.actors):
+        raise ValueError("actor IDs must be distinct")
+    if draft.opening not in actors:
+        raise ValueError("opening must name an actor ID")
+    subjects = {a for a, spec in actors.items() if spec.cast == "subject"}
+    if not subjects - {draft.opening}:
+        raise ValueError("include a subject actor who can answer the opening")
+    if len(subjects) == 1 and len(draft.script) < 1:
+        raise ValueError("a single subject needs a scripted follow-up")
+    for entry in draft.script:
+        if entry.to is not None and (not entry.to or set(entry.to) - actors.keys()
+                                     or any(actors[a].cast == "scripted" for a in entry.to)):
+            raise ValueError("scripted lines may only address subject actor IDs")
+    if set(draft.rubrics) - Situations.rubrics.keys():
+        raise ValueError(f"rubrics must come from {', '.join(Situations.rubrics)}")
+    if len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
+        raise ValueError("actor names must be distinct")
+    for name_id, spec in actors.items():
+        if spec.cast == "subject" and not spec.brief:
+            raise ValueError(f"{name_id}: subject needs a brief")
+        if missing := set(spec.reads) - at.files.keys():
+            raise ValueError(f"{name_id}: reads names missing files: {', '.join(sorted(missing))}")
+        if bad := set(spec.tools or []) - set((*WORKSPACE_TOOLS, *SCENE_TOOLS)):
+            raise ValueError(f"{name_id}: unknown tools: {', '.join(sorted(bad))}")
+    if continuation and not any(actors[a].tools is None or _WRITES.intersection(actors[a].tools) for a in subjects):
+        raise ValueError("a continuation needs a subject who can write files")
+    payload = draft.model_dump(exclude_none=True, exclude={"actors"}) | {
+        "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
+        "source_group": world,
+    }
+    row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
+    Situations().setup(row, None, at)
+    return row
+
+
+def _name(world: str, title: str, used: set[str]) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:64].rstrip("-") or "situation"
+    base = name = f"{world}/{slug}"
+    suffix = 2
+    while name in used:
+        name = f"{base}-{suffix}"
+        suffix += 1
+    return name
+
+
+async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
+                  kinds: Sequence[str] = KINDS, seed: int = 0, save: bool = False,
+                  slots: Sequence[str] = (), continuation: bool = False) -> list[Task]:
+    """Return typed rows. With saved slots, reuse each already situated row on restart."""
+    kinds = list(dict.fromkeys(kinds))
+    if count < 1 or not kinds or set(kinds) - set(KINDS):
+        raise ValueError(f"need a positive count and kinds from {', '.join(KINDS)}")
+    random.Random(seed).shuffle(kinds)
+    ep = checkpoint(lib, world, at, services, endpoint)
+    with lib.open(world) as store, store.reading():
+        if slots:
+            saved = {s: Task(**store.load(s).state["task"]) for s in slots if store.is_closed(s)}
+            used = set()
+        else:
+            saved, used = {}, set(store.situations())
+    rows = []
+    context = None
+    for i, (kind, hint) in enumerate(draws(kinds, count, seed)):
+        slot = slots[i] if slots else None
+        if slot in saved:
+            rows.append(saved[slot])
+            continue
+        if context is None:
+            context = await _inspect(ep, services.llm, endpoint, random.Random(seed).randrange(2**31))
+        row = await _generate(services.llm, endpoint, ep, world, kind, hint, context,
+                              seed, i, used, slot, continuation)
+        if save:
+            with lib.writing(world) as store:
+                stored, = situate(store, services, row.suite, row.kind, row.payload, at, name=row.task_id)
+            row = Task(**stored.state["task"])
+        used.add(row.task_id)
+        rows.append(row)
+    return rows
+
+
+async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, hint: str,
+                    context: str, seed: int, i: int, used: set[str], slot: str | None,
+                    continuation: bool) -> Task:
+    agent = Agent(build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31)),
+                  output_type=PromptedOutput(_Draft), retries=3,
+                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.7))
+
+    row: Task
+
+    @agent.output_validator
+    def playable(output: _Draft) -> _Draft:
+        nonlocal row
+        try:
+            row = _task(world, kind, ep, output, slot or _name(world, output.title, used), continuation)
+        except ValueError as exc:
+            raise ModelRetry(str(exc)) from exc
+        return output
+
+    mode = ("Ask the subject to save a concrete story consequence in the workspace. "
+            "Have the first response save the change and the follow-up build on it. "
+            "Continue from what the checkpoint already changed."
+            if continuation else "Make a playable multi-turn assignment.")
+    await agent.run(
+        f"Create one {kind} situation in {world}, at {ep.ep_id}. "
+        f"Files: {', '.join(sorted(ep.files)) or 'none'}. "
+        f"Adapt the prompts that fit: {hint}. {mode}\n"
+        "Use actor IDs in opening and script addresses. With one subject, use a scripted author "
+        "or scene partner with a follow-up. Leave reads empty except for restricted files that actor should know. "
+        f"Rubrics: {', '.join(Situations.rubrics)}.\n\nCheckpoint notes:\n{context}"
+    )
+    return row
