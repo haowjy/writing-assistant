@@ -17,6 +17,7 @@ from writing_assistant.llm.client import AccountError
 from writing_assistant.master.grow import grow
 from writing_assistant.master.propose import KINDS, propose
 from writing_assistant.master.seed import SEED_SPLITS, seed_world
+from writing_assistant.master.taxonomy import MODES, Work, read_works
 from writing_assistant.run.control import Settings, Unplayed
 from writing_assistant.run.directory import services_for
 
@@ -28,6 +29,15 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--split", choices=SEED_SPLITS, default="dev")
     s.add_argument("--tags", nargs="+", default=[])
+    s.add_argument("--mode", choices=MODES, default="original",
+                   help="original: fiction genre, trope and conflict with real-world texture; real-world: no genre")
+    s.add_argument("--inspire", action="append", default=[], metavar="TITLE", help="a work to take inspiration from")
+    s.add_argument("--inspire-file", type=Path, metavar="JSONL",
+                   help='works ({"title", "synopsis", "tags"} per line); with --inspire, more than two are a pool '
+                        "the seed draws one or two from")
+    s.add_argument("--world-premise", metavar="NAME", help="set the story inside this existing fictional world")
+    s.add_argument("--synopsis", default="", help="the --world-premise world's synopsis")
+    s.add_argument("--premise-tags", default="", metavar="A,B", help="the --world-premise world's tags")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
     for parser in (p, g):
@@ -51,8 +61,15 @@ async def cmd_master(args: argparse.Namespace) -> int:
     services = services_for(args.models, "none")
     try:
         if args.cmd == "seed-world":
-            ep = await seed_world(lib, args.name, services.llm, args.endpoint,
-                                  seed=args.seed, split=args.split, tags=args.tags)
+            works = [Work(title=t) for t in args.inspire]
+            try:
+                works += read_works(args.inspire_file) if args.inspire_file else []
+            except (OSError, ValueError) as exc:
+                sys.exit(f"--inspire-file: {exc}")
+            premise = Work(title=args.world_premise, synopsis=args.synopsis,
+                           tags=[t for t in args.premise_tags.split(",") if t.strip()]) if args.world_premise else None
+            ep = await seed_world(lib, args.name, services.llm, args.endpoint, seed=args.seed, split=args.split,
+                                  tags=args.tags, mode=args.mode, inspirations=works, pre_existing=premise)
             print(f"{ep.ep_id} ({ep.split}): {', '.join(sorted(ep.files))}")
             print(f"Closed: {', '.join(ep.state['file_acl'])}")
         elif args.cmd == "grow":

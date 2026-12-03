@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taxonomy &amp; seeds</title>
+<style>
+  :root {
+    --ink: #1f2328; --muted: #656d76; --line: #d8dee4; --soft: #f6f8fa; --accent: #8a4b14;
+    --accent-soft: #fbf1e6; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: #fff; }
+  header { padding: 14px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 16px; }
+  header h1 { font-size: 16px; margin: 0; }
+  header span { color: var(--muted); }
+  main { display: grid; grid-template-columns: minmax(320px, 2fr) 3fr; height: calc(100vh - 50px); }
+  section { overflow: auto; padding: 16px 24px; }
+  section + section { border-left: 1px solid var(--line); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 4px 0 12px; }
+  h3 { font-size: 13px; margin: 18px 0 6px; }
+  input, select, textarea, button { font: inherit; }
+  input, select, textarea { border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; width: 100%; background: #fff; }
+  button { border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; background: var(--soft); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .muted { color: var(--muted); }
+  .count { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; margin-left: 6px; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 10px; background: var(--soft); color: var(--muted); margin-left: 6px; }
+  .tag.fallback { background: #fff4d6; color: #7a5a00; }
+  ul.tree { list-style: none; margin: 0; padding-left: 14px; }
+  ul.tree.root { padding-left: 0; }
+  .node > .label { cursor: pointer; padding: 1px 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node > .label::before { content: "▸"; display: inline-block; width: 14px; color: var(--muted); }
+  .node.open > .label::before { content: "▾"; }
+  .term { padding: 1px 0 1px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .filter { margin: 2px 0 4px 14px; width: calc(100% - 14px); font-size: 12px; padding: 2px 6px; }
+  .hit { padding: 3px 0; border-bottom: 1px solid var(--soft); }
+  .path { font-size: 12px; color: var(--muted); }
+  .path b { color: var(--ink); font-weight: 600; }
+  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; align-items: end; }
+  .form label { display: block; font-size: 12px; color: var(--muted); }
+  .form .wide { grid-column: 1 / -1; }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 5px 8px 5px 0; vertical-align: top; border-bottom: 1px solid var(--soft); }
+  td:first-child { width: 150px; color: var(--muted); }
+  .names { display: flex; flex-wrap: wrap; gap: 6px; }
+  .names span { background: var(--accent-soft); border-radius: 4px; padding: 2px 8px; }
+  pre { font-family: var(--mono); font-size: 12px; background: var(--soft); border: 1px solid var(--line); border-radius: 6px;
+        padding: 10px; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .cmd { display: flex; gap: 8px; align-items: stretch; }
+  .cmd pre { flex: 1; }
+  .error { color: #b42318; }
+  details summary { cursor: pointer; color: var(--muted); margin: 18px 0 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header><h1>Taxonomy &amp; seeds</h1><span id="summary"></span></header>
+<main>
+  <section>
+    <h2>Browse</h2>
+    <input id="search" placeholder="Search every source (2+ characters)" autocomplete="off">
+    <div id="hits"></div>
+    <ul class="tree root" id="tree"></ul>
+  </section>
+  <section>
+    <h2>Roll a prime</h2>
+    <div class="form">
+      <div><label>Mode<select id="mode"><option>original</option><option>real-world</option></select></label></div>
+      <div><label>Seed</label><div class="row"><input id="seed" type="number" min="0" value="27"><button id="random">Roll random seed</button></div></div>
+      <div><label>World name<input id="name" value="new-world"></label></div>
+      <div><label>Endpoint<input id="endpoint" value="gemma-4-26b"></label></div>
+      <div class="wide"><label>Inspirations (one title per line; more than two become a pool the seed draws one or two from)
+        <textarea id="inspire" rows="2"></textarea></label></div>
+      <div><label>Pre-existing world (replaces mode and inspirations)<input id="premise"></label></div>
+      <div><label>Its tags (comma-separated)<input id="premise_tags"></label></div>
+      <div class="wide"><label>Its synopsis<input id="synopsis"></label></div>
+      <div class="wide"><button class="primary" id="roll">Roll</button></div>
+    </div>
+    <div id="result"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+};
+const get = async (url) => {
+  const r = await fetch(url);
+  const body = await r.json();
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+};
+const qs = (params) => new URLSearchParams(params).toString();
+const pathLine = (path, source) =>
+  el("div", { className: "path" }, source ? source + " · " : "", path.slice(0, -1).join(" › "),
+     path.length > 1 ? " › " : "", el("b", { textContent: path[path.length - 1] }));
+
+// Browse: one lazily loaded tree per source.
+function nodeItem(source, path, label, count) {
+  const li = el("li", { className: "node" });
+  const head = el("span", { className: "label" }, label, el("span", { className: "count", textContent: count.toLocaleString() }));
+  li.append(head);
+  let body = null;
+  head.onclick = async () => {
+    if (body) { body.remove(); body = null; li.classList.remove("open"); return; }
+    li.classList.add("open");
+    body = el("div");
+    li.append(body);
+    const filter = el("input", { className: "filter", placeholder: "filter terms here" });
+    const list = el("ul", { className: "tree" });
+    body.append(filter, list);
+    const load = async () => {
+      const params = new URLSearchParams({ source, q: filter.value });
+      path.forEach((p) => params.append("path", p));
+      const t = await get("/api/tree?" + params);
+      list.replaceChildren(
+        ...t.nodes.map((n) => nodeItem(source, [...path, n.name], n.name, n.count)),
+        ...t.terms.map((term) => el("li", { className: "term", textContent: term, title: term })),
+        t.more ? el("li", { className: "term muted", textContent: `… ${t.more.toLocaleString()} more (filter to narrow)` }) : null);
+    };
+    let timer;
+    filter.oninput = () => { clearTimeout(timer); timer = setTimeout(load, 200); };
+    await load();
+  };
+  return li;
+}
+
+async function loadSources() {
+  const sources = await get("/api/sources");
+  $("summary").textContent = `${sources.length} sources, ${sources.reduce((a, s) => a + s.terms, 0).toLocaleString()} terms`;
+  $("tree").replaceChildren(...sources.map((s) => {
+    const li = nodeItem(s.key, [], s.key, s.terms);
+    const label = li.firstChild;
+    if (s.sampled) label.append(el("span", { className: "tag", textContent: "sampled" }));
+    if (!s.on_disk) label.append(el("span", { className: "tag fallback", textContent: "built-in fallback" }));
+    return li;
+  }));
+}
+
+let searchTimer;
+$("search").oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(async () => {
+    const q = $("search").value.trim();
+    if (q.length < 2) { $("hits").replaceChildren(); $("tree").hidden = false; return; }
+    const hits = await get("/api/search?" + qs({ q }));
+    $("tree").hidden = true;
+    $("hits").replaceChildren(
+      el("p", { className: "muted", textContent: `${hits.length}${hits.length >= 300 ? "+" : ""} matches` }),
+      ...hits.map((h) => el("div", { className: "hit" }, pathLine(h.path, h.source))));
+  }, 200);
+};
+
+// Roll: the prime, the seeder's prompt, situation draws, and the command.
+async function roll() {
+  const params = new URLSearchParams();
+  for (const id of ["seed", "name", "endpoint", "premise", "synopsis", "premise_tags"]) params.set(id, $(id).value);
+  if (!$("premise").value.trim()) {
+    params.set("mode", $("mode").value);
+    $("inspire").value.split("\n").filter((t) => t.trim()).forEach((t) => params.append("inspire", t));
+  }
+  let r;
+  try { r = await get("/api/roll?" + params); }
+  catch (e) { $("result").replaceChildren(el("p", { className: "error", textContent: e.message })); return; }
+  const p = r.prime;
+  const copy = el("button", { textContent: "Copy" });
+  copy.onclick = async () => { await navigator.clipboard.writeText(r.command); copy.textContent = "Copied"; };
+  $("result").replaceChildren(
+    el("h3", { textContent: "Command" }),
+    el("div", { className: "cmd" }, el("pre", { textContent: r.command }), copy),
+    el("h3", { textContent: `Prime · ${p.premise ? "pre-existing world" : p.mode}${p.inspirations.length ? " · inspired" : ""} · tone ${p.tone}` }),
+    el("table", {}, ...Object.entries(p.facets).map(([facet, f]) =>
+      el("tr", {}, el("td", { textContent: facet }), el("td", {}, pathLine(f.path, f.source))))),
+    p.premise ? el("p", {}, el("b", { textContent: p.premise.title }), " ", p.premise.synopsis) : null,
+    p.inspirations.length ? el("p", {}, "Inspired by ", el("b", { textContent: p.inspirations.map((w) => w.title).join(" and ") })) : null,
+    el("h3", { textContent: "Names (none in the AI-slop list)" }),
+    el("div", { className: "names" }, ...p.names.map((n) =>
+      el("span", { textContent: n.name, title: `${n.given.source} › ${n.given.path.join(" › ")}\n${n.surname.source} › ${n.surname.path.join(" › ")}` }))),
+    el("h3", { textContent: "Situation draws for propose (same seed)" }),
+    el("table", {}, ...r.draws.map((d) => el("tr", {}, el("td", { textContent: d.kind }), el("td", { textContent: d.hints })))),
+    el("details", {}, el("summary", { textContent: "Seeder prompt" }), el("pre", { textContent: r.brief })),
+    el("details", {}, el("summary", { textContent: "Prime JSON (saved as meta.prime)" }), el("pre", { textContent: JSON.stringify(p, null, 2) })));
+  $("seed").value = r.seed;
+}
+
+$("roll").onclick = roll;
+$("random").onclick = () => { $("seed").value = Math.floor(Math.random() * 1e6); roll(); };
+loadSources();
+roll();
+</script>
+</body>
+</html>

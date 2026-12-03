@@ -1,4 +1,4 @@
-"""`wa-bench`: run, situate, score, report, status, view, guardrails, collect, export, sync.
+"""`wa-bench`: run, situate, score, report, status, view, taxonomy-view, guardrails, collect, export, sync.
 
 The commands parse arguments, open a run directory and choose what is played; the play
 itself is `run.Runner`, which other callers use too. What a run directory holds, how a run
@@ -33,6 +33,7 @@ from writing_assistant.cli.master import add_parser as add_master_parser
 from writing_assistant.cli.master import cmd_master
 from writing_assistant.cli.report import cmd_report
 from writing_assistant.cli.status import cmd_status
+from writing_assistant.cli.taxonomy_view import cmd_taxonomy_view
 from writing_assistant.cli.view import cmd_view
 from writing_assistant.cli.world import run_world, score_world
 from writing_assistant.corpus import Corpus
@@ -430,6 +431,10 @@ def parser() -> argparse.ArgumentParser:
     v.add_argument("--port", type=int, default=8766)
     v.add_argument("--host", default="127.0.0.1", help="address to bind; not loopback refuses runs with local_dev text")
 
+    t = sub.add_parser("taxonomy-view", help="a local page: browse the taxonomy and roll world primes")
+    t.add_argument("--port", type=int, default=8773)
+    t.add_argument("--host", default="127.0.0.1")
+
     y = sub.add_parser("sync", help="stage and rsync to the private gs:// bucket")
     y.add_argument("--runs", default="runs")
     y.add_argument("--stage", default="runs/.sync-stage")
@@ -440,7 +445,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report": cmd_report, "status": cmd_status, "guardrails": cmd_guardrails,
-            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_master, "grow": cmd_master, "seed-world": cmd_master}
+            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_master, "grow": cmd_master, "seed-world": cmd_master,
+            "taxonomy-view": cmd_taxonomy_view}
 
 
 def main(argv: list[str] | None = None) -> int:

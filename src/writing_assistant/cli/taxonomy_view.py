@@ -1,0 +1,134 @@
+"""`wa-bench taxonomy-view`: a local page for browsing the taxonomy and rolling world primes.
+
+    uv run wa-bench taxonomy-view [--port 8773] [--host 127.0.0.1]
+
+Serves `taxonomy_view.html` beside this file and a JSON API read live from `master/taxonomy.py`:
+
+- `/api/sources`: every source (the sampled ones and any other CSV under `DATA/taxonomy`),
+  with its branch and term counts and whether it is on disk or the built-in fallback.
+- `/api/tree?source=K&path=A&path=B&q=...`: the children of one node of a source's tree, with
+  the number of terms under each; `q` filters terms by substring.
+- `/api/search?q=...`: terms matching across all sources, with their paths.
+- `/api/roll?seed=&mode=&inspire=...&premise=&synopsis=&premise_tags=&name=&endpoint=`: the
+  `world_prime`, the seeder's prompt, one `draws` hint per situation kind, and the
+  `wa-bench seed-world` command for the same prime.
+
+Every source is read once at start (the SSA name list takes seconds). Read-only and GET-only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import shlex
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from writing_assistant.master.propose import KINDS
+from writing_assistant.master.seed import brief
+from writing_assistant.master.taxonomy import SOURCES, Work, discovered, draws, on_disk, paths, world_prime
+
+PAGE = Path(__file__).with_name("taxonomy_view.html")
+LIMIT = 300
+
+
+def tree(key: str, prefix: list[str], q: str) -> dict:
+    """Children of `prefix`: inner nodes with the number of terms under them, then terms."""
+    q = q.casefold()
+    depth = len(prefix)
+    inner: Counter[str] = Counter()
+    leaves: list[str] = []
+    for path in paths(key):
+        if list(path[:depth]) != prefix or len(path) <= depth or (q and q not in path[-1].casefold()):
+            continue
+        if len(path) == depth + 1:
+            leaves.append(path[-1])
+        else:
+            inner[path[depth]] += 1
+    return {"nodes": [{"name": n, "count": c} for n, c in sorted(inner.items())],
+            "terms": leaves[:LIMIT], "more": max(0, len(leaves) - LIMIT)}
+
+
+def search(q: str) -> list[dict]:
+    q = q.casefold()
+    out = []
+    for key in discovered():
+        out += [{"source": key, "path": list(p)} for p in paths(key) if q in p[-1].casefold()][:40]
+        if len(out) >= LIMIT:
+            break
+    return out[:LIMIT]
+
+
+def roll(q: dict[str, list[str]]) -> dict:
+    one = {k: v[0].strip() for k, v in q.items() if v and v[0].strip()}
+    seed = int(one["seed"]) if "seed" in one else random.randrange(10**6)
+    mode = one.get("mode", "original")
+    works = [Work(title=t.strip()) for t in q.get("inspire", []) if t.strip()]
+    premise_tags = [t.strip() for t in one.get("premise_tags", "").split(",") if t.strip()]
+    premise = Work(title=one["premise"], synopsis=one.get("synopsis", ""), tags=premise_tags) if "premise" in one else None
+    name, endpoint = one.get("name", "new-world"), one.get("endpoint", "gemma-4-26b")
+    prime = world_prime(seed, mode, works, premise)
+    command = ["uv", "run", "wa-bench", "seed-world", name, "--endpoint", endpoint, "--seed", str(seed)]
+    if mode != "original":
+        command += ["--mode", mode]
+    for work in works:
+        command += ["--inspire", work.title]
+    if premise:
+        command += ["--world-premise", premise.title]
+        command += ["--synopsis", premise.synopsis] if premise.synopsis else []
+        command += ["--premise-tags", ",".join(premise_tags)] if premise_tags else []
+    situations = [{"kind": kind, "hints": hint} for kind, hint in draws(list(KINDS), len(KINDS), seed)]
+    return {"seed": seed, "prime": prime, "brief": brief(name, prime), "draws": situations, "command": shlex.join(command)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        url = urlsplit(self.path)
+        q = parse_qs(url.query)
+        if url.path in ("/", "/index.html"):
+            return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+        try:
+            if url.path == "/api/sources":
+                body = [{"key": key, "on_disk": on_disk(key), "sampled": key in SOURCES,
+                         "branches": len({p[0] for p in paths(key)}), "terms": len(paths(key))} for key in discovered()]
+            elif url.path == "/api/tree":
+                if (key := q.get("source", [""])[0]) not in discovered():
+                    return self._json({"error": f"unknown source {key!r}"}, 404)
+                body = tree(key, q.get("path", []), q.get("q", [""])[0])
+            elif url.path == "/api/search":
+                body = search(q.get("q", [""])[0]) if len(q.get("q", [""])[0]) >= 2 else []
+            elif url.path == "/api/roll":
+                body = roll(q)
+            else:
+                return self._json({"error": "not found"}, 404)
+        except ValueError as exc:  # a bad seed, mode, or a premise with a mode (world_prime refuses it)
+            return self._json({"error": str(exc)}, 400)
+        self._json(body)
+
+    def _json(self, body: object, status: int = 200) -> None:
+        self._send(status, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+
+    def _send(self, status: int, body: bytes, kind: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_: object) -> None:
+        pass
+
+
+def cmd_taxonomy_view(args: argparse.Namespace) -> int:
+    for key in discovered():
+        paths(key)
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"taxonomy at http://{args.host}:{server.server_address[1]}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
