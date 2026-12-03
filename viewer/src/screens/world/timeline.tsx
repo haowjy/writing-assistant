@@ -552,7 +552,7 @@ function ActorTurnMessage({
                       <span className="w-px flex-1 bg-border" />
                     </div>
                     <div className="min-w-0 flex-1 py-0.5 italic text-muted-foreground">
-                      <MarkdownView content={step.text} variant="note" />
+                      <MarkdownView content={step.text} variant="compact" />
                     </div>
                   </div>
                 ) : (
@@ -601,7 +601,7 @@ function ActorTurnMessage({
                 <span className="w-px flex-1 bg-border" />
               </div>
               <div className="min-w-0 flex-1 py-0.5 italic text-muted-foreground">
-                <MarkdownView content={t.text} variant="note" />
+                <MarkdownView content={t.text} variant="compact" />
               </div>
             </div>
           ))}
