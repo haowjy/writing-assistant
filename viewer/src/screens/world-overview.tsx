@@ -92,12 +92,20 @@ function matchesFilter(r: WorldRollout, filter: StatusFilter): boolean {
   return true
 }
 
+function parseCapability(metric: string): { id: string; actor: string | null } {
+  const parts = metric.split(".")
+  const start = parts[0] === "output" || parts[0] === "thinking" ? 1 : 0
+  const id = parts[start] || metric
+  const actor = parts[start + 1] ?? null
+  return { id, actor }
+}
+
 function capabilityId(metric: string): string {
-  const dot = metric.indexOf(".")
-  return dot === -1 ? metric : metric.slice(0, dot)
+  return parseCapability(metric).id
 }
 
 function capabilityLabel(id: string): string {
+  if (id === "voice_consistency") return "Voice"
   if (id === "writing_decision") return "Writing decision"
   return readable(id)
 }
@@ -147,10 +155,10 @@ function summarizeGroupCapability(
 
   for (const [rubric, metrics] of Object.entries(group.metric_stats ?? {})) {
     for (const [metric, stat] of Object.entries(metrics)) {
-      if (capabilityId(metric) !== capId) continue
+      const parsed = parseCapability(metric)
+      if (parsed.id !== capId) continue
       matchingRubrics.add(rubric)
-      const dot = metric.indexOf(".")
-      const subLabel = dot === -1 ? capabilityLabel(capId) : actorName(metric.slice(dot + 1), actorNames)
+      const subLabel = parsed.actor ? actorName(parsed.actor, actorNames) : capabilityLabel(capId)
       breakdown.push({ label: subLabel, mean: stat.mean, n: stat.n, total: totalRollouts })
       sum += stat.mean * stat.n
       judged += stat.n
