@@ -53,22 +53,43 @@
   .cmd pre { flex: 1; }
   .error { color: #b42318; }
   details summary { cursor: pointer; color: var(--muted); margin: 18px 0 6px; font-size: 13px; }
+  .tabs { display: flex; gap: 18px; margin: 4px 0 12px; }
+  .tabs h2 { margin: 0; cursor: pointer; padding-bottom: 3px; border-bottom: 2px solid transparent; }
+  .tabs h2.on { color: var(--ink); border-color: var(--accent); }
+  .names span.pick { cursor: pointer; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 10px 0; }
+  .chips button { padding: 1px 8px; font-size: 12px; border-radius: 10px; }
+  .name-hit td:first-child { width: auto; color: var(--ink); font-weight: 600; white-space: nowrap; }
+  .name-hit td.meaning { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
 <header><h1>Taxonomy &amp; seeds</h1><span id="summary"></span></header>
 <main>
   <section>
-    <h2>Browse</h2>
-    <input id="search" placeholder="Search every source (2+ characters)" autocomplete="off">
-    <div id="hits"></div>
-    <ul class="tree root" id="tree"></ul>
+    <div class="tabs"><h2 class="on" data-tab="browse">Browse</h2><h2 data-tab="names">Name origins &amp; meanings</h2></div>
+    <div id="tab-browse">
+      <input id="search" placeholder="Search every source (2+ characters)" autocomplete="off">
+      <div id="hits"></div>
+      <ul class="tree root" id="tree"></ul>
+    </div>
+    <div id="tab-names" hidden>
+      <div class="form">
+        <div><label>Culture or language<input id="n-culture" placeholder="e.g. Danish" autocomplete="off"></label></div>
+        <div><label>Kind<select id="n-kind"><option value="">given and surname</option><option value="given">given</option><option value="surname">surname</option></select></label></div>
+        <div><label>In the name or its meaning<input id="n-q" placeholder="e.g. light, river" autocomplete="off"></label></div>
+        <div><label>Spelled like<input id="n-similar" placeholder="e.g. Katarina" autocomplete="off"></label></div>
+      </div>
+      <div class="chips" id="n-cultures"></div>
+      <div id="n-hits"></div>
+    </div>
   </section>
   <section>
     <h2>Roll a prime</h2>
     <div class="form">
       <div><label>Mode<select id="mode"><option>original</option><option>real-world</option></select></label></div>
       <div><label>Seed</label><div class="row"><input id="seed" type="number" min="0" value="27"><button id="random">Roll random seed</button></div></div>
+      <div><label>Name culture (blank: the seed picks one)<input id="culture" placeholder="e.g. Korean"></label></div>
       <div><label>World name<input id="name" value="new-world"></label></div>
       <div><label>Endpoint<input id="endpoint" value="gemma-4-26b"></label></div>
       <div class="wide"><label>Inspirations (one title per line; more than two become a pool the seed draws one or two from)
@@ -158,7 +179,7 @@ $("search").oninput = () => {
 // Roll: the prime, the seeder's prompt, situation draws, and the command.
 async function roll() {
   const params = new URLSearchParams();
-  for (const id of ["seed", "name", "endpoint", "premise", "synopsis", "premise_tags"]) params.set(id, $(id).value);
+  for (const id of ["seed", "name", "endpoint", "culture", "premise", "synopsis", "premise_tags"]) params.set(id, $(id).value);
   if (!$("premise").value.trim()) {
     params.set("mode", $("mode").value);
     $("inspire").value.split("\n").filter((t) => t.trim()).forEach((t) => params.append("inspire", t));
@@ -169,7 +190,7 @@ async function roll() {
   const p = r.prime;
   const copy = el("button", { textContent: "Copy" });
   copy.onclick = async () => { await navigator.clipboard.writeText(r.command); copy.textContent = "Copied"; };
-  $("result").replaceChildren(
+  $("result").replaceChildren(...[
     el("h3", { textContent: "Command" }),
     el("div", { className: "cmd" }, el("pre", { textContent: r.command }), copy),
     el("h3", { textContent: `Prime · ${p.premise ? "pre-existing world" : p.mode}${p.inspirations.length ? " · inspired" : ""} · tone ${p.tone}` }),
@@ -177,19 +198,56 @@ async function roll() {
       el("tr", {}, el("td", { textContent: facet }), el("td", {}, pathLine(f.path, f.source))))),
     p.premise ? el("p", {}, el("b", { textContent: p.premise.title }), " ", p.premise.synopsis) : null,
     p.inspirations.length ? el("p", {}, "Inspired by ", el("b", { textContent: p.inspirations.map((w) => w.title).join(" and ") })) : null,
-    el("h3", { textContent: "Names (none in the AI-slop list)" }),
-    el("div", { className: "names" }, ...p.names.map((n) =>
-      el("span", { textContent: n.name, title: `${n.given.source} › ${n.given.path.join(" › ")}\n${n.surname.source} › ${n.surname.path.join(" › ")}` }))),
+    el("h3", { textContent: `Names · ${p.culture} (none in the AI-slop list; click one for names spelled like it)` }),
+    el("div", { className: "names" }, ...p.names.map((n) => {
+      const span = el("span", { className: "pick", textContent: n.name,
+        title: [n.given, n.surname].map((c) => [c.name, c.gender, c.meaning].filter(Boolean).join(" · ")).join("\n") });
+      span.onclick = () => { showTab("names"); $("n-culture").value = ""; $("n-kind").value = "given"; $("n-q").value = "";
+                             $("n-similar").value = n.given.name; findNames(); };
+      return span;
+    })),
     el("h3", { textContent: "Situation draws for propose (same seed)" }),
     el("table", {}, ...r.draws.map((d) => el("tr", {}, el("td", { textContent: d.kind }), el("td", { textContent: d.hints })))),
     el("details", {}, el("summary", { textContent: "Seeder prompt" }), el("pre", { textContent: r.brief })),
-    el("details", {}, el("summary", { textContent: "Prime JSON (saved as meta.prime)" }), el("pre", { textContent: JSON.stringify(p, null, 2) })));
+    el("details", {}, el("summary", { textContent: "Prime JSON (saved as meta.prime)" }), el("pre", { textContent: JSON.stringify(p, null, 2) })),
+  ].filter((k) => k != null));
   $("seed").value = r.seed;
 }
+
+// Names: the seeder's search_names and list_name_cultures tools.
+function showTab(tab) {
+  document.querySelectorAll(".tabs h2").forEach((h) => h.classList.toggle("on", h.dataset.tab === tab));
+  $("tab-browse").hidden = tab !== "browse";
+  $("tab-names").hidden = tab !== "names";
+}
+document.querySelectorAll(".tabs h2").forEach((h) => { h.onclick = () => showTab(h.dataset.tab); });
+
+async function findNames() {
+  const culture = $("n-culture").value.trim();
+  const [cultures, hits] = await Promise.all([
+    get("/api/name-cultures?" + qs({ q: culture })),
+    get("/api/names?" + qs({ culture, kind: $("n-kind").value, q: $("n-q").value.trim(),
+                              similar_to: $("n-similar").value.trim(), limit: 100 }))]);
+  $("n-cultures").replaceChildren(...cultures.slice(0, 40).map((c) => {
+    const b = el("button", { textContent: c.culture, title: `${c.given} given, ${c.surname} surnames` },
+                 el("span", { className: "count", textContent: `${c.given}/${c.surname}` }));
+    b.onclick = () => { $("n-culture").value = c.culture; findNames(); };
+    return b;
+  }));
+  $("n-hits").replaceChildren(
+    el("p", { className: "muted", textContent: `${hits.length}${hits.length >= 100 ? "+" : ""} names` }),
+    el("table", {}, ...hits.map((n) => el("tr", { className: "name-hit" },
+      el("td", { textContent: n.name }), el("td", { textContent: [n.kind, n.gender].filter(Boolean).join(" · ") }),
+      el("td", { textContent: n.culture || "" }), el("td", { className: "meaning", textContent: n.meaning || "" })))));
+}
+let namesTimer;
+for (const id of ["n-culture", "n-kind", "n-q", "n-similar"])
+  $(id).oninput = () => { clearTimeout(namesTimer); namesTimer = setTimeout(findNames, 200); };
 
 $("roll").onclick = roll;
 $("random").onclick = () => { $("seed").value = Math.floor(Math.random() * 1e6); roll(); };
 loadSources();
+findNames();
 roll();
 </script>
 </body>

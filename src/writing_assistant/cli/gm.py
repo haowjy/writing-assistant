@@ -35,6 +35,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--inspire-file", type=Path, metavar="JSONL",
                    help='works ({"title", "synopsis", "tags"} per line); with --inspire, more than two are a pool '
                         "the seed draws one or two from")
+    s.add_argument("--culture", metavar="NAME", help="draw the suggested names from this culture or language")
     s.add_argument("--world-premise", metavar="NAME", help="set the story inside this existing fictional world")
     s.add_argument("--synopsis", default="", help="the --world-premise world's synopsis")
     s.add_argument("--premise-tags", default="", metavar="A,B", help="the --world-premise world's tags")
@@ -69,7 +70,8 @@ async def cmd_gm(args: argparse.Namespace) -> int:
             premise = Work(title=args.world_premise, synopsis=args.synopsis,
                            tags=[t for t in args.premise_tags.split(",") if t.strip()]) if args.world_premise else None
             ep = await seed_world(lib, args.name, services.llm, args.endpoint, seed=args.seed, split=args.split,
-                                  tags=args.tags, mode=args.mode, inspirations=works, pre_existing=premise)
+                                  tags=args.tags, mode=args.mode, inspirations=works, pre_existing=premise,
+                                  culture=args.culture)
             print(f"{ep.ep_id} ({ep.split}): {', '.join(sorted(ep.files))}")
             print(f"Closed: {', '.join(ep.state['file_acl'])}")
         elif args.cmd == "grow":

@@ -8,6 +8,10 @@ that is absent (tests, another machine) falls back to a few built-in paths.
 
 `world_prime` primes a new world (`seed.py`); `draws` gives `propose` situation hints without
 replacement. Both depend only on the seed and the files on disk.
+
+Names are indexed apart from the term paths, keeping culture, gender and meaning: the cast is
+drawn from one culture, and `list_name_cultures` and `search_names` are the seeder's lookup
+tools. No name in `ai-slop-names.csv` is ever indexed.
 """
 
 from __future__ import annotations
@@ -16,10 +20,13 @@ import csv
 import math
 import random
 import re
-from collections import Counter
+import unicodedata
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -118,12 +125,20 @@ SOURCES = {s.key: s for s in (
            (("F", "Opal"), ("M", "Rufus"), ("F", "Winifred"), ("M", "Desmond")), top=5000),
     Source("names/normalized/ons-babynames-1996-2025.csv", lambda r: _name(r["gender_usage"], r["name"]),
            (("F", "Imogen"), ("M", "Callum")), top=5000),
+    # The Wikidata fallbacks are whole casts: `names` needs a culture with given names and surnames.
     Source("names/normalized/wikidata-given-names.csv", lambda r: _name(r["culture_or_language"], r["name"]),
-           (("Polish", "Bożena"), ("Japanese", "Haruki"))),
+           tuple((culture, n) for culture, ns in (
+               ("Polish", ("Bożena", "Tomasz", "Agnieszka", "Jerzy", "Halina", "Wojciech")),
+               ("Japanese", ("Haruki", "Aiko", "Ren", "Chiyo", "Isamu", "Michiko")),
+               ("Danish", ("Mette", "Søren", "Ingrid", "Anders", "Karen", "Niels"))) for n in ns)),
     Source("names/normalized/census-surnames-2000.csv", lambda r: _name("US", r["name"], fix_case=True),
            (("US", "Okafor"), ("US", "Lindqvist"), ("US", "Pereira"), ("US", "Hollis")), top=5000),
     Source("names/normalized/wikidata-family-names.csv", lambda r: _name(r["culture_or_language"], r["name"]),
-           (("Danish", "Aabech"), ("Hungarian", "Kovács"))),
+           tuple((culture, n) for culture, ns in (
+               ("Polish", ("Nowak", "Kowalczyk", "Wójcik", "Mazur", "Zając", "Krawczyk")),
+               ("Japanese", ("Tanaka", "Mori", "Ishikawa", "Fujita", "Okada", "Nakamura")),
+               ("Danish", ("Aabech", "Lund", "Kjær", "Holm", "Thomsen", "Dahl"))) for n in ns)),
+    Source("names/normalized/wiktionary-names.csv", lambda r: _name(r["culture_or_language"], r["name"])),
     Source("names/normalized/ai-slop-names.csv", lambda r: ("ai_slop", r["name"].strip().casefold()),
            tuple(("ai_slop", n) for n in ("elara", "kael", "vance", "thorne", "lyra", "seraphina", "silas"))),
 )}
@@ -144,15 +159,21 @@ TEXTURE: dict[str, _Pool] = {
     "concept": (("nonfiction/wikipedia/wikipedia_vital4", None), ("nonfiction/sep/sep_entries", None)),
 }
 TOPIC: _Pool = (*TEXTURE["concept"], ("nonfiction/openalex/openalex_topics", None))
-GIVEN: _Pool = (("names/normalized/ssa-baby-names", None), ("names/normalized/ons-babynames-1996-2025", None),
-                ("names/normalized/wikidata-given-names", None))
-SURNAME: _Pool = (("names/normalized/census-surnames-2000", None), ("names/normalized/wikidata-family-names", None))
+# Name tables with a culture per name; the counted lists (US, England and Wales) add the common
+# modern names. A cast is drawn from the cultured tables unless `culture` names another.
+CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
+            "names/normalized/wiktionary-names")
+COUNTED = ("names/normalized/ssa-baby-names", "names/normalized/ons-babynames-1996-2025",
+           "names/normalized/census-surnames-2000")
 SLOP = "names/normalized/ai-slop-names"
+NAME_KINDS = ("given", "surname")
+FAMILY_FIRST = ("Chinese", "Hungarian", "Japanese", "Korean", "Vietnamese")
 TONES = ("restrained", "wry", "eerie", "tender", "feverish", "playful", "elegiac", "brisk", "sardonic", "hushed")
 MODES = ("original", "real-world")
 NAMES = 6
 
 
+@cache
 def discovered() -> dict[str, Source]:
     """Every source the explorer can browse: the registry, and any other CSV on disk read by `_default`."""
     found = {(s := Source(str(p.relative_to(ROOT)))).key: s for p in sorted(ROOT.rglob("*.csv"))
@@ -201,16 +222,166 @@ def sample(rng: random.Random, pool: _Pool) -> dict:
     return {"term": path[-1], "source": key, "path": list(path)}
 
 
-def names(rng: random.Random, count: int = NAMES) -> list[dict]:
-    """Given name and surname from the name lists, none of either in the AI-slop list."""
+@dataclass(frozen=True)
+class Name:
+    name: str
+    kind: str  # given | surname
+    culture: str  # as the table has it, may list several ("English, German"); "" when unknown
+    gender: str = ""  # M, F or M/F
+    meaning: str = ""
+    count: int = 0
+
+    def cultures(self) -> list[str]:
+        return self.culture.split(", ") if self.culture else []
+
+    def card(self) -> dict:
+        """The non-empty fields a reader sees (the tools, the prime)."""
+        meaning = self.meaning if len(self.meaning) <= 240 else self.meaning[:239] + "…"
+        out = {"name": self.name, "kind": self.kind, "culture": self.culture, "gender": self.gender, "meaning": meaning}
+        return {k: v for k, v in out.items() if v}
+
+
+# Wikidata describes most names only by kind; that says nothing of meaning, sometimes the gender.
+_GENERIC = re.compile(r"(?:(male|female|unisex) )?(?:given name|family name|surname|first name)", re.I)
+_GENDER = {"m": "M", "f": "F", "m/f": "M/F", "male,female": "M/F", "male": "M", "female": "F", "unisex": "M/F"}
+# Wiktionary's "AI-slop check" rows were fetched to vet candidate slop names: not a culture.
+_SKIP_CULTURE, _NO_CULTURE = "ai-slop check", "multiple languages"
+
+
+@cache
+def _names_in(key: str) -> tuple[Name, ...]:
+    """One name table, AI-slop names dropped; a counted list keeps its most-counted names."""
+    source = SOURCES[key]
+    kind = "surname" if "family" in key or "surname" in key else "given"
+    if not on_disk(key):
+        return () if key in COUNTED else tuple(Name(p[-1], kind, p[0]) for p in paths(key))
+    # Rows are summed per distinct name first: the SSA list has two million (a name per year).
+    raw: Counter[tuple[str, ...]] = Counter()
+    with (ROOT / source.path).open(newline="", encoding="utf-8") as f:
+        rows = csv.reader(f)
+        header = next(rows)
+        cols = [header.index(c) for c in ("name", "name_type", "culture_or_language", "gender_usage",
+                                          "meaning_or_etymology", "count")]
+        for row in rows:
+            name, name_type, culture, gender, meaning, count = (row[i] for i in cols)
+            # The counted lists' meaning column holds ranks and census shares, not meanings.
+            meaning = "" if source.top else meaning.strip()
+            raw[name, name_type, culture.strip(), gender.strip(), meaning] += int(float(count or 0))
     slop = set(terms(SLOP))
-    out: list[dict] = []
-    while len(out) < count:
-        given, surname = sample(rng, GIVEN), sample(rng, SURNAME)
-        full = f"{given['term']} {surname['term']}"
-        if given["term"].casefold() in slop or surname["term"].casefold() in slop or any(n["name"] == full for n in out):
+    counts: Counter[tuple[str, str, str, str]] = Counter()
+    meanings: dict[tuple[str, str, str, str], str] = {}
+    for (name, name_type, culture, gender, meaning), count in raw.items():
+        path = source.walk({"name": name, "culture_or_language": culture, "gender_usage": gender})
+        if name_type not in NAME_KINDS or not path or path[-1].casefold() in slop or culture.casefold() == _SKIP_CULTURE:
             continue
-        out.append({"name": full, "given": given, "surname": surname})
+        gender = _GENDER.get(gender.casefold(), "")
+        if generic := _GENERIC.fullmatch(meaning):
+            meaning = ""
+            gender = gender or _GENDER.get((generic[1] or "").casefold(), "")
+        culture = ", ".join(c for c in (part.strip() for part in culture.split(",")) if c.casefold() != _NO_CULTURE)
+        k = (path[-1], name_type, culture, gender)
+        counts[k] += count
+        meanings[k] = meanings.get(k) or meaning
+    return tuple(Name(*k, meanings.get(k, ""), c) for k, c in counts.most_common(source.top or None))
+
+
+@cache
+def name_index() -> tuple[Name, ...]:
+    """Every indexed name; the first call reads the counted lists (seconds)."""
+    return tuple(n for key in (*CULTURED, *COUNTED) for n in _names_in(key))
+
+
+def _by_culture(index: Sequence[Name]) -> dict[str, dict[str, dict[str, Name]]]:
+    """culture -> kind -> distinct name -> its most-counted record."""
+    out: dict[str, dict[str, dict[str, Name]]] = defaultdict(lambda: {k: {} for k in NAME_KINDS})
+    for n in index:
+        for culture in n.cultures():
+            best = out[culture][n.kind].setdefault(n.name, n)
+            if n.count > best.count:
+                out[culture][n.kind][n.name] = n
+    return out
+
+
+def list_name_cultures(query: str = "", limit: int = 40) -> list[dict]:
+    """Cultures and languages matching `query`, with their numbers of given names and surnames."""
+    q = query.strip().casefold()
+    rows = [{"culture": c, "given": len(k["given"]), "surname": len(k["surname"])}
+            for c, k in _by_culture(name_index()).items() if q in c.casefold()]
+    return sorted(rows, key=lambda r: (-r["given"] - r["surname"], r["culture"]))[:limit]
+
+
+def _latin(name: str) -> bool:
+    return all(unicodedata.name(c, "").startswith("LATIN") for c in name if c.isalpha())
+
+
+def _plain(name: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if c.isalpha())
+
+
+def search_names(*, culture: str = "", kind: str = "", query: str = "", similar_to: str = "",
+                 limit: int = 20, seed: int | None = None) -> list[dict]:
+    """Names by culture substring, kind (given, surname), and `query` in the name or its meaning.
+
+    `similar_to` ranks by spelling similarity to that name (variants, siblings), the name itself
+    left out. Otherwise `seed` samples reproducibly; without one the most-counted names come
+    first, alternating across cultures.
+    """
+    if kind not in ("", *NAME_KINDS):
+        raise ValueError(f"kind must be one of {', '.join(NAME_KINDS)} or empty")
+    c, q = culture.strip().casefold(), query.strip().casefold()
+    seen: set[tuple[str, str, str]] = set()
+    found: list[Name] = []
+    for n in name_index():
+        if ((not c or c in n.culture.casefold()) and (not kind or n.kind == kind)
+                and (not q or q in n.name.casefold() or q in n.meaning.casefold())
+                and (key := (n.name, n.kind, n.culture)) not in seen):
+            seen.add(key)
+            found.append(n)
+    if target := _plain(similar_to):
+        matcher = SequenceMatcher(b=target, autojunk=False)
+        scored = []
+        for n in found:
+            if (plain := _plain(n.name)) != target:
+                matcher.set_seq1(plain)
+                if matcher.real_quick_ratio() >= 0.6 and matcher.quick_ratio() >= 0.6 and (r := matcher.ratio()) >= 0.6:
+                    scored.append((-r, -n.count, n))
+        found = [n for *_, n in sorted(scored, key=lambda t: t[:2])]
+    elif seed is not None:
+        found = random.Random(seed).sample(found, min(limit, len(found)))
+    else:
+        groups: dict[str, list[Name]] = defaultdict(list)
+        for n in sorted(found, key=lambda n: -n.count):
+            groups[n.culture].append(n)
+        found = [n for rank in zip_longest(*groups.values()) for n in rank if n]
+    return [n.card() for n in found[:limit]]
+
+
+def names(seed: int, n: int = NAMES, culture: str | None = None) -> list[dict]:
+    """`n` full names from one culture: `culture` (the best match for it) or one the seed picks.
+
+    A picked culture has `n` given names and surnames in the cultured tables; a named one is
+    looked up in every table and gives at most one name per given name it has. Names are in
+    Latin script, as the prompts are: Wiktionary lists Russian or Greek names in their own.
+    """
+    rng = random.Random(f"{seed}:names")
+    by = _by_culture([m for m in (name_index() if culture else (m for key in CULTURED for m in _names_in(key)))
+                      if _latin(m.name)])
+    whole = {c: k for c, k in by.items() if k["given"] and k["surname"]}
+    if culture:
+        q = culture.strip().casefold()
+        matches = [c for c in whole if q in c.casefold()]
+        if not matches:
+            raise ValueError(f"no culture matching {culture!r} has both given names and surnames in Latin script")
+        chosen = next((c for c in matches if c.casefold() == q),
+                      max(matches, key=lambda c: (len(whole[c]["given"]) + len(whole[c]["surname"]), c)))
+    else:
+        chosen = rng.choice(sorted(c for c, k in whole.items() if min(len(k["given"]), len(k["surname"])) >= n))
+    given, surnames = sorted(whole[chosen]["given"].values(), key=lambda m: m.name), sorted(whole[chosen]["surname"])
+    out = []
+    for g in rng.sample(given, min(n, len(given))):
+        s = whole[chosen]["surname"][rng.choice(surnames)]
+        full = f"{s.name} {g.name}" if chosen in FAMILY_FIRST else f"{g.name} {s.name}"
+        out.append({"name": full, "culture": chosen, "given": g.card(), "surname": s.card()})
     return out
 
 
@@ -225,13 +396,14 @@ class Work(BaseModel):
 
 
 def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] = (),
-                pre_existing: Work | None = None) -> dict:
+                pre_existing: Work | None = None, culture: str | None = None) -> dict:
     """The creative prime of a new world.
 
     `original` mixes a fiction genre, trope and conflict with two real-world facets; `real-world`
     draws only real-world facets. Inspirations blend with those facets: more than two are a pool
     the seed draws one or two from. A pre-existing world replaces genre and setting: it gets a
-    conflict and one real-world twist. Names are drawn for every mode.
+    conflict and one real-world twist. Names are drawn for every mode, from `culture` or one
+    culture the seed picks.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
@@ -250,8 +422,9 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
         facets = {"genre": sample(rng, GENRE), "trope": sample(rng, TROPE), "conflict": sample(rng, CONFLICT)}
         facets |= {name: sample(rng, TEXTURE[name]) for name in rng.sample(sorted(TEXTURE), 2)}
     # Names and inspirations draw from streams of their own: changing the mode keeps the cast.
+    cast = names(seed, culture=culture)
     prime = {"seed": seed, "mode": mode, "facets": facets, "tone": rng.choice(TONES),
-             "names": names(random.Random(f"{seed}:names"))}
+             "culture": cast[0]["culture"], "names": cast}
     works = list(inspirations)
     if len(works) > 2:
         pick = random.Random(f"{seed}:inspirations")

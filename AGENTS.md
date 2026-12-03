@@ -269,10 +269,10 @@ uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/ad
 uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
-uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world]
+uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy; roll primes, see the seeder prompt and the command
+uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
 uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
@@ -288,8 +288,13 @@ uv run wa-bench view --world alder-quay                                        #
   copied into git; a missing file falls back to a few built-in terms): `original` mixes a
   fiction genre, trope and conflict with two real-world facets, `real-world` draws era,
   occupation, craft, institution, topic and conflict with no genre. Each facet picks a
-  branch before a term, so large branches do not crowd out small ones. Cast names come from
-  the SSA, ONS, Census and Wikidata name lists, never from `ai-slop-names.csv`.
+  branch before a term, so large branches do not crowd out small ones. The suggested cast
+  names share one culture (`--culture`, or one the seed picks from the Wikidata and
+  Wiktionary tables), never from `ai-slop-names.csv`. The prompt calls prompts and names
+  suggestions; the seeder can look names, origins and meanings up with the
+  `list_name_cultures` and `search_names` tools (`gm/seed.py`), which read every name list
+  (SSA, ONS and Census too). Wiktionary holds only the first ~50 titles of each culture's
+  category, so most of its given names start with A.
   `--inspire`/`--inspire-file` blend one or two works into the prompts (more than two are a
   pool the seed draws from); `--world-premise` sets the story in an existing world with a
   conflict and one real-world twist, and takes no `--mode` or inspirations. The whole prime

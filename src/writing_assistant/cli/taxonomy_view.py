@@ -9,9 +9,11 @@ Serves `taxonomy_view.html` beside this file and a JSON API read live from `gm/t
 - `/api/tree?source=K&path=A&path=B&q=...`: the children of one node of a source's tree, with
   the number of terms under each; `q` filters terms by substring.
 - `/api/search?q=...`: terms matching across all sources, with their paths.
-- `/api/roll?seed=&mode=&inspire=...&premise=&synopsis=&premise_tags=&name=&endpoint=`: the
-  `world_prime`, the seeder's prompt, one `draws` hint per situation kind, and the
-  `wa-bench seed-world` command for the same prime.
+- `/api/roll?seed=&mode=&culture=&inspire=...&premise=&synopsis=&premise_tags=&name=&endpoint=`:
+  the `world_prime`, the seeder's prompt, the hints `propose --seed` drafts one situation of
+  each kind from, and the `wa-bench seed-world` command for the same prime.
+- `/api/names?culture=&kind=&q=&similar_to=&limit=` and `/api/name-cultures?q=`: the seeder's
+  name-lookup tools (`search_names`, `list_name_cultures`).
 
 Every source is read once at start (the SSA name list takes seconds). Read-only and GET-only.
 """
@@ -27,9 +29,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from writing_assistant.gm.propose import KINDS
+from writing_assistant.gm.propose import ATTEMPTS, KINDS
 from writing_assistant.gm.seed import brief
-from writing_assistant.gm.taxonomy import SOURCES, Work, discovered, draws, on_disk, paths, world_prime
+from writing_assistant.gm.taxonomy import (SOURCES, Work, discovered, draws, list_name_cultures, name_index, on_disk,
+                                           paths, search_names, world_prime)
 
 PAGE = Path(__file__).with_name("taxonomy_view.html")
 LIMIT = 300
@@ -69,18 +72,24 @@ def roll(q: dict[str, list[str]]) -> dict:
     works = [Work(title=t.strip()) for t in q.get("inspire", []) if t.strip()]
     premise_tags = [t.strip() for t in one.get("premise_tags", "").split(",") if t.strip()]
     premise = Work(title=one["premise"], synopsis=one.get("synopsis", ""), tags=premise_tags) if "premise" in one else None
-    name, endpoint = one.get("name", "new-world"), one.get("endpoint", "gemma-4-26b")
-    prime = world_prime(seed, mode, works, premise)
+    name, endpoint, culture = one.get("name", "new-world"), one.get("endpoint", "gemma-4-26b"), one.get("culture")
+    prime = world_prime(seed, mode, works, premise, culture)
     command = ["uv", "run", "wa-bench", "seed-world", name, "--endpoint", endpoint, "--seed", str(seed)]
     if mode != "original":
         command += ["--mode", mode]
+    if culture:
+        command += ["--culture", culture]
     for work in works:
         command += ["--inspire", work.title]
     if premise:
         command += ["--world-premise", premise.title]
         command += ["--synopsis", premise.synopsis] if premise.synopsis else []
         command += ["--premise-tags", ",".join(premise_tags)] if premise_tags else []
-    situations = [{"kind": kind, "hints": hint} for kind, hint in draws(list(KINDS), len(KINDS), seed)]
+    # As `propose --seed` draws them: kinds shuffled, `ATTEMPTS` hints per situation, one per draft.
+    kinds = list(KINDS)
+    random.Random(seed).shuffle(kinds)
+    situations = [{"kind": f"{kind} · draft {i % ATTEMPTS + 1}", "hints": hint}
+                  for i, (kind, hint) in enumerate(draws(kinds, len(kinds), seed, attempts=ATTEMPTS))]
     return {"seed": seed, "prime": prime, "brief": brief(name, prime), "draws": situations, "command": shlex.join(command)}
 
 
@@ -102,9 +111,15 @@ class Handler(BaseHTTPRequestHandler):
                 body = search(q.get("q", [""])[0]) if len(q.get("q", [""])[0]) >= 2 else []
             elif url.path == "/api/roll":
                 body = roll(q)
+            elif url.path == "/api/names":
+                one = {k: v[0] for k, v in q.items()}
+                body = search_names(culture=one.get("culture", ""), kind=one.get("kind", ""), query=one.get("q", ""),
+                                    similar_to=one.get("similar_to", ""), limit=int(one.get("limit") or 50))
+            elif url.path == "/api/name-cultures":
+                body = list_name_cultures(q.get("q", [""])[0], limit=LIMIT)
             else:
                 return self._json({"error": "not found"}, 404)
-        except ValueError as exc:  # a bad seed, mode, or a premise with a mode (world_prime refuses it)
+        except ValueError as exc:  # a bad seed, mode, culture, kind, or a premise with a mode
             return self._json({"error": str(exc)}, 400)
         self._json(body)
 
@@ -125,6 +140,7 @@ class Handler(BaseHTTPRequestHandler):
 def cmd_taxonomy_view(args: argparse.Namespace) -> int:
     for key in discovered():
         paths(key)
+    name_index()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"taxonomy at http://{args.host}:{server.server_address[1]}/", flush=True)
     try:

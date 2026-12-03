@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict
-from pydantic_ai import Agent, ModelRetry, PromptedOutput
+from pydantic_ai import Agent, ModelRetry, PromptedOutput, Tool
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
+from writing_assistant.gm import taxonomy
 from writing_assistant.gm.taxonomy import Work, world_prime
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -46,21 +47,48 @@ class _World(BaseModel):
         return files
 
 
+def list_name_cultures(query: str = "") -> list[dict]:
+    """Cultures and languages with names on file, and how many given names and surnames each has.
+
+    Args:
+        query: part of a culture or language name, e.g. "Norse" or "Japan"; empty lists the largest.
+    """
+    return taxonomy.list_name_cultures(query, limit=40)
+
+
+def search_names(culture: str = "", kind: str = "", query: str = "", similar_to: str = "",
+                 limit: int = 20) -> list[dict]:
+    """Real names with their culture, gender and meaning or etymology where known.
+
+    Args:
+        culture: part of a culture or language name.
+        kind: "given", "surname", or empty for both.
+        query: text in the name or in its meaning, e.g. "light" or "river".
+        similar_to: a name; returns names spelled like it (variants, siblings' names).
+        limit: at most 50.
+    """
+    try:
+        return taxonomy.search_names(culture=culture, kind=kind, query=query, similar_to=similar_to,
+                                     limit=max(1, min(limit, 50)))
+    except ValueError as exc:
+        raise ModelRetry(str(exc)) from exc
+
+
 def brief(name: str, prime: dict, tags: Sequence[str] = ()) -> str:
     """The seeder's prompt for a prime from `world_prime`."""
     facets = "; ".join(f"{facet}: {f['term']}" + (f" ({f['path'][-2].replace('_', ' ')})" if len(f["path"]) > 1 else "")
                        for facet, f in prime["facets"].items())
-    names = ", ".join(n["name"] for n in prime["names"])
+    names = f"{', '.join(n['name'] for n in prime['names'])} ({prime['culture']})"
     if premise := prime["premise"]:
         opening = (f"Write a story set inside the existing fictional world {premise['title']}"
                    + (f": {premise['synopsis']}" if premise["synopsis"] else "")
                    + (f" (tags: {', '.join(premise['tags'])})" if premise["tags"] else "")
                    + f". Name this project {name}; it is already midway through its story. Keep the setting's "
-                   f"established rules and work in this conflict and twist: {facets}. Tone: {prime['tone']}. "
-                   f"Names you may use where they fit the setting: {names}.")
+                   f"established rules. Suggested conflict and twist: {facets}. Tone: {prime['tone']}. "
+                   f"Suggested names: {names}.")
     else:
         opening = (f"Write a new fictional world named {name}, already midway through its story. "
-                   f"Creative prompts: {facets}. Tone: {prime['tone']}. Name the cast from these: {names}.")
+                   f"Creative prompts: {facets}. Tone: {prime['tone']}. Suggested names: {names}.")
         if prime["mode"] == "real-world":
             opening += " Set it in the real world, historically grounded: no magic, no invented technology."
     if works := prime["inspirations"]:
@@ -71,6 +99,10 @@ def brief(name: str, prime: dict, tags: Sequence[str] = ()) -> str:
                     "saying what each one contributed.")
     return (
         f"{opening} User tags: {', '.join(tags) or 'none'}. "
+        "The prompts and names are starting suggestions, not a checklist: drop or adapt any that do not fit "
+        "the world, and add what the story needs. To name people for the world's cultures and era, look names, "
+        "origins and meanings up with list_name_cultures and search_names. Avoid names common in AI fiction "
+        "(Elara, Kael, Lyra, Thorne, Vance). "
         "Write Markdown for each field. Establish the setting and its constraints, a cast with different aims "
         "and recognizable voices, a timeline of committed events, and live threads. In private_notes, name who "
         "knows each secret and what the others believe; do not put those secrets in the public files. "
@@ -82,7 +114,8 @@ def brief(name: str, prime: dict, tags: Sequence[str] = ()) -> str:
 
 async def seed_world(lib: Library, name: str, client: LLMClient, endpoint: str, *,
                      seed: int = 0, split: str = "dev", tags: Sequence[str] = (), mode: str = "original",
-                     inspirations: Sequence[Work] = (), pre_existing: Work | None = None) -> Episode:
+                     inspirations: Sequence[Work] = (), pre_existing: Work | None = None,
+                     culture: str | None = None) -> Episode:
     path = lib.path(name)
     if path.exists():
         raise Refused(f"{lib.root}: a world named {name!r} already exists")
@@ -90,9 +123,10 @@ async def seed_world(lib: Library, name: str, client: LLMClient, endpoint: str, 
         raise Refused(f"seed-world uses the {', '.join(SEED_SPLITS)} splits")
     if endpoint not in client.endpoints:
         raise Refused(f"unknown endpoint {endpoint!r}; models.toml has {sorted(client.endpoints)}")
-    prime = world_prime(seed, mode, inspirations, pre_existing)
+    prime = world_prime(seed, mode, inspirations, pre_existing, culture)
     provenance = ["existing-world" if pre_existing else f"mode:{mode}", *(["inspired"] if prime["inspirations"] else [])]
     agent = Agent(build_model(client, endpoint, seed=seed % 2**31), output_type=PromptedOutput(_World), retries=3,
+                  tools=[Tool(list_name_cultures), Tool(search_names)],
                   model_settings=agent_settings(client, endpoint, max_tokens=12288, temperature=0.7))
 
     @agent.output_validator
