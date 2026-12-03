@@ -388,6 +388,13 @@ class Store:
                                "WHERE e.start AND s.parent IS NOT NULL ORDER BY e.rowid")
         return [r[0] for r in rows.fetchall()]
 
+    def situation_rows(self) -> dict[str, dict[str, Any]]:
+        """Situation IDs and their row metadata, without rebuilding any episode chains."""
+        return {name: json.loads(row) if row else {} for name, row in self.db.execute(
+            "SELECT e.ep_id, json_extract(s.meta, '$.row') FROM episodes e JOIN segments s ON s.seg = e.seg "
+            "WHERE e.start AND s.parent IS NOT NULL"
+        )}
+
     def episodes(self, closed: bool = True) -> Iterator[Episode]:
         """The store's closed episodes, which is what a reader wants; `closed=False` gives
         the open ones instead, each at its last turn checkpoint and ready to be continued."""

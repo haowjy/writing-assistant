@@ -54,7 +54,7 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
             run = events[0]["run"]
         else:
             run = uuid.uuid4().hex[:12]
-            log("growth", run=run, identity=identity)
+            log("growth", run=run, identity=identity, source_group=world, split=position.split, tags=["grown"])
         selected = {e["generation"]: e for e in events if e["event"] == "selected"}
         prepared = {e["generation"] for e in events if e["event"] == "situated"}
         rng = random.Random(seed)
@@ -70,7 +70,9 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
                     prefix = f"{world}/grow-{run}-{gen}"
                     rows = await propose(lib, world, position.ep_id, services, endpoint, candidates,
                                          kinds=("advance_scene", "repair_story"), seed=proposal_seed, save=True,
-                                         slots=[f"{prefix}-candidate-{i+1}" for i in range(candidates)], continuation=True)
+                                         slots=[f"{prefix}-candidate-{i+1}" for i in range(candidates)], continuation=True, grown=True)
+                    if not rows:
+                        raise Refused(f"generation {gen}: no plausible continuations at {position.ep_id}")
                     work = [Work(world, row.task_id, 1) for row in rows]
                     for row in rows:
                         print(f"  {row.task_id} ({row.kind}: {row.payload['title']})", flush=True)
@@ -98,7 +100,7 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
                     i = ((gen - 1) * situations_per_gen) % len(kinds)
                     batch_kinds = (kinds[i:] + kinds[:i])[:situations_per_gen]
                     rows = await propose(lib, world, position.ep_id, services, endpoint, situations_per_gen,
-                                         kinds=batch_kinds, seed=situation_seed, save=True, slots=[
+                                         kinds=batch_kinds, seed=situation_seed, save=True, grown=True, slots=[
                                              f"{world}/grow-{run}-{gen}-situation-{j+1}" for j in range(situations_per_gen)])
                     log("situated", generation=gen, position=position.ep_id, situations=[r.task_id for r in rows])
                     for r in rows:

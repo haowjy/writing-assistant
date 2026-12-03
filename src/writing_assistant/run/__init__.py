@@ -180,6 +180,8 @@ def row_meta(task: Task) -> dict[str, Any]:
     field marked as work text is not one of them."""
     text = {f.split(".")[0].removesuffix("[]") for f in SUITES[task.suite].text_fields.get(task.kind, [])}
     scalars = {k: v for k, v in task.payload.items() if isinstance(v, str | int | float | bool) and k not in text}
+    if isinstance(tags := task.payload.get("tags"), list):
+        scalars["tags"] = ",".join(map(str, tags))
     return scalars | {"kind": task.kind, "split": task.split, "work_ids": ",".join(task.work_ids)}
 
 

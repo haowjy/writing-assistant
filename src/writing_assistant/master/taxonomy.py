@@ -20,27 +20,41 @@ SOURCES = (
 )
 
 
-def draws(kinds: Sequence[str], count: int, seed: int) -> Iterator[tuple[str, str]]:
-    facets = list(FACETS)
-    for name, rel in SOURCES:
-        path = DATA / "taxonomy" / rel
-        if path.is_file():
-            with path.open(newline="", encoding="utf-8") as f:
-                terms = tuple(sorted({r["term"].strip() for r in csv.DictReader(f) if r["term"].strip()}))
-            if terms:
-                facets.append((name, terms))
+def draws(kinds: Sequence[str], count: int, seed: int, *, attempts: int = 1) -> Iterator[tuple[str, str]]:
+    facets = [*FACETS, *((name, terms) for name, path in SOURCES if (terms := _terms(path)))]
     rng = random.Random(seed)
     # Sample product indices, not the Cartesian product (the on-disk lists can be large).
     space = math.prod(len(terms) for _, terms in facets)
-    if count > space * len(kinds):
-        raise ValueError(f"at most {space * len(kinds)} distinct prompts for these kinds")
+    if (count + len(kinds) - 1) // len(kinds) * attempts > space:
+        raise ValueError(f"at most {space // attempts * len(kinds)} situations for these kinds")
     # Each kind gets its own portion of a random deck. The order can rotate across batches.
-    decks = [iter(rng.sample(range(space), len(range(i, count, len(kinds))))) for i in range(len(kinds))]
+    decks = [iter(rng.sample(range(space), len(range(i, count, len(kinds))) * attempts)) for i in range(len(kinds))]
     for i in range(count):
         k = i % len(kinds)
-        choice = next(decks[k])
-        hints = []
-        for name, terms in facets:
-            choice, j = divmod(choice, len(terms))
-            hints.append(f"{name}: {terms[j]}")
-        yield kinds[k], "; ".join(hints)
+        for _ in range(attempts):
+            choice = next(decks[k])
+            hints = []
+            for name, terms in facets:
+                choice, j = divmod(choice, len(terms))
+                hints.append(f"{name}: {terms[j]}")
+            yield kinds[k], "; ".join(hints)
+
+
+def _terms(relative: str) -> tuple[str, ...]:
+    path = DATA / "taxonomy" / relative
+    if not path.is_file():
+        return ()
+    with path.open(newline="", encoding="utf-8") as f:
+        return tuple(sorted({r["term"].strip() for r in csv.DictReader(f) if r["term"].strip()}))
+
+
+def world_prime(seed: int) -> dict[str, str]:
+    rng = random.Random(seed)
+    return {
+        "genre": rng.choice(_terms("loc/lcgft_fiction_subtrees.csv") or
+                            ("folkloric fantasy", "family drama", "social science fiction", "comedy of manners")),
+        "trope": rng.choice(_terms("romance/mozaika_romance_tropes.csv") or
+                            ("an inconvenient inheritance", "an enemy turned ally", "a favor comes due", "found family")),
+        "tone": rng.choice(("restrained", "wry", "eerie", "tender", "feverish", "playful")),
+        "conflict": rng.choice(_terms("plots/polti_propp_wikipedia.csv") or FACETS[1][1]),
+    }

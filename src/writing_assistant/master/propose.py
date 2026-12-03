@@ -5,11 +5,15 @@ from __future__ import annotations
 import difflib
 import random
 import re
+import sys
 from collections.abc import Sequence
+from dataclasses import asdict
+from itertools import islice
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, PromptedOutput
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 
 from writing_assistant.episode import Episode, norm_path
@@ -19,8 +23,9 @@ from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
+from writing_assistant.master.plausibility import rejection
 from writing_assistant.master.taxonomy import draws
-from writing_assistant.run import situate
+from writing_assistant.run import Log, situate
 from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
@@ -28,6 +33,7 @@ from writing_assistant.suites.situations import ABOUT, Situations
 
 KINDS = tuple(ABOUT)
 MAX_TOKENS = 8192
+ATTEMPTS = 3
 READ_TOOLS = ("list_files", "read", "grep")
 _WRITES = {"write", "edit"}
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -121,12 +127,12 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
     result = await agent.run(
         f"Use checkpoint_summary and read the relevant files at {at.ep_id}. "
         f"Files: {', '.join(sorted(at.files)) or 'none'}. "
-        "Summarize the latest events, open tensions, what each character knows, and the relevant file paths."
+        "Summarize committed and settled events, open tensions, cast knowledge, and relevant file paths. Read the outline if there is one."
     )
     return result.output
 
 
-def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool) -> Task:
+def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool, tags: list[str]) -> Task:
     actors = {spec.id: spec for spec in draft.actors}
     if len(actors) != len(draft.actors):
         raise ValueError("actor IDs must be distinct")
@@ -169,6 +175,7 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
         "opening": opening,
         "source_group": world,
+        "tags": list(dict.fromkeys([*tags, *(t for t in draft.tags if t not in {"seeded", "grown"})])),
     }
     if draft.save_to:
         payload["request"] += f" Save the result in `{path}` before replying."
@@ -189,7 +196,7 @@ def _name(world: str, title: str, used: set[str]) -> str:
 
 async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
                   kinds: Sequence[str] = KINDS, seed: int = 0, save: bool = False,
-                  slots: Sequence[str] = (), continuation: bool = False) -> list[Task]:
+                  slots: Sequence[str] = (), continuation: bool = False, grown: bool = False) -> list[Task]:
     """Return typed rows. With saved slots, reuse each already situated row on restart."""
     kinds = list(dict.fromkeys(kinds))
     if count < 1 or not kinds or set(kinds) - set(KINDS):
@@ -197,34 +204,66 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
     random.Random(seed).shuffle(kinds)
     ep = checkpoint(lib, world, at, services, endpoint)
     with lib.open(world) as store, store.reading():
-        if slots:
-            saved = {s: Task(**store.load(s).state["task"]) for s in slots if store.is_closed(s)}
-            used = set()
-        else:
-            saved, used = {}, set(store.situations())
+        existing = store.situation_rows()
+        root = ep if at == world else store.load(world)
+        saved = {s: Task(**store.load(s).state["task"]) for s in slots if s in existing}
+    tags = list(root.meta.get("tags", []))
+    if grown or "grown" in ep.state.get("task", {}).get("payload", {}).get("tags", []):
+        tags.append("grown")
+    used = set(existing)
+    batch = {name: _summary(row) for name, row in saved.items()}
+    log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
+    rng = random.Random(seed)
+    prompts = draws(kinds, count, seed, attempts=ATTEMPTS)
     rows = []
     context = None
-    for i, (kind, hint) in enumerate(draws(kinds, count, seed)):
+    for i in range(count):
+        kind = kinds[i % len(kinds)]
         slot = slots[i] if slots else None
+        hints = list(islice(prompts, ATTEMPTS))
         if slot in saved:
             rows.append(saved[slot])
             continue
         if context is None:
-            context = await _inspect(ep, services.llm, endpoint, random.Random(seed).randrange(2**31))
-        row = await _generate(services.llm, endpoint, ep, world, kind, hint, context,
-                              seed, i, used, slot, continuation)
-        if save:
-            with lib.writing(world) as store:
-                stored, = situate(store, services, row.suite, row.kind, row.payload, at, name=row.task_id)
-            row = Task(**stored.state["task"])
-        used.add(row.task_id)
-        rows.append(row)
+            context = await _inspect(ep, services.llm, endpoint, rng.randrange(2**31))
+        for j, (_, hint) in enumerate(hints):
+            try:
+                row = await _generate(services.llm, endpoint, ep, world, kind, hint, context,
+                                      seed, i * ATTEMPTS + j, used, slot, continuation, tags)
+            except UnexpectedModelBehavior as exc:
+                problem = " ".join(str(exc.__cause__ or exc).split())[:240]
+                _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
+                continue
+            reason = await rejection(services.llm, endpoint, ep, row, context, existing, batch)
+            if reason is not None:
+                _dropped(log, at, kind, row.payload["title"], reason, row)
+                continue
+            if save:
+                with lib.writing(world) as store:
+                    stored, = situate(store, services, row.suite, row.kind, row.payload, at, name=row.task_id)
+                row = Task(**stored.state["task"])
+            used.add(row.task_id)
+            batch[row.task_id] = _summary(row)
+            rows.append(row)
+            break
+    if len(rows) < count:
+        print(f"{at}: accepted {len(rows)} of {count} after up to {ATTEMPTS} drafts per situation", file=sys.stderr)
     return rows
+
+
+def _summary(row: Task) -> dict:
+    return {"kind": row.kind, "title": row.payload["title"], "request": row.payload["request"]}
+
+
+def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | None = None) -> None:
+    title = " ".join(title.split())
+    log("dropped", position=at, kind=kind, title=title, reason=reason, proposal=asdict(row) if row else None)
+    print(f"Dropped {kind} — {title}: {reason}", file=sys.stderr, flush=True)
 
 
 async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, hint: str,
                     context: str, seed: int, i: int, used: set[str], slot: str | None,
-                    continuation: bool) -> Task:
+                    continuation: bool, tags: list[str]) -> Task:
     agent = Agent(build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31)),
                   output_type=PromptedOutput(_Draft), retries=3,
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
@@ -235,7 +274,7 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
     def playable(output: _Draft) -> _Draft:
         nonlocal row
         try:
-            row = _task(world, kind, ep, output, slot or _name(world, output.title, used), continuation)
+            row = _task(world, kind, ep, output, slot or _name(world, output.title, used), continuation, tags)
         except ValueError as exc:
             raise ModelRetry(str(exc)) from exc
         return output
@@ -243,9 +282,14 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
     mode = ("Have an author ask a writer to save a concrete story consequence on the first turn. "
             "Set save_to and list the files the writer needs in requires."
             if continuation else "Make a playable multi-turn assignment.")
+    assignment = {
+        "roleplay": "Put the characters together in a scene with an immediate choice.",
+        "advance_scene": "Ask a writer to continue existing prose from a specific beat, not to play a character.",
+        "repair_story": "Ask a writer to fix a specific outline or continuity problem while keeping established facts.",
+    }[kind]
     await agent.run(
         f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
-        f"Create one {kind} situation in {world}. {ABOUT[kind].tests} "
+        f"Create one {kind} situation in {world}. {assignment} "
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
         "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
         "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "

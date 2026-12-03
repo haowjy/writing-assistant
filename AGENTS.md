@@ -258,6 +258,7 @@ uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/ad
 uv run wa-bench situate --world alder-quay --at alder-quay --row "$PACK/tasks/repair-sprawling-story.json" --files "$PACK/world/sprawling"
 uv run wa-bench library list                                                   # name, split, situations, played episodes, groups
 llmpick start gemma-4-26b-qat                                                  # serve the subject
+uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot]
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
 uv run wa-bench run --world alder-quay --endpoint gemma-4-26b --cast self --rollouts 3 --out runs/practice [--where task_id=alder-quay/advance-scene]
@@ -266,8 +267,13 @@ uv run wa-bench report --world alder-quay --judges practice [--rubric world_cohe
 uv run wa-bench view --world alder-quay                                        # the page: situations, rollouts, findings
 ```
 
-- `propose` prints JSONL unless `--out` names a file and saves rows to the world only with
-  `--situate`. The seed fixes the creative prompts, not the endpoint's replies. `grow`
+- `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
+  outline, and KB notes, including a closed file for private knowledge. The seed fixes the
+  creative prompts, not the endpoint's replies.
+- `propose` checks a draft for story contradictions, impossible setups, and repeats. It
+  logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
+  It prints JSONL unless `--out` names a file and saves rows to the world only with
+  `--situate`. `grow`
   plays every candidate with the subject endpoint and follows one that changed files.
   `--master-endpoint` can use a different model to propose and choose. Keep the output
   directory and rerun the same command to resume; `growth.jsonl` records the winners.

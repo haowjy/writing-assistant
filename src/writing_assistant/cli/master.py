@@ -16,11 +16,18 @@ from writing_assistant.episode.store import append_jsonl
 from writing_assistant.llm.client import AccountError
 from writing_assistant.master.grow import grow
 from writing_assistant.master.propose import KINDS, propose
+from writing_assistant.master.seed import SEED_SPLITS, seed_world
 from writing_assistant.run.control import Settings, Unplayed
 from writing_assistant.run.directory import services_for
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
+    s = sub.add_parser("seed-world", help="create a fictional world midway through its story")
+    s.add_argument("name", metavar="NAME")
+    s.add_argument("--endpoint", required=True, metavar="EP")
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--split", choices=SEED_SPLITS, default="dev")
+    s.add_argument("--tags", nargs="+", default=[])
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
     for parser in (p, g):
@@ -43,7 +50,12 @@ async def cmd_master(args: argparse.Namespace) -> int:
     lib = Library()
     services = services_for(args.models, "none")
     try:
-        if args.cmd == "grow":
+        if args.cmd == "seed-world":
+            ep = await seed_world(lib, args.name, services.llm, args.endpoint,
+                                  seed=args.seed, split=args.split, tags=args.tags)
+            print(f"{ep.ep_id} ({ep.split}): {', '.join(sorted(ep.files))}")
+            print(f"Closed: {', '.join(ep.state['file_acl'])}")
+        elif args.cmd == "grow":
             await grow(lib, args.world, args.at, services, Settings(args.endpoint, None, models=args.models, runs=args.out),
                        master_endpoint=args.master_endpoint, generations=args.generations, candidates=args.candidates,
                        situations_per_gen=args.situations_per_gen, seed=args.seed)
