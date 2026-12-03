@@ -264,8 +264,8 @@ export function InspectorJudging({
               <section
                 key={rubric}
                 id={`rubric-${rubric}`}
-                className={`scroll-mt-3 space-y-2 rounded-lg border bg-card/40 p-2.5 ${
-                  highlightedRubric === rubric ? "ring-1 ring-ring" : ""
+                className={`scroll-mt-3 space-y-2 ${
+                  highlightedRubric === rubric ? "rounded-md ring-1 ring-ring p-1.5 -m-1.5" : ""
                 }`}
               >
                 <Collapsible className="group/rprompt">
