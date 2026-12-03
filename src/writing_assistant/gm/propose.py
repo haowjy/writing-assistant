@@ -21,10 +21,10 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
+from writing_assistant.gm.plausibility import rejection
+from writing_assistant.gm.taxonomy import draws
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
-from writing_assistant.master.plausibility import rejection
-from writing_assistant.master.taxonomy import draws
 from writing_assistant.run import Log, situate
 from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
@@ -78,7 +78,7 @@ def checkpoint(lib: Library, world: str, at: str, services: Services, *endpoints
     # Growth chooses from these histories. The held-out split must never be used for that;
     # personal text must not be written to generated datasets or a story-reason log.
     if ep.split in {"test", "local_dev"}:
-        raise Refused(f"{world}: the master does not use {ep.split} worlds")
+        raise Refused(f"{world}: the GM does not use {ep.split} worlds")
     for endpoint in endpoints:
         if endpoint not in services.llm.endpoints:
             raise Refused(f"unknown endpoint {endpoint!r}; models.toml has {sorted(services.llm.endpoints)}")
@@ -104,9 +104,9 @@ def transcript(ep: Episode, *, last: int | None = None) -> list[dict]:
 
 async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> str:
     view = at.begin(at.ep_id, at.task_id, at.suite)
-    # The master is the author, not one of the scene's actors. Change only its throwaway view.
+    # The GM is the author, not one of the scene's actors. Change only its throwaway view.
     view.state.pop("file_acl", None)
-    view.actor_tools = {"master": [*READ_TOOLS, "checkpoint_summary"]}
+    view.actor_tools = {"gm": [*READ_TOOLS, "checkpoint_summary"]}
 
     def checkpoint_summary() -> dict:
         """List files, restricted paths, and the last scene's turns and file changes."""
@@ -115,7 +115,7 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
                 "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items()}, at.files)}
 
     agent = Agent(build_model(client, endpoint, seed=seed), retries=2,
-                  toolsets=[MCPToolset(tool_server(view, "master", lambda *_: (checkpoint_summary,)))],
+                  toolsets=[MCPToolset(tool_server(view, "gm", lambda *_: (checkpoint_summary,)))],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     @agent.output_validator

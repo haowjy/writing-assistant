@@ -2,7 +2,7 @@
 
 Apart from play on purpose. Nothing that plays episodes or grows a world imports this
 module (`tests/test_layering.py`): the module that holds `Runner`, `run/control.py` and
-`master/` cannot reach a judge or a score row through it.
+`gm/` cannot reach a judge or a score row through it.
 
 An episode has one score row per **judging**: a judge profile and one of its suite's
 rubrics (`episode.segments.judging`). `to_score` is the one place that decides what a

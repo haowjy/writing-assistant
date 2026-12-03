@@ -27,10 +27,10 @@ from typing import Any
 import pydantic_ai
 
 from writing_assistant.cli.common import close, episode_row, folder_files, played_here, scored, selected
+from writing_assistant.cli.gm import add_parser as add_gm_parser
+from writing_assistant.cli.gm import cmd_gm
 from writing_assistant.cli.library import add_parser as add_library_parser
 from writing_assistant.cli.library import cmd_library
-from writing_assistant.cli.master import add_parser as add_master_parser
-from writing_assistant.cli.master import cmd_master
 from writing_assistant.cli.report import cmd_report
 from writing_assistant.cli.status import cmd_status
 from writing_assistant.cli.taxonomy_view import cmd_taxonomy_view
@@ -39,11 +39,11 @@ from writing_assistant.cli.world import run_world, score_world
 from writing_assistant.corpus import Corpus
 from writing_assistant.corpus.collect import collect
 from writing_assistant.corpus.release import PERMISSIVE, export_public, stage_sync
-from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store, Unreadable, has_store, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, TEST_USES, local_only, matches
+from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.llm.client import AccountError, LLMClient
 from writing_assistant.run import LOG_FILE, ROOT, Log, Runner, cast_from, code_version, run_info, situate, situated
 from writing_assistant.run import now as _now
@@ -441,12 +441,12 @@ def parser() -> argparse.ArgumentParser:
     y.add_argument("--stage", default="runs/.sync-stage")
     y.add_argument("--dry-run", action="store_true")
     add_library_parser(sub)
-    add_master_parser(sub)
+    add_gm_parser(sub)
     return p
 
 
 COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report": cmd_report, "status": cmd_status, "guardrails": cmd_guardrails,
-            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_master, "grow": cmd_master, "seed-world": cmd_master,
+            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_gm, "grow": cmd_gm, "seed-world": cmd_gm,
             "taxonomy-view": cmd_taxonomy_view}
 
 

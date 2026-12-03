@@ -15,8 +15,8 @@ ALLOWED = {
     "suites": {"episode", "llm", "search", "judges", "corpus"},
     "harness": {"episode", "llm"},
     "run": {"episode", "llm", "search", "judges", "corpus", "suites", "harness"},
-    "master": {"episode", "llm", "suites", "harness", "run"},
-    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "master"},
+    "gm": {"episode", "llm", "suites", "harness", "run"},
+    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "gm"},
     "label_ui": set(),
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads
@@ -47,7 +47,7 @@ def _imports(path: Path) -> list[tuple[str, ...]]:
 # Judging is apart from play: what plays episodes or grows a world imports no judge and no
 # scoring code, so nothing it reaches can score or read a score row. `run/__init__` holds
 # `Runner`; the other two are covered from the day they exist.
-PLAYS = ("run/__init__", "run/control", "master/")
+PLAYS = ("run/__init__", "run/control", "gm/")
 JUDGING = (("judges",), ("run", "scoring"))
 
 

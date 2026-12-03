@@ -1,6 +1,6 @@
 """The controller: groups of rollouts somebody wants, played into the library.
 
-Whoever decides what is played (a benchmark pass, the master, a trainer) hands `play_groups`
+Whoever decides what is played (a benchmark pass, the GM, a trainer) hands `play_groups`
 a list of `Work` and gets each one's group id back once every group is played in the
 library, or an error naming what is not. Where and when it is played is decided here, and
 one way is built: on this machine, through a run directory per world.

@@ -28,7 +28,7 @@ Anything that needs episodes played (a generation loop, a trainer) calls `run`, 
 
 **Judging is a separate pass that nothing growing a world imports.** `Runner` plays and
 closes; scoring is `run/scoring.py`, which the module that holds `Runner`, `run/control.py`
-and `master/` do not import, nor `judges` (`tests/test_layering.py`). `wa-bench run` scores
+and `gm/` do not import, nor `judges` (`tests/test_layering.py`). `wa-bench run` scores
 what it played for suites 1a and 3 as a step of the command; a rollout of a situation is
 scored only by `wa-bench score`. A run killed between a close and its scoring leaves a closed
 episode with no row, which the same command scores first when run again.
@@ -97,7 +97,7 @@ imports them all.
 `suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
 conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
 `counts` scores turns and the subject's lines and words without a judge. `situate` sets up
-a task on a world's files. The suite declares no book-text fields. `master/` proposes situations with read-only
+a task on a world's files. The suite declares no book-text fields. `gm/` proposes situations with read-only
 access to a checkpoint, and picks which played continuation to follow from its file changes
 and dialogue. It does not use `test` or `local_dev` worlds.
 
@@ -213,7 +213,7 @@ the reasons).
   command that asks for it (`meta["group_size"]`, per source episode); more rollouts are
   another round. A group is **played** (`Store.groups()`, which reads no score) when every
   source episode in it has that many closed members: that is all a runner, the controller
-  or the master asks. It is **settled** under one judging (`Store.settled(judging)`) when
+  or the GM asks. It is **settled** under one judging (`Store.settled(judging)`) when
   it is played, no member's row is an `error`, and no two rows were scored by different
   judges for one use. A rollout carries its own metrics and no `net_*` (its source's twin
   had another conversation, so subtracting it is no matched counterfactual). `report`,
@@ -283,7 +283,7 @@ uv run wa-bench view --world alder-quay                                        #
 
 - `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
   outline, and KB notes, including a closed file for private knowledge. The seed fixes the
-  creative prompts (`master/taxonomy.py` `world_prime`), not the endpoint's replies. The
+  creative prompts (`gm/taxonomy.py` `world_prime`), not the endpoint's replies. The
   prompts come from the vocabularies in `$WA_DATA/taxonomy/` (read at run time, never
   copied into git; a missing file falls back to a few built-in terms): `original` mixes a
   fiction genre, trope and conflict with two real-world facets, `real-world` draws era,
@@ -300,7 +300,7 @@ uv run wa-bench view --world alder-quay                                        #
   It prints JSONL unless `--out` names a file and saves rows to the world only with
   `--situate`. `grow`
   plays every candidate with the subject endpoint and follows one that changed files.
-  `--master-endpoint` can use a different model to propose and choose. Keep the output
+  `--gm-endpoint` can use a different model to propose and choose. Keep the output
   directory and rerun the same command to resume; `growth.jsonl` records the winners.
 - `--at` is a closed episode of the world: its own name (the root), a situation, or a
   played rollout. A row that depends on added files should list them in

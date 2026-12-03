@@ -2,7 +2,7 @@
 
     uv run wa-bench taxonomy-view [--port 8773] [--host 127.0.0.1]
 
-Serves `taxonomy_view.html` beside this file and a JSON API read live from `master/taxonomy.py`:
+Serves `taxonomy_view.html` beside this file and a JSON API read live from `gm/taxonomy.py`:
 
 - `/api/sources`: every source (the sampled ones and any other CSV under `DATA/taxonomy`),
   with its branch and term counts and whether it is on disk or the built-in fallback.
@@ -27,9 +27,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from writing_assistant.master.propose import KINDS
-from writing_assistant.master.seed import brief
-from writing_assistant.master.taxonomy import SOURCES, Work, discovered, draws, on_disk, paths, world_prime
+from writing_assistant.gm.propose import KINDS
+from writing_assistant.gm.seed import brief
+from writing_assistant.gm.taxonomy import SOURCES, Work, discovered, draws, on_disk, paths, world_prime
 
 PAGE = Path(__file__).with_name("taxonomy_view.html")
 LIMIT = 300
