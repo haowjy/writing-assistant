@@ -66,6 +66,12 @@ def _reachable(ep: Episode, actor: str, path: str) -> tuple[str | None, dict | N
     return path, None
 
 
+def path_blocked(path: str, files: dict[str, str]) -> bool:
+    """Whether a file or directory is in the way of a normalized workspace path."""
+    parents = {path[:i] for i, c in enumerate(path) if c == "/"}
+    return bool(parents & files.keys()) or any(p.startswith(path + "/") for p in files)
+
+
 def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
     def mark_read(path: str, rev: int) -> None:
         ep.state.setdefault("file_reads", {}).setdefault(actor, {})[path] = rev
@@ -95,8 +101,7 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
             path = norm_path(path)
         except ValueError as e:
             return _err(str(e))
-        parents = {path[:i] for i, c in enumerate(path) if c == "/"}
-        if not ep.readable(actor, path) or parents & ep.files.keys() or any(p.startswith(path + "/") for p in ep.files):
+        if not ep.readable(actor, path) or path_blocked(path, ep.files):
             return _err(f"cannot create {path}: a file or directory is in the way")
         if path in ep.files and (error := require_read(path)):
             return error

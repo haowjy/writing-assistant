@@ -45,7 +45,7 @@ def _terms(relative: str) -> tuple[str, ...]:
     if not path.is_file():
         return ()
     with path.open(newline="", encoding="utf-8") as f:
-        return tuple(sorted({r["term"].strip() for r in csv.DictReader(f) if r["term"].strip()}))
+        return tuple(sorted({term for row in csv.DictReader(f) if (term := (row.get("term") or "").strip())}))
 
 
 def world_prime(seed: int) -> dict[str, str]:

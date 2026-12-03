@@ -23,7 +23,7 @@ def _words(text: str) -> set[str]:
 
 
 async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, context: str,
-                    existing: dict[str, dict], batch: dict[str, dict]) -> str | None:
+                    existing: dict[str, dict], batch: dict[str, dict], *, seed: int) -> str | None:
     request = row.payload["request"]
     words = _words(f"{row.payload['title']} {request}")
     nearby = []
@@ -41,7 +41,7 @@ async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, co
     evidence = {"files": sorted(at.files),
                 "excerpts": {path: at.files[path][:2000] for path in paths},
                 "recent_lines": [e.data["text"][:350] for e in at.events if e.kind == "say"][-4:]}
-    model = build_model(client, endpoint)
+    model = build_model(client, endpoint, seed=seed)
     agent = Agent(model, output_type=PromptedOutput(_Check), retries=2,
                   model_settings=agent_settings(client, endpoint, max_tokens=4096, temperature=0.2))
     result = await agent.run(

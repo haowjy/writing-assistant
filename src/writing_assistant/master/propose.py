@@ -20,7 +20,7 @@ from writing_assistant.episode import Episode, norm_path
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
-from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
+from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.master.plausibility import rejection
@@ -168,9 +168,16 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
         raise ValueError("a continuation must specify save_to and name the existing files it uses in requires")
     if draft.save_to:
         path = norm_path(draft.save_to)
-        if not any((actors[a].tools is None or _WRITES.intersection(actors[a].tools))
-                   and (path not in at.state.get("file_acl", {}) or path in actors[a].reads) for a in subjects):
-            raise ValueError("at least one subject must be able to write the save_to path")
+        if path_blocked(path, at.files):
+            raise ValueError(f"save_to {path!r}: a file or directory is in the way")
+        restricted = path in at.state.get("file_acl", {})
+        offered = (set(spec.tools if spec.tools is not None else WORKSPACE_TOOLS)
+                   for a, spec in actors.items() if a in subjects and (not restricted or path in spec.reads))
+        if path in at.files:
+            if not any("read" in tools and _WRITES & tools for tools in offered):
+                raise ValueError("an existing save_to file needs a subject with access, read, and write or edit")
+        elif not any("write" in tools for tools in offered):
+            raise ValueError("a new save_to file needs a subject with write")
     payload = draft.model_dump(exclude_none=True, exclude={"actors", "save_to"}) | {
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
         "opening": opening,
@@ -196,17 +203,19 @@ def _name(world: str, title: str, used: set[str]) -> str:
 
 async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
                   kinds: Sequence[str] = KINDS, seed: int = 0, save: bool = False,
-                  slots: Sequence[str] = (), continuation: bool = False, grown: bool = False) -> list[Task]:
+                  slots: Sequence[str] | None = None, continuation: bool = False, grown: bool = False) -> list[Task]:
     """Return typed rows. With saved slots, reuse each already situated row on restart."""
     kinds = list(dict.fromkeys(kinds))
     if count < 1 or not kinds or set(kinds) - set(KINDS):
         raise ValueError(f"need a positive count and kinds from {', '.join(KINDS)}")
+    if slots is not None and len(slots) != count:
+        raise ValueError(f"expected {count} slots, got {len(slots)}")
     random.Random(seed).shuffle(kinds)
     ep = checkpoint(lib, world, at, services, endpoint)
     with lib.open(world) as store, store.reading():
         existing = store.situation_rows()
         root = ep if at == world else store.load(world)
-        saved = {s: Task(**store.load(s).state["task"]) for s in slots if s in existing}
+        saved = {s: Task(**store.load(s).state["task"]) for s in (slots or ()) if s in existing}
     tags = list(root.meta.get("tags", []))
     if grown or "grown" in ep.state.get("task", {}).get("payload", {}).get("tags", []):
         tags.append("grown")
@@ -227,14 +236,20 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
         if context is None:
             context = await _inspect(ep, services.llm, endpoint, rng.randrange(2**31))
         for j, (_, hint) in enumerate(hints):
+            attempt = i * ATTEMPTS + j
             try:
                 row = await _generate(services.llm, endpoint, ep, world, kind, hint, context,
-                                      seed, i * ATTEMPTS + j, used, slot, continuation, tags)
+                                      seed, attempt, used, slot, continuation, tags)
             except UnexpectedModelBehavior as exc:
                 problem = " ".join(str(exc.__cause__ or exc).split())[:240]
                 _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
                 continue
-            reason = await rejection(services.llm, endpoint, ep, row, context, existing, batch)
+            check_seed = random.Random(f"{seed}:{attempt}:plausibility").randrange(2**31)
+            try:
+                reason = await rejection(services.llm, endpoint, ep, row, context, existing, batch, seed=check_seed)
+            except UnexpectedModelBehavior as problem:
+                _dropped(log, at, kind, row.payload["title"], f"Plausibility check retries exhausted: {problem}", row)
+                continue
             if reason is not None:
                 _dropped(log, at, kind, row.payload["title"], reason, row)
                 continue
