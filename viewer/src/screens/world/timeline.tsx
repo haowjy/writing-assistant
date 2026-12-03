@@ -1,6 +1,5 @@
 import {
   AlertCircle,
-  Brain,
   ChevronDown,
   EyeOff,
   FileCode2,
@@ -330,6 +329,12 @@ type ToolEntry = {
   tool: ToolCall
 }
 
+type ActivityStep =
+  | { kind: "reasoning"; text: string }
+  | { kind: "read"; path: string }
+  | { kind: "edit"; path: string }
+  | { kind: "tool"; label: string }
+
 function ActorTurnMessage({
   actor,
   turnIdx,
@@ -374,6 +379,7 @@ function ActorTurnMessage({
   // Aggregate across the turn's underlying HTTP calls so the turn renders as ONE message.
   const summary = useMemo(() => {
     const thoughts: { callIdx: number; text: string }[] = []
+    const steps: ActivityStep[] = []
     const readPaths: string[] = []
     let listed = false
     const editedPaths: string[] = []
@@ -385,6 +391,7 @@ function ActorTurnMessage({
     for (const c of calls) {
       if (c.reasoning && c.reasoning.trim()) {
         thoughts.push({ callIdx: c.call_idx, text: c.reasoning })
+        steps.push({ kind: "reasoning", text: c.reasoning })
       }
       if (c.finish_reason === "length") {
         cutoffs.push({
@@ -409,12 +416,16 @@ function ActorTurnMessage({
         }
         if (tc.name === "read" && path) {
           if (!readPaths.includes(path)) readPaths.push(path)
+          steps.push({ kind: "read", path })
         } else if (tc.name === "list_files") {
           listed = true
+          steps.push({ kind: "tool", label: "Listed files" })
         } else if ((tc.name === "write" || tc.name === "edit") && path) {
           if (!editedPaths.includes(path)) editedPaths.push(path)
+          steps.push({ kind: "edit", path })
         } else if (tc.name !== "say_to") {
           otherTools.push({ callIdx: c.call_idx, tool: tc })
+          steps.push({ kind: "tool", label: toolLabel(tc.name) })
         }
       }
     }
@@ -424,7 +435,7 @@ function ActorTurnMessage({
     }
 
     const thoughtChars = thoughts.reduce((s, t) => s + t.text.length, 0)
-    return { thoughts, thoughtChars, readPaths, listed, editedPaths, otherTools, failedTools, cutoffs, callAlerts }
+    return { thoughts, steps, thoughtChars, readPaths, listed, editedPaths, otherTools, failedTools, cutoffs, callAlerts }
   }, [calls, writeEvents])
 
   // Public reply text (prefer recorded public say events; fallback to non-empty final call response).
@@ -531,65 +542,68 @@ function ActorTurnMessage({
             )}
           </div>
 
-          <CollapsibleContent className="mt-2 space-y-2 rounded-md border border-dashed bg-muted/20 p-2.5 text-xs">
-            {summary.readPaths.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">Read:</span>
-                {summary.readPaths.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => onSelectFile?.(p)}
-                    className="inline-flex items-center gap-1 rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground/85 hover:bg-muted"
-                  >
-                    <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
-                    {p}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {summary.otherTools.length > 0 && (
-              <div className="space-y-1">
-                {summary.otherTools.map(({ tool }, i) => (
-                  <div key={i} className="font-mono text-[11px] text-muted-foreground">
-                    {toolLabel(tool.name)} ({tool.name})
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {!showThinking && summary.thoughts.length > 0 && (
-              <div className="space-y-2 border-t border-dashed pt-2">
-                {summary.thoughts.map((t, i) => (
-                  <div key={i} className="space-y-1">
-                    <div className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                      <Brain className="size-3" aria-hidden="true" />
-                      <span>Thinking{summary.thoughts.length > 1 ? ` (${i + 1})` : ""}</span>
+          <CollapsibleContent className="mt-2 space-y-2 pl-0.5 text-xs">
+            {summary.steps
+              .filter((step) => !(showThinking && step.kind === "reasoning"))
+              .map((step, i) =>
+                step.kind === "reasoning" ? (
+                  <div key={i} className="flex items-stretch gap-2.5">
+                    <div className="flex w-[19px] shrink-0 flex-col items-center" aria-hidden="true">
+                      <span className="w-px flex-1 bg-border" />
                     </div>
-                    <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{t.text}</p>
+                    <div className="min-w-0 flex-1 py-0.5 italic text-muted-foreground">
+                      <MarkdownView content={step.text} variant="note" />
+                    </div>
                   </div>
-                ))}
-              </div>
-            )}
+                ) : (
+                  <div key={i} className="flex items-stretch gap-2.5">
+                    <div className="flex w-[19px] shrink-0 flex-col items-center pt-0.5" aria-hidden="true">
+                      <span className="grid size-[19px] shrink-0 place-items-center rounded-md bg-muted text-muted-foreground">
+                        {step.kind === "edit" ? (
+                          <FilePenLine className="size-3" />
+                        ) : (
+                          <FileCode2 className="size-3" />
+                        )}
+                      </span>
+                      <span className="mt-0.5 w-px flex-1 bg-border" />
+                    </div>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5">
+                      {step.kind === "read" || step.kind === "edit" ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectFile?.(step.path)}
+                          className="inline-flex min-w-0 items-center gap-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
+                        >
+                          <span className="shrink-0 font-medium text-foreground/80">
+                            {step.kind === "edit" ? "Edited" : "Read"}
+                          </span>
+                          <span className="truncate font-mono text-[11px] underline-offset-2 hover:underline">
+                            {step.path}
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="font-medium text-foreground/80">{step.label}</span>
+                      )}
+                    </div>
+                  </div>
+                ),
+              )}
           </CollapsibleContent>
         </Collapsible>
       )}
 
-      {/* Global Thinking toggle: show thoughts cleanly inline when toggled on */}
+      {/* Global Thinking toggle: show thoughts cleanly inline on the same hairline rail */}
       {showInternals && showThinking && summary.thoughts.length > 0 && (
-        <div className="space-y-2 rounded-md border border-dashed bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium">
-            <Brain className="size-3" aria-hidden="true" />
-            <span>Thinking</span>
-            <span className="font-mono text-[10px] tabular-nums">
-              ({formatCharsCompact(summary.thoughtChars)} chars)
-            </span>
-          </div>
+        <div className="space-y-2 pl-0.5 text-xs">
           {summary.thoughts.map((t, i) => (
-            <p key={i} className="leading-relaxed whitespace-pre-wrap">
-              {t.text}
-            </p>
+            <div key={i} className="flex items-stretch gap-2.5">
+              <div className="flex w-[19px] shrink-0 flex-col items-center" aria-hidden="true">
+                <span className="w-px flex-1 bg-border" />
+              </div>
+              <div className="min-w-0 flex-1 py-0.5 italic text-muted-foreground">
+                <MarkdownView content={t.text} variant="note" />
+              </div>
+            </div>
           ))}
         </div>
       )}
