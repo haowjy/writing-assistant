@@ -14,9 +14,9 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.gm.initial_states import idea_start
-from writing_assistant.gm.propose import KINDS, propose
+from writing_assistant.gm.propose import KINDS, propose, propose_in_session
 from writing_assistant.gm.taxonomy import MODES, Work as ReferenceWork
-from writing_assistant.run import LOG_FILE, Log, situate
+from writing_assistant.run import LOG_FILE, Binding, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
 from writing_assistant.search.gateway import SearchCache
@@ -24,7 +24,7 @@ from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate
 
 _ROUND = "build-worlds-"
-_MAX_TOKENS = 32768
+_MAX_TOKENS = 65536
 
 
 class _Provenance(TypedDict):
@@ -112,6 +112,20 @@ async def build_worlds(
             async with endpoint_slots[endpoint], slots:
                 began = time.monotonic()
                 phase = "build"
+                situation_count = None
+
+                async def after_push(ep: Episode, binding: Binding) -> None:
+                    nonlocal situation_count, phase
+                    if ep.status != "completed":
+                        return
+                    record(world, ep, began)
+                    # A resumed rollout can close without making another delivery.
+                    if session := binding.sessions.get((ep.ep_id, "writer")):
+                        phase = "propose"
+                        rows = await propose_in_session(lib, world, ep, services, endpoint, ask=session.follow_up(),
+                                                        seed=world_seed, slots=_proposal_slots(world))
+                        situation_count = len(rows)
+
                 try:
                     if world not in completed:
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
@@ -121,19 +135,23 @@ async def build_worlds(
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
-                        groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None)
-                        with lib.open(world) as store:
-                            name, = store.rollouts(source, 0, groups[work])
-                            ep = store.load(name)
-                        record(world, ep, began)
-                        if ep.status != "completed":
-                            raise ValueError(ep.failure_reason or ep.status)
+                        groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None,
+                                                   after_push=after_push if propose_situations else None)
+                        if world not in completed:
+                            with lib.open(world) as store:
+                                name, = store.rollouts(source, 0, groups[work])
+                                ep = store.load(name)
+                            record(world, ep, began)
+                            if ep.status != "completed":
+                                raise ValueError(ep.failure_reason or ep.status)
                     if propose_situations:
                         phase = "propose"
-                        rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
-                                             seed=world_seed, save=True, slots=_proposal_slots(world))
-                        if len(rows) != len(KINDS):
-                            raise ValueError(f"saved {len(rows)} of {len(KINDS)} situations")
+                        if situation_count is None:
+                            rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
+                                                 seed=world_seed, save=True, slots=_proposal_slots(world))
+                            situation_count = len(rows)
+                        if situation_count != len(KINDS):
+                            raise ValueError(f"saved {situation_count} of {len(KINDS)} situations")
                     return True
                 except Exception as exc:  # retain progress; cancellation still stops the batch
                     log("failed", world=world, phase=phase, endpoint=endpoint, seconds=round(time.monotonic() - began, 3),

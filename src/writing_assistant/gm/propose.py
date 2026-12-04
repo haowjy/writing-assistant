@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import random
 import re
 import sys
@@ -23,6 +24,7 @@ from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
 from writing_assistant.gm.plausibility import inspectable, rejection
 from writing_assistant.gm.taxonomy import draws
+from writing_assistant.harness import FollowUp
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log, situate
@@ -30,12 +32,23 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
 from writing_assistant.suites.situations import READS, Situations
+from writing_assistant.suites.situations.world import OPENING_SCENE
 
 KINDS = ("roleplay", "advance_scene", "repair_story")
 RUBRICS = ("counts", *READS)
-MAX_TOKENS = 32768
+MAX_TOKENS = 65536
 ATTEMPTS = 3
 READ_TOOLS = ("ls", "read", "grep")
+_ASSIGNMENTS = {
+    "roleplay": "Put the characters together in a scene with an immediate choice.",
+    "advance_scene": "Ask a writer to continue existing prose from a specific beat, not to play a character.",
+    "repair_story": "Ask a writer to fix a specific outline or continuity problem while keeping established facts.",
+}
+_PLAYABLE = (
+    "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
+    "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
+    f"Rubrics: {', '.join(RUBRICS)}."
+)
 _WRITES = {"write", "edit"}
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
@@ -252,18 +265,11 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                 _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
                 continue
             check_seed = random.Random(f"{seed}:{attempt}:plausibility").randrange(2**31)
-            try:
-                reason = await rejection(services.llm, endpoint, ep, row, context, existing, batch, seed=check_seed)
-            except UnexpectedModelBehavior as problem:
-                _dropped(log, at, kind, row.payload["title"], f"Plausibility check retries exhausted: {problem}", row)
-                continue
-            if reason is not None:
+            if reason := await _blocker(services, endpoint, ep, row, context, existing, batch, check_seed):
                 _dropped(log, at, kind, row.payload["title"], reason, row)
                 continue
             if save:
-                with lib.writing(world) as store:
-                    stored, = situate(store, services, row.suite, row.kind, row.payload, at, name=row.task_id)
-                row = Task(**stored.state["task"])
+                row = _save(lib, world, services, ep, row)
             used.add(row.task_id)
             batch[row.task_id] = _summary(row)
             rows.append(row)
@@ -271,6 +277,84 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
     if len(rows) < count:
         print(f"{at}: accepted {len(rows)} of {count} after up to {ATTEMPTS} drafts per situation", file=sys.stderr)
     return rows
+
+
+async def propose_in_session(lib: Library, world: str, at: Episode, services: Services, endpoint: str, *,
+                             ask: FollowUp, seed: int, slots: Sequence[str]) -> list[Task]:
+    """Draft the three situations in the builder's conversation; save valid rows before repairing."""
+    # The cold resume path uses the same seeded kind order for these stable slot names.
+    kinds = list(KINDS)
+    random.Random(seed).shuffle(kinds)
+    names = dict(zip(kinds, slots, strict=True))
+    hints = dict(islice(draws(kinds, len(kinds), seed, attempts=ATTEMPTS), 0, None, ATTEMPTS))
+    with lib.open(world) as store, store.reading():
+        tags = list(store.load(world).meta.get("tags", []))
+        existing = store.situation_rows()
+    batch: dict[str, dict] = {}
+    rows = []
+    context = "\n\n".join(f"{path}:\n{at.files[path][:2000]}" for path in ("kb/world.md", OPENING_SCENE)
+                          if path in at.files and inspectable(at, path))
+    log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
+    assignments = "\n".join(f"{kind}: {_ASSIGNMENTS[kind]} Hints: {hints[kind]}" for kind in KINDS)
+    prompt = (
+        "Draft three playable situations at the world and opening scene you just saved. "
+        "Keep established facts and character knowledge; leave closed notes out of player-facing text. "
+        "Replace hints that don't fit. Each situation starts at this same checkpoint. Do not call tools.\n"
+        f"{assignments}\n{_PLAYABLE}\n"
+        "Return only a JSON object keyed by situation kind. Each value must follow this schema:\n"
+        + json.dumps(_Draft.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    )
+
+    async def accept(raw: str, requested: Sequence[str], attempt: int) -> dict[str, str]:
+        try:
+            drafts = json.loads(raw)
+            if not isinstance(drafts, dict):
+                raise ValueError("expected a JSON object keyed by situation kind")
+        except ValueError as exc:
+            drafts = {}
+            problem = str(exc)
+        else:
+            problem = "missing draft"
+        failed = {}
+        for kind in requested:
+            try:
+                if kind not in drafts:
+                    raise ValueError(problem)
+                row = _task(world, kind, at, _Draft.model_validate(drafts[kind]), names[kind], False, tags)
+            except ValueError as exc:
+                failed[kind] = " ".join(str(exc).split())[:300]
+                _dropped(log, at.ep_id, kind, "Draft", failed[kind])
+                continue
+            check_seed = random.Random(f"{seed}:{kind}:{attempt}:plausibility").randrange(2**31)
+            if reason := await _blocker(services, endpoint, at, row, context, existing, batch, check_seed):
+                failed[kind] = reason
+                _dropped(log, at.ep_id, kind, row.payload["title"], reason, row)
+                continue
+            row = _save(lib, world, services, at, row)
+            batch[row.task_id] = _summary(row)
+            rows.append(row)
+        return failed
+
+    if failed := await accept(await ask(prompt), KINDS, 0):
+        repairs = "\n".join(f"{kind}: {reason}" for kind, reason in failed.items())
+        await accept(await ask(f"Fix only these situations; replace hints as needed:\n{repairs}\n"
+                               "Return only the corrected kinds as a JSON object using the same draft schema."),
+                     list(failed), 1)
+    return rows
+
+
+async def _blocker(services: Services, endpoint: str, at: Episode, row: Task, context: str,
+                   existing: dict[str, dict], batch: dict[str, dict], seed: int) -> str | None:
+    try:
+        return await rejection(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
+    except UnexpectedModelBehavior as exc:
+        return f"Plausibility check retries exhausted: {exc}"
+
+
+def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:
+    with lib.writing(world) as store:
+        stored, = situate(store, services, row.suite, row.kind, row.payload, at.ep_id, name=row.task_id)
+    return Task(**stored.state["task"])
 
 
 def _summary(row: Task) -> dict:
@@ -304,17 +388,10 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
     mode = ("Have an author ask a writer to save a concrete story consequence on the first turn. "
             "Set save_to and list the files the writer needs in requires."
             if continuation else "Make a playable multi-turn assignment.")
-    assignment = {
-        "roleplay": "Put the characters together in a scene with an immediate choice.",
-        "advance_scene": "Ask a writer to continue existing prose from a specific beat, not to play a character.",
-        "repair_story": "Ask a writer to fix a specific outline or continuity problem while keeping established facts.",
-    }[kind]
     await agent.run(
         f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
-        f"Create one {kind} situation in {world}. {assignment} "
+        f"Create one {kind} situation in {world}. {_ASSIGNMENTS[kind]} "
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
-        "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
-        "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
-        f"Rubrics: {', '.join(RUBRICS)}."
+        + _PLAYABLE
     )
     return row

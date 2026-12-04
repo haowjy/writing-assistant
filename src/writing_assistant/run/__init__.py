@@ -39,7 +39,7 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -175,6 +175,9 @@ class Binding:
     def close(self, ep_ids: set[str]) -> None:
         for key in [k for k in self.sessions if k[0] in ep_ids]:
             del self.sessions[key]
+
+
+AfterClose = Callable[[Episode, Binding], Awaitable[None]]
 
 
 # -- the runner ----------------------------------------------------------------------------
@@ -329,13 +332,15 @@ class Runner:
             out.setdefault(ep.ep_id if ep.rollout_of else ep.task_id, []).append(ep)
         return out
 
-    async def play(self, name: str, begin: Callable[[], list[Episode]]) -> list[Episode] | None:
+    async def play(self, name: str, begin: Callable[[], list[Episode]], *,
+                   after_close: AfterClose | None = None) -> list[Episode] | None:
         """Play episodes to the end together, close them together and return them. `begin` gives them once a slot is free: a task's episodes set up there
         and then (`fresh`), or ones already made or stored, to go on with.
 
         If `begin` or the play raises, that is recorded under `name` in the errors file and
         counted, and None is returned: the episodes stay open for a later run to continue.
-        An `AccountError` is recorded the same way and then raised."""
+        An `AccountError` is recorded the same way and then raised. `after_close` runs
+        after the checkpoint is sealed but before the actor sessions are released."""
         async with self.sem:
             eps: list[Episode] = []
             phase, private = "setup", False
@@ -359,16 +364,21 @@ class Runner:
                 if isinstance(e, AccountError):
                     raise
                 return None
+            else:
+                for ep in eps:
+                    ep.complete()
+                    self.counts[ep.status] += 1
+                self.store.close(*eps)
+                for ep in eps:
+                    self.log("closed", ep_id=ep.ep_id, status=ep.status)
+                print(f"  {name}: " + ", ".join(f"{ep.condition}={ep.status}" for ep in eps), flush=True)
+                if after_close is not None:
+                    with local_only(private):
+                        for ep in eps:
+                            await after_close(ep, self.binding)
+                return eps
             finally:
                 self.binding.close({ep.ep_id for ep in eps})
-            for ep in eps:
-                ep.complete()
-                self.counts[ep.status] += 1
-            self.store.close(*eps)
-            for ep in eps:
-                self.log("closed", ep_id=ep.ep_id, status=ep.status)
-            print(f"  {name}: " + ", ".join(f"{ep.condition}={ep.status}" for ep in eps), flush=True)
-            return eps
 
     async def _turn(self, ep: Episode, actor: str, message: str) -> None:
         await self.binding(ep, actor, message)

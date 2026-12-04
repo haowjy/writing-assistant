@@ -320,8 +320,11 @@ uv run wa-bench view --world alder-quay                                        #
   increase `--count` to extend the batch. A world's meta records the selected prime and skill
   names. Its batch log (`build-worlds/<prefix>/log.jsonl` under the library) records loaded
   skills, gate, word count and time.
-  A failed gate does not discard a completed rollout. `--propose` saves one situation of
-  each kind at its closing checkpoint and retries missing proposals on rerun.
+  A failed gate does not discard a completed rollout. After closing and pushing the rollout
+  and logging the gate, `--propose` asks the same builder conversation for one situation of
+  each kind. It saves accepted drafts at the closing checkpoint and asks once for repairs
+  to rejected drafts. Proposal turns do not become part of the rollout. On rerun it uses
+  standalone `propose` only for missing slots.
   `--export-jsonl` replaces the file with the completed start rows and saved proposals;
   study or replay proposed rows with the library, which holds their starting files.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It

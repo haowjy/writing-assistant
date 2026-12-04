@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, ThinkingPart, repair_messages
 from pydantic_ai.usage import UsageLimits
 
 from writing_assistant.episode import CallRecord, Episode
@@ -29,12 +29,36 @@ class _SilentReply(Exception):
     """A scene actor may finish without a public line after using message."""
 
 
+FollowUp = Callable[[str], Awaitable[str]]
+
+
 @dataclass
 class Session:
     ep: Episode
     actor: str
     agent: Agent
     granted_tools: tuple[str, ...]
+
+    def follow_up(self) -> FollowUp:
+        """Continue this conversation without changing its episode or running its tools."""
+        history = ModelMessagesTypeAdapter.validate_python(replay(self.ep.calls, self.actor))
+
+        async def ask(message: str) -> str:
+            nonlocal history
+            # Keep the tool schemas for caching, but stop before the agent executes
+            # any tools or retries. None of this history belongs to the rollout.
+            with self.agent.override(capabilities=[]):
+                async with self.agent.iter(message, message_history=history) as run:
+                    async for node in run:
+                        if Agent.is_call_tools_node(node):
+                            history = repair_messages([
+                                replace(m, parts=[p for p in m.parts if not isinstance(p, ThinkingPart)])
+                                if isinstance(m, ModelResponse) else m for m in run.all_messages()
+                            ])
+                            return node.model_response.text or ""
+            raise RuntimeError("follow-up made no model request")
+
+        return ask
 
 
 class Harness:
