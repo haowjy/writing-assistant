@@ -1,10 +1,9 @@
 // Collapsible docked vertical Metro-Line rail for navigating World States.
 // Renders lightweight SVG rail lanes + cubic Bezier fork curves beside each state row,
 // highlights the active lineage, mutes off-path branches, and supports Up/Down keyboard nav.
-import { GitBranch, X } from "lucide-react"
+import { GitBranch } from "lucide-react"
 import { useMemo } from "react"
 
-import { Button } from "@/components/ui/button"
 import type { World, WorldState } from "@/lib/api"
 import { stateLabel, stateLineage } from "@/screens/world/utils"
 
@@ -110,12 +109,10 @@ export function WorldStateRail({
   world,
   activeStateId,
   onSelectState,
-  onClose,
 }: {
   world: World
   activeStateId: string
   onSelectState: (epId: string) => void
-  onClose: () => void
 }) {
   const states = useMemo(() => world.states ?? [], [world.states])
   const { rows, maxLane } = useMemo(() => buildMetroRows(states), [states])
@@ -154,14 +151,6 @@ export function WorldStateRail({
             {states.length}
           </span>
         </div>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          onClick={onClose}
-          aria-label="Close world states rail"
-        >
-          <X className="size-3.5" />
-        </Button>
       </div>
 
       <div
@@ -181,7 +170,7 @@ export function WorldStateRail({
           const parentX = row.parentLane !== null ? PAD_X + row.parentLane * LANE_W : myX
 
           const label =
-            row.state.kind === "root" ? "Initial state" : stateLabel(row.state, world)
+            stateLabel(row.state, world)
           const filesWord = row.state.files_count === 1 ? "file" : "files"
           const sitWord = row.state.situations.length === 1 ? "situation" : "situations"
           const sub =

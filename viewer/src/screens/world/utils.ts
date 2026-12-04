@@ -74,8 +74,11 @@ export function actorWithRole(actor: string, actorNames?: Record<string, string>
 }
 
 /** Human-readable label for a WorldState node (root or branched rollout). */
+/** A state's name everywhere it shows: "Initial state", "Built world", or the rollout it
+ *  continues from. */
 export function stateLabel(state: WorldState, world?: World): string {
-  if (state.kind === "root") return state.ep_id
+  if (state.kind === "root") return "Initial state"
+  if (world && state.ep_id === world.build_rollout) return "Built world"
   if (world) {
     for (const s of world.situations) {
       const flat = s.groups.flatMap((g) => g.rollouts)

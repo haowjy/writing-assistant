@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Link, useNavigate } from "@tanstack/react-router"
+import { useNavigate } from "@tanstack/react-router"
 import {
   Brain,
   ChevronRight,
@@ -50,7 +50,7 @@ import {
   isTypingTarget,
   taskTitle,
 } from "@/screens/world/utils"
-import { WorldTopBar } from "@/screens/world/world-topbar"
+import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 const narrow = window.matchMedia("(max-width: 767px)")
@@ -286,14 +286,7 @@ export function WorldWorkbench({
       <WorldTopBar
         left={
           <>
-            <Link
-              to={FROM}
-              params={{ world: worldName }}
-              search={(prev) => ({ judges: prev.judges, state: situation?.parent_ep ?? prev.state, wtab: "situations" })}
-              className="shrink-0 text-sm font-semibold tracking-tight text-foreground hover:underline"
-            >
-              {worldName}
-            </Link>
+            <BackToWorld world={worldName} />
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
 
             {pillSituation && (

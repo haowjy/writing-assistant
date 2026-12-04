@@ -46,7 +46,7 @@ import {
   statusLabel,
   taskTitle,
 } from "@/screens/world/utils"
-import { WorldTopBar } from "@/screens/world/world-topbar"
+import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 
@@ -326,14 +326,7 @@ export function WorldCompare({
       <WorldTopBar
         left={
           <>
-            <Link
-              to={FROM}
-              params={{ world: worldName }}
-              search={(prev) => ({ judges: prev.judges, state: situation?.parent_ep ?? prev.state })}
-              className="shrink-0 text-xs font-semibold text-foreground hover:underline"
-            >
-              {worldName}
-            </Link>
+            <BackToWorld world={worldName} />
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             {situation && <TaskTypePill situation={situation} />}
             <span className="truncate text-sm font-medium text-foreground">{title}</span>

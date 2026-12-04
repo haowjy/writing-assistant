@@ -9,20 +9,11 @@ import {
   ChevronsUpDown,
   Columns2,
   FileText,
-  GitBranch,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -68,7 +59,7 @@ import {
   worldStateView,
 } from "@/screens/world/utils"
 import { WorldStateRail } from "@/screens/world/world-graph"
-import { WorldTopBar } from "@/screens/world/world-topbar"
+import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
 
 const FROM = "/worlds/$world" as const
@@ -325,7 +316,6 @@ export function WorldOverview({
   const { data: errors } = useQuery(errorsQuery({ world: worldName }, !data))
   const worldErrors = latestErrors(errors)
 
-  const [railOpen, setRailOpen] = useState(false)
   // which situations on the timeline show their per-model table
   const [openSits, setOpenSits] = useState<Set<string>>(() => new Set())
   const [filter, setFilter] = useState<StatusFilter>("all")
@@ -333,7 +323,6 @@ export function WorldOverview({
 
   const {
     states,
-    active: activeState,
     activeId: activeStateId,
     situations: activeSituations,
   } = useMemo(() => worldStateView(data, search.state), [data, search.state])
@@ -458,7 +447,7 @@ export function WorldOverview({
   const lineageText = useMemo(() => {
     if (!data || lineage.length === 0) return "Initial state"
     return lineage
-      .map((st) => (st.kind === "root" ? "Initial state" : stateLabel(st, data)))
+      .map((st) => stateLabel(st, data))
       .join(" › ")
   }, [data, lineage])
 
@@ -472,6 +461,7 @@ export function WorldOverview({
       <WorldTopBar
         left={
           <>
+            {activeTab === "kb" && <BackToWorld world={worldName} />}
             {activeTab === "situations" && data && data.situations.length > 0 && (() => {
               const allOpen = data.situations.every((x) => openSits.has(x.name))
               return (
@@ -487,7 +477,7 @@ export function WorldOverview({
                 </Tooltip>
               )
             })()}
-            {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
+            {activeTab === "kb" ? null : worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
               <WorldSwitcher worlds={worlds} current={worldName} onSelect={(v) => navigate({ to: FROM, params: { world: v } })} />
             ) : (
               <span className="truncate px-1 text-sm font-semibold tracking-tight text-foreground">
@@ -506,75 +496,7 @@ export function WorldOverview({
               </Tooltip>
             )}
 
-            {activeTab === "kb" && data && states.length > 0 && activeState && (
-              <>
-                <span className="text-muted-foreground/50 select-none" aria-hidden="true">
-                  /
-                </span>
-
-                {states.length > 1 ? (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        className="h-7 max-w-72 gap-1 px-2 text-sm font-medium text-foreground"
-                        aria-label="Switch world state"
-                      >
-                        <span className="truncate">{lineageText}</span>
-                        <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="start" className="w-72">
-                      <DropdownMenuLabel>World states</DropdownMenuLabel>
-                      <DropdownMenuSeparator />
-                      {states.map((st) => {
-                        const isCur = st.ep_id === activeState.ep_id
-                        const name = st.kind === "root" ? "Initial state" : stateLabel(st, data)
-                        return (
-                          <DropdownMenuItem
-                            key={st.ep_id}
-                            onSelect={() => selectState(st.ep_id)}
-                            className={`text-xs ${isCur ? "bg-accent font-medium" : ""}`}
-                          >
-                            <span className="truncate" style={{ paddingLeft: st.depth * 10 }}>
-                              {st.depth > 0 ? "↳ " : ""}
-                              {name}
-                            </span>
-                            <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
-                              {st.files_count} {st.files_count === 1 ? "file" : "files"} · {st.situations.length}{" "}
-                              {st.situations.length === 1 ? "situation" : "situations"}
-                            </span>
-                          </DropdownMenuItem>
-                        )
-                      })}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                ) : (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="max-w-72 cursor-help truncate px-1 text-sm font-medium text-foreground">
-                        {lineageText}
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent>A saved KB checkpoint that situations branch from.</TooltipContent>
-                  </Tooltip>
-                )}
-
-                {states.length > 1 && (
-                  <Button
-                    variant={railOpen ? "secondary" : "outline"}
-                    size="xs"
-                    className="h-7 gap-1.5 px-2 text-xs tabular-nums"
-                    onClick={() => setRailOpen((o) => !o)}
-                    aria-expanded={railOpen}
-                  >
-                    <GitBranch className="size-3" aria-hidden="true" />
-                    <span>{states.length} states</span>
-                  </Button>
-                )}
-              </>
-            )}
+            {activeTab === "kb" && <span className="truncate text-sm text-muted-foreground">Files at <span className="font-medium text-foreground">{lineageText}</span></span>}
           </>
         }
         right={
@@ -638,12 +560,11 @@ export function WorldOverview({
       />
 
       <div className="flex min-h-0 flex-1">
-        {activeTab === "kb" && railOpen && data && activeStateId && (
+        {activeTab === "kb" && states.length > 1 && data && activeStateId && (
           <WorldStateRail
             world={data}
             activeStateId={activeStateId}
             onSelectState={selectState}
-            onClose={() => setRailOpen(false)}
           />
         )}
 
@@ -759,6 +680,12 @@ export function WorldOverview({
                       const next = new Set(prev)
                       if (next.has(name)) next.delete(name)
                       else next.add(name)
+                      return next
+                    })}
+                    onToggleState={(names) => setOpenSits((prev) => {
+                      const next = new Set(prev)
+                      const all = names.every((n) => next.has(n))
+                      for (const n of names) if (all) next.delete(n); else next.add(n)
                       return next
                     })}
                     onOpenRollout={openRollout}
@@ -897,10 +824,12 @@ function groupAverage(group: WorldGroup, sit: WorldSituation): number | null {
 
 /** The world as it grew: each state down a line, each situation on it summarized in one row
  *  that opens to its per-model table. The build is the initial state's situation. */
-function WorldTimeline({ world, gate, filter, open, onToggle, onOpenRollout, onCompare, onOpenStartKb, onOpenFiles, onOpenRubric }: {
+function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onOpenRollout, onCompare, onOpenStartKb, onOpenFiles, onOpenRubric }: {
   world: World
   open: Set<string>
   onToggle: (situation: string) => void
+  /** open every given situation, or close them all when all are open */
+  onToggleState: (situations: string[]) => void
   gate: { passed: boolean; failed_checks: string[] } | null
   filter: StatusFilter
   onOpenRollout: (epId: string) => void
@@ -918,18 +847,24 @@ function WorldTimeline({ world, gate, filter, open, onToggle, onOpenRollout, onC
         const built = world.states.find((c) => c.parent_state === st.ep_id && c.ep_id === world.build_rollout)
         return (
           <li key={st.ep_id} className="relative pl-6" style={{ marginLeft: `${st.depth * 1.5}rem` }}>
-            <span aria-hidden="true" className="absolute top-1.5 left-0 size-[11px] rounded-full border-2 border-background bg-foreground/70" />
-            <div className="mb-2 flex flex-wrap items-baseline gap-x-2">
-              <h2 className="text-sm font-semibold text-foreground">
-                {st.kind === "root" ? "Initial state" : st.ep_id === world.build_rollout ? "Built world" : stateLabel(st, world)}
-              </h2>
-              <span className="text-xs text-muted-foreground">
-                {st.kind === "root" && !world.build_rollout ? "written by hand · " : ""}
-                {st.files_count} {st.files_count === 1 ? "file" : "files"}
-              </span>
-              <button type="button" className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline" onClick={() => onOpenFiles(st.ep_id)}>
-                Files →
+            <span aria-hidden="true" className="absolute top-3 left-0 size-[11px] rounded-full border-2 border-background bg-foreground/70" />
+            <div className="mb-2 flex items-center gap-2 rounded-md hover:bg-muted/60">
+              <button type="button" onClick={() => onToggleState(sits.map((x) => x.name))} disabled={sits.length === 0}
+                aria-expanded={sits.length > 0 && sits.every((x) => open.has(x.name))}
+                className="flex min-w-0 flex-1 items-baseline gap-x-2 px-2 py-1.5 text-left disabled:cursor-default">
+                <h2 className="text-base font-semibold text-foreground">
+                  {stateLabel(st, world)}
+                </h2>
+                <span className="text-xs text-muted-foreground">
+                  {st.kind === "root" && !world.build_rollout ? "written by hand · " : ""}
+                  {sits.length} {sits.length === 1 ? "situation" : "situations"}
+                </span>
               </button>
+              <Button variant="outline" size="sm" className="h-8 shrink-0 gap-1.5 px-3 tabular-nums" onClick={() => onOpenFiles(st.ep_id)}
+                disabled={st.files_count === 0}>
+                <FileText className="size-4" aria-hidden="true" />
+                {st.files_count === 0 ? "No files" : `${st.files_count} ${st.files_count === 1 ? "file" : "files"}`}
+              </Button>
             </div>
             {sits.length === 0 ? (
               <p className="text-sm text-muted-foreground">No situations placed here yet.</p>
@@ -966,17 +901,18 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
   const headline = situationHeadline(sit)
   const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
   const rollouts = sit.groups.flatMap((g) => g.rollouts)
-  const first = rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
   const cutoff = rollouts.filter((r) => r.status !== "completed").length
   const judgeErrors = rollouts.filter(rolloutHasJudgeError).length
   const caps = collectCapabilities([sit])
   return (
     <li>
-      <div className="flex min-w-0 items-center gap-2 px-3 py-2">
-        <button type="button" onClick={onToggle} aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+      <div role="button" tabIndex={0} aria-expanded={open} onClick={onToggle}
+        onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggle() } }}
+        className="flex min-w-0 cursor-pointer items-center gap-2 px-3 py-3 hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+        <span className="flex min-w-0 flex-1 items-center gap-2">
           <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
           <span className="truncate text-sm font-medium text-foreground">{headline.shortTitle}</span>
-        </button>
+        </span>
         <div onClick={(e) => e.stopPropagation()} className="shrink-0"><TaskTypePill situation={sit} /></div>
         <span className="flex min-w-0 shrink items-center gap-x-2 truncate text-xs text-muted-foreground tabular-nums">
           {rollouts.length === 0 ? "not run yet" : sit.kind === "build_world" ? (
@@ -1003,11 +939,6 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
             </>
           )}
         </span>
-        {first && (
-          <Button variant="ghost" size="xs" className="h-6 shrink-0 px-2 text-xs" onClick={() => onOpenRollout(first.ep_id)}>
-            {sit.kind === "build_world" ? "Read the build" : "Open"} →
-          </Button>
-        )}
       </div>
       {open && (
         <div className="space-y-2 border-t bg-muted/20 pb-2">
