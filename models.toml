@@ -220,6 +220,7 @@ api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 262144
+params = { provider = { data_collection = "deny" } }
 
 [endpoints."or-deepseek-v4.1-flash"]
 kind = "openai"
@@ -247,6 +248,8 @@ api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
+# Pin open-weight hosts (never Z.ai's hosted API, whose ToS forbids training on outputs).
+params = { provider = { only = ["wafer", "relace", "deepinfra", "fireworks"], order = ["wafer", "relace", "deepinfra", "fireworks"], allow_fallbacks = false, data_collection = "deny" } }
 
 [endpoints.nebius-deepseek-v4-pro]
 kind = "openai"
