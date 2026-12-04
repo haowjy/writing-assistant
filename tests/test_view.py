@@ -67,7 +67,7 @@ def test_view_training_summary(tmp_path, origin):
     assert summary["current_rollout"] == ref
     assert summary["latest_rollouts"] == [ref]
     assert summary["exports"] == [{"name": "batch-sft.jsonl", "rows": 2}]
-    assert summary["batches"] == [{"name": "batch", "passed": 1, "total": 1}]
+    assert summary["batches"] == [{"name": "batch", "passed": 1, "failed": 0, "broken": 0, "total": 1}]
 
 
 def test_view_tails_a_growing_training_log_and_pages_it_on_threads(tmp_path):
@@ -111,7 +111,8 @@ def test_view_tails_a_growing_training_log_and_pages_it_on_threads(tmp_path):
         for path, answer in answers:
             if path == "/api/summary":
                 assert answer["counts"]["errors_total"] == 1 and answer["errors_by_phase"] == {"train": 1}
-                assert answer["recent_errors"][0]["summary"] == "CUDA out of memory" and "errors" not in answer
+                assert answer["counts"]["error_kinds"] == 1 and "errors" not in answer
+                assert answer["recent_issues"][0]["places"][0]["error"]["summary"] == "CUDA out of memory"
             elif path == "/api/counts":
                 assert answer == {"library": str(lib.root), "errors_total": 1}
             elif path.startswith("/api/errors"):

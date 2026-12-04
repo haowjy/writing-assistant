@@ -10,15 +10,14 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { errorsQuery, type ErrorIssue, type SummaryError } from "@/lib/api"
 import { relativeTime } from "@/lib/view"
-import { worldsRoute } from "@/router"
+import { worldsRoute, type WorldsSearch } from "@/router"
 
 const selectClass = "h-9 max-w-full rounded-md border bg-background px-2 text-sm"
 
 export function WorldsScreen() {
-  const { batch } = worldsRoute.useSearch()
+  const { batch, status } = worldsRoute.useSearch()
   const navigate = worldsRoute.useNavigate()
   const [search, setSearch] = useState("")
-  const [status, setStatus] = useState("")
   const [model, setModel] = useState("")
   return <SummaryPage title="Worlds">{(data) => {
     const models = [...new Set(data.worlds.flatMap((w) => w.model ?? w.endpoint ?? []))].sort()
@@ -33,11 +32,12 @@ export function WorldsScreen() {
         <div className="flex flex-wrap gap-2">
           <Input className="w-60 max-w-full" aria-label="Search worlds" placeholder="Search worlds" value={search} onChange={(e) => setSearch(e.target.value)} />
           <select className={selectClass} aria-label="Batch" value={batch ?? ""} onChange={(e) =>
-            void navigate({ search: { batch: e.target.value || undefined }, replace: true })}>
+            void navigate({ search: (prev) => ({ ...prev, batch: e.target.value || undefined }), replace: true })}>
             <option value="">All batches</option>
             {data.batches.map((b) => <option key={b.name}>{b.name}</option>)}
           </select>
-          <select className={selectClass} aria-label="Gate status" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <select className={selectClass} aria-label="Gate status" value={status ?? ""} onChange={(e) =>
+            void navigate({ search: (prev) => ({ ...prev, status: (e.target.value || undefined) as WorldsSearch["status"] }), replace: true })}>
             <option value="">Any gate status</option>
             <option value="passed">Passed</option>
             <option value="failed">Failed</option>

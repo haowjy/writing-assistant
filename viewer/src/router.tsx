@@ -42,10 +42,15 @@ const summaryAlias = createRoute({
   },
 })
 
+export type WorldsSearch = { batch?: string; status?: "passed" | "failed" | "error" }
+
 export const worldsRoute = createRoute({
   getParentRoute: () => root,
   path: "worlds",
-  validateSearch: (s: Record<string, unknown>) => ({ batch: str(s.batch) }) as { batch?: string },
+  validateSearch: (s: Record<string, unknown>): WorldsSearch => ({
+    batch: str(s.batch),
+    status: s.status === "passed" || s.status === "failed" || s.status === "error" ? s.status : undefined,
+  }),
   component: WorldsScreen,
 })
 

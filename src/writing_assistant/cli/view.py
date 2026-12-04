@@ -20,7 +20,6 @@ import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from pathlib import Path
@@ -33,10 +32,15 @@ from writing_assistant.cli.view_summary import (
     Logs, batch_prefix, error_row, failure_kind, natural, rollout_ref, same, signature, web_url,
 )
 from writing_assistant.episode import Episode
-from writing_assistant.episode.library import Damaged, Library, NAME
+from writing_assistant.episode.library import NAME, Damaged, Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.replay import replay
-from writing_assistant.episode.segments import Unreadable, judge_trace_key, judging, split_judging
+from writing_assistant.episode.segments import (
+    Unreadable,
+    judge_trace_key,
+    judging,
+    split_judging,
+)
 from writing_assistant.episode.store import LOCAL_DEV
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
@@ -918,14 +922,6 @@ RECENT_ERRORS = 5
 DETAIL_CHARS = 300  # of a recent error's detail in the summary; /api/errors has it whole
 
 
-def _since(at: Any, cutoff: datetime) -> bool:
-    try:
-        when = datetime.fromisoformat(str(at))
-    except ValueError:
-        return False
-    return (when if when.tzinfo else when.replace(tzinfo=UTC)) >= cutoff
-
-
 def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], training: list[dict],
              training_errors: list[dict], exports: list[dict], library: str, wandb_url: str | None) -> dict:
     """The library at a glance, with every error: `summary` is what the page polls."""
@@ -935,9 +931,11 @@ def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], tr
         summaries.append({k: v for k, v in row.items() if k != "latest_rollouts"})
         errors.extend(failures)
         rollouts.extend(row["latest_rollouts"])
-        batch = batches.setdefault(row["batch"], {"name": row["batch"], "passed": 0, "total": 0})
+        batch = batches.setdefault(row["batch"], {"name": row["batch"], "passed": 0, "failed": 0, "broken": 0, "total": 0})
         batch["total"] += 1
         batch["passed"] += bool(row["gate"] and row["gate"]["passed"])
+        batch["failed"] += bool(row["gate"] and not row["gate"]["passed"])
+        batch["broken"] += row["status"] == "error"
     errors.extend(training_errors)
     by_name = {world.name: world for world, row in zip(worlds, summaries, strict=True)
                if row["build_rollout"] or row["rollouts"]}
@@ -960,21 +958,24 @@ def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], tr
         "counts": {
             "worlds_total": len(summaries),
             "worlds_passed": sum(b["passed"] for b in batches.values()),
+            "worlds_failed": sum(b["failed"] for b in batches.values()),
+            "worlds_broken": sum(b["broken"] for b in batches.values()),
             "situations_total": sum(row["situations"] for row in summaries),
             "errors_total": len(errors),
         },
     }
 
 
-def summary_of(full: dict, now: datetime) -> dict:
-    """What `/api/summary` sends: `full` without its error list, with counts of the errors by
-    phase and in the last day, and the latest few with their detail cut short."""
-    errors = full["errors"]
-    cutoff = now - timedelta(days=1)
+def summary_of(full: dict) -> dict:
+    """What `/api/summary` sends: `full` without its error list, with how many kinds of error
+    there are and the latest few issues, their detail cut short."""
+    issues = errors_page(full["errors"], {"limit": str(RECENT_ERRORS)})
+    recent = [i | {"places": [p | {"error": p["error"] | {"detail": p["error"]["detail"][:DETAIL_CHARS]}}
+                              for p in i["places"]]} for i in issues["issues"]]
     return {k: v for k, v in full.items() if k != "errors"} | {
-        "counts": full["counts"] | {"errors_day": sum(_since(e["at"], cutoff) for e in errors)},
-        "errors_by_phase": dict(Counter(e["phase"] for e in errors)),
-        "recent_errors": [e | {"detail": e["detail"][:DETAIL_CHARS]} for e in errors[:RECENT_ERRORS]],
+        "counts": full["counts"] | {"error_kinds": issues["total"]},
+        "errors_by_phase": issues["by_phase"],
+        "recent_issues": recent,
     }
 
 
@@ -1028,13 +1029,11 @@ class Summary:
             diagnostics = [w.diagnostics(self.logs) for w in worlds]
             training, training_errors = self.logs.training(self.train, self.auto_train, self.loopback)
             exports = self.logs.exports()
-            now = datetime.now(UTC)
-            minute = now.replace(second=0, microsecond=0)  # the last day's errors move with the clock
-            key = (minute, training, training_errors, exports, *diagnostics)
-            if not (self._key and self._key[0] == minute and same(key[1:], self._key[1:])):
+            key = (training, training_errors, exports, *diagnostics)
+            if not (self._key and same(key, self._key)):
                 library = str(self.logs.library) if self.loopback else self.logs.library.name
                 self.full = overview(worlds, diagnostics, training, training_errors, exports, library, self.wandb_url)
-                self.body = json.dumps(summary_of(self.full, now), ensure_ascii=False).encode("utf-8")
+                self.body = json.dumps(summary_of(self.full), ensure_ascii=False).encode("utf-8")
                 self.counts = json.dumps({"library": library, "errors_total": len(self.full["errors"])}).encode("utf-8")
                 self._key = key
             return self

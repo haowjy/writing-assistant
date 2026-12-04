@@ -11,10 +11,11 @@ import { cn } from "@/lib/utils"
 export const rowClass = "flex min-w-0 items-center gap-3 px-2 py-2 text-sm hover:bg-muted/60 focus-visible:bg-muted/60"
 export const actionClass = "shrink-0 rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground hover:underline"
 
+/** The active tab in the app bar already names the page, so its heading is for screen readers. */
 export function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
     <main className="mx-auto w-full max-w-[1380px] space-y-2.5 px-4 py-2.5 sm:space-y-4 sm:px-6 sm:py-5">
-      <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+      <h1 className="sr-only">{title}</h1>
       {children}
     </main>
   )
@@ -58,15 +59,6 @@ export function ErrorTarget({ error, children, className }: { error: SummaryErro
   }
   if (error.run) return <Link to="/training" search={{ run: error.run }} className={className}>{children}</Link>
   return <span className={className}>{children}</span>
-}
-
-/** How many times in a row the same error was logged. */
-export function RepeatBadge({ count }: { count: number }) {
-  return (
-    <Badge variant="secondary" className="shrink-0 font-mono tabular-nums" title={`Logged ${count} times in a row`}>
-      ×{count}
-    </Badge>
-  )
 }
 
 export function WandbLink({ url }: { url: string }) {

@@ -444,21 +444,24 @@ export type SummaryResponse = {
   library: string
   worlds: SummaryWorld[]
   training: SummaryTraining[]
-  /** the latest few, `detail` cut short; `errorsQuery` pages through them all */
-  recent_errors: SummaryError[]
+  /** the latest few issues, `detail` cut short; `errorsQuery` pages through them all */
+  recent_issues: ErrorIssue[]
   errors_by_phase: Partial<Record<ErrorPhase, number>>
   wandb_url: string | null
   current_rollout: SummaryRollout | null
   latest_rollouts: SummaryRollout[]
   exports: { name: string; rows: number }[]
-  batches: { name: string; passed: number; total: number }[]
+  /** `broken`: worlds whose build errored; the rest of `total` are not checked yet */
+  batches: { name: string; passed: number; failed: number; broken: number; total: number }[]
   counts: {
     worlds_total: number
     worlds_passed: number
     situations_total: number
+    worlds_failed: number
+    worlds_broken: number
     errors_total: number
-    /** errors stamped within a day of the server's clock */
-    errors_day: number
+    /** issues: errors of one phase and one message, numbers aside */
+    error_kinds: number
   }
 }
 
