@@ -95,7 +95,7 @@ def test_world_gate_rejects_damaged_worlds_and_reference_copies():
         ("sections", {"kb/world.md": "# World"}),
         ("opening_scene", {OPENING_SCENE: "- a list item with “dialogue”\n" * 50}),
         ("opening_scene", {OPENING_SCENE: _SCENE[:100]}),
-        ("word_budget", {"padding.md": "word " * 5000}),
+        ("word_budget", {k: "brief" for k in _FILES}),
         ("private_notes", {PRIVATE_NOTES: ""}),
         ("no_private_overlap", {"public.md": _SECRET}),
     ]

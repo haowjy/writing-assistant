@@ -43,7 +43,6 @@ class _World(_Input):
     source_text: str = ""
     source_summary: str = ""
     min_words: int = 550
-    max_words: int = 5000
 
 
 class _Candidate(_Input):

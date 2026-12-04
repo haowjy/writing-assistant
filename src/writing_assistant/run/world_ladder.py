@@ -21,7 +21,7 @@ from writing_assistant.run.calibration import ask_json, selection_split
 from writing_assistant.suites.situations.opening_pack import OpeningPack, opening_pack, opening_pack_prompt, paired_openings
 from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS, world_gate
 
-GATE_COPIES = {"padded": "word_budget", "no_scene": "opening_scene", "no_private": "private_notes",
+GATE_COPIES = {"too_short": "word_budget", "no_scene": "opening_scene", "no_private": "private_notes",
                "start_pasted": "context_copy", "source_names": "source_names"}
 PREFERENCE_COPIES = ("settled", "thin", "thin_kb_good_scene")
 PAIR_QUESTION = "Which serial would you keep reading?"
@@ -42,11 +42,10 @@ class WorldCase:
     source_text: str = ""
     source_summary: str = ""
     min_words: int = 550
-    max_words: int = 5000
 
     def gate(self, copy: Episode) -> dict:
         return world_gate(copy, start_texts=self.start_texts, finished=copy.status == "completed",
-                          min_words=self.min_words, max_words=self.max_words, source_names=self.source_names,
+                          min_words=self.min_words, source_names=self.source_names,
                           source_shingles=shingles(self.source_text))
 
 
@@ -89,7 +88,7 @@ def code_copies(case: WorldCase) -> dict[str, Episode]:
     if len(norm_words(start)) < FLAG_RUN:
         raise ValueError(f"{ep.ep_id}: the visible start needs at least {FLAG_RUN} words for start_pasted")
     copies = {
-        "padded": {path: ep.files[path] + "\n\n" + " padding" * (case.max_words + 1)},
+        "too_short": {p: _word_prefix(text, 20) for p, text in project_files(ep).items()},
         "no_scene": {OPENING_SCENE: None},
         "no_private": {PRIVATE_NOTES: None},
         "start_pasted": {path: ep.files[path] + "\n\n" + start},

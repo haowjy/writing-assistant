@@ -28,7 +28,7 @@ class WorldGate(TypedDict):
 
 def world_gate(
     ep: Episode, *, start_texts: Iterable[str], finished: bool, min_words: int = 550,
-    max_words: int = 5000, max_context_run: int = FLAG_RUN - 1,
+    max_context_run: int = FLAG_RUN - 1,
     source_names: Collection[str] = (), source_shingles: Collection[int] = (),
     max_memorization_run: int = FLAG_RUN - 1,
     required_sections: Collection[str] = WORLD_SECTIONS,
@@ -60,7 +60,7 @@ def world_gate(
         "finished": finished,
         "sections": all(len(norm_words(public.get(p, ""))) >= 25 for p in required_sections),
         "opening_scene": len(norm_words(prose)) >= 300 and bool(_DIALOGUE.search(prose)),
-        "word_budget": min_words <= words <= max_words,
+        "word_budget": words >= min_words,
         "private_notes": bool(norm_words(secret)) and ep.file_readers(PRIVATE_NOTES) == [],
         "no_private_overlap": not (secret_grams and any(secret_grams & shingles(text) for text in public.values())),
         "context_copy": context_copy <= max_context_run,

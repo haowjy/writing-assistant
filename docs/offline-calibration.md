@@ -26,8 +26,7 @@ The manifest's `ladder` list names ten generator worlds, one per start:
     {
       "world": {"store": "world.db", "episode": "generator-world"},
       "start_texts": ["The full visible brief or opening request goes here."],
-      "min_words": 550,
-      "max_words": 5000
+      "min_words": 550
     }
   ]
 }
