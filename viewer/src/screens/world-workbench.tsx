@@ -10,7 +10,7 @@ import {
   PanelRight,
   Scale,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -46,7 +46,13 @@ import {
 } from "@/screens/world/utils"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
-const FROM = "/world/$world" as const
+const FROM = "/worlds/$world" as const
+const narrow = window.matchMedia("(max-width: 767px)")
+
+function watchWidth(onChange: () => void) {
+  narrow.addEventListener("change", onChange)
+  return () => narrow.removeEventListener("change", onChange)
+}
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -68,6 +74,7 @@ export function WorldWorkbench({
   judges?: string
 }) {
   const navigate = useNavigate({ from: FROM })
+  const stacked = useSyncExternalStore(watchWidth, () => narrow.matches)
   const { data: family, isPending, error } = useQuery(rolloutQuery(worldName, ep, judges))
 
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
@@ -236,15 +243,14 @@ export function WorldWorkbench({
   } : null)
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-background">
-      {/* Single slim 44px top bar */}
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-background">
       <WorldTopBar
         left={
           <>
             <Link
               to={FROM}
               params={{ world: worldName }}
-              search={(prev) => ({ judges: prev.judges, state: situation?.parent_ep ?? prev.state })}
+              search={(prev) => ({ judges: prev.judges, state: situation?.parent_ep ?? prev.state, wtab: "situations" })}
               className="shrink-0 text-xs font-semibold tracking-tight text-foreground hover:underline"
             >
               {worldName}
@@ -418,13 +424,13 @@ export function WorldWorkbench({
                   className="h-7 gap-1 px-2 text-xs"
                   onClick={() => setDetailsOpen((o) => !o)}
                   aria-pressed={detailsOpen}
-                  aria-label="Toggle details and raw call drawer"
+                  aria-label="Run details"
                 >
                   <PanelRight className="size-3.5" aria-hidden="true" />
                   <span className="hidden sm:inline">Details</span>
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Run metadata, actor briefs &amp; raw calls</TooltipContent>
+              <TooltipContent>Run details</TooltipContent>
             </Tooltip>
           </>
         }
@@ -441,22 +447,25 @@ export function WorldWorkbench({
           </div>
         ) : (
           <>
-            <ResizablePanelGroup orientation="horizontal" className="min-w-0 flex-1">
+            <ResizablePanelGroup orientation={stacked ? "vertical" : "horizontal"} className="min-w-0 flex-1">
               {/* Left pane: Normal Conversation */}
               <ResizablePanel id="rollout-conversation" defaultSize="52%" minSize="30%">
-                <div className="h-full overflow-y-auto">
-                  <TrajectoryTimeline
-                    key={ep}
-                    family={family}
-                    episode={episode}
-                    actorLens={actorLens}
-                    showThinking={showThinking}
-                    onSelectFile={handleSelectFile}
-                    onInspectCall={handleInspectCall}
-                    onSelectFinding={handleSelectFinding}
-                    onJumpToTurn={handleJumpToTurn}
-                  />
-                </div>
+                <section aria-labelledby="conversation-heading" className="flex h-full min-h-0 flex-col">
+                  <h2 id="conversation-heading" className="flex h-9 shrink-0 items-center border-b px-4 text-xs font-semibold">Conversation</h2>
+                  <div className="min-h-0 flex-1 overflow-y-auto">
+                    <TrajectoryTimeline
+                      key={ep}
+                      family={family}
+                      episode={episode}
+                      actorLens={actorLens}
+                      showThinking={showThinking}
+                      onSelectFile={handleSelectFile}
+                      onInspectCall={handleInspectCall}
+                      onSelectFinding={handleSelectFinding}
+                      onJumpToTurn={handleJumpToTurn}
+                    />
+                  </div>
+                </section>
               </ResizablePanel>
 
               <ResizableHandle withHandle />
@@ -477,18 +486,18 @@ export function WorldWorkbench({
                   <TabsList
                     variant="line"
                     aria-label="Rollout artifacts and judging"
-                    className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2.5"
+                    className="h-9 w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b px-2.5"
                   >
                     <TabsTrigger value="kb" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
                       <FolderOpen className="size-3.5" aria-hidden="true" />
-                      <span>Final KB</span>
+                      <span>Files</span>
                       <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
                         {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
                       </Badge>
                     </TabsTrigger>
                     <TabsTrigger value="judging" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
                       <Scale className="size-3.5" aria-hidden="true" />
-                      <span>Judging</span>
+                      <span>Findings</span>
                       {judgeErrorCount > 0 ? (
                         <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
                           {judgeErrorCount} err
@@ -541,6 +550,7 @@ export function WorldWorkbench({
               onOpenChange={setDetailsOpen}
               worldName={worldName}
               epId={ep}
+              gate={ep === world?.build_rollout ? world.gate : undefined}
               family={family}
               episode={episode}
               activeTab={detailsTab}

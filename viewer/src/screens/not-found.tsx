@@ -8,7 +8,7 @@ export function NotFound() {
       <EmptyHeader>
         <EmptyTitle>Nothing here</EmptyTitle>
         <EmptyDescription>
-          No world has this, or the address is wrong. <Link to="/">Go to the first world</Link>.
+          No world has this, or the address is wrong. <Link to="/">Go to the Dashboard</Link>.
         </EmptyDescription>
       </EmptyHeader>
     </Empty>

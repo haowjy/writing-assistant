@@ -19,11 +19,13 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-from writing_assistant.cli.view_summary import Logs, error_row, failure_kind, natural, signature
+from writing_assistant.cli.view_summary import (
+    Logs, batch_prefix, error_row, failure_kind, natural, rollout_ref, signature, web_url,
+)
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Damaged, Library, NAME
 from writing_assistant.episode.model import files_at
@@ -240,10 +242,12 @@ class World:
             with store.reading():
                 split = self.lib.root_split(store)
                 source = f"{self.name}/build_world"
+                played = store.names()
+                build_rollout = next((ep for ep in reversed(played) if ep.startswith(source + "@")), None)
                 return {"split": split, "situations": len(store.situations()),
                         "rollouts": store.play_counts()["rollouts"], "profiles": sorted({
                             split_judging(name)[0] for name in store.judgings()}),
-                        "build_start": store.is_closed(source), "build_rollout": any(store.is_played(n) for n in store.rollouts(source, 0))}
+                        "build_start": store.is_closed(source), "build_rollout": build_rollout, "played": set(played)}
         return self._read("metadata", read)
 
     def log(self, logs: Logs) -> list[dict]:
@@ -263,7 +267,7 @@ class World:
         gate_row = next((r for r in reversed(batch) if r.get("event") == "world_gate"), {})
         fields = {}
         for row in reversed(events):
-            for k in ("mode", "endpoint", "split"):
+            for k in ("mode", "endpoint", "model", "depth", "split"):
                 if k not in fields and row.get(k):
                     fields[k] = row[k]
         split = fields.get("split")
@@ -317,9 +321,23 @@ class World:
                 detail = str(row.get("reason") or "Proposal rejected")
                 errors.append(error_row(f"world:{self.name}:drop:{i}", "proposal", "proposal_rejected",
                                         detail, row, world=self.name, severity="warn"))
+        played = metadata.get("played", set())
+        completed = {
+            row["ep_id"]: rollout_ref(self.name, row["ep_id"], row.get("at"))
+            for row in events
+            if row.get("event") in ("closed", "world_gate") and row.get("status") == "completed"
+            and not row.get("skipped") and row.get("ep_id") in played
+        }
+        for error in errors:
+            if error["ep_id"] not in played:
+                error["ep_id"] = None
         return {
-            "name": self.name, "title": gate_row.get("title") or self.name, "split": split,
-            "endpoint": fields.get("endpoint"), "mode": fields.get("mode"), "words": gate_row.get("words"),
+            "name": self.name, "batch": batch_prefix(self.name), "title": gate_row.get("title") or self.name, "split": split,
+            "endpoint": gate_row.get("endpoint") or fields.get("endpoint"),
+            "model": gate_row.get("model") or fields.get("model"),
+            "depth": fields.get("depth"), "mode": fields.get("mode"), "words": gate_row.get("words"),
+            "at": events[-1].get("at") if events else None, "build_rollout": metadata.get("build_rollout"),
+            "latest_rollouts": sorted(completed.values(), key=lambda r: r["at"] or "", reverse=True)[:4],
             "situations": metadata.get("situations", 0), "rollouts": metadata.get("rollouts", 0),
             "profiles": metadata.get("profiles", []), "gate": gate, "error": failure,
             "status": "error" if failure else "gate_fail" if gate and not gate["passed"] else "ok",
@@ -541,6 +559,7 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
         state_ids.append(ep.ep_id)
 
     _add_state(root)
+    _add_state(rollouts.get(summary["build_rollout"]))
     for pid in sits_by_state:
         _add_state(starts.get(pid) or rollouts.get(pid))
 
@@ -813,8 +832,48 @@ def visible_world(world: World, loopback: bool) -> bool:
         return False  # With no trusted split, do not serve this world's logs off loopback.
 
 
+def overview(worlds: list[World], logs: Logs, train: list[Path], auto_train: Path,
+             loopback: bool, wandb_url: str | None) -> dict:
+    summaries, errors, rollouts = [], [], []
+    batches = {}
+    for world in worlds:
+        row, failures = world.diagnostics(logs)
+        summaries.append({k: v for k, v in row.items() if k != "latest_rollouts"})
+        errors.extend(failures)
+        rollouts.extend(row["latest_rollouts"])
+        batch = batches.setdefault(row["batch"], {"name": row["batch"], "passed": 0, "total": 0})
+        batch["total"] += 1
+        batch["passed"] += bool(row["gate"] and row["gate"]["passed"])
+
+    training, training_errors = logs.training(train, auto_train, loopback)
+    errors.extend(training_errors)
+    played = {world.name: world.metadata()["played"] for world, row in zip(worlds, summaries, strict=True)
+              if row["build_rollout"] or row["rollouts"]}
+    training = [run | {"rollouts": [ref for ref in run["rollouts"]
+                                    if ref["ep_id"] in played.get(ref["world"], ())][-4:]}
+                for run in training]
+    latest = training[0] if training else {}
+    return {
+        "library": str(logs.library) if loopback else logs.library.name,
+        "worlds": summaries, "training": training,
+        "errors": sorted(errors, key=lambda e: str(e["at"] or ""), reverse=True),
+        "wandb_url": wandb_url or latest.get("wandb_url"),
+        "current_rollout": next(iter(reversed(latest.get("rollouts", []))), None),
+        "latest_rollouts": sorted(rollouts, key=lambda r: r["at"] or "", reverse=True)[:4],
+        "exports": logs.exports(),
+        "batches": sorted(batches.values(), key=lambda b: natural(b["name"])),
+        "counts": {
+            "worlds_total": len(summaries),
+            "worlds_passed": sum(b["passed"] for b in batches.values()),
+            "situations_total": sum(row["situations"] for row in summaries),
+            "errors_total": len(errors),
+        },
+    }
+
+
 def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
-                 lib: Library, discover: bool, train: list[Path], auto_train: Path) -> type[BaseHTTPRequestHandler]:
+                 lib: Library, discover: bool, train: list[Path], auto_train: Path,
+                 wandb_url: str | None = None) -> type[BaseHTTPRequestHandler]:
     logs = Logs(lib.root)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -831,25 +890,11 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
                 if discover:
                     worlds = discover_worlds(lib, worlds)
             if url.path in ("/api/worlds", "/api/summary"):
-                entries = [w.diagnostics(logs) for w in worlds.values() if visible_world(w, loopback)]
-                summaries = [row for row, _ in entries]
+                visible = [w for w in worlds.values() if visible_world(w, loopback)]
                 if url.path == "/api/worlds":
-                    return self._json(summaries)
-                errors = [e for _, items in entries for e in items]
-                training_rows, training_errors = logs.training(train, auto_train, loopback)
-                errors.extend(training_errors)
-                errors.sort(key=lambda e: str(e["at"] or ""), reverse=True)
-                return self._json({
-                    "worlds": summaries, "runs": [],
-                    "training": training_rows, "errors": errors,
-                    "counts": {
-                        "worlds_total": len(summaries),
-                        **{f"worlds_{status}": sum(w["status"] == status for w in summaries)
-                           for status in ("ok", "gate_fail", "error")},
-                        "runs_total": 0, "training_total": len(training_rows),
-                        "errors_total": len(errors),
-                    },
-                })
+                    return self._json([{k: v for k, v in w.diagnostics(logs)[0].items() if k != "latest_rollouts"}
+                                       for w in visible])
+                return self._json(overview(visible, logs, train, auto_train, loopback, wandb_url))
             if "world" in q:
                 world = worlds.get(q["world"])
                 if world is None or not visible_world(world, loopback):
@@ -926,6 +971,9 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
 def cmd_view(args: argparse.Namespace) -> int:
     if not (DIST / "index.html").exists():
         raise SystemExit(f"the page is not built: {BUILD}")
+    wandb_url = web_url(args.wandb_url)
+    if args.wandb_url and wandb_url is None:
+        raise SystemExit("--wandb-url expects an HTTP(S) URL")
     client = LLMClient(args.models)
     lib = Library()
     discover = not args.world
@@ -938,10 +986,11 @@ def cmd_view(args: argparse.Namespace) -> int:
     shown_worlds = {n: w for n, w in worlds.items() if visible_world(w, loopback)}
     roots = [lib.root / "training", *(Path(p) for p in args.train)]
     server = HTTPServer((args.host, args.port), make_handler(
-        worlds, loopback, client, lib=lib, discover=discover, train=roots, auto_train=Path("runs")))
+        worlds, loopback, client, lib=lib, discover=discover, train=roots, auto_train=Path("runs"), wandb_url=wandb_url))
     shown = "localhost" if loopback else args.host
     count = len(shown_worlds)
-    print(f"viewing {count} world{'s' if count != 1 else ''} at http://{shown}:{server.server_address[1]}/", flush=True)
+    landing = f"worlds/{quote(next(iter(worlds)), safe='')}" if not discover and len(worlds) == 1 else ""
+    print(f"viewing {count} world{'s' if count != 1 else ''} at http://{shown}:{server.server_address[1]}/{landing}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -47,7 +47,7 @@ import {
 } from "@/screens/world/utils"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
-const FROM = "/world/$world" as const
+const FROM = "/worlds/$world" as const
 
 type FileMode = "read" | "diff"
 
@@ -321,7 +321,7 @@ export function WorldCompare({
   const activeActorLens = actorLens && allActors.includes(actorLens) ? actorLens : undefined
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-background">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-background">
       <WorldTopBar
         left={
           <>

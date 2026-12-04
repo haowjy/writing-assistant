@@ -11,10 +11,6 @@ import type {
 } from "@/lib/api"
 import { readable } from "@/lib/view"
 
-export function openWorldJump(): void {
-  window.dispatchEvent(new CustomEvent("wa:world-jump"))
-}
-
 export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
 }

@@ -13,7 +13,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import type { Episode, WorldFamily } from "@/lib/api"
+import type { Episode, World, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
 import { actorName, actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
@@ -27,6 +27,7 @@ export function DetailsSidebar({
   worldName,
   epId,
   family,
+  gate,
   episode,
   activeTab,
   onTabChange,
@@ -38,6 +39,7 @@ export function DetailsSidebar({
   worldName: string
   epId: string
   family: WorldFamily
+  gate?: World["gate"]
   episode: Episode
   activeTab: DetailsTab
   onTabChange: (tab: DetailsTab) => void
@@ -62,7 +64,7 @@ export function DetailsSidebar({
             Details &amp; Raw
           </SheetTitle>
           <SheetDescription className="sr-only">
-            Run metadata, actor briefs, and raw model calls.
+            Gate checks, run metadata, actor briefs, and raw model calls.
           </SheetDescription>
           <SheetClose asChild>
             <Button
@@ -97,6 +99,19 @@ export function DetailsSidebar({
           </TabsList>
 
           <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
+            {gate && (
+              <section className="mb-4 space-y-2 rounded-md border p-3 text-xs">
+                <h3 className="font-medium">Gate checks</h3>
+                <ul className="divide-y">
+                  {Object.entries(gate.checks).map(([check, passed]) => (
+                    <li key={check} className="flex items-center justify-between gap-2 py-1.5">
+                      <span className="min-w-0 wrap-anywhere font-mono">{check}</span>
+                      <span className={passed ? "text-muted-foreground" : "text-destructive"}>{passed ? "pass" : "fail"}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
             <RunAndBriefsPanel family={family} episode={episode} />
           </TabsContent>
 

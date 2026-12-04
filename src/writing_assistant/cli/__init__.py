@@ -459,6 +459,7 @@ def parser() -> argparse.ArgumentParser:
                         "(default: discover every world in the library)")
     v.add_argument("--train", action="append", default=[], metavar="PATH",
                    help="training metrics JSONL or a directory of logs; may be repeated")
+    v.add_argument("--wandb-url", metavar="URL", help="override the attached training run's W&B link")
     v.add_argument("--port", type=int, default=8766)
     v.add_argument("--host", default="127.0.0.1", help="address to bind; worlds with local_dev text require loopback")
 

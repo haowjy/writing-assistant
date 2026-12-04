@@ -1,7 +1,7 @@
 // The frame every screen shares: full width, no sidebar, and the Ctrl+K jump palette.
-import { useQuery } from "@tanstack/react-query"
-import { Outlet, useNavigate, useParams, useRouterState, useSearch } from "@tanstack/react-router"
-import { AlertCircle, GitBranch, Globe, LayoutGrid } from "lucide-react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link, Outlet, useNavigate, useParams, useRouterState, useSearch } from "@tanstack/react-router"
+import { AlertCircle, GitBranch, Globe, LayoutGrid, Moon, RefreshCw, Search, Sun } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import {
@@ -13,14 +13,15 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command"
+import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useTheme } from "@/lib/theme"
 import { summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
 import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
   const [jump, setJump] = useState(false)
   const path = useParams({ strict: false }) as { world?: string }
-  const pathname = useRouterState({ select: (s) => s.location.pathname })
-  const onSummary = pathname === "/" || pathname === "/summary"
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -29,21 +30,89 @@ export function Frame() {
         setJump((j) => !j)
       }
     }
-    const onOpen = () => setJump(true)
     window.addEventListener("keydown", onKey)
-    window.addEventListener("wa:world-jump", onOpen)
     return () => {
       window.removeEventListener("keydown", onKey)
-      window.removeEventListener("wa:world-jump", onOpen)
     }
   }, [])
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-dvh min-w-0 flex-col [--app-nav-height:5rem] sm:[--app-nav-height:2.75rem]">
+      <AppBar onJump={() => setJump(true)} />
       <Outlet />
-      {onSummary && <SummaryJump open={jump} onOpenChange={setJump} />}
-      {!onSummary && path.world && <WorldJump worldName={path.world} open={jump} onOpenChange={setJump} />}
+      {path.world
+        ? <WorldJump worldName={path.world} open={jump} onOpenChange={setJump} />
+        : <SummaryJump open={jump} onOpenChange={setJump} />}
     </div>
+  )
+}
+
+const tabs = [
+  { to: "/", label: "Dashboard" },
+  { to: "/worlds", label: "Worlds" },
+  { to: "/training", label: "Training" },
+  { to: "/errors", label: "Errors" },
+] as const
+
+function AppBar({ onJump }: { onJump: () => void }) {
+  const { data, isFetching } = useQuery(summaryQuery)
+  const client = useQueryClient()
+  const { resolved, set } = useTheme()
+  const pathname = useRouterState({ select: (state) => state.location.pathname })
+
+  return (
+    <header className="sticky top-0 z-20 grid h-(--app-nav-height) grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[2.75rem_1fr] items-center gap-x-2 border-b bg-background px-3 sm:grid-cols-[auto_auto_minmax(0,1fr)_auto] sm:grid-rows-1 sm:gap-x-4">
+      <span className="font-semibold tracking-tight">wa-bench</span>
+      <nav aria-label="Main navigation" className="col-span-3 row-start-2 flex h-full min-w-0 items-stretch gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1">
+        {tabs.map(({ to, label }) => {
+          const active = pathname === to || (to !== "/" && pathname.startsWith(to + "/"))
+          return (
+            <Link key={to} to={to} aria-current={active ? "page" : undefined}
+              className={`inline-flex items-center gap-1.5 border-b-2 px-2 text-sm font-medium hover:bg-muted/60 ${active ? "border-foreground" : "border-transparent text-muted-foreground"}`}
+            >
+              {label}
+              {to === "/errors" && data && (
+                <span className={`rounded-full px-1.5 font-mono text-xs ${data.counts.errors_total ? "bg-destructive/10 text-red-700 dark:text-red-300" : "bg-muted"}`}>
+                  {data.counts.errors_total}
+                </span>
+              )}
+            </Link>
+          )
+        })}
+      </nav>
+      <span className="min-w-0 truncate text-right text-xs text-muted-foreground" title={data?.library}>
+        {data && <>Library: {data.library}</>}
+      </span>
+      <div className="flex items-center gap-0.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="xs" aria-label="Refresh library" aria-busy={isFetching}
+              onClick={() => void client.invalidateQueries()}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <span className="hidden md:inline">Refresh</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Refresh library</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="icon-xs" aria-label="Jump to (Ctrl+K)" onClick={onJump}>
+              <Search className="size-3.5" aria-hidden="true" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Jump to… (Ctrl+K)</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="icon-xs" aria-label={resolved === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              onClick={() => set(resolved === "dark" ? "light" : "dark")}>
+              {resolved === "dark" ? <Sun className="size-3.5" aria-hidden="true" /> : <Moon className="size-3.5" aria-hidden="true" />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{resolved === "dark" ? "Light mode" : "Dark mode"}</TooltipContent>
+        </Tooltip>
+      </div>
+    </header>
   )
 }
 
@@ -70,7 +139,7 @@ function SummaryJump({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
                 <CommandItem
                   key={w.name}
                   value={`world ${w.name} ${w.title ?? ""} ${w.endpoint ?? ""} ${w.status}`}
-                  onSelect={() => go(() => navigate({ to: "/world/$world", params: { world: w.name } }))}
+                  onSelect={() => go(() => navigate({ to: "/worlds/$world", params: { world: w.name } }))}
                 >
                   <span
                     className={`size-2 shrink-0 rounded-full ${
@@ -99,7 +168,7 @@ function SummaryJump({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
                     onSelect={() =>
                       go(() =>
                         navigate({
-                          to: "/world/$world",
+                          to: "/worlds/$world",
                           params: { world: e.world! },
                           search: e.ep_id ? { ep: e.ep_id } : {},
                         }),
@@ -152,12 +221,12 @@ function WorldJump({
               onSelect={() => go(() => navigate({ to: "/" }))}
             >
               <LayoutGrid className="size-3.5 text-muted-foreground" />
-              <span>Summary dashboard</span>
+              <span>Dashboard</span>
             </CommandItem>
             <CommandItem
               value={`overview ${worldName}`}
               onSelect={() =>
-                go(() => navigate({ to: "/world/$world", params: { world: worldName }, search: { judges: search.judges } }))
+                go(() => navigate({ to: "/worlds/$world", params: { world: worldName }, search: { judges: search.judges } }))
               }
             >
               <Globe className="size-3.5 text-muted-foreground" />
@@ -176,7 +245,7 @@ function WorldJump({
                     onSelect={() =>
                       go(() =>
                         navigate({
-                          to: "/world/$world",
+                          to: "/worlds/$world",
                           params: { world: worldName },
                           search: { judges: search.judges, state: st.ep_id },
                         }),
@@ -208,7 +277,7 @@ function WorldJump({
                     onSelect={() =>
                       go(() =>
                         navigate({
-                          to: "/world/$world",
+                          to: "/worlds/$world",
                           params: { world: worldName },
                           search: firstEp
                             ? { judges: search.judges, ep: firstEp }
@@ -240,7 +309,7 @@ function WorldJump({
                       onSelect={() =>
                         go(() =>
                           navigate({
-                            to: "/world/$world",
+                            to: "/worlds/$world",
                             params: { world: worldName },
                             search: { judges: search.judges, ep: r.ep_id },
                           }),
@@ -266,7 +335,7 @@ function WorldJump({
                 <CommandItem
                   key={w.name}
                   value={`world ${w.name} ${w.split ?? ""}`}
-                  onSelect={() => go(() => navigate({ to: "/world/$world", params: { world: w.name } }))}
+                  onSelect={() => go(() => navigate({ to: "/worlds/$world", params: { world: w.name } }))}
                 >
                   <Globe className="size-3.5 text-muted-foreground" />
                   <span>{w.name}</span>

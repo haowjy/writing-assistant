@@ -139,7 +139,7 @@ uv run wa-bench score --run runs/<id> --judges eval|train [--all|--pending]   # 
 uv run wa-bench report --run runs/<id> [--group-by kind,condition] [--baseline runs/<base>]
 uv run wa-bench status --run runs/<id> | --world NAME   # what ran, how far it got, what failed, what is next
 uv run wa-bench guardrails --endpoint gemma-4-26b [--run runs/<id>]  # IFEval, HumanEval+, BFCL; docker; hours locally (scripts/guardrails/.context)
-uv run wa-bench view [--world NAME ...] [--train PATH] [--port 8766]  # read-only page: worlds, training, errors, situations, rollouts and findings
+uv run wa-bench view [--world NAME ...] [--train PATH] [--wandb-url URL] [--port 8766]  # read-only Dashboard, Worlds, Training and Errors
 ```
 
 `run --suite` on task rows and `run --from` on a run directory are the older flow, and
@@ -156,11 +156,18 @@ cd viewer && bun run dev                    # live reload on :5173; API from `wa
 
 The Python tests do not need the page built; `view` refuses to start without it.
 
-The Rollout Viewer reads every library world by default (`--world NAME` limits the list),
-lists errors and gate results from the logs without loading episode histories, and reads
-training metrics from JSONL under `runs/` and `<library>/training/` (or paths named with
-`--train`). Opening a world loads its rollouts on demand; an individual call opens only its
-episode. It binds to loopback by default; `--host` can bind another address only if no
+The Rollout Viewer opens the Dashboard and discovers every library world by default.
+`--world NAME` limits that list and prints a link directly to World Detail when given one
+world. The Dashboard reads store listings and logs rather than episode histories, and counts
+nonblank rows in top-level library JSONL exports. Opening a world loads its rollouts;
+inspecting a call opens only its episode.
+
+Training reads JSONL under `runs/` and `<library>/training/` (or paths named with `--train`).
+Log a `wandb_url` in a metrics row or sibling `run.json`; `--wandb-url` overrides the link for
+the run on the Dashboard. To link a stored rollout from training, log `current_rollout` with
+`world` and `ep_id` in a metrics row.
+
+The viewer binds to loopback by default; `--host` can bind another address only if no
 selected world holds `local_dev` text. Adding a shadcn component with `bunx shadcn add`
 imports `cn` from an npm package named `cn`; point it back at `@/lib/utils` and `bun remove cn`.
 

@@ -66,7 +66,7 @@ import {
 import { WorldStateRail } from "@/screens/world/world-graph"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
-const FROM = "/world/$world" as const
+const FROM = "/worlds/$world" as const
 
 type StatusFilter = "all" | "cutoff" | "judge_err"
 
@@ -530,7 +530,7 @@ export function WorldOverview({
   }, [data, lineage])
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-full flex-col">
       <WorldTopBar
         left={
           <>
@@ -730,7 +730,7 @@ export function WorldOverview({
                   <Button variant="outline" size="xs" asChild>
                     <Link to="/">
                       <ArrowLeft className="size-3" aria-hidden="true" />
-                      Back to Summary
+                      Back to Dashboard
                     </Link>
                   </Button>
                 </div>

@@ -10,6 +10,8 @@ import {
 } from "@tanstack/react-router"
 
 import { Frame } from "@/components/frame"
+import { ErrorsScreen, WorldsScreen } from "@/screens/directories"
+import { TrainingScreen } from "@/screens/training"
 import { SummaryDashboard } from "@/screens/summary"
 import { WorldScreen } from "@/screens/world"
 import { NotFound } from "@/screens/not-found"
@@ -40,7 +42,41 @@ const summaryAlias = createRoute({
   },
 })
 
-// A library world: world-state overview & KB explorer (/world/$world), rollout workbench (?ep=),
+export const worldsRoute = createRoute({
+  getParentRoute: () => root,
+  path: "worlds",
+  validateSearch: (s: Record<string, unknown>) => ({ batch: str(s.batch) }) as { batch?: string },
+  component: WorldsScreen,
+})
+
+export const trainingRoute = createRoute({
+  getParentRoute: () => root,
+  path: "training",
+  validateSearch: (s: Record<string, unknown>) => ({ run: str(s.run) }) as { run?: string },
+  component: TrainingScreen,
+})
+
+const errors = createRoute({
+  getParentRoute: () => root,
+  path: "errors",
+  component: ErrorsScreen,
+})
+
+function worldSearch(s: Record<string, unknown>): WorldSearch {
+  return {
+    state: str(s.state),
+    kb: str(s.kb),
+    ep: str(s.ep),
+    compare: str(s.compare),
+    actor: str(s.actor),
+    tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
+    wtab: s.wtab === "situations" || s.wtab === "kb" ? s.wtab : undefined,
+    verdict: str(s.verdict),
+    rubric: str(s.rubric),
+  }
+}
+
+// A library world: world-state overview & KB explorer (/worlds/$world), rollout workbench (?ep=),
 // and side-by-side compare (?ep=&compare=).
 export type WorldRolloutTab = "kb" | "judging"
 export type WorldViewTab = "situations" | "kb"
@@ -60,22 +96,21 @@ export type WorldSearch = {
 
 export const worldRoute = createRoute({
   getParentRoute: () => root,
-  path: "world/$world",
-  validateSearch: (s: Record<string, unknown>): WorldSearch => ({
-    state: str(s.state),
-    kb: str(s.kb),
-    ep: str(s.ep),
-    compare: str(s.compare),
-    actor: str(s.actor),
-    tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
-    wtab: s.wtab === "situations" || s.wtab === "kb" ? s.wtab : undefined,
-    verdict: str(s.verdict),
-    rubric: str(s.rubric),
-  }),
+  path: "worlds/$world",
+  validateSearch: worldSearch,
   component: WorldScreen,
 })
 
-const tree = root.addChildren([index, summaryAlias, worldRoute])
+const legacyWorld = createRoute({
+  getParentRoute: () => root,
+  path: "world/$world",
+  validateSearch: worldSearch,
+  beforeLoad: ({ params, search }) => {
+    throw redirect({ to: "/worlds/$world", params, search, replace: true })
+  },
+})
+
+const tree = root.addChildren([index, summaryAlias, worldsRoute, trainingRoute, errors, worldRoute, legacyWorld])
 
 export const router = createRouter({ routeTree: tree, context: { queryClient }, defaultPreload: "intent", scrollRestoration: true })
 
