@@ -66,6 +66,7 @@ import {
 } from "@/screens/world/utils"
 import { WorldStateRail } from "@/screens/world/world-graph"
 import { WorldTopBar } from "@/screens/world/world-topbar"
+import { WorldSwitcher } from "@/screens/world/world-switcher"
 
 const FROM = "/worlds/$world" as const
 
@@ -528,25 +529,7 @@ export function WorldOverview({
         left={
           <>
             {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
-              <Select
-                value={worldName}
-                onValueChange={(v) => navigate({ to: FROM, params: { world: v } })}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="h-7 w-auto gap-1.5 border-transparent px-2 text-sm font-semibold hover:bg-muted"
-                  aria-label="Active world"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {worlds.map((w) => (
-                    <SelectItem key={w.name} value={w.name} className="text-sm">
-                      {w.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <WorldSwitcher worlds={worlds} current={worldName} onSelect={(v) => navigate({ to: FROM, params: { world: v } })} />
             ) : (
               <span className="truncate px-1 text-sm font-semibold tracking-tight text-foreground">
                 {worldName}
