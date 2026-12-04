@@ -7,6 +7,8 @@ import {
   Columns2,
   Eye,
   FolderOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRight,
   Scale,
 } from "lucide-react"
@@ -84,13 +86,19 @@ export function WorldWorkbench({
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [selectedCallIdx, setSelectedCallIdx] = useState<number | null>(null)
   const [showThinking, setShowThinking] = useState(false)
+  const [hideConversation, setHideConversation] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("run")
   const docked = dockable && detailsOpen
+  const panelIds = [
+    ...(!hideConversation ? ["rollout-conversation"] : []),
+    "rollout-right",
+    ...(docked ? ["rollout-details"] : []),
+  ]
   const split = useDefaultLayout({
     id: stacked ? "rollout-split-stacked" : "rollout-split",
     storage: localStorage,
-    panelIds: docked ? ["rollout-conversation", "rollout-right", "rollout-details"] : ["rollout-conversation", "rollout-right"],
+    panelIds,
   })
 
   const episode = family?.episodes[0]
@@ -482,31 +490,34 @@ export function WorldWorkbench({
               defaultLayout={split.defaultLayout}
               onLayoutChanged={split.onLayoutChanged}
             >
-              {/* Left pane: the conversation, sized to its text column; the files pane takes the rest */}
-              <ResizablePanel
-                id="rollout-conversation"
-                defaultSize="50%"
-                minSize={stacked ? "20%" : "18rem"}
-              >
-                <section aria-labelledby="conversation-heading" className="flex h-full min-h-0 flex-col">
-                  <h2 id="conversation-heading" className="flex h-9 shrink-0 items-center border-b px-4 text-xs font-semibold">Conversation</h2>
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    <TrajectoryTimeline
-                      key={ep}
-                      family={family}
-                      episode={episode}
-                      actorLens={actorLens}
-                      showThinking={showThinking}
-                      onSelectFile={handleSelectFile}
-                      onInspectCall={handleInspectCall}
-                      onSelectFinding={handleSelectFinding}
-                      onJumpToTurn={handleJumpToTurn}
-                    />
-                  </div>
-                </section>
-              </ResizablePanel>
+              {!hideConversation && (
+                <>
+                  {/* Left pane: the conversation */}
+                  <ResizablePanel
+                    id="rollout-conversation"
+                    defaultSize="50%"
+                    minSize={stacked ? "20%" : "18rem"}
+                  >
+                    <section aria-label="Conversation" className="flex h-full min-h-0 flex-col">
+                      <div className="min-h-0 flex-1 overflow-y-auto">
+                        <TrajectoryTimeline
+                          key={ep}
+                          family={family}
+                          episode={episode}
+                          actorLens={actorLens}
+                          showThinking={showThinking}
+                          onSelectFile={handleSelectFile}
+                          onInspectCall={handleInspectCall}
+                          onSelectFinding={handleSelectFinding}
+                          onJumpToTurn={handleJumpToTurn}
+                        />
+                      </div>
+                    </section>
+                  </ResizablePanel>
 
-              <ResizableHandle withHandle />
+                  <ResizableHandle withHandle />
+                </>
+              )}
 
               {/* Right pane: Final KB | Judging */}
               <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
@@ -524,16 +535,34 @@ export function WorldWorkbench({
                   <TabsList
                     variant="line"
                     aria-label="Rollout artifacts and judging"
-                    className="h-9 w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b px-2.5"
+                    className="h-9 w-full shrink-0 items-center justify-start gap-1 overflow-x-auto overflow-y-hidden rounded-none border-b px-2"
                   >
-                    <TabsTrigger value="kb" className="h-9 flex-none gap-1.5 px-2.5 text-sm">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          className="mr-0.5 size-7 shrink-0"
+                          onClick={() => setHideConversation((v) => !v)}
+                          aria-label={hideConversation ? "Show conversation" : "Hide conversation"}
+                        >
+                          {hideConversation ? (
+                            <PanelLeftOpen className="size-3.5" />
+                          ) : (
+                            <PanelLeftClose className="size-3.5" />
+                          )}
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>{hideConversation ? "Show conversation" : "Hide conversation"}</TooltipContent>
+                    </Tooltip>
+                    <TabsTrigger value="kb" className="h-full flex-none gap-1.5 px-2.5 text-sm">
                       <FolderOpen className="size-3.5" aria-hidden="true" />
                       <span>Files</span>
                       <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                         {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
                       </Badge>
                     </TabsTrigger>
-                    <TabsTrigger value="judging" className="h-9 flex-none gap-1.5 px-2.5 text-sm">
+                    <TabsTrigger value="judging" className="h-full flex-none gap-1.5 px-2.5 text-sm">
                       <Scale className="size-3.5" aria-hidden="true" />
                       <span>Findings</span>
                       {judgeErrorCount > 0 ? (
