@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
+import { Picker } from "@/components/picker"
 import { RolloutLink, SummaryPage, WandbLink, rowClass } from "@/components/summary-ui"
 import { SparklineChart } from "@/components/training-chart"
 import { Badge } from "@/components/ui/badge"
@@ -25,12 +26,19 @@ export function TrainingScreen() {
     return (
       <>
         <div className="flex flex-wrap items-center gap-3">
-          <select value={run.name} aria-label="Training run"
-            className="h-9 max-w-full rounded-md border bg-background px-2 text-sm"
-            onChange={(e) => void navigate({ search: { run: e.target.value } })}
-          >
-            {training.map((r) => <option key={r.path} value={r.name}>{r.name}</option>)}
-          </select>
+          <Picker
+            label={`Training run: ${run.name}. Switch run`}
+            trigger={run.name}
+            placeholder="Run name or status…"
+            current={run.name}
+            onSelect={(name) => void navigate({ search: { run: name } })}
+            groups={[{ items: training.map((r) => ({
+              value: r.name,
+              label: r.name,
+              detail: `${r.status} · ${r.step_count.toLocaleString()} ${r.step_count === 1 ? "step" : "steps"}`,
+              dot: r.status === "failed" ? "bg-red-600" : r.status === "running" ? "bg-emerald-500" : "bg-muted-foreground/40",
+            })) }]}
+          />
           <Badge variant="outline" className={run.status === "failed" ? "text-destructive" : ""}>{run.status}</Badge>
           {url && <WandbLink url={url} />}
         </div>

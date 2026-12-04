@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
   Brain,
-  ChevronDown,
   ChevronRight,
   Columns2,
   Eye,
@@ -26,6 +25,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { Picker, type PickerItem } from "@/components/picker"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -44,6 +44,7 @@ import {
   normalizeRecipients,
   rolloutLabel,
   situationHeadline,
+  TASK_KIND_INFO,
   statusDotClass,
   statusLabel,
   isTypingTarget,
@@ -301,35 +302,16 @@ export function WorldWorkbench({
               </div>
             )}
 
-            {world && world.situations.length > 1 ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="h-7 min-w-0 gap-1 px-1.5 text-sm font-medium text-foreground"
-                  >
-                    <span className="truncate">{title}</span>
-                    <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="w-72">
-                  <DropdownMenuLabel className="text-xs">Switch situation</DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  {world.situations.map((s) => (
-                    <DropdownMenuItem
-                      key={s.name}
-                      onClick={() => goSituation(s)}
-                      className="flex items-center justify-between gap-2 text-xs"
-                    >
-                      <span className="truncate font-medium">{situationHeadline(s).shortTitle}</span>
-                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                        {s.groups.reduce((n, g) => n + g.rollouts.length, 0)} rollouts
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
+            {world && situation && world.situations.length > 1 ? (
+              <Picker
+                label={`Situation: ${title}. Switch situation`}
+                trigger={title}
+                triggerClassName="max-w-[28rem] font-medium"
+                placeholder="Situation or task type…"
+                current={situation.name}
+                onSelect={(name) => { const s = world.situations.find((x) => x.name === name); if (s) goSituation(s) }}
+                groups={[{ items: world.situations.map(situationItem) }]}
+              />
             ) : (
               <span className="truncate text-sm font-medium text-foreground">{title}</span>
             )}
@@ -644,4 +626,18 @@ export function WorldWorkbench({
       </div>
     </div>
   )
+}
+
+/** A situation in the switcher: its task type and how its rollouts ended. */
+function situationItem(s: WorldSituation): PickerItem {
+  const rollouts = s.groups.flatMap((g) => g.rollouts)
+  const cut = rollouts.filter((r) => r.status !== "completed").length
+  const kind = TASK_KIND_INFO[s.kind]?.label ?? s.kind
+  const runs = rollouts.length ? `${rollouts.length} ${rollouts.length === 1 ? "rollout" : "rollouts"}` : "not run yet"
+  return {
+    value: s.name,
+    label: situationHeadline(s).shortTitle,
+    detail: [kind, runs, cut && `${cut} cut off`].filter(Boolean).join(" · "),
+    dot: !rollouts.length ? "bg-muted-foreground/40" : cut ? "bg-amber-500" : "bg-emerald-500",
+  }
 }
