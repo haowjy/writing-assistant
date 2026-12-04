@@ -67,6 +67,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--web-search", action=argparse.BooleanOptionalAction, default=True,
                    help="let the world builder search and read public references (default: on)")
     b.add_argument("--propose", action="store_true", help="save one situation of each kind on each completed world")
+    b.add_argument("--propose-endpoint", metavar="ENDPOINT",
+                   help="propose from the saved build using this chat endpoint (implies --propose)")
     b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
@@ -103,7 +105,8 @@ async def cmd_gm(args: argparse.Namespace) -> int:
                 mode=args.mode, inspirations=references, depth=args.depth,
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
                 meld_best_of=args.meld_best_of,
-                web_search=args.web_search, propose_situations=args.propose, export_jsonl=args.export_jsonl,
+                web_search=args.web_search, propose_situations=args.propose, propose_endpoint=args.propose_endpoint,
+                export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))
         if args.cmd == "seed-world":

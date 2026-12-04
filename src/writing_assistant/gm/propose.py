@@ -42,7 +42,7 @@ ATTEMPTS = 3
 READ_TOOLS = ("ls", "read", "grep")
 _ASSIGNMENTS = {
     "roleplay": "Put the characters together in a scene with an immediate choice.",
-    "advance_scene": "Ask a writer to continue existing prose from a specific beat, not to play a character.",
+    "advance_scene": "Ask a writer to continue existing prose from a specific point, not to play a character.",
     "repair_story": "Ask a writer to fix a specific outline or continuity problem while keeping established facts.",
 }
 _PLAYABLE = (
@@ -320,7 +320,7 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
         for kind in KINDS
     )
     prompt = (
-        "Draft three playable situations at the world and opening scene you just saved. "
+        "Draft three playable situations from this project's latest checkpoint. "
         "Keep established facts and character knowledge; leave closed notes out of player-facing text. "
         "Replace hints that don't fit. Each situation starts at this same checkpoint. Do not call tools.\n"
         f"{assignments}\n{_PLAYABLE}\n"

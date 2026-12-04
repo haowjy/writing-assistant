@@ -76,19 +76,19 @@ def search_names(culture: str = "", kind: str = "", query: str = "", similar_to:
 
 def brief(name: str, prime: dict, tags: Sequence[str] = ()) -> str:
     """The seeder's prompt for a prime from `world_prime`."""
-    facets = "; ".join(f"{facet}: {f['term']}" + (f" ({f['path'][-2].replace('_', ' ')})" if len(f["path"]) > 1 else "")
-                       for facet, f in prime["facets"].items())
+    facets = "; ".join(f"{f['facet']}: {f['term']}" + (f" ({f['path'][-2].replace('_', ' ')})" if len(f["path"]) > 1 else "")
+                       for f in prime["facets"])
     names = f"{', '.join(n['name'] for n in prime['names'])} ({prime['culture']})"
     if premise := prime["premise"]:
         opening = (f"Write a story set inside the existing fictional world {premise['title']}"
                    + (f": {premise['synopsis']}" if premise["synopsis"] else "")
                    + (f" (tags: {', '.join(premise['tags'])})" if premise["tags"] else "")
                    + f". Name this project {name}; it is already midway through its story. Keep the setting's "
-                   f"established rules. Suggested conflict and twist: {facets}. Tone: {prime['tone']}. "
+                   f"established rules. Suggested conflict and twist: {facets}. "
                    f"Suggested names: {names}.")
     else:
         opening = (f"Write a new fictional world named {name}, already midway through its story. "
-                   f"Creative prompts: {facets}. Tone: {prime['tone']}. Suggested names: {names}.")
+                   f"Creative prompts: {facets}. Suggested names: {names}.")
         if prime["mode"] == "real-world":
             opening += " Set it in the real world, historically grounded: no magic, no invented technology."
     opening += taxonomy.inspiration_brief(prime)

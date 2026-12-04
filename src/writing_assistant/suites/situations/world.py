@@ -14,7 +14,8 @@ PRIVATE_DIR = "private/"
 PRIVATE_NOTES = "kb/private-notes.md"
 OPENING_SCENE = "scenes/scene-01.md"
 _DIALOGUE = re.compile(r'“[^”\n]+”|"[^"\n]+"|(?m:^\s*[—–]\s*\w)')
-_MARKUP = re.compile(r"^\s*(?:[#>*+-]|\d+[.)]\s)")
+_MARKUP = re.compile(r"^\s*(?:[#>*+\-`~]|\d+[.)]\s)")
+_HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 
 
 def project_files(ep: Episode) -> dict[str, str]:
@@ -30,13 +31,17 @@ def private_files(ep: Episode) -> dict[str, str]:
 
 
 def scene_paths(public: dict[str, str]) -> list[str]:
-    # Prefer the conventional opening when more than one scene meets the format check.
-    paths = []
-    for path, text in public.items():
-        prose = "\n".join(line for line in text.splitlines()
-                          if not _MARKUP.match(line))
-        if _DIALOGUE.search(prose) and len(norm_words(prose)) >= 300:
-            paths.append(path)
+    # A long notes file can contain dialogue quotes. Look for sustained prose within a section.
+    def is_prose(section: str) -> bool:
+        prose = [part for part in re.split(r"\n[ \t]*\n", section.strip())
+                 if part and not _MARKUP.match(part)]
+        words = [len(norm_words(part)) for part in prose]
+        if sum(words) >= 300 and any(_DIALOGUE.search(part) for part in prose):
+            return True
+        return sum(words) >= 250 and sum(n >= 20 for n in words) >= 2
+
+    paths = [path for path, text in public.items()
+             if any(is_prose(section) for section in _HEADING.split(text)[::2])]
     return sorted(paths, key=lambda p: (p != OPENING_SCENE, p))
 
 
@@ -106,10 +111,13 @@ def world_gate(
         checks.update(word_budget=words >= 200, sections=sum(n >= 25 for n in counts.values()) >= 2)
     else:
         public, private = public_files(ep), private_files(ep)
-        scenes = scene_paths(public)
-        substantive = {p for p, text in public.items() if len(norm_words(text)) >= 25}
+        authored = {p: text for p, text in public.items() if p in project}
+        scenes = scene_paths(authored)
+        substantive = {p for p in authored if counts[p] >= 25}
+        notes = substantive.difference(scenes)
+        headings = {heading.casefold() for p in notes for heading in _HEADING.findall(authored[p])}
         checks.update(word_budget=words >= min_words, opening_scene=bool(scenes),
-                      sections=len(substantive.difference(scenes)) >= 3 or len(substantive) >= 4)
+                      sections=len(notes) >= 3 or (len(authored) >= 2 and len(headings) >= 3))
         if private or require_private:
             secret_grams = frozenset().union(*map(shingles, private.values()))
             checks.update(private_notes=any(text.strip() for text in private.values()),

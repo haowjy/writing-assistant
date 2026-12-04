@@ -16,7 +16,10 @@ def idea_start(
     initial_files: dict[str, str] | None = None,
 ) -> tuple[Episode, Task]:
     prime = world_prime(seed, mode, inspirations, culture=culture, draw_names=False)
-    request = fallback_request(prime, depth) if prompt_override is None else prompt_override
+    request = prompt_override
+    if request is None:
+        mounted = any(path.startswith("manuscript/") for path in (initial_files or {}))
+        request = fallback_request(prime, depth, manuscript_mounted=mounted)
     root, task = initial_state(name, "idea", "generated", split, "build_world", request,
                                files=dict(initial_files or {}), source_group=name)
     root.meta.update(prime=prime, init_depth=depth)

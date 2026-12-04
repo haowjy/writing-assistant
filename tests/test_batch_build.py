@@ -159,7 +159,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     export = tmp_path / "rows.jsonl"
     args = ["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "pilot", "--library", str(tmp_path),
             "--propose", "--export-jsonl", str(export), "--export-sft", str(tmp_path / "sft.jsonl")]
-    assert main(args) == (1 if failure == "rerun" else 0)
+    assert main(args) == 0
     first_turn, _, _, last_build_request, second_turn, *later = llm.requests
     prefix = [*last_build_request["messages"], {"role": "assistant", "content": "Still saved."}]
     assert second_turn["messages"][:-1] == prefix
@@ -177,13 +177,18 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
 
     if failure == "rerun":
         assert {r["kind"] for r in read_jsonl(export)} == {"build_world", "roleplay", "repair_story"}
+        log = read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
+        partial, = [row for row in log if row["event"] == "propose_partial"]
+        assert partial["saved"] == 2 and partial["expected"] == 3
         llm.requests.clear()
         llm.replies.extend([
             {"tool_calls": [{"name": "read", "arguments": {"path": OPENING_SCENE}}]}, "They are on stage.",
             json.dumps(drafts[kind]), accepted,
         ])
-        assert main(args) == 0
+        gm_endpoint = "or-qwen3.8-27b"
+        assert main([*args, "--propose-endpoint", gm_endpoint]) == 0
         assert len(llm.requests) == 4  # inspect, draft only the missing slot, check
+        assert {request["endpoint"] for request in llm.requests} == {gm_endpoint}
     assert {r["kind"] for r in read_jsonl(export)} == {"build_world", *propose.KINDS}
     start = read_jsonl(export)[0]
     assert start["payload"]["skills"] == []
@@ -249,3 +254,19 @@ def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake
     assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
     assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
     assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/v1/scrape"]
+
+
+def test_build_worlds_saves_chat_when_no_project_file_was_written(tmp_path, fake_llm, monkeypatch):
+    endpoint = "or-gemma-4-31b"
+    brainstorm = "A freight clerk finds an unsent letter in a raincoat borrowed from the station's lost property office. " * 4
+    end = {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
+    llm = fake_llm([brainstorm, end, "The material's in place."])
+    monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
+    assert main(["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "chat",
+                 "--library", str(tmp_path), "--depth", "minimal", "--no-web-search"]) == 0
+    with Library(tmp_path).open("chat-000") as store:
+        name, = store.rollouts("chat-000/build_world")
+        assert store.load(name).files == {"brainstorm.md": brainstorm.strip() + "\n"}
+    log = read_jsonl(tmp_path / "build-worlds" / "chat" / "log.jsonl")
+    gate, = [row for row in log if row["event"] == "world_gate"]
+    assert gate["passed"]

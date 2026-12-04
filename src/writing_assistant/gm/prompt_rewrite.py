@@ -21,14 +21,31 @@ _REQUESTS = {
     "minimal": "Can you help me get a story started? Just a rough sketch and a few hooks we can pick up as we write.",
     "research": "Could you look through the research I've shared and help me find a story in it? "
                 "I'd like to work out who it's about and keep a few notes on the details we're borrowing.",
-    "rich": "I'd like to start a new story. Help me work out where it takes place, who's in it, "
-            "what they want from each other and what they're keeping to themselves. "
-            "Then try an opening scene and save it with the notes.",
 }
+_RICH_REQUESTS = (
+    "Help me work out who's in this story, what they want, and what they're keeping from each other. "
+    "Try an opening scene and save it with the notes.",
+    "I want to start with a scene from the middle, where someone's choice changes what everyone else can do. "
+    "Draft that scene and save it with notes on what might lead up to it and what happens after.",
+    "I'd rather write toward the ending than start at page one. Try the scene where the main tension comes "
+    "to a head, and save some notes on what needs to happen earlier for it to land.",
+    "Help me find a personal essay in this idea. Draft a passage grounded in one particular experience, "
+    "and keep notes on where the essay might go and what I still need to think through.",
+    "I'd like to try a piece of narrative nonfiction here. Draft a passage and save notes on the people, "
+    "the larger story, and which details we'd need to check before using them.",
+    "Could we turn this into a science piece? Start with a concrete observation and build toward why it matters. "
+    "Save the draft and some notes on the evidence and what still needs checking.",
+)
+_MOUNTED_REQUESTS = (
+    "Can you revise the chapter I've shared? Keep the voice and the events, but make the turning point "
+    "clearer. Save the revision with notes on what changed and what could come next.",
+    "Pick up where the chapter I've shared leaves off. Save a passage that follows from what's "
+    "already there, plus notes on the threads it carries forward.",
+)
 _LENGTHS = {
     "short": "one to three sentences",
     "medium": "one short paragraph",
-    "messy_notes": "rough bullets or fragments",
+    "messy_notes": "an unpolished note; use the form suggested by the voice",
 }
 _HARNESS_TALK = re.compile(
     r"\b(?:conversation_end|(?:benchmark|training) (?:task|harness|world)|"
@@ -69,27 +86,25 @@ def apply_casual_noise(text: str, seed: int, *, keep: Sequence[str] = ()) -> str
     return text
 
 
-def _request(depth: str) -> str:
-    if depth not in _REQUESTS:
-        raise ValueError(f"depth must be one of {', '.join(_REQUESTS)}")
-    return _REQUESTS[depth]
-
-
-def fallback_request(prime: dict, depth: str) -> str:
-    request = _request(depth)
+def fallback_request(prime: dict, depth: str, *, manuscript_mounted: bool = False) -> str:
+    if depth == "rich":
+        rng = random.Random(f"{prime['seed']}:rich-request")
+        request = rng.choice(_MOUNTED_REQUESTS if manuscript_mounted else _RICH_REQUESTS)
+    elif depth in _REQUESTS:
+        request = _REQUESTS[depth]
+    else:
+        raise ValueError(f"unknown build depth {depth!r}")
     if prime["mode"] == "real-world":
         request += " I'd like it to feel like it could really have happened."
-    ideas = [item["term"] for item in prime["facets"].values()]
+    ideas = [item["term"] for item in prime["facets"]]
     if prime["culture"]:
         ideas.append(prime["culture"])
     if ideas:
         request += f" A few things I've been thinking about: {'; '.join(ideas)}."
-    if tone := prime["tone"]:
-        request += f" I think I'd like it to feel {tone}."
     if works := prime["inspirations"]:
         titles = " and ".join(f"“{w['title']}”" + (f" ({w['synopsis']})" if w["synopsis"] else "") for w in works)
-        request += f" Maybe take a little inspiration from {titles}, but let's come up with our own story."
-    if len(ideas) + len(prime["inspirations"]) + bool(prime["tone"]) > 1:
+        request += f" Maybe take a little inspiration from {titles}, without borrowing the whole thing."
+    if len(ideas) + len(prime["inspirations"]) > 1:
         request += " Keep what clicks, drop what doesn't, or mix them together."
     elif ideas:
         request += " Use it if it fits."
@@ -105,15 +120,16 @@ MeldScorer = Callable[[str], _MeldRank]
 
 async def rewrite_author_prompt(
     client: LLMClient, endpoint: str, prime: dict, *, depth: str = "rich",
-    research_files: Sequence[str] = (), seed: int | None = None,
+    research_files: Sequence[str] = (), seed: int | None = None, request: str | None = None,
     meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
 ) -> tuple[str, dict[str, str | int | float]]:
     """Write the author's first message; optionally keep the lowest-scoring MELD rewrite."""
     if meld_best_of < 1:
         raise ValueError("meld_best_of must be positive")
     seed = prime["seed"] if seed is None else seed
+    request = fallback_request(prime, depth) if request is None else request
     if meld_best_of == 1:
-        return await _rewrite(client, endpoint, prime, depth, research_files, seed)
+        return await _rewrite(client, endpoint, prime, depth, research_files, request, seed)
     if meld_scorer is None:
         from writing_assistant.llm.meld import score_meld
 
@@ -121,7 +137,7 @@ async def rewrite_author_prompt(
 
     candidates = []
     for i in range(meld_best_of):
-        message, stamp = await _rewrite(client, endpoint, prime, depth, research_files, seed + i, sampled=True)
+        message, stamp = await _rewrite(client, endpoint, prime, depth, research_files, request, seed + i, sampled=True)
         score = (await asyncio.to_thread(meld_scorer, message))["score"]
         if not math.isfinite(score):
             raise ValueError("MELD did not return a finite score")
@@ -131,18 +147,19 @@ async def rewrite_author_prompt(
 
 
 async def _rewrite(
-    client: LLMClient, endpoint: str, prime: dict, depth: str, research_files: Sequence[str], seed: int, *,
+    client: LLMClient, endpoint: str, prime: dict, depth: str, research_files: Sequence[str], request: str, seed: int, *,
     sampled: bool = False,
 ) -> tuple[str, dict[str, str | int | float]]:
     style = pick_user_style(seed)
-    notes: dict[str, str | list[str]] = {"request": fallback_request(prime, depth)}
+    notes: dict[str, str | list[str]] = {"request": request}
+    has_ideas = any(prime[key] for key in ("facets", "culture", "inspirations"))
     preserve_opening = ""
     if depth == "research" and research_files:
         notes["research files"] = list(research_files)
-    elif not any(prime[key] for key in ("facets", "tone", "culture", "inspirations")):
+    elif not has_ideas:
         preserve_opening = (
             "\nThe author has no premise or ideas picked out. Change the voice, not the content. "
-            "Have the author ask the co-writer to supply the premise. Don't suggest any characters, events "
+            "Leave the material for the co-writer to develop. Don't suggest any characters, events "
             "or settings, even as examples or maybes."
         )
     file_rule = (
@@ -150,16 +167,15 @@ async def _rewrite(
         if depth == "research" and research_files
         else "Do not mention or invent any filenames or file lists. "
     )
-    has_ideas = any(prime[key] for key in ("facets", "tone", "culture", "inspirations"))
     idea_rule = (
-        "When the notes include story ideas, keep at least one or two concrete ideas in the message, pruning the rest if needed to fit the length. "
+        "When the notes include ideas, keep at least one or two concrete ideas in the message, pruning the rest if needed to fit the length. "
         if has_ideas
         else ""
     )
     result = await client.chat(
         [
             {"role": "system", "content": (
-                "Write only the first message from a fiction author to their co-writer. The author can keep, drop, "
+                "Write only the first message from an author to their co-writer. The author can keep, drop, "
                 "or remix the inspirations and leave the co-writer free to do the same. Make a believable request, "
                 "not a list of requirements. Keep each thing the author asks the co-writer to do. "
                 f"{idea_rule}{file_rule}"

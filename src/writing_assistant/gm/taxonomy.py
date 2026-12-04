@@ -228,14 +228,11 @@ TROPE: _Pool = (("tvtropes/tvtropes_index_edges", None), ("romance/mozaika_roman
 POLTI: _Pool = (("plots/polti", None),)
 PLOT_HOOK: _Pool = (("plots/big_list_of_rpg_plots_titles", None),)
 CONFLICT = POLTI + PLOT_HOOK
-# Pick different families when a prime juxtaposes several world inspirations.
 WORLD_POOLS: dict[str, _Pool] = {
     "culture": (("world/cultures", None), ("nonfiction/wikidata/wikidata_historical_eras", None)),
     "myth or folklore": (("world/myth_and_folklore", None),),
     "fictional tradition": (("world/fictional_traditions", None),),
     "social friction": (("world/social_friction", None),),
-    "motif": (("world/thompson_motif_index", None),),
-    "polti": POLTI,
     "world detail": (
         ("nonfiction/wikidata/wikidata_biomes_ecology", None),
         ("nonfiction/wikidata/wikidata_crafts_materials", None),
@@ -246,17 +243,20 @@ WORLD_POOLS: dict[str, _Pool] = {
         ("nonfiction/openalex/openalex_topics", None),
     ),
 }
-_ROLL_POOLS = {
-    "culture": WORLD_POOLS["culture"],
-    "social_friction": WORLD_POOLS["social friction"],
-    "motif": WORLD_POOLS["motif"],
+STORY_POOLS: dict[str, _Pool] = {
+    "motif": (("world/thompson_motif_index", None),),
     "polti": POLTI,
-    "conflict": CONFLICT,
+    "conflict": PLOT_HOOK,
     "tone": (("story/tones", None),),
     "genre": GENRE,
     "trope": TROPE,
 }
-_ANY_POOLS = (*WORLD_POOLS.values(), PLOT_HOOK, _ROLL_POOLS["tone"], GENRE, TROPE)
+_ROLL_POOLS = STORY_POOLS | {
+    "culture": WORLD_POOLS["culture"],
+    "social_friction": WORLD_POOLS["social friction"],
+    "conflict": CONFLICT,
+}
+_ANY_POOLS = (*WORLD_POOLS.values(), *STORY_POOLS.values())
 # Name tables with a culture per name; the counted lists (US, England and Wales) add the common
 # modern names. A cast is drawn from the cultured tables unless `culture` names another.
 CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
@@ -510,7 +510,7 @@ class Work(BaseModel):
 def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] = (),
                 pre_existing: Work | None = None, culture: str | None = None, *,
                 draw_names: bool = True) -> dict:
-    """Draw optional story hints and zero to six world inspirations from the same pool.
+    """Draw up to six distinct hints, allowing several from the same facet.
 
     Modes keep their labels for callers. They draw from the same pools; even a grounded story
     can borrow from folklore or fiction. The standalone seeder still expects name suggestions.
@@ -520,21 +520,28 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     if pre_existing and (inspirations or mode != "original"):
         raise ValueError("a pre-existing world sets its own setting: give it without inspirations or a mode")
     rng = random.Random(seed)
-    story_pools = {"genre": GENRE, "trope": TROPE, "conflict": CONFLICT}
-    chosen = [f for f in story_pools if rng.random() < 0.5 and (f == "conflict" or not pre_existing)]
-    tone = rng.choice(TONES) if rng.random() < 0.5 else None
+    story = STORY_POOLS
+    if pre_existing:
+        story = {facet: pool for facet, pool in story.items() if facet not in {"genre", "trope"}}
+    pools = WORLD_POOLS | story
     count, = rng.choices(range(7), weights=(2, 5, 6, 3, 3, 2, 2))
-    chosen += rng.sample(list(WORLD_POOLS), count)
-    if "polti" in chosen:
-        story_pools["conflict"] = PLOT_HOOK
-    pools = story_pools | WORLD_POOLS
-    facets = {facet: sample(rng, pools[facet]) for facet in chosen}
+    facets = []
+    buckets = tuple(pools)
+    seen: set[str] = set()
+    # Redraw duplicate terms without turning this sparse sample into a scan of the sources.
+    while len(facets) < count:
+        facet = rng.choice(buckets)
+        item = sample(rng, pools[facet])
+        term = item["term"].casefold()
+        if term not in seen:
+            seen.add(term)
+            facets.append({"facet": facet, **item})
 
     reference_rng = random.Random(f"{seed}:inspirations")
     reference_count, = reference_rng.choices(range(3), weights=(1, 4, 3))
     works = reference_rng.sample(list(inspirations), min(reference_count, len(inspirations)))
     cast = names(seed, culture=culture) if draw_names else []
-    return {"seed": seed, "mode": mode, "facets": facets, "tone": tone,
+    return {"seed": seed, "mode": mode, "facets": facets,
             "culture": cast[0]["culture"] if cast else culture, "names": cast,
             "inspirations": [w.model_dump() for w in works],
             "premise": pre_existing.model_dump() if pre_existing else None}

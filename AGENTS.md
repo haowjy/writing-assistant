@@ -276,7 +276,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--propose-endpoint ENDPOINT] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -289,9 +289,9 @@ uv run wa-bench view --world alder-quay                                        #
 - `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
   outline, and KB notes, including a closed file for private knowledge. The seed fixes the
   creative prompts (`gm/taxonomy.py` `world_prime`), not the endpoint's replies.
-  Both modes draw zero to six optional world inspirations from the same pool, plus optional
-  story hints. The pools use `$WA_DATA/taxonomy/` with built-in terms when files are missing,
-  including Polti's situations and Thompson's chapter headings. Each draw picks a branch
+  Both modes draw zero to six hints from story and world facets. A facet can repeat, but
+  a term cannot. Polti's situations and Thompson's motifs are story facets. The pools use
+  `$WA_DATA/taxonomy/` with built-in terms when files are missing. Each draw picks a branch
   before a term, so large branches do not crowd out small ones. The suggested cast
   names share one culture (`--culture`, or one the seed picks from the Wikidata and
   Wiktionary tables), never from `ai-slop-names.csv`. The prompt calls prompts and names
@@ -318,10 +318,12 @@ uv run wa-bench view --world alder-quay                                        #
   after each pass over the endpoints. `--inspire-file` uses the same JSONL as `seed-world`.
   Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
   order with each directory's Markdown files sorted by relative path (including subdirectories).
-  `--depth` defaults to `mixed`, cycling `rich`, `minimal`, and `research`. Research
-  starts can mount cached excerpts up front if search is enabled; the gate counts new
+  `--depth` defaults to `mixed`, cycling `rich`, `minimal`, and `research`. Rich starts ask
+  for prose and project notes, from early or late fiction scenes to essays and nonfiction.
+  Research starts can mount cached excerpts up front if search is enabled; the gate counts new
   material, not the seed notes. `--rewrite-endpoints` rotates author prompt rewrites across
-  chat endpoints. Authors and builders can keep, drop or mix the hints; they're not requirements.
+  chat endpoints and favors rough notes or rambling messages over polished paragraphs.
+  Authors and builders can keep, drop or mix the hints; they're not requirements.
   `--embed-endpoint` checks new author requests against others in the batch.
   With `--rewrite-endpoints`, `--meld-best-of N` (N > 1) keeps the lowest-scoring
   local MELD rewrite out of N candidates. Saved starts record the score and candidate
@@ -333,12 +335,15 @@ uv run wa-bench view --world alder-quay                                        #
   Reuse the library, prefix, seed, endpoint order, mode, depth, references and skills to
   resume; increase `--count` to extend the batch. Saved starts keep their original request.
   If the build is unfinished or fails its gate, the batch asks for a fix once in the same
-  session before sealing the rollout. The batch log records the final gate and whether it
-  nudged. A failed gate does not discard a completed rollout. After closing and pushing the rollout
-  and logging the gate, `--propose` asks the same builder conversation for one situation of
-  each kind. It saves accepted drafts at the closing checkpoint and asks once for repairs
-  to rejected drafts. Proposal turns do not become part of the rollout. On rerun it uses
-  standalone `propose` only for missing slots.
+  session before sealing the rollout. If no authored files remain, the batch saves substantive
+  public writer replies as `brainstorm.md` before closing. The batch log records the final gate
+  and whether it nudged. A failed gate does not discard a completed rollout. After pushing the
+  rollout and logging the gate, `--propose` asks the same builder conversation for one situation
+  of each kind. It saves accepted drafts at the closing checkpoint and asks once for repairs
+  to rejected drafts. Proposal turns do not become part of the rollout. `--propose-endpoint`
+  implies `--propose` and uses standalone `propose` from the saved checkpoint instead.
+  One or two saved situations count as partial success (`propose_partial` in the batch log);
+  zero fail the proposal phase. Reruns use standalone `propose` for missing slots only.
   `--export-jsonl` replaces the file with the completed start rows and saved proposals;
   study or replay proposed rows with the library, which holds their starting files.
   `--export-sft` replaces its JSONL file with completed open-weight builds that passed the

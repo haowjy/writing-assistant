@@ -3,7 +3,7 @@ import pytest
 
 from writing_assistant.gm.initial_states import idea_start
 from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
-from writing_assistant.gm.taxonomy import Work, world_prime
+from writing_assistant.gm.taxonomy import STORY_POOLS, WORLD_POOLS, Work, world_prime
 from writing_assistant.gm.user_styles import pick_user_style
 
 
@@ -49,13 +49,13 @@ async def test_embedding_diversity_uses_cosine_and_returns_unit_vector(fake_llm)
 
 def test_idea_primes_allow_open_starts_and_mixed_inspirations():
     primes = [world_prime(seed, inspirations=[Work(title="Middlemarch")], draw_names=False) for seed in range(300)]
-    assert any(not (p["facets"] or p["tone"]) for p in primes)
     assert {bool(p["inspirations"]) for p in primes} == {False, True}
-    world_facets = [set(p["facets"]) - {"genre", "trope", "conflict"} for p in primes]
-    assert max(map(len, world_facets)) == 6
-    assert sum(len(f) >= 2 for f in world_facets) > len(world_facets) / 2
-    assert any({"culture", "myth or folklore", "fictional tradition"} <= f for f in world_facets)
-    assert any(f == {"social friction"} for f in world_facets)
+    draws = [p["facets"] for p in primes]
+    assert min(map(len, draws)) == 0 and max(map(len, draws)) == 6
+    assert all(len({f["term"].casefold() for f in draw}) == len(draw) for draw in draws)
+    assert any(len({f["facet"] for f in draw}) < len(draw) for draw in draws)
+    assert any({"culture", "myth or folklore", "fictional tradition"} <= {f["facet"] for f in draw} for draw in draws)
+    assert {"motif", "polti"} <= STORY_POOLS.keys() - WORLD_POOLS.keys()
     assert all(not p["names"] for p in primes)
 
     root, task = idea_start("light", seed=37, depth="minimal")

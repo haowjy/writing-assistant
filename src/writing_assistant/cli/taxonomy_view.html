@@ -193,9 +193,9 @@ async function roll() {
   $("result").replaceChildren(...[
     el("h3", { textContent: "Command" }),
     el("div", { className: "cmd" }, el("pre", { textContent: r.command }), copy),
-    el("h3", { textContent: `Prime · ${p.premise ? "pre-existing world" : p.mode}${p.inspirations.length ? " · inspired" : ""} · tone ${p.tone}` }),
-    el("table", {}, ...Object.entries(p.facets).map(([facet, f]) =>
-      el("tr", {}, el("td", { textContent: facet }), el("td", {}, pathLine(f.path, f.source))))),
+    el("h3", { textContent: `Prime · ${p.premise ? "pre-existing world" : p.mode}${p.inspirations.length ? " · inspired" : ""}` }),
+    el("table", {}, ...p.facets.map((f) =>
+      el("tr", {}, el("td", { textContent: f.facet }), el("td", {}, pathLine(f.path, f.source))))),
     p.premise ? el("p", {}, el("b", { textContent: p.premise.title }), " ", p.premise.synopsis) : null,
     p.inspirations.length ? el("p", {}, "Inspired by ", el("b", { textContent: p.inspirations.map((w) => w.title).join(" and ") })) : null,
     el("h3", { textContent: `Names · ${p.culture} (none in the AI-slop list; click one for names spelled like it)` }),

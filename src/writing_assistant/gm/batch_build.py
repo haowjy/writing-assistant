@@ -7,6 +7,7 @@ import fcntl
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from itertools import count as count_from
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
@@ -14,10 +15,12 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, RetryPromptPart, Tool
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
+from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import append_jsonl
+from writing_assistant.episode.tools import path_blocked
 from writing_assistant.gm.initial_states import idea_start
 from writing_assistant.gm.propose import KINDS, propose, propose_in_session
-from writing_assistant.gm.taxonomy import MODES, roll_inspiration
+from writing_assistant.gm.taxonomy import MODES, WORLD_POOLS, roll_inspiration
 from writing_assistant.gm.taxonomy import Work as ReferenceWork
 from writing_assistant.run import LOG_FILE, Binding, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
@@ -25,7 +28,7 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate, suite
-from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVATE_NOTES, opening_title, public_files
+from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVATE_NOTES, opening_title, project_files, public_files
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -42,7 +45,7 @@ _GATE_FIXES = {
     "finished": "use conversation_end when you're done",
     "word_budget": "add enough substantive material for this start",
     "sections": "develop more distinct project notes",
-    "opening_scene": "save an opening scene in prose with dialogue",
+    "opening_scene": "save the requested scene or passage as prose",
     "private_notes": "fill in the private notes",
     "no_private_overlap": "remove private notes from the public files",
     "context_copy": "replace copied prompt or research wording with your own",
@@ -62,7 +65,8 @@ async def build_worlds(
     lib: Library, services: Services, endpoints: Sequence[str], *, count: int, split: str,
     prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
     skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
-    web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
+    web_search: bool = True, propose_situations: bool = False, propose_endpoint: str | None = None,
+    export_jsonl: Path | None = None,
     depth: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
 ) -> int:
@@ -79,9 +83,13 @@ async def build_worlds(
         raise Refused("--meld-best-of must be positive")
     if meld_best_of > 1 and not rewrite_endpoints:
         raise Refused("--meld-best-of needs --rewrite-endpoints")
+    propose_situations = propose_situations or propose_endpoint is not None
     configured = services.llm.endpoints
     endpoint_slots = {}
-    for endpoint in (*endpoints, *rewrite_endpoints):
+    chat_endpoints = {*endpoints, *rewrite_endpoints}
+    if propose_endpoint is not None:
+        chat_endpoints.add(propose_endpoint)
+    for endpoint in sorted(chat_endpoints):
         if endpoint not in configured or configured[endpoint]["kind"] not in {"openai", "anthropic"}:
             raise Refused(f"{endpoint!r}: no chat endpoint with that name in {models}")
         endpoint_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
@@ -122,7 +130,8 @@ async def build_worlds(
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
             mode=mode, depth=depth, skills=skill_names, web_search=web_search,
-            rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of)
+            rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
+            propose=propose_situations, propose_endpoint=propose_endpoint)
 
         saved_requests = []
         check_saved_requests = embed_endpoint and any(not lib.path(world).exists() for world in worlds)
@@ -146,7 +155,8 @@ async def build_worlds(
             vectors.extend(await services.llm.embed(saved_requests, endpoint=embed_endpoint))
         diversity_lock = asyncio.Lock()
 
-        async def rewrite(i: int, prime: dict, world_depth: str, files: dict[str, str], request: str) -> tuple[str, dict]:
+        async def rewrite(i: int, prime: dict, world_depth: str, files: dict[str, str], original_request: str) -> tuple[str, dict]:
+            request = original_request
             if not rewrite_endpoints and not embed_endpoint:
                 return request, {}
             from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
@@ -158,7 +168,7 @@ async def build_worlds(
                     async with endpoint_slots[writer]:
                         request, stamp = await rewrite_author_prompt(
                             services.llm, writer, prime, depth=world_depth, seed=seed + i + attempt * count,
-                            research_files=tuple(files), meld_best_of=meld_best_of, meld_scorer=meld_scorer,
+                            research_files=tuple(files), request=original_request, meld_best_of=meld_best_of, meld_scorer=meld_scorer,
                         )
                 if not embed_endpoint:
                     return request, stamp
@@ -181,6 +191,7 @@ async def build_worlds(
                 began = time.monotonic()
                 phase = "build"
                 situation_count = None
+                gm_endpoint = propose_endpoint if propose_endpoint is not None else endpoint
 
                 async def after_push(ep: Episode, binding: Binding) -> None:
                     nonlocal situation_count, phase
@@ -209,7 +220,8 @@ async def build_worlds(
                                             models=models, runs=batch_dir / "runs")
                         async with endpoint_slots[endpoint]:
                             groups = await play_groups(lib, [work], settings, grant_tools=builder_tools,
-                                                       before_close=_nudge, after_push=after_push if propose_situations else None)
+                                                       before_close=_finish_build,
+                                                       after_push=after_push if propose_situations and propose_endpoint is None else None)
                         if world not in completed:
                             with lib.open(world) as store:
                                 name, = store.rollouts(source, 0, groups[work])
@@ -220,15 +232,19 @@ async def build_worlds(
                     if propose_situations:
                         phase = "propose"
                         if situation_count is None:
-                            async with endpoint_slots[endpoint]:
-                                rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
+                            async with endpoint_slots[gm_endpoint]:
+                                rows = await propose(lib, world, completed[world], services, gm_endpoint, len(KINDS),
                                                      seed=world_seed, save=True, slots=_proposal_slots(world))
                             situation_count = len(rows)
-                        if situation_count != len(KINDS):
-                            raise ValueError(f"saved {situation_count} of {len(KINDS)} situations")
+                        if not situation_count:
+                            raise ValueError(f"saved no situations at {completed[world]}")
+                        if situation_count < len(KINDS):
+                            log("propose_partial", world=world, ep_id=completed[world], endpoint=gm_endpoint,
+                                saved=situation_count, expected=len(KINDS))
                     return True
                 except Exception as exc:  # retain progress; cancellation still stops the batch
-                    log("failed", world=world, phase=phase, endpoint=endpoint, seconds=round(time.monotonic() - began, 3),
+                    log("failed", world=world, phase=phase, endpoint=gm_endpoint if phase == "propose" else endpoint,
+                        seconds=round(time.monotonic() - began, 3),
                         error=f"{type(exc).__name__}: {exc}")
                     return False
 
@@ -290,8 +306,7 @@ def _saved_request(lib: Library, world: str) -> str | None:
 
 
 def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
-    facets = prime["facets"]
-    term = next((item["term"] for key, item in facets.items() if key not in {"genre", "trope", "conflict", "polti"}), "")
+    term = next((item["term"] for item in prime["facets"] if item["facet"] in WORLD_POOLS), "")
     if not term:
         return {}
     files = {}
@@ -347,6 +362,31 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
     with lib.writing(world) as store:
         situate(store, services, task.suite, task.kind, task.payload, world, name=source)
     return mode, depth
+
+
+def _save_chat_draft(ep: Episode) -> None:
+    """Save the writer's public draft before sealing a chat-only build."""
+    if ep.status != "completed":
+        return
+    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
+    if any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items()):
+        return
+    replies = [event.data["text"].strip() for event in ep.events
+               if event.kind == "say" and event.actor == "writer" and "to" not in event.data
+               and len(event.data["text"].split()) >= 20]
+    if not replies:
+        return
+    for i in count_from(1):
+        path = "brainstorm.md" if i == 1 else f"brainstorm-{i}.md"
+        if path not in ep.files and not path_blocked(path, ep.files):
+            ep.write_file("gm", path, "\n\n".join(replies) + "\n")
+            return
+
+
+async def _finish_build(ep: Episode, binding: Binding) -> None:
+    await _nudge(ep, binding)
+    ep.complete()
+    _save_chat_draft(ep)
 
 
 async def _nudge(ep: Episode, binding: Binding) -> None:
