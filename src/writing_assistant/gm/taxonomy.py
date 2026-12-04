@@ -87,6 +87,36 @@ class Source:
         return self.path.removesuffix(".csv")
 
 
+# Chapter headings only, not the catalogs' prose.
+# Georges Polti, The Thirty-Six Dramatic Situations, tr. Lucile Ray (1921, public domain in the US).
+# https://archive.org/details/thirtysixdramati00polt
+_POLTI = (
+    "Supplication", "Deliverance", "Crime pursued by vengeance",
+    "Vengeance taken for kindred upon kindred", "Pursuit", "Disaster",
+    "Falling prey to cruelty or misfortune", "Revolt", "Daring enterprise", "Abduction",
+    "The enigma", "Obtaining", "Enmity of kinsmen", "Rivalry of kinsmen", "Murderous adultery",
+    "Madness", "Fatal imprudence", "Involuntary crimes of love", "Slaying of a kinsman unrecognized",
+    "Self-sacrificing for an ideal", "Self-sacrifice for kindred", "All sacrificed for a passion",
+    "Necessity of sacrificing loved ones", "Rivalry of superior and inferior", "Adultery",
+    "Crimes of love", "Discovery of the dishonor of a loved one", "Obstacles to love",
+    "An enemy loved", "Ambition", "Conflict with a god", "Mistaken jealousy", "Erroneous judgment",
+    "Remorse", "Recovery of a lost one", "Loss of loved ones",
+)
+# Stith Thompson's Motif-Index, chapter codes and headings adapted from Katja Mellmann,
+# Thompson's Motif-Index as CSV File (2020), https://doi.org/10.17605/OSF.IO/XEB67
+# CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); heading case normalized.
+_THOMPSON = (
+    ("A", "Mythological motifs"), ("B", "Animals"), ("C", "Tabu"), ("D", "Magic"),
+    ("E", "The Dead"), ("F", "Marvels"), ("G", "Ogres"), ("H", "Tests"),
+    ("J", "The wise and the foolish"), ("K", "Deceptions"), ("L", "Reversal of fortune"),
+    ("M", "Ordaining the future"), ("N", "Chance and fate"), ("P", "Society"),
+    ("Q", "Rewards and punishments"), ("R", "Captives and fugitives"),
+    ("S", "Unnatural cruelty"), ("T", "Sex"), ("U", "The nature of life"), ("V", "Religion"),
+    ("W", "Traits of character"), ("X", "Humor"), ("Z", "Miscellaneous"),
+)
+TONES = ("restrained", "wry", "eerie", "tender", "feverish", "playful", "elegiac", "brisk", "sardonic", "hushed")
+
+
 SOURCES = {s.key: s for s in (
     Source("loc/lcgft_fiction_subtrees.csv", lambda r: _nest(r["group"], _first(r["parents"]), r["term"]),
            (("Fiction", "Fantasy fiction"), ("Fiction", "Domestic fiction"), ("Drama", "Comedies"),
@@ -101,10 +131,9 @@ SOURCES = {s.key: s for s in (
                                                            ("relationship-dynamic", "Enemies to Lovers"))),
     Source("plots/big_list_of_rpg_plots_titles.csv", fallback=(("rpg_plot", "Better Late Than Never"),
                                                                ("rpg_plot", "Any Old Port in a Storm"))),
-    Source("plots/polti_propp_wikipedia.csv", fallback=(("dramatic_situation", "Supplication"),
-                                                        ("dramatic_situation", "Deliverance"),
-                                                        ("dramatic_situation", "Rivalry of kinsmen"),
-                                                        ("dramatic_situation", "Self-sacrifice for kin"))),
+    Source("plots/polti.csv", fallback=tuple(("dramatic situation", term) for term in _POLTI)),
+    Source("world/thompson_motif_index.csv", fallback=_THOMPSON),
+    Source("story/tones.csv", fallback=tuple(("tone", term) for term in TONES)),
     *(Source(f"nonfiction/wikidata/wikidata_{name}.csv", lambda r: _nest(_first(r["group"]), _first(r["parent"]), r["term"]),
              fallback) for name, fallback in (
         ("historical_eras", (("historical period", "Meiji era"), ("historical period", "Hanseatic League"))),
@@ -196,13 +225,17 @@ GENRE: _Pool = (("loc/lcgft_fiction_subtrees", None), ("goodreads/goodreads_genr
                 ("royalroad/royalroad_tags_hf2025", None), ("novelupdates/novelupdates_tags_genres", ("genre",)))
 TROPE: _Pool = (("tvtropes/tvtropes_index_edges", None), ("romance/mozaika_romance_tropes", None),
                 ("novelupdates/novelupdates_tags_genres", ("tag",)))
-CONFLICT: _Pool = (("plots/polti_propp_wikipedia", ("dramatic_situation",)), ("plots/big_list_of_rpg_plots_titles", None))
+POLTI: _Pool = (("plots/polti", None),)
+PLOT_HOOK: _Pool = (("plots/big_list_of_rpg_plots_titles", None),)
+CONFLICT = POLTI + PLOT_HOOK
 # Pick different families when a prime juxtaposes several world inspirations.
 WORLD_POOLS: dict[str, _Pool] = {
     "culture": (("world/cultures", None), ("nonfiction/wikidata/wikidata_historical_eras", None)),
     "myth or folklore": (("world/myth_and_folklore", None),),
     "fictional tradition": (("world/fictional_traditions", None),),
     "social friction": (("world/social_friction", None),),
+    "motif": (("world/thompson_motif_index", None),),
+    "polti": POLTI,
     "world detail": (
         ("nonfiction/wikidata/wikidata_biomes_ecology", None),
         ("nonfiction/wikidata/wikidata_crafts_materials", None),
@@ -213,6 +246,17 @@ WORLD_POOLS: dict[str, _Pool] = {
         ("nonfiction/openalex/openalex_topics", None),
     ),
 }
+_ROLL_POOLS = {
+    "culture": WORLD_POOLS["culture"],
+    "social_friction": WORLD_POOLS["social friction"],
+    "motif": WORLD_POOLS["motif"],
+    "polti": POLTI,
+    "conflict": CONFLICT,
+    "tone": (("story/tones", None),),
+    "genre": GENRE,
+    "trope": TROPE,
+}
+_ANY_POOLS = (*WORLD_POOLS.values(), PLOT_HOOK, _ROLL_POOLS["tone"], GENRE, TROPE)
 # Name tables with a culture per name; the counted lists (US, England and Wales) add the common
 # modern names. A cast is drawn from the cultured tables unless `culture` names another.
 CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
@@ -222,7 +266,6 @@ COUNTED = ("names/normalized/ssa-baby-names", "names/normalized/ons-babynames-19
 SLOP = "names/normalized/ai-slop-names"
 NAME_KINDS = ("given", "surname")
 FAMILY_FIRST = ("Chinese", "Hungarian", "Japanese", "Korean", "Vietnamese")
-TONES = ("restrained", "wry", "eerie", "tender", "feverish", "playful", "elegiac", "brisk", "sardonic", "hushed")
 MODES = ("original", "real-world")
 NAMES = 6
 
@@ -274,6 +317,21 @@ def sample(rng: random.Random, pool: _Pool) -> dict:
     branches = _branches(key, keep)
     path = rng.choice(branches[rng.choice(sorted(branches))])
     return {"term": path[-1], "source": key, "path": list(path)}
+
+
+def roll_inspiration(kind: str = "any", count: int = 3) -> dict:
+    """Roll 1–6 optional ideas. Keep, drop, or remix them; they aren't canon.
+
+    Kinds: any, culture, social_friction, motif (Thompson), polti (dramatic situations),
+    conflict, tone, genre, trope. Rolls are independent and may repeat.
+    """
+    if kind != "any" and kind not in _ROLL_POOLS:
+        return {"ok": False, "error": f"kind must be one of any, {', '.join(_ROLL_POOLS)}"}
+    if not 1 <= count <= 6:
+        return {"ok": False, "error": "count must be from 1 to 6"}
+    pools = _ANY_POOLS if kind == "any" else (_ROLL_POOLS[kind],)
+    rng = random.Random()
+    return {"ok": True, "kind": kind, "inspirations": [sample(rng, rng.choice(pools)) for _ in range(count)]}
 
 
 @dataclass(frozen=True)
@@ -452,7 +510,7 @@ class Work(BaseModel):
 def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] = (),
                 pre_existing: Work | None = None, culture: str | None = None, *,
                 draw_names: bool = True) -> dict:
-    """Draw optional story hints and up to three world inspirations from the same pool.
+    """Draw optional story hints and zero to six world inspirations from the same pool.
 
     Modes keep their labels for callers. They draw from the same pools; even a grounded story
     can borrow from folklore or fiction. The standalone seeder still expects name suggestions.
@@ -465,8 +523,10 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     story_pools = {"genre": GENRE, "trope": TROPE, "conflict": CONFLICT}
     chosen = [f for f in story_pools if rng.random() < 0.5 and (f == "conflict" or not pre_existing)]
     tone = rng.choice(TONES) if rng.random() < 0.5 else None
-    count, = rng.choices(range(4), weights=(2, 2, 5, 3))
+    count, = rng.choices(range(7), weights=(2, 5, 6, 3, 3, 2, 2))
     chosen += rng.sample(list(WORLD_POOLS), count)
+    if "polti" in chosen:
+        story_pools["conflict"] = PLOT_HOOK
     pools = story_pools | WORLD_POOLS
     facets = {facet: sample(rng, pools[facet]) for facet in chosen}
 
@@ -499,7 +559,7 @@ FACETS = (
                       "a small choice has an offstage cost")),
 )
 DRAWN = (
-    ("dramatic situation", "plots/polti_propp_wikipedia", ("dramatic_situation",)),
+    ("dramatic situation", *POLTI[0]),
     ("plot hook", "plots/big_list_of_rpg_plots_titles", None),
     ("genre or form", "loc/lcgft_fiction_subtrees", None),
 )

@@ -17,7 +17,8 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.gm.initial_states import idea_start
 from writing_assistant.gm.propose import KINDS, propose, propose_in_session
-from writing_assistant.gm.taxonomy import MODES, Work as ReferenceWork
+from writing_assistant.gm.taxonomy import MODES, roll_inspiration
+from writing_assistant.gm.taxonomy import Work as ReferenceWork
 from writing_assistant.run import LOG_FILE, Binding, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
@@ -101,8 +102,10 @@ async def build_worlds(
 
     search = SearchCache(library=lib.root)
 
-    def research(ep: Episode, actor: str) -> tuple[Callable, ...]:
-        return (search.search_web, search.fetch_page) if ep.meta.get("task_kind") == "build_world" and actor == "writer" else ()
+    def builder_tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
+        if ep.meta.get("task_kind") != "build_world" or actor != "writer":
+            return ()
+        return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
 
     pending = []
     failures = 0
@@ -199,7 +202,7 @@ async def build_worlds(
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
                         async with endpoint_slots[endpoint]:
-                            groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None,
+                            groups = await play_groups(lib, [work], settings, grant_tools=builder_tools,
                                                        before_close=_nudge, after_push=after_push if propose_situations else None)
                         if world not in completed:
                             with lib.open(world) as store:
@@ -282,7 +285,7 @@ def _saved_request(lib: Library, world: str) -> str | None:
 
 def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
     facets = prime["facets"]
-    term = next((item["term"] for key, item in facets.items() if key not in {"genre", "trope", "conflict"}), "")
+    term = next((item["term"] for key, item in facets.items() if key not in {"genre", "trope", "conflict", "polti"}), "")
     if not term:
         return {}
     files = {}

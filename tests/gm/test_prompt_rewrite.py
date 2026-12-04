@@ -52,7 +52,7 @@ def test_idea_primes_allow_open_starts_and_mixed_inspirations():
     assert any(not (p["facets"] or p["tone"]) for p in primes)
     assert {bool(p["inspirations"]) for p in primes} == {False, True}
     world_facets = [set(p["facets"]) - {"genre", "trope", "conflict"} for p in primes]
-    assert max(map(len, world_facets)) == 3
+    assert max(map(len, world_facets)) == 6
     assert sum(len(f) >= 2 for f in world_facets) > len(world_facets) / 2
     assert any({"culture", "myth or folklore", "fictional tradition"} <= f for f in world_facets)
     assert any(f == {"social friction"} for f in world_facets)

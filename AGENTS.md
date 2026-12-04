@@ -288,12 +288,11 @@ uv run wa-bench view --world alder-quay                                        #
 
 - `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
   outline, and KB notes, including a closed file for private knowledge. The seed fixes the
-  creative prompts (`gm/taxonomy.py` `world_prime`), not the endpoint's replies. The
-  prompts come from the vocabularies in `$WA_DATA/taxonomy/` (read at run time, never
-  copied into git; a missing file falls back to a few built-in terms): `original` mixes a
-  fiction genre, trope and conflict with two real-world facets, `real-world` draws era,
-  occupation, craft, institution, topic and conflict with no genre. Each facet picks a
-  branch before a term, so large branches do not crowd out small ones. The suggested cast
+  creative prompts (`gm/taxonomy.py` `world_prime`), not the endpoint's replies.
+  Both modes draw zero to six optional world inspirations from the same pool, plus optional
+  story hints. The pools use `$WA_DATA/taxonomy/` with built-in terms when files are missing,
+  including Polti's situations and Thompson's chapter headings. Each draw picks a branch
+  before a term, so large branches do not crowd out small ones. The suggested cast
   names share one culture (`--culture`, or one the seed picks from the Wikidata and
   Wiktionary tables), never from `ai-slop-names.csv`. The prompt calls prompts and names
   suggestions; the seeder can look names, origins and meanings up with the
@@ -301,14 +300,15 @@ uv run wa-bench view --world alder-quay                                        #
   (SSA, ONS and Census too). Wiktionary holds only the first ~50 titles of each culture's
   category, so most of its given names start with A.
   `--inspire`/`--inspire-file` blend one or two works into the prompts (more than two are a
-  pool the seed draws from); `--world-premise` sets the story in an existing world with a
-  conflict and one real-world twist, and takes no `--mode` or inspirations. The whole prime
+  pool the seed draws from); `--world-premise` sets the story in an existing world and
+  takes no `--mode` or inspirations. The whole prime
   is saved in the root's `meta["prime"]`; the tags record `mode:<mode>` or `existing-world`,
   and `inspired`. `taxonomy-view` shows the same primes and `propose`'s draws for any seed.
 - `build-worlds` plays `idea` starts through the same controller as `run --world`.
   It assigns endpoints round-robin.
-  Only the builder session gets `search_web` and `fetch_page`; `--no-web-search` removes both.
-  Replays and training never get either tool. On a cache miss, `SEARCH_PROVIDERS` defaults to
+  The builder can use `roll_inspiration`, even with `--no-web-search`, which removes
+  `search_web` and `fetch_page`. Replays and RL/eval sessions never get these tools.
+  On a cache miss, `SEARCH_PROVIDERS` defaults to
   `tavily,searxng,firecrawl`; `FETCH_PROVIDERS` defaults to `firecrawl,tavily`. Both accept a
   comma-separated order. Hosted providers need their API keys (`TAVILY_API_KEY`,
   `FIRECRAWL_API_KEY`); `SEARXNG_URL` defaults to loopback port 8080 with JSON enabled.
@@ -321,7 +321,8 @@ uv run wa-bench view --world alder-quay                                        #
   `--depth` defaults to `mixed`, cycling `rich`, `minimal`, and `research`. Research
   starts can mount cached excerpts up front if search is enabled; the gate counts new
   material, not the seed notes. `--rewrite-endpoints` rotates author prompt rewrites across
-  chat endpoints. `--embed-endpoint` checks new author requests against others in the batch.
+  chat endpoints. Authors and builders can keep, drop or mix the hints; they're not requirements.
+  `--embed-endpoint` checks new author requests against others in the batch.
   Reuse the library, prefix, seed, endpoint order, mode, depth, references and skills to
   resume; increase `--count` to extend the batch. Saved starts keep their original request.
   If the build is unfinished or fails its gate, the batch asks for a fix once in the same

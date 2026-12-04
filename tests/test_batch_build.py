@@ -77,7 +77,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert "rough sketch" in opening
     assert "conversation_end" not in opening and "at least 300 words" not in opening
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
-        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end",
+        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "roll_inspiration",
     }
 
     new_opening = llm.requests[2]["messages"]

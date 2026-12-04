@@ -23,7 +23,7 @@ from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
 from writing_assistant.gm.plausibility import inspectable, rejection
-from writing_assistant.gm.taxonomy import draws
+from writing_assistant.gm.taxonomy import draws, roll_inspiration
 from writing_assistant.harness import FollowUp
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -373,7 +373,7 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
                     context: str, seed: int, i: int, used: set[str], slot: str | None,
                     continuation: bool, tags: list[str]) -> Task:
     agent = Agent(build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31)),
-                  output_type=PromptedOutput(_Draft), retries=3,
+                  output_type=PromptedOutput(_Draft), retries=3, tools=[roll_inspiration],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     row: Task
