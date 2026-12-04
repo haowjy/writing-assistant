@@ -475,14 +475,29 @@ export const countsQuery = queryOptions({
   refetchInterval: 30_000,
 })
 
+/** One error message in one phase (numbers aside), and every place it happened. */
+export type ErrorIssue = {
+  key: string
+  count: number
+  first_at: string | null
+  /** newest first: each place's latest error and how often it happened there */
+  places: { error: SummaryError; count: number }[]
+}
+
 export type ErrorsPage = {
-  /** errors matching every filter */
+  /** issues matching every filter */
   total: number
+  /** errors in those issues */
+  events: number
   /** errors of the world asked for (all worlds when none), by phase, before the phase and search filters */
   by_phase: Partial<Record<ErrorPhase, number>>
   offset: number
-  errors: SummaryError[]
+  issues: ErrorIssue[]
 }
+
+/** Each place's latest error, newest issue first. */
+export const latestErrors = (page: ErrorsPage | undefined): SummaryError[] =>
+  page?.issues.flatMap((i) => i.places.map((p) => p.error)) ?? []
 
 export const errorsQuery = (filters: { world?: string; phase?: string; q?: string; limit?: number }, enabled = true) =>
   queryOptions({

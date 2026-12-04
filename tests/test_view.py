@@ -115,7 +115,8 @@ def test_view_tails_a_growing_training_log_and_pages_it_on_threads(tmp_path):
             elif path == "/api/counts":
                 assert answer == {"library": str(lib.root), "errors_total": 1}
             elif path.startswith("/api/errors"):
-                assert answer["total"] == 1 and answer["errors"][0]["run"] == "run1"
+                [issue] = answer["issues"]
+                assert answer["total"] == 1 and issue["count"] == 1 and issue["places"][0]["error"]["run"] == "run1"
             else:
                 assert answer["steps"] == [{"step": 5000, "loss": 2.0, "reward": None, "kl": None}]
         assert get("/api/errors?phase=build")["total"] == 0

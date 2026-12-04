@@ -14,6 +14,7 @@ import argparse
 import difflib
 import json
 import mimetypes
+import re
 import sqlite3
 import threading
 from collections import Counter, defaultdict
@@ -978,14 +979,28 @@ def summary_of(full: dict, now: datetime) -> dict:
 
 
 def errors_page(errors: list[dict], q: dict[str, str]) -> dict:
-    """`/api/errors`: the errors of one `world` or `phase`, or matching `q`, a page at a time."""
+    """`/api/errors`: the errors of one `world` or `phase`, or matching `q`, grouped into issues (one
+    phase and one message, numbers aside) a page of issues at a time. Each issue holds the latest
+    error of every place it happened (a world, else a run or source) and how often it happened there."""
     phase, world, text = q.get("phase"), q.get("world"), (q.get("q") or "").strip().casefold()
     scoped = [e for e in errors if not world or e["world"] == world]
     matched = [e for e in scoped if (not phase or e["phase"] == phase) and (
         not text or text in f"{e['world'] or e['run'] or e['source']} {e['summary']}".casefold())]
+    issues: dict[str, dict] = {}
+    for e in matched:  # newest first, so each issue and each place keeps its newest error
+        key = f"{e['phase']}:{_DIGITS.sub('N', e['summary'])}"
+        issue = issues.setdefault(key, {"key": key, "count": 0, "first_at": None, "places": {}})
+        issue["count"] += 1
+        issue["first_at"] = e["at"] or issue["first_at"]
+        place = issue["places"].setdefault(e["world"] or e["run"] or e["source"], {"error": e, "count": 0})
+        place["count"] += 1
     offset, limit = _page(q, 100)
-    return {"total": len(matched), "by_phase": dict(Counter(e["phase"] for e in scoped)), "offset": offset,
-            "errors": matched[offset:offset + limit]}
+    page = [i | {"places": list(i["places"].values())} for i in islice(issues.values(), offset, offset + limit)]
+    return {"total": len(issues), "events": len(matched), "by_phase": dict(Counter(e["phase"] for e in scoped)),
+            "offset": offset, "issues": page}
+
+
+_DIGITS = re.compile(r"\d+")
 
 
 def _page(q: dict[str, str], limit: int) -> tuple[int, int]:

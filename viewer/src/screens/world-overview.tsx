@@ -37,6 +37,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   errorsQuery,
+  latestErrors,
   worldQuery,
   worldsQuery,
   type WorldGroup,
@@ -361,7 +362,7 @@ export function WorldOverview({
 
   const summaryWorld = useMemo(() => worlds.find((w) => w.name === worldName) ?? null, [worlds, worldName])
   const { data: errors } = useQuery(errorsQuery({ world: worldName }, !data))
-  const worldErrors = errors?.errors ?? []
+  const worldErrors = latestErrors(errors)
 
   const [railOpen, setRailOpen] = useState(false)
   const [filter, setFilter] = useState<StatusFilter>("all")

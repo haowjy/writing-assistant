@@ -2,13 +2,14 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { useDeferredValue, useState } from "react"
 
-import { ErrorTarget, GateBadge, Page, Pending, RepeatBadge, SummaryPage, actionClass } from "@/components/summary-ui"
+import { ErrorTarget, GateBadge, Page, Pending, SummaryPage } from "@/components/summary-ui"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { errorsQuery, type SummaryError } from "@/lib/api"
-import { collapseRepeats, relativeTime } from "@/lib/view"
+import { errorsQuery, type ErrorIssue, type SummaryError } from "@/lib/api"
+import { relativeTime } from "@/lib/view"
 import { worldsRoute } from "@/router"
 
 const selectClass = "h-9 max-w-full rounded-md border bg-background px-2 text-sm"
@@ -91,23 +92,31 @@ export function ErrorsScreen() {
   const q = useDeferredValue(search.trim())
   const { data, error, refetch, dataUpdatedAt } = useQuery(errorsQuery({ phase, q, limit }))
   const all = data ? Object.values(data.by_phase).reduce((sum, n) => sum + n, 0) : 0
+  const pick = (p: string) => { setPhase(p); setLimit(PAGE) }
   return (
     <Page title="Errors">
-      <div className="flex flex-wrap gap-2">
-        <select className={selectClass} aria-label="Error phase" value={phase} onChange={(e) => { setPhase(e.target.value); setLimit(PAGE) }}>
-          <option value="">All phases ({all})</option>
-          {phases.map((p) => <option key={p} value={p}>{p} ({data?.by_phase[p] ?? 0})</option>)}
-        </select>
-        <Input className="w-64 max-w-full" aria-label="Search errors" placeholder="Search by source or error" value={search} onChange={(e) => { setSearch(e.target.value); setLimit(PAGE) }} />
+      <div className="flex flex-wrap items-center gap-2">
+        <ToggleGroup type="single" variant="outline" size="sm" aria-label="Phase" value={phase || "all"} onValueChange={(v) => pick(v === "all" ? "" : v)} className="flex-wrap">
+          <ToggleGroupItem value="all" className="gap-1.5 px-2.5">All <span className="text-muted-foreground tabular-nums">{all}</span></ToggleGroupItem>
+          {phases.filter((p) => data?.by_phase[p]).map((p) => (
+            <ToggleGroupItem key={p} value={p} className="gap-1.5 px-2.5 capitalize">
+              {p} <span className="text-muted-foreground tabular-nums">{data?.by_phase[p]}</span>
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+        <Input className="w-64 max-w-full" aria-label="Search errors" placeholder="Search by world or message" value={search} onChange={(e) => { setSearch(e.target.value); setLimit(PAGE) }} />
+        {data && data.total > 0 && (
+          <span className="text-sm text-muted-foreground tabular-nums">{data.total} kinds · {data.events} errors</span>
+        )}
       </div>
-      {!data ? <Pending what="the errors" error={error} retry={() => void refetch()} /> : data.errors.length ? (
+      {!data ? <Pending what="the errors" error={error} retry={() => void refetch()} /> : data.issues.length ? (
         <>
           <ul className="divide-y rounded-lg border bg-card">
-            {collapseRepeats(data.errors).map(({ error, count }) => <ErrorRow error={error} count={count} key={error.id} now={dataUpdatedAt} />)}
+            {data.issues.map((issue) => <IssueRow issue={issue} key={issue.key} now={dataUpdatedAt} />)}
           </ul>
-          {data.errors.length < data.total && (
+          {data.issues.length < data.total && (
             <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + PAGE)}>
-              Show {Math.min(PAGE, data.total - data.errors.length)} more of {data.total.toLocaleString()}
+              Show {Math.min(PAGE, data.total - data.issues.length)} more of {data.total.toLocaleString()}
             </Button>
           )}
         </>
@@ -120,29 +129,54 @@ export function ErrorsScreen() {
   )
 }
 
-function ErrorRow({ error, count, now }: { error: SummaryError; count: number; now: number }) {
+const placeName = (e: SummaryError) => e.world ?? e.run ?? e.source
+
+/** Up to three places by name, then how many more. */
+function placesLine(issue: ErrorIssue) {
+  const names = issue.places.map((p) => placeName(p.error))
+  return names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3} more` : names.join(", ")
+}
+
+function IssueRow({ issue, now }: { issue: ErrorIssue; now: number }) {
+  const latest = issue.places[0].error
   return (
-    <li className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 p-3 text-sm">
-      <ErrorTarget error={error} className="min-w-0 wrap-anywhere rounded-sm font-medium hover:underline">
-        {error.world ?? error.run ?? error.source} <span className="font-normal text-muted-foreground">· {error.phase}</span>
-      </ErrorTarget>
-      <span className="flex items-center gap-2">
-        {count > 1 && <RepeatBadge count={count} />}
-        <time dateTime={error.at ?? undefined} title={error.at ?? undefined} className="text-xs text-muted-foreground">{relativeTime(error.at, now)}</time>
-      </span>
-      <p className="min-w-0 wrap-anywhere text-muted-foreground">{error.summary}</p>
+    <li>
       <Sheet>
-        <SheetTrigger asChild><Button variant="ghost" size="xs">Details</Button></SheetTrigger>
-        <SheetContent className="overflow-y-auto">
+        <SheetTrigger asChild>
+          <button type="button" className="grid w-full min-w-0 cursor-pointer grid-cols-[3.25rem_minmax(0,1fr)_auto] items-baseline gap-x-3 px-3 py-2.5 text-left text-sm hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none">
+            <span className="text-right font-mono font-semibold tabular-nums">{issue.count > 1 && `×${issue.count}`}</span>
+            <span className="min-w-0">
+              <span className="block truncate" title={latest.summary}>{latest.summary}</span>
+              <span className="block truncate text-xs text-muted-foreground">{latest.phase} · {placesLine(issue)}</span>
+            </span>
+            <time dateTime={latest.at ?? undefined} title={latest.at ?? undefined} className="text-xs whitespace-nowrap text-muted-foreground">{relativeTime(latest.at, now)}</time>
+          </button>
+        </SheetTrigger>
+        <SheetContent className="overflow-y-auto sm:max-w-xl">
           <SheetHeader>
-            <SheetTitle>{error.world ?? error.run ?? error.source} · {error.phase}</SheetTitle>
-            <SheetDescription>{error.at ?? "Time unknown"}</SheetDescription>
+            <SheetTitle className="wrap-anywhere">{latest.summary}</SheetTitle>
+            <SheetDescription>
+              {latest.phase} · {issue.count === 1 ? "once" : `${issue.count} times`}
+              {issue.places.length > 1 && ` in ${issue.places.length} places`} · last {relativeTime(latest.at, now)}
+              {issue.count > 1 && issue.first_at !== latest.at && `, first ${relativeTime(issue.first_at, now)}`}
+            </SheetDescription>
           </SheetHeader>
-          <div className="space-y-4 p-4">
-            <pre className="whitespace-pre-wrap wrap-anywhere text-sm">{error.detail}</pre>
-            {(error.world || error.run) && (
-              <ErrorTarget error={error} className={actionClass}>{error.world ? `Open ${error.world} →` : `Open run ${error.run} →`}</ErrorTarget>
-            )}
+          <div className="space-y-5 px-4 pb-6">
+            <ul className="divide-y rounded-md border">
+              {issue.places.map(({ error, count }) => (
+                <li key={error.id}>
+                  <ErrorTarget error={error} className="flex items-baseline gap-3 px-3 py-2 text-sm hover:bg-muted/60">
+                    <span className="min-w-0 flex-1 truncate font-medium">{placeName(error)}</span>
+                    {count > 1 && <span className="font-mono text-xs tabular-nums text-muted-foreground">×{count}</span>}
+                    <span className="text-xs whitespace-nowrap text-muted-foreground">{relativeTime(error.at, now)}</span>
+                  </ErrorTarget>
+                </li>
+              ))}
+            </ul>
+            <section className="space-y-1.5">
+              <h3 className="text-xs text-muted-foreground">Latest, in {placeName(latest)}</h3>
+              <pre className="rounded-md bg-muted/60 p-3 text-xs whitespace-pre-wrap wrap-anywhere">{latest.detail}</pre>
+            </section>
           </div>
         </SheetContent>
       </Sheet>
