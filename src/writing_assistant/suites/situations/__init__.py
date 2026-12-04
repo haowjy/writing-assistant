@@ -1,4 +1,4 @@
-"""A made-up conversation (placeholder suite; the benchmark's new task kinds will replace it).
+"""Roleplay, writing and project tasks played at a stored position.
 
 Actors talk in turn about a request, on whatever files the position holds, until the
 turn budget, an actor or the script ends it. A row holds no book text, so
@@ -39,9 +39,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from writing_assistant.episode import Episode, rollout_evidence
+from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
+from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES, listed_judges
+from writing_assistant.suites.situations.world import PRIVATE_NOTES, world_gate
+
+__all__ = ["ABOUT", "DEFAULT_JUDGES", "Situations", "listed_judges", "rebuild_kb_delivered", "suite"]
 
 ABOUT = {
     kind: KindAbout(
@@ -55,10 +60,21 @@ ABOUT = {
         ("repair_story", "Repair sprawling story", "Refocus a story without losing continuity across its files."),
     )
 }
+ABOUT |= {
+    "build_world": KindAbout(
+        title="Build a world", tests="Create a project with world and cast notes, a working outline, and an opening scene.",
+        given="Ideas, a situation, or a reference", kept=None, arms={"base": "Build a project from the start."},
+    ),
+    "rebuild_kb": KindAbout(
+        title="Rebuild the knowledge base", tests="Write notes grounded in a manuscript without changing it.",
+        given="Manuscript without a knowledge base", kept=None, arms={"base": "Rebuild notes from the story."},
+    ),
+}
 METRIC_ABOUT = {
     "turns": "Turns taken by all actors together, the opening request included.",
     "subject_lines": "Lines the model under test spoke, to everyone or to named actors, over all the actors it held.",
     "subject_words": "Words in those lines.",
+    "rebuild_kb_delivered": "The writer ended the task after writing substantial KB notes without changing other files.",
     "ended_by_": "1 when the conversation ended that way: an actor called conversation_end, the turn budget ran out, "
                  "the script ran out, or nobody had anything left to answer.",
 }
@@ -95,7 +111,7 @@ class Situations:
     about = ABOUT
     metric_about = METRIC_ABOUT
     text_fields: dict[str, list[str]] = {}
-    rubrics: dict[str, tuple[str, ...]] = {"counts": tuple(ABOUT)} | dict.fromkeys(READS, ())
+    rubrics: dict[str, tuple[str, ...]] = {"counts": tuple(ABOUT), "world_gate": ("build_world",)} | dict.fromkeys(READS, ())
     needs = {rubric: (rubric,) for rubric in READS}  # each is its judge's findings and nothing else
 
     def tasks(self, split: str, where: str | None = None) -> Iterable[Task]:
@@ -107,6 +123,17 @@ class Situations:
         p = task.payload
         ep = at.begin(task.task_id, task.task_id, task.suite) if at else Episode(task.task_id, task.task_id, task.suite, task.split)
         ep.state["work_ids"] = list(task.work_ids)
+        ep.meta["task_kind"] = task.kind
+        for key in ("initial_state", "origin"):
+            if key in p:
+                ep.meta[key] = p[key]
+            elif at and key in at.meta:
+                ep.meta[key] = at.meta[key]
+        if task.kind == "rebuild_kb" and (
+            ep.meta.get("initial_state") != "story"
+            or not any(path.startswith("manuscript/") and text.strip() for path, text in ep.files.items())
+        ):
+            raise ValueError("rebuild_kb needs a story start with a manuscript")
         actors = p["actors"]
         ep.actors = {actor: s["cast"] for actor, s in actors.items()}
         models = {actor: s for actor, s in actors.items() if s["cast"] != "scripted"}
@@ -121,14 +148,21 @@ class Situations:
         restricted = ep.state.get("file_acl", {})
         for actor, s in actors.items():
             for path in restricted.keys() & set(s.get("reads", [])):  # any other path is open to every actor already
-                restricted[path].append(actor)
+                if not path.startswith("held/"):
+                    restricted[path].append(actor)
+        if task.kind == "build_world":
+            ep.state["file_acl"] = restricted
+            restricted[PRIVATE_NOTES] = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
         ep.state["script"] = script.script(p.get("script", []))
         opening = {"actor": p.get("opening", next(iter(actors))), "text": p["request"]} | ({"to": p["to"]} if "to" in p else {})
         ep.state["converse"] = converse.conversation(list(actors), opening, p["max_turns"])
         return [ep]
 
     async def next_delivery(self, ep: Episode, last_reply: str) -> tuple[str, str] | None:
-        return await converse.converse(ep, last_reply, hears=_hears)
+        delivery = await converse.converse(ep, last_reply, hears=_hears)
+        if delivery is None and ep.meta.get("task_kind") == "build_world":
+            ep.state["file_acl"][PRIVATE_NOTES] = []
+        return delivery
 
     async def score(self, ep: Episode, services, tallies, twin: Episode | None = None) -> dict[str, dict[str, float]]:
         read = [rubric for rubric in tallies if rubric in READS]
@@ -188,12 +222,39 @@ def _counts(ep: Episode) -> dict[str, float]:
     conv = ep.state["converse"]
     mine = [e.data["text"] for e in ep.events if e.kind == "say" and ep.actors[e.actor] == SUBJECT]
     ended = "actor" if conv["ended"] in conv["actors"] else conv["ended"]
-    return {"turns": float(conv["turns"]), "subject_lines": float(len(mine)),
-            "subject_words": float(sum(len(text.split()) for text in mine))} | {
+    counts = {"turns": float(conv["turns"]), "subject_lines": float(len(mine)),
+              "subject_words": float(sum(len(text.split()) for text in mine))} | {
         f"ended_by_{how}": float(ended == how) for how in ("actor", "turn_budget", "script", "silence")}
+    if ep.meta.get("task_kind") == "rebuild_kb":
+        counts["rebuild_kb_delivered"] = float(rebuild_kb_delivered(ep))
+    return counts
 
 
-COUNTED = {"counts": _counts}
+def _world_gate(ep: Episode) -> dict[str, float]:
+    start = [text for path, (text, _) in files_at(ep, 0).items()
+             if path != PRIVATE_NOTES and any(ep.readable(actor, path) for actor, cast in ep.actors.items()
+                                              if cast == SUBJECT)]
+    start.extend(ep.state["system_prompts"].values())
+    start.append(ep.state["converse"]["opening"]["text"])
+    gate = world_gate(ep, start_texts=start, finished=_finished(ep))
+    return {"passed": float(gate["passed"]), **{check: float(ok) for check, ok in gate["checks"].items()}}
+
+
+def _finished(ep: Episode) -> bool:
+    return ep.status not in {"failed", "truncated"} and ep.actors.get(ep.state["converse"]["ended"]) == SUBJECT
+
+
+def rebuild_kb_delivered(ep: Episode) -> bool:
+    """An explicit end with new KB material and no net edits outside the KB."""
+    if not _finished(ep):
+        return False
+    before = files_at(ep, 0)
+    changed = {p for p, text in ep.files.items() if p not in before or before[p][0] != text}
+    return (all(p.startswith("kb/") for p in changed)
+            and any(len(ep.files[p].split()) >= 25 for p in changed))
+
+
+COUNTED = {"counts": _counts, "world_gate": _world_gate}
 
 
 def _hears(ep: Episode, speaker: str) -> list[str]:

@@ -21,7 +21,7 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
-from writing_assistant.gm.plausibility import rejection
+from writing_assistant.gm.plausibility import inspectable, rejection
 from writing_assistant.gm.taxonomy import draws
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -29,9 +29,10 @@ from writing_assistant.run import Log, situate
 from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
-from writing_assistant.suites.situations import ABOUT, Situations
+from writing_assistant.suites.situations import READS, Situations
 
-KINDS = tuple(ABOUT)
+KINDS = ("roleplay", "advance_scene", "repair_story")
+RUBRICS = ("counts", *READS)
 MAX_TOKENS = 8192
 ATTEMPTS = 3
 READ_TOOLS = ("list_files", "read", "grep")
@@ -106,13 +107,16 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
     view = at.begin(at.ep_id, at.task_id, at.suite)
     # The GM is the author, not one of the scene's actors. Change only its throwaway view.
     view.state.pop("file_acl", None)
+    view.files = {p: text for p, text in view.files.items() if inspectable(at, p)}
+    view.file_revs = {p: at.file_revs.get(p, 0) for p in view.files}
     view.actor_tools = {"gm": [*READ_TOOLS, "checkpoint_summary"]}
 
     def checkpoint_summary() -> dict:
         """List files, restricted paths, and the last scene's turns and file changes."""
-        return {"files": sorted(at.files), "restricted_paths": sorted(at.state.get("file_acl", {})),
+        return {"files": sorted(view.files),
+                "restricted_paths": sorted(p for p in view.files if at.file_readers(p) is not None),
                 "recent_turns": transcript(at, last=8),
-                "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items()}, at.files)}
+                "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items() if inspectable(at, p)}, view.files)}
 
     agent = Agent(build_model(client, endpoint, seed=seed), retries=2,
                   toolsets=[MCPToolset(tool_server(view, "gm", lambda *_: (checkpoint_summary,)))],
@@ -120,13 +124,13 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
 
     @agent.output_validator
     def grounded(output: str) -> str:
-        if at.files and not view.state.get("file_reads"):
+        if view.files and not view.state.get("file_reads"):
             raise ModelRetry("Use read on a checkpoint file before summarizing.")
         return output
 
     result = await agent.run(
         f"Use checkpoint_summary and read the relevant files at {at.ep_id}. "
-        f"Files: {', '.join(sorted(at.files)) or 'none'}. "
+        f"Files: {', '.join(sorted(view.files)) or 'none'}. "
         "Summarize committed and settled events, open tensions, cast knowledge, and relevant file paths. Read the outline if there is one."
     )
     return result.output
@@ -151,26 +155,29 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
         # The opening already spoke for the first scripted actor.
         if scripted and (speaker := scripted[(i + 1) % len(scripted)]) in entry.to:
             raise ValueError(f"script line {i + 1}: {speaker} cannot address itself")
-    if set(draft.rubrics) - Situations.rubrics.keys():
-        raise ValueError(f"rubrics must come from {', '.join(Situations.rubrics)}")
+    if set(draft.rubrics) - set(RUBRICS):
+        raise ValueError(f"rubrics must come from {', '.join(RUBRICS)}")
     if len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
         raise ValueError("actor names must be distinct")
+    files = {p for p in at.files if inspectable(at, p)}
     for name_id, spec in actors.items():
         if spec.cast == "subject" and not spec.brief:
             raise ValueError(f"{name_id}: subject needs a brief")
-        if missing := set(spec.reads) - at.files.keys():
+        if missing := set(spec.reads) - files:
             raise ValueError(f"{name_id}: reads names missing files: {', '.join(sorted(missing))}")
         if bad := set(spec.tools or []) - set((*WORKSPACE_TOOLS, *SCENE_TOOLS)):
             raise ValueError(f"{name_id}: unknown tools: {', '.join(sorted(bad))}")
-    if missing := set(draft.requires) - at.files.keys():
+    if missing := set(draft.requires) - files:
         raise ValueError(f"requires names missing files: {', '.join(sorted(missing))}")
-    if continuation and (not draft.save_to or (at.files and not draft.requires)):
+    if continuation and (not draft.save_to or (files and not draft.requires)):
         raise ValueError("a continuation must specify save_to and name the existing files it uses in requires")
     if draft.save_to:
         path = norm_path(draft.save_to)
+        if not inspectable(at, path):
+            raise ValueError("save_to must not name a held or closed path")
         if path_blocked(path, at.files):
             raise ValueError(f"save_to {path!r}: a file or directory is in the way")
-        restricted = path in at.state.get("file_acl", {})
+        restricted = at.file_readers(path) is not None
         offered = (set(spec.tools if spec.tools is not None else WORKSPACE_TOOLS)
                    for a, spec in actors.items() if a in subjects and (not restricted or path in spec.reads))
         if path in at.files:
@@ -308,6 +315,6 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
         "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
         "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
-        f"Rubrics: {', '.join(Situations.rubrics)}."
+        f"Rubrics: {', '.join(RUBRICS)}."
     )
     return row

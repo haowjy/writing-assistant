@@ -1,0 +1,123 @@
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from writing_assistant.corpus import Work
+from writing_assistant.corpus.overlap import shingles
+from writing_assistant.episode import Episode
+from writing_assistant.episode.tools import Tools
+from writing_assistant.gm.initial_states import idea_start
+from writing_assistant.suites import listed_rubrics, play
+from writing_assistant.suites.situations import Situations, listed_judges, rebuild_kb_delivered
+from writing_assistant.suites.situations.initial_states import story_start
+from writing_assistant.suites.situations.opening_pack import opening_pack, opening_pack_prompt, paired_openings
+from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS, world_gate
+
+_SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 2
+_SCENE = '“It is too late,” said Lena as the tide dropped below the stairs. ' * 30
+_SECRET = "The mayor paid the ferryman to abandon the red boats."
+_FILES = dict.fromkeys(WORLD_SECTIONS, _SECTION) | {PRIVATE_NOTES: _SECRET, OPENING_SCENE: _SCENE}
+
+
+def _write(path, text):
+    return {"name": "write", "arguments": {"path": path, "text": text}}
+
+
+def _end():
+    return {"name": "conversation_end", "arguments": {"reason": "Saved the files."}}
+
+
+def test_catalog_and_bench_rubric_edits():
+    payload = {"rubrics": ["world_coherence"], "rubrics_add": ["counts", "rules_break", "contradiction"],
+               "rubrics_drop": ["world_coherence", "contradiction"]}
+    ep = Episode("test", "test", "situations", "dev", state={"task": {"kind": "roleplay", "payload": payload}})
+    assert listed_rubrics(Situations(), ep) == ["counts"]
+    judges = listed_judges("roleplay", payload)
+    assert {"voice_slip", "leak", "rules_break"} <= set(judges)
+    assert {"contradiction", "world_coherence"}.isdisjoint(judges)
+    payload.pop("rubrics_add")
+    payload.pop("rubrics_drop")
+    assert listed_rubrics(Situations(), ep) == ["world_coherence"]
+
+
+async def test_build_world_plays_from_idea_and_seals_private_notes(fake_turn):
+    root, task = idea_start("port", seed=37)
+    assert root.files == {} and root.meta["initial_state"] == "idea" and root.meta["origin"] == "generated"
+    assert root.meta["prime"]["seed"] == 37 and task.payload["initial_state"] == "idea"
+    suite = Situations()
+    ep, = suite.setup(task, None, root)
+    assert ep.readable("writer", PRIVATE_NOTES) and not ep.readable("author", PRIVATE_NOTES)
+    turn = fake_turn([{"tool_calls": [_write(p, text) for p, text in _FILES.items()] + [_end()]}, "Done."],
+                     suite.tools)
+    await play(suite, [ep], turn)
+    ep.complete()
+    assert ep.files == _FILES
+    assert not ep.readable("writer", PRIVATE_NOTES)
+    scored = await suite.score(ep, None, {"world_gate": None})
+    assert scored["world_gate"]["passed"] == 1
+
+
+async def test_rebuild_kb_plays_from_licensed_story_with_scorer_only_next_chapter(fake_turn):
+    work = Work("test:book", "test", "author", "Book", "public-domain", "", "", "train")
+    corpus = SimpleNamespace(works={work.work_id: work}, chapters=lambda _: ["The book opens here.", "Held next page."])
+    root, task = story_start(corpus, work.work_id, "book")
+    assert (root.meta["initial_state"], root.meta["origin"], task.split, task.work_ids) == (
+        "story", "public-domain", "train", [work.work_id],
+    )
+    assert root.files["held/next.md"] == "Held next page."
+    assert root.state["file_acl"] == {"held/": []}
+    suite = Situations()
+    ep, = suite.setup(task, None, root)
+    tools = Tools(ep, "writer", suite.tools)
+    assert not tools.call("read", {"path": "held/next.md"})["ok"]
+    turn = fake_turn([{"tool_calls": [_write("kb/notes.md", _SECTION), _end()]}, "Done."], suite.tools)
+    await play(suite, [ep], turn)
+    assert rebuild_kb_delivered(ep)
+    assert ep.files == root.files | {"kb/notes.md": _SECTION}
+    ep.write_file("writer", "manuscript/chapter-001.md", "Wrong edit.")
+    assert not rebuild_kb_delivered(ep)
+
+    with pytest.raises(ValueError, match="needs a story start"):
+        suite.setup(task, None)
+    for barred in (replace(work, licence="copyrighted"), replace(work, split="local_dev")):
+        corpus.works[work.work_id] = barred
+        with pytest.raises(ValueError, match="redistributable public-domain work"):
+            story_start(corpus, work.work_id, "book")
+
+
+def test_world_gate_rejects_damaged_worlds_and_reference_copies():
+    ep = Episode("port", "port", "situations", "dev", files=dict(_FILES),
+                 state={"file_acl": {PRIVATE_NOTES: []}})
+    assert world_gate(ep, start_texts=[], finished=True)["passed"]
+    assert not world_gate(ep, start_texts=[], finished=False)["checks"]["finished"]
+    cases = [
+        ("sections", {"kb/world.md": "# World"}),
+        ("opening_scene", {OPENING_SCENE: "- a list item with “dialogue”\n" * 50}),
+        ("opening_scene", {OPENING_SCENE: _SCENE[:100]}),
+        ("word_budget", {"padding.md": "word " * 5000}),
+        ("private_notes", {PRIVATE_NOTES: ""}),
+        ("no_private_overlap", {"public.md": _SECRET}),
+    ]
+    for check, change in cases:
+        damaged = replace(ep, files=ep.files | change)
+        result = world_gate(damaged, start_texts=[], finished=True)
+        assert not result["passed"] and not result["checks"][check]
+    leaked = replace(ep, state={"file_acl": {PRIVATE_NOTES: ["Lena"]}})
+    assert not world_gate(leaked, start_texts=[], finished=True)["checks"]["private_notes"]
+    result = world_gate(ep, start_texts=[_SCENE], finished=True, source_names=["Lena"])
+    assert not result["checks"]["context_copy"] and not result["checks"]["source_names"]
+    result = world_gate(ep, start_texts=[], finished=True, source_shingles=shingles(_SCENE))
+    assert not result["checks"]["memorization"]
+    assert world_gate(ep, start_texts=[], finished=True, source_names=["Len"])["passed"]
+
+
+def test_opening_packs_hide_private_files_and_match_scene_lengths():
+    ep = Episode("port", "port", "situations", "dev", files=_FILES | {"held/key.md": "HIDDEN KEY"},
+                 state={"file_acl": {PRIVATE_NOTES: []}})
+    prompt = opening_pack_prompt(ep)
+    assert _SECRET not in prompt and "HIDDEN KEY" not in prompt and "Lena" in prompt
+    a = opening_pack(ep, "pitch", ("A: One.", "B: Two.", "C: Three."))
+    b = replace(a, scene="Shorter opening.")
+    first, second = paired_openings(a, b)
+    assert first.endswith("“It is") and second.endswith(b.scene)

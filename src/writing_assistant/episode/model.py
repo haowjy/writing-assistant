@@ -8,6 +8,7 @@ tree and needs `seg`, `parent` and `forked_from` here for that.
 Conventions other packages rely on:
 - `state["file_acl"]`: `{path or "dir/": [actor, ...]}`. A covered path is reachable only by
   the listed actors (the longest matching key wins); uncovered paths are open to everyone.
+  The reserved `held/` directory is closed to all actors, regardless of ACL grants.
 - `state["file_reads"]`: `{actor: {path: revision}}` for files the actor last read or
   changed through workspace tools; checked before replacing or editing an existing file.
 - `state["system_prompts"]`: `{actor: prompt}`, read by the harness at `open()`.
@@ -178,14 +179,21 @@ class Episode:
 
     def readable(self, actor: str, path: str) -> bool:
         """Whether the file ACL in `state["file_acl"]` lets `actor` reach `path`."""
+        readers = self.file_readers(path)
+        return readers is None or actor in readers
+
+    def file_readers(self, path: str) -> list[str] | None:
+        """Readers of a path: nobody under held/, else the most specific ACL or None (open)."""
         path = norm_path(path)
-        best, allowed = -1, True
+        if path.startswith("held/"):
+            return []
+        best, readers = -1, None
         for key, actors in self.state.get("file_acl", {}).items():
             is_dir = key.endswith("/")
             key = norm_path(key) + ("/" if is_dir else "")
             if (path == key or (is_dir and path.startswith(key))) and len(key) > best:
-                best, allowed = len(key), actor in actors
-        return allowed
+                best, readers = len(key), actors
+        return readers
 
     def view(self, actor: str) -> EpisodeView:
         events = []

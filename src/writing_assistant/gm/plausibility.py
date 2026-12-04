@@ -22,6 +22,11 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"\w{3,}", text.casefold()))
 
 
+def inspectable(at: Episode, path: str) -> bool:
+    """The GM can inspect cast-restricted files, but not scorer-only files."""
+    return at.file_readers(path) != []
+
+
 async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, context: str,
                     existing: dict[str, dict], batch: dict[str, dict], *, seed: int) -> str | None:
     request = row.payload["request"]
@@ -38,8 +43,9 @@ async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, co
     # The inspection notes guide the check; show the actual recent lines and referenced
     # files too, so a draft need not be rejected on the strength of a summary alone.
     paths = list(dict.fromkeys(row.payload.get("requires", [])))[:4]
-    evidence = {"files": sorted(at.files),
-                "excerpts": {path: at.files[path][:2000] for path in paths},
+    files = {path: text for path, text in at.files.items() if inspectable(at, path)}
+    evidence = {"files": sorted(files),
+                "excerpts": {path: files[path][:2000] for path in paths if path in files},
                 "recent_lines": [e.data["text"][:350] for e in at.events if e.kind == "say"][-4:]}
     model = build_model(client, endpoint, seed=seed)
     agent = Agent(model, output_type=PromptedOutput(_Check), retries=2,

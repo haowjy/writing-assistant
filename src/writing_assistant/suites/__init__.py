@@ -150,11 +150,14 @@ class Suite(Protocol):
 
 def rubrics_of(suite: Suite, kind: str | None, payload: dict[str, Any]) -> list[str]:
     """The rubrics a task row lists: its `payload["rubrics"]`, else the suite's defaults for
-    its kind. Names only: a listed name the suite has no rubric for is for whoever scores
-    to report."""
-    if (listed := payload.get("rubrics")) is not None:
-        return list(listed)
-    return [rubric for rubric, kinds in suite.rubrics.items() if kind in kinds]
+    its kind, with explicit additions and drops. Only implemented bench rubrics are
+    added here; catalog-only names in the same fields are resolved by the environment."""
+    listed = payload.get("rubrics")
+    if listed is None:
+        listed = [rubric for rubric, kinds in suite.rubrics.items() if kind in kinds]
+    dropped = set(payload.get("rubrics_drop", ()))
+    return [name for name in dict.fromkeys((*listed, *payload.get("rubrics_add", ())))
+            if name not in dropped and (name in listed or name in suite.rubrics)]
 
 
 def listed_rubrics(suite: Suite, ep: Episode) -> list[str]:
@@ -163,7 +166,8 @@ def listed_rubrics(suite: Suite, ep: Episode) -> list[str]:
     `meta["row"]` and its list, when it has one, in `meta["rubrics"]`."""
     if task := ep.state.get("task"):
         return rubrics_of(suite, task["kind"], task["payload"])
-    return rubrics_of(suite, ep.meta.get("row", {}).get("kind"), {k: ep.meta[k] for k in ("rubrics",) if k in ep.meta})
+    payload = {key: ep.meta[key] for key in ("rubrics", "rubrics_add", "rubrics_drop") if key in ep.meta}
+    return rubrics_of(suite, ep.meta.get("row", {}).get("kind"), payload)
 
 
 async def play(suite: Suite, eps: list[Episode], turn: Turn) -> None:

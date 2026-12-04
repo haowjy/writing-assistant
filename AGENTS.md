@@ -94,12 +94,13 @@ keeps its own two schedules until it goes. A module file directly under `suites/
 by every suite package and imports none, except `suites/registry.py` (`SUITES`), which
 imports them all.
 
-`suites/situations/` runs `roleplay`, `advance_scene`, and `repair_story` on the shared
-conversation step. A row names the actors, briefs, allowed files, request, and turn budget.
-`counts` scores turns and the subject's lines and words without a judge. `situate` sets up
-a task on a world's files. The suite declares no book-text fields. `gm/` proposes situations with read-only
-access to a checkpoint, and picks which played continuation to follow from its file changes
-and dialogue. It does not use `test` or `local_dev` worlds.
+`suites/situations/` runs roleplay, writing, and project tasks on the shared conversation step.
+The `idea` start has no files and leads to `build_world`; the `story` start mounts licensed corpus
+chapters and leads to `rebuild_kb`. Both tasks finish by saving files and calling
+`conversation_end`. The builder can write private notes during play; they close at the end.
+`situate` sets up tasks on a world's files. `held/` never opens to actors. The GM can inspect
+cast-restricted files but not `held/` or other files closed to everyone. GM proposals and
+growth do not use `test` or `local_dev` worlds.
 
 **Packaging.** The core dependencies are `pydantic` and `regex` only, so a trainer (Halo
 pins `openai<2` and `mcp<2`) installs the package without conflicts. Everything else
@@ -310,7 +311,9 @@ uv run wa-bench view --world alder-quay                                        #
 - `--at` is a closed episode of the world: its own name (the root), a situation, or a
   played rollout. A row that depends on added files should list them in
   `payload.requires`; situating it where one is missing is refused.
-- A row lists its rubrics in `payload.rubrics`. `counts` needs no judge;
+- A row can select bench rubrics with `payload.rubrics`. `rubrics_add` and `rubrics_drop`
+  adjust that selection and the separate Halo judge catalog. A legacy list alone never turns
+  a Halo judge off. `counts` and `world_gate` need no judge;
   `world_coherence`, `character_voice_consistency` and `thinking_about_prose` each need the
   `--judges` profile to name an endpoint for the use of the same name, or `score` refuses
   before writing a row. The `practice` profile names all three.

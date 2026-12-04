@@ -289,8 +289,9 @@ class Runner:
             eps = self.bind(self.suite.setup(task, self.services))
         for ep in eps:
             ep.meta["row"] = row_meta(task)
-            if "rubrics" in task.payload:
-                ep.meta["rubrics"] = list(task.payload["rubrics"])
+            for key in ("rubrics", "rubrics_add", "rubrics_drop"):
+                if key in task.payload:
+                    ep.meta[key] = list(task.payload[key])
         return eps
 
     def rollouts(self, source: Episode, at: int, n: int) -> list[Episode]:

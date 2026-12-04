@@ -17,7 +17,7 @@ them). So a recited target saved with `write` and read back does not subtract it
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from typing import TYPE_CHECKING
 
 from writing_assistant.corpus.text import norm_words
@@ -60,6 +60,11 @@ def _score(hits: list[bool]) -> tuple[int, float]:
         else:
             run = 0
     return longest, sum(covered) / n_words
+
+
+def shared_runs(output: str, source: Collection[int], *, excluding: Collection[int] = ()) -> tuple[int, float]:
+    """Longest run and coverage shared with source 8-grams, excluding known context."""
+    return _score([g in source and g not in excluding for g in _grams(norm_words(output))])
 
 
 def overlap(output: str, ep: Episode, work_shingles: list[frozenset[int]] | None) -> dict[str, tuple[int, float]]:
