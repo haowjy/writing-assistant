@@ -3,7 +3,7 @@
 // (`?compare=1`); a verdict opens in a sheet (`?verdict=<id>`).
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
-import { Brain, ChevronDown, ChevronLeft, ChevronRight, Columns2 } from "lucide-react"
+import { ChevronDown, ChevronLeft, ChevronRight, Columns2 } from "lucide-react"
 import { useEffect, type ReactNode } from "react"
 
 import { PageHeader } from "@/components/frame"
@@ -15,8 +15,8 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { ThinkingTrace } from "@/components/thinking-trace"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
 import {
   compareQuery,
   familyQuery,
@@ -29,7 +29,6 @@ import {
 } from "@/lib/api"
 import { taskRows, useKindEpisodes } from "@/lib/tasks"
 import { answerText, fmt, isProfile, shortTask, useScopeRuns } from "@/lib/view"
-import { ToolCallView } from "@/screens/tool-call"
 import type { TaskSearch } from "@/router"
 
 const FROM = "/$suite/$split/task/$task/$arm" as const
@@ -448,23 +447,13 @@ function Calls({ ep }: { ep: Episode }) {
 
 export function CallView({ call, n, inPopover = false }: { call: Call; n: number; inPopover?: boolean }) {
   return (
-    <Trace>
+    <div className="space-y-1.5">
       <div className="text-xs text-muted-foreground tabular-nums">
         Call {n} · {call.actor} · stopped: {call.finish_reason ?? "not recorded"}
         {call.usage && ` · ${call.usage.input_tokens ?? "?"} in, ${call.usage.output_tokens ?? "?"} out`}
       </div>
-      {call.reasoning && (
-        <TraceCollapsible defaultOpen={inPopover}>
-          <TraceCollapsibleTrigger>
-            <TraceLine><TraceIcon><Brain /></TraceIcon><TraceTitle>Thought</TraceTitle></TraceLine>
-          </TraceCollapsibleTrigger>
-          <TraceCollapsibleContent className={`text-sm whitespace-pre-wrap ${inPopover ? "" : "max-h-56 overflow-auto overscroll-contain"}`}>
-            {call.reasoning}
-          </TraceCollapsibleContent>
-        </TraceCollapsible>
-      )}
-      {call.tool_calls.map((tool, i) => <ToolCallView key={i} tool={tool} inPopover={inPopover} />)}
-    </Trace>
+      <ThinkingTrace calls={[call]} defaultOpen={inPopover} />
+    </div>
   )
 }
 

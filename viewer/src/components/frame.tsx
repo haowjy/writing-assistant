@@ -1,8 +1,8 @@
 // The parts every screen shares: full-width frame on /world/$world (no permanent sidebar),
 // legacy suite/run sidebar elsewhere, the page header with breadcrumbs, jump palette and run sheet.
 import { useQuery } from "@tanstack/react-query"
-import { Link, Outlet, useNavigate, useParams, useSearch } from "@tanstack/react-router"
-import { GitBranch, Globe, LayoutGrid, Monitor, Moon, Search, Sun } from "lucide-react"
+import { Link, Outlet, useNavigate, useParams, useRouterState, useSearch } from "@tanstack/react-router"
+import { AlertCircle, GitBranch, Globe, Layers, LayoutGrid, Monitor, Moon, Search, Sun } from "lucide-react"
 import { cloneElement, Fragment, useEffect, useState, type ReactElement, type ReactNode } from "react"
 
 import { RunSheet } from "@/components/run-sheet"
@@ -43,7 +43,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { kindsQuery, runsQuery, suitesQuery, tasksQuery, worldQuery, worldsQuery } from "@/lib/api"
+import { kindsQuery, runsQuery, suitesQuery, summaryQuery, tasksQuery, worldQuery, worldsQuery } from "@/lib/api"
 import { useTheme } from "@/lib/theme"
 import { useHidden, useScopeRuns } from "@/lib/view"
 import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
@@ -51,6 +51,8 @@ import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "
 export function Frame() {
   const [jump, setJump] = useState(false)
   const path = useParams({ strict: false }) as { world?: string }
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const onSummary = pathname === "/" || pathname === "/summary"
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -67,6 +69,15 @@ export function Frame() {
       window.removeEventListener("wa:world-jump", onOpen)
     }
   }, [])
+
+  if (onSummary) {
+    return (
+      <div className="flex min-h-screen flex-col">
+        <Outlet />
+        <SummaryJump open={jump} onOpenChange={setJump} />
+      </div>
+    )
+  }
 
   if (path.world) {
     return (
@@ -123,6 +134,103 @@ export function PageHeader({
   )
 }
 
+// -- summary command palette ---------------------------------------------------------------------
+
+function SummaryJump({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+  const navigate = useNavigate()
+  const { data } = useQuery({ ...summaryQuery, enabled: open })
+
+  const go = (f: () => void) => {
+    onOpenChange(false)
+    f()
+  }
+
+  return (
+    <CommandDialog open={open} onOpenChange={onOpenChange} title="Jump to" description="Worlds, runs, or errors">
+      <CommandInput placeholder="World name, endpoint, status, run, or error…" />
+      <CommandList>
+        <CommandEmpty>Nothing matches.</CommandEmpty>
+        {data && data.worlds.length > 0 && (
+          <CommandGroup heading="Worlds">
+            {data.worlds.map((w) => (
+              <CommandItem
+                key={w.name}
+                value={`world ${w.name} ${w.title ?? ""} ${w.endpoint ?? ""} ${w.status}`}
+                onSelect={() => go(() => navigate({ to: "/world/$world", params: { world: w.name } }))}
+              >
+                <span
+                  className={`size-2 shrink-0 rounded-full ${
+                    w.status === "ok" ? "bg-emerald-500" : w.status === "gate_fail" ? "bg-amber-500" : "bg-destructive"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="truncate">{w.name}</span>
+                <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+                  {w.status === "error" ? "error" : w.rollouts !== undefined ? `${w.rollouts} rollouts` : w.status}
+                </span>
+              </CommandItem>
+            ))}
+          </CommandGroup>
+        )}
+
+        {data && data.errors.some((e) => e.world) && (
+          <CommandGroup heading="Errors">
+            {data.errors
+              .filter((e) => e.world)
+              .slice(0, 20)
+              .map((e) => (
+                <CommandItem
+                  key={e.id}
+                  value={`error ${e.source} ${e.kind} ${e.world ?? ""} ${e.summary}`}
+                  onSelect={() =>
+                    go(() =>
+                      navigate({
+                        to: "/world/$world",
+                        params: { world: e.world! },
+                        search: e.ep_id ? { ep: e.ep_id } : {},
+                      }),
+                    )
+                  }
+                >
+                  <AlertCircle className="size-3.5 shrink-0 text-destructive" />
+                  <span className="truncate">{e.summary}</span>
+                  <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">{e.world}</span>
+                </CommandItem>
+              ))}
+          </CommandGroup>
+        )}
+
+        {data && data.runs.some((r) => r.suite && r.split) && (
+          <CommandGroup heading="Benchmark runs">
+            {data.runs
+              .filter((r) => r.suite && r.split)
+              .map((r) => (
+                <CommandItem
+                  key={r.name}
+                  value={`run ${r.name} ${r.suite} ${r.split} ${r.endpoint ?? ""}`}
+                  onSelect={() =>
+                    go(() =>
+                      navigate({
+                        to: "/$suite/$split",
+                        params: { suite: r.suite!, split: r.split! },
+                      }),
+                    )
+                  }
+                >
+                  <Layers className="size-3.5 text-muted-foreground" />
+                  <span className="truncate">{r.name}</span>
+                  <span className="ml-auto font-mono text-xs text-muted-foreground">
+                    {r.suite} · {r.split}
+                  </span>
+                </CommandItem>
+              ))}
+          </CommandGroup>
+        )}
+      </CommandList>
+    </CommandDialog>
+  )
+}
+
 // -- world command palette -----------------------------------------------------------------------
 
 function WorldJump({
@@ -136,8 +244,8 @@ function WorldJump({
 }) {
   const navigate = useNavigate()
   const search = useSearch({ strict: false }) as { judges?: string }
-  const { data: worlds = [] } = useQuery(worldsQuery)
-  const { data: world } = useQuery(worldQuery(worldName, search.judges))
+  const { data: worlds = [] } = useQuery({ ...worldsQuery, enabled: open })
+  const { data: world } = useQuery({ ...worldQuery(worldName, search.judges), enabled: open })
 
   const go = (f: () => void) => {
     onOpenChange(false)
@@ -151,12 +259,19 @@ function WorldJump({
         <CommandEmpty>Nothing matches.</CommandEmpty>
         <CommandGroup heading={`World · ${worldName}`}>
           <CommandItem
+            value="summary dashboard home all worlds"
+            onSelect={() => go(() => navigate({ to: "/" }))}
+          >
+            <LayoutGrid className="size-3.5 text-muted-foreground" />
+            <span>Summary dashboard</span>
+          </CommandItem>
+          <CommandItem
             value={`overview ${worldName}`}
             onSelect={() =>
               go(() => navigate({ to: "/world/$world", params: { world: worldName }, search: { judges: search.judges } }))
             }
           >
-            <LayoutGrid className="size-3.5 text-muted-foreground" />
+            <Globe className="size-3.5 text-muted-foreground" />
             <span>World overview</span>
           </CommandItem>
         </CommandGroup>
@@ -332,6 +447,14 @@ function LegacySidebar({ onJump }: { onJump: () => void }) {
       <SidebarContent>
         <SidebarGroup>
           <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton asChild tooltip="Summary dashboard">
+                <Link to="/">
+                  <LayoutGrid className="size-4" />
+                  <span>Summary</span>
+                </Link>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton asChild isActive={onOverview} tooltip="Overview">
                 <Link to="/$suite/$split" params={{ suite, split }}>

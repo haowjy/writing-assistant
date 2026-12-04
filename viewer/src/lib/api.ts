@@ -571,10 +571,130 @@ export type JudgeInputRecord = {
   calls: Omit<RawCallRecord, "ep_id" | "call_idx">[]
 }
 
+// -- single-load summary dashboard (/api/summary) ------------------------------------------------
+
+export type SummaryWorld = {
+  name: string
+  title?: string
+  split?: string
+  status: "ok" | "gate_fail" | "error"
+  endpoint?: string
+  mode?: string
+  words?: number
+  situations?: number
+  rollouts?: number
+  gate?: { passed: boolean; checks: Record<string, boolean>; failed_checks: string[] }
+  error?: string | null
+}
+
+export type SummaryRun = {
+  name: string
+  suite?: string
+  split?: string
+  endpoint?: string
+  episodes?: number
+  errors?: number
+}
+
+export type SummaryTrainingStep = {
+  step: number
+  loss?: number
+  reward?: number
+  kl?: number
+  metrics?: Record<string, number>
+}
+
+export type SummaryTraining = {
+  name: string
+  path?: string
+  status: "completed" | "running" | "failed"
+  steps: SummaryTrainingStep[]
+  latest?: Record<string, number>
+}
+
+export type SummaryError = {
+  id: string
+  source: "world" | "build" | "proposal" | "run" | "training"
+  severity: "error" | "warn"
+  world?: string | null
+  run?: string | null
+  ep_id?: string | null
+  kind: string
+  summary: string
+  detail?: string
+  at?: string
+}
+
+export type SummaryCounts = {
+  worlds_total: number
+  worlds_ok: number
+  worlds_gate_fail: number
+  worlds_error: number
+  runs_total: number
+  training_total: number
+  errors_total: number
+}
+
+export type SummaryResponse = {
+  worlds: SummaryWorld[]
+  runs: SummaryRun[]
+  training: SummaryTraining[]
+  errors: SummaryError[]
+  counts: SummaryCounts
+}
+
+async function fetchSummary(): Promise<SummaryResponse> {
+  const res = await fetch("/api/summary")
+  if (res.ok) return res.json() as Promise<SummaryResponse>
+  if (res.status !== 404) {
+    throw new Error((await res.text()) || `${res.status} from /api/summary`)
+  }
+  // Graceful fallback when running against an older server without /api/summary.
+  const [worlds, runs] = await Promise.all([
+    get<WorldSummary[]>("worlds", {}).catch(() => [] as WorldSummary[]),
+    get<RunSummary[]>("runs", {}).catch(() => [] as RunSummary[]),
+  ])
+  const summaryWorlds: SummaryWorld[] = worlds.map((w) => ({
+    name: w.name,
+    split: w.split ?? undefined,
+    status: "ok",
+    situations: w.situations,
+    rollouts: w.rollouts,
+  }))
+  const summaryRuns: SummaryRun[] = runs.map((r) => ({
+    name: r.name,
+    suite: r.suite,
+    split: r.split,
+    endpoint: r.endpoint,
+    episodes: r.episodes,
+  }))
+  return {
+    worlds: summaryWorlds,
+    runs: summaryRuns,
+    training: [],
+    errors: [],
+    counts: {
+      worlds_total: summaryWorlds.length,
+      worlds_ok: summaryWorlds.length,
+      worlds_gate_fail: 0,
+      worlds_error: 0,
+      runs_total: summaryRuns.length,
+      training_total: 0,
+      errors_total: 0,
+    },
+  }
+}
+
+export const summaryQuery = queryOptions({ queryKey: ["summary"], queryFn: fetchSummary })
+
 export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => get<WorldSummary[]>("worlds", {}) })
 
 export const worldQuery = (world: string, judges?: string) =>
-  queryOptions({ queryKey: ["world", world, judges], queryFn: () => get<World>("world", { world, judges }) })
+  queryOptions({
+    queryKey: ["world", world, judges],
+    queryFn: () => get<World>("world", { world, judges }),
+    retry: false,
+  })
 
 export const worldKbQuery = (world: string, at?: string) =>
   queryOptions({

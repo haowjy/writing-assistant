@@ -11,9 +11,10 @@ import {
 } from "@tanstack/react-router"
 
 import { Frame } from "@/components/frame"
-import { episodesQuery, runsQuery, worldsQuery } from "@/lib/api"
+import { episodesQuery, runsQuery } from "@/lib/api"
 import { KindTasks } from "@/screens/kind-tasks"
 import { Overview } from "@/screens/overview"
+import { SummaryDashboard } from "@/screens/summary"
 import { TaskView } from "@/screens/task"
 import { WorldScreen } from "@/screens/world"
 import { NotFound } from "@/screens/not-found"
@@ -33,15 +34,14 @@ const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({
 const index = createRoute({
   getParentRoute: () => root,
   path: "/",
-  beforeLoad: async ({ context }) => {
-    const runs = await context.queryClient.ensureQueryData(runsQuery)
-    const first = runs.find((r) => r.suite && r.split)
-    if (!first) {
-      // no run loaded: a world, when the page was started on one
-      const worlds = await context.queryClient.ensureQueryData(worldsQuery)
-      if (worlds.length) throw redirect({ to: "/world/$world", params: { world: worlds[0].name } })
-    }
-    throw redirect({ to: "/$suite/$split", params: { suite: first?.suite ?? "1a", split: first?.split ?? "dev" } })
+  component: SummaryDashboard,
+})
+
+const summaryAlias = createRoute({
+  getParentRoute: () => root,
+  path: "summary",
+  beforeLoad: () => {
+    throw redirect({ to: "/" })
   },
 })
 
@@ -151,7 +151,7 @@ export const worldRoute = createRoute({
   component: WorldScreen,
 })
 
-const tree = root.addChildren([index, worldRoute, scope.addChildren([overviewRoute, kind, kindTasksRoute, task, taskArmRoute])])
+const tree = root.addChildren([index, summaryAlias, worldRoute, scope.addChildren([overviewRoute, kind, kindTasksRoute, task, taskArmRoute])])
 
 export const router = createRouter({ routeTree: tree, context: { queryClient }, defaultPreload: "intent", scrollRestoration: true })
 

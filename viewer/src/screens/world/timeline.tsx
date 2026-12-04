@@ -1,28 +1,23 @@
 import {
   AlertCircle,
-  Brain,
-  ChevronDown,
   EyeOff,
-  FileCode2,
   FilePenLine,
   LockKeyhole,
   Terminal,
 } from "lucide-react"
-import { useMemo, useState } from "react"
+import { useMemo } from "react"
 
+import { ThinkingTrace } from "@/components/thinking-trace"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import type { Call, Episode, EventView, Judgment, ToolCall, Turn, WorldFamily } from "@/lib/api"
-import { readable, toolLabel } from "@/lib/view"
+import { readable } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
   actorName,
   findingActor,
-  basename,
   findingResultText,
   findingScoreBadgeClass,
-  formatCharsCompact,
   formatErrorValue,
   normalizeRecipients,
   statusLabel,
@@ -332,8 +327,6 @@ function ActorTurnMessage({
   onInspectCall?: (callIdx: number) => void
   onSelectFinding?: (findingId: string) => void
 }) {
-  const [activityOpen, setActivityOpen] = useState(false)
-
   const calls = useMemo(() => turn?.calls ?? [], [turn])
   const sayEvents = useMemo(() => events.filter((e) => e.kind === "say"), [events])
   const writeEvents = useMemo(() => events.filter((e) => e.kind === "file_write"), [events])
@@ -346,20 +339,13 @@ function ActorTurnMessage({
   const anyVisibleToLens =
     !actorLens || isLensSelf || sayEvents.some((e) => eventVisibleToActor(e, actorLens))
 
-  // Aggregate across the turn's underlying HTTP calls so the turn renders as ONE message.
+  // Collect edited files, failed tools, and call-level alerts across the turn's HTTP calls.
   const summary = useMemo(() => {
-    const thoughts: { callIdx: number; text: string }[] = []
-    const readPaths: string[] = []
-    let listed = false
     const editedPaths: string[] = []
-    const otherTools: ToolEntry[] = []
     const failedTools: ToolEntry[] = []
     const callAlerts: { callIdx: number; label: string; detail?: string }[] = []
 
     for (const c of calls) {
-      if (c.reasoning && c.reasoning.trim()) {
-        thoughts.push({ callIdx: c.call_idx, text: c.reasoning })
-      }
       if (c.finish_reason === "length") {
         callAlerts.push({
           callIdx: c.call_idx,
@@ -381,14 +367,8 @@ function ActorTurnMessage({
           failedTools.push({ callIdx: c.call_idx, tool: tc })
           continue
         }
-        if (tc.name === "read" && path) {
-          if (!readPaths.includes(path)) readPaths.push(path)
-        } else if (tc.name === "ls") {
-          listed = true
-        } else if ((tc.name === "write" || tc.name === "edit") && path) {
+        if ((tc.name === "write" || tc.name === "edit") && path) {
           if (!editedPaths.includes(path)) editedPaths.push(path)
-        } else if (tc.name !== "message") {
-          otherTools.push({ callIdx: c.call_idx, tool: tc })
         }
       }
     }
@@ -397,8 +377,7 @@ function ActorTurnMessage({
       if (w.path && !editedPaths.includes(w.path)) editedPaths.push(w.path)
     }
 
-    const thoughtChars = thoughts.reduce((s, t) => s + t.text.length, 0)
-    return { thoughts, thoughtChars, readPaths, listed, editedPaths, otherTools, failedTools, callAlerts }
+    return { editedPaths, failedTools, callAlerts }
   }, [calls, writeEvents])
 
   // Public reply text (prefer recorded public say events; fallback to non-empty final call response).
@@ -410,22 +389,8 @@ function ActorTurnMessage({
     return last?.response ?? ""
   }, [calls, publicSays.length, privateSays.length])
 
-  const activityBits: string[] = []
-  if (summary.thoughtChars > 0) activityBits.push(`Thought (${formatCharsCompact(summary.thoughtChars)})`)
-  if (summary.listed && summary.readPaths.length === 0) activityBits.push("Listed files")
-  if (summary.readPaths.length === 1) activityBits.push(`Read ${basename(summary.readPaths[0])}`)
-  else if (summary.readPaths.length > 1) activityBits.push(`Read ${summary.readPaths.length} files`)
-  if (summary.otherTools.length > 0) {
-    activityBits.push(
-      summary.otherTools.length === 1
-        ? toolLabel(summary.otherTools[0].tool.name)
-        : `${summary.otherTools.length} actions`,
-    )
-  }
-
   // Under an actor POV lens, hide other actors' internal thoughts and tool calls they couldn't observe.
   const showInternals = !actorLens || isLensSelf
-  const hasActivity = showInternals && (activityBits.length > 0 || summary.editedPaths.length > 0)
 
   return (
     <li
@@ -471,101 +436,15 @@ function ActorTurnMessage({
         )}
       </div>
 
-      {/* Quiet folded activity line (Thought · Read N files + clickable edited file chips) */}
-      {hasActivity && (
-        <Collapsible open={activityOpen} onOpenChange={setActivityOpen}>
-          <div className="flex flex-wrap items-center gap-2">
-            {activityBits.length > 0 && (
-              <CollapsibleTrigger className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
-                <ChevronDown
-                  className={`size-3 shrink-0 transition-transform ${activityOpen ? "rotate-0" : "-rotate-90"}`}
-                  aria-hidden="true"
-                />
-                <span>{activityBits.join(" · ")}</span>
-              </CollapsibleTrigger>
-            )}
-
-            {/* Quick clickable chips for edited files */}
-            {summary.editedPaths.length > 0 && (
-              <span className="inline-flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">Changed</span>
-                {summary.editedPaths.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => onSelectFile?.(p)}
-                    className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
-                    title={`Open ${p} in Final KB`}
-                  >
-                    <FilePenLine className="size-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                    <span>{basename(p)}</span>
-                  </button>
-                ))}
-              </span>
-            )}
-          </div>
-
-          <CollapsibleContent className="mt-2 space-y-2 rounded-md border border-dashed bg-muted/20 p-2.5 text-xs">
-            {summary.readPaths.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">Read:</span>
-                {summary.readPaths.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => onSelectFile?.(p)}
-                    className="inline-flex items-center gap-1 rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground/85 hover:bg-muted"
-                  >
-                    <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
-                    {p}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {summary.otherTools.length > 0 && (
-              <div className="space-y-1">
-                {summary.otherTools.map(({ tool }, i) => (
-                  <div key={i} className="font-mono text-[11px] text-muted-foreground">
-                    {toolLabel(tool.name)} ({tool.name})
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {!showThinking && summary.thoughts.length > 0 && (
-              <div className="space-y-2 border-t border-dashed pt-2">
-                {summary.thoughts.map((t, i) => (
-                  <div key={i} className="space-y-1">
-                    <div className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                      <Brain className="size-3" aria-hidden="true" />
-                      <span>Thinking{summary.thoughts.length > 1 ? ` (${i + 1})` : ""}</span>
-                    </div>
-                    <p className="leading-relaxed whitespace-pre-wrap text-muted-foreground">{t.text}</p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CollapsibleContent>
-        </Collapsible>
-      )}
-
-      {/* Global Thinking toggle: show thoughts cleanly inline when toggled on */}
-      {showInternals && showThinking && summary.thoughts.length > 0 && (
-        <div className="space-y-2 rounded-md border border-dashed bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium">
-            <Brain className="size-3" aria-hidden="true" />
-            <span>Thinking</span>
-            <span className="font-mono text-[10px] tabular-nums">
-              ({formatCharsCompact(summary.thoughtChars)} chars)
-            </span>
-          </div>
-          {summary.thoughts.map((t, i) => (
-            <p key={i} className="leading-relaxed whitespace-pre-wrap">
-              {t.text}
-            </p>
-          ))}
-        </div>
+      {/* Collapsible meridian-flow-style thinking stream with minimal inline tool calls */}
+      {showInternals && (
+        <ThinkingTrace
+          calls={calls}
+          forceOpen={showThinking}
+          editedPaths={summary.editedPaths}
+          onSelectFile={onSelectFile}
+          onInspectCall={onInspectCall}
+        />
       )}
 
       {/* Failed tools & call errors ALWAYS stay visible inline (for the viewed actor or All actors) */}

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   ChevronDown,
@@ -37,6 +38,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
+  summaryQuery,
   worldQuery,
   worldsQuery,
   type RubricDoc,
@@ -116,7 +118,17 @@ export function WorldOverview({
 }) {
   const navigate = useNavigate({ from: FROM })
   const { data: worlds = [] } = useQuery(worldsQuery)
+  const { data: summary } = useQuery(summaryQuery)
   const { data, isPending, error } = useQuery(worldQuery(worldName, judges))
+
+  const summaryWorld = useMemo(
+    () => summary?.worlds.find((w) => w.name === worldName) ?? null,
+    [summary?.worlds, worldName],
+  )
+  const worldErrors = useMemo(
+    () => (summary?.errors ?? []).filter((e) => e.world === worldName),
+    [summary?.errors, worldName],
+  )
 
   const [railOpen, setRailOpen] = useState(false)
   const [filter, setFilter] = useState<StatusFilter>("all")
@@ -237,7 +249,7 @@ export function WorldOverview({
         showLegacyLink
         left={
           <>
-            {worlds.length > 1 ? (
+            {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
               <Select
                 value={worldName}
                 onValueChange={(v) => navigate({ to: FROM, params: { world: v } })}
@@ -385,8 +397,70 @@ export function WorldOverview({
         <main className="min-w-0 flex-1">
           <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-4 px-4 py-4">
             {error ? (
-              <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
-                {String(error.message)}
+              <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h1 className="text-sm font-semibold text-foreground">{worldName}</h1>
+                        <Badge
+                          variant="outline"
+                          className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-[10px] text-destructive"
+                        >
+                          {summaryWorld?.status === "error" ? "build error" : "load error"}
+                        </Badge>
+                        {summaryWorld?.endpoint && (
+                          <span className="font-mono text-xs text-muted-foreground">{summaryWorld.endpoint}</span>
+                        )}
+                        {summaryWorld?.mode && (
+                          <span className="font-mono text-xs text-muted-foreground">{summaryWorld.mode}</span>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        This world did not produce a loadable state. The recorded error log is shown below.
+                      </p>
+                    </div>
+                  </div>
+                  <Button variant="outline" size="xs" asChild>
+                    <Link to="/">
+                      <ArrowLeft className="size-3" aria-hidden="true" />
+                      Back to Summary
+                    </Link>
+                  </Button>
+                </div>
+
+                {(summaryWorld?.error || error.message) && (
+                  <pre className="max-h-96 overflow-auto rounded-md border bg-muted/35 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-destructive">
+                    {summaryWorld?.error || String(error.message)}
+                  </pre>
+                )}
+
+                {worldErrors.length > 0 && (
+                  <div className="space-y-2 border-t pt-3">
+                    <h2 className="text-xs font-medium text-muted-foreground">
+                      Recorded errors ({worldErrors.length})
+                    </h2>
+                    <div className="divide-y rounded-md border">
+                      {worldErrors.map((e) => (
+                        <div key={e.id} className="space-y-1.5 p-3 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                              {e.source}
+                            </Badge>
+                            <span className="font-mono text-[11px] text-muted-foreground">{e.kind}</span>
+                            <span className="text-foreground">{e.summary}</span>
+                          </div>
+                          {e.detail && (
+                            <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                              {e.detail}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : isPending || !data ? (
               <div className="space-y-4">
@@ -396,6 +470,28 @@ export function WorldOverview({
               </div>
             ) : (
               <>
+                {summaryWorld && summaryWorld.status !== "ok" && (
+                  <div
+                    role="status"
+                    className={`flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-xs ${
+                      summaryWorld.status === "error"
+                        ? "border-destructive/35 bg-destructive/8 text-destructive"
+                        : "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                    }`}
+                  >
+                    <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="font-medium">
+                      {summaryWorld.status === "error" ? "World error:" : "Gate failed:"}
+                    </span>
+                    {summaryWorld.gate?.failed_checks?.length ? (
+                      <span className="font-mono text-[11px]">
+                        {summaryWorld.gate.failed_checks.join(", ")}
+                      </span>
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate">{summaryWorld.error || "Check failed"}</span>
+                    )}
+                  </div>
+                )}
                 {/* State-level tabs + compact right-aligned filter */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b">
                   <div role="tablist" aria-label="World state sections" className="flex items-center gap-1">
