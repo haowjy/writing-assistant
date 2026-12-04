@@ -1,1 +1,1 @@
-"""Web and paper search: `gateway.SearchGateway` over one `providers/<upstream>.py` each."""
+"""Public web search and its SQLite cache live in `gateway`."""

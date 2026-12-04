@@ -42,13 +42,15 @@ class _Untitled(GenerateJsonSchema):
 
 
 class Tools:
-    """The tools `actor` is allowed: workspace tools plus a suite's `extra`."""
+    """The actor's allowed workspace and suite tools, plus grants for this session only."""
 
-    def __init__(self, ep: Episode, actor: str, extra: ToolFactory | None = None) -> None:
+    def __init__(self, ep: Episode, actor: str, extra: ToolFactory | None = None, *,
+                 granted: tuple[Callable, ...] = ()) -> None:
         self.ep, self.actor = ep, actor
         allowed = set(ep.actor_tools.get(actor, ()))
         fns = (*_workspace(ep, actor), *(extra(ep, actor) if extra else ()))
         self._fns = {fn.__name__: fn for fn in fns if fn.__name__ in allowed}
+        self._fns.update((fn.__name__, fn) for fn in granted)
         self._args = {name: TypeAdapter(fn) for name, fn in self._fns.items()}
 
     def schemas(self) -> list[dict[str, Any]]:
@@ -86,12 +88,13 @@ class Tools:
         self.ep.log(self.actor, "tool", {"name": name, "args": arguments or {}, "result": result}, {self.actor: "full"})
 
 
-def tool_server(ep: Episode, actor: str, extra: ToolFactory | None = None) -> FastMCP:
+def tool_server(ep: Episode, actor: str, extra: ToolFactory | None = None, *,
+                granted: tuple[Callable, ...] = ()) -> FastMCP:
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
     from fastmcp.tools import Tool, ToolResult
 
-    tools = Tools(ep, actor, extra)
+    tools = Tools(ep, actor, extra, granted=granted)
 
     class _Call(Tool):
         async def run(self, arguments: dict[str, Any]) -> ToolResult:

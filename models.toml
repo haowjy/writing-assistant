@@ -190,8 +190,9 @@ passed = []
 [storage]
 bucket = ""             # private gs:// working copy for `wa-bench sync`; empty = not set up
 
+# Reserved for the planned multi-provider gateway. build-worlds uses TAVILY_API_KEY or SEARXNG_URL.
 [search]
-web = ["exa", "tavily", "serper", "searxng"]         # spillover order; drop a name to remove a provider
+web = ["exa", "tavily", "serper", "searxng"]
 papers = ["openalex", "s2", "exa", "arxiv"]
 cache = "cache/search.sqlite"
 
@@ -211,15 +212,6 @@ serper = "SERPER_API_KEY"
 
 # -- open-weight subjects for generated worlds ---------------------------------------------
 
-[endpoints.or-deepseek-v3]
-kind = "openai"
-base_url = "https://openrouter.ai/api/v1"
-model = "deepseek/deepseek-chat-v3-0324" # Change to "deepseek/deepseek-v3.2" to use V3.2.
-api_key_env = "OPENROUTER_API_KEY"
-local = false
-concurrency = 4
-context_window = 131072
-
 [endpoints.or-gemma-4-31b]
 kind = "openai"
 base_url = "https://openrouter.ai/api/v1"
@@ -227,51 +219,93 @@ model = "google/gemma-4-31b-it"
 api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
-context_window = 131072
+context_window = 262144
 
-[endpoints.or-qwen3-32b]
+[endpoints."or-deepseek-v4.1-flash"]
 kind = "openai"
 base_url = "https://openrouter.ai/api/v1"
-model = "qwen/qwen3-32b"
+model = "deepseek/deepseek-v4.1-flash-1017"
 api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
 
-[endpoints."or-qwen3.6-27b"]
+[endpoints."or-qwen3.8-27b"]
 kind = "openai"
 base_url = "https://openrouter.ai/api/v1"
-model = "qwen/qwen3.6-27b"
+model = "qwen/qwen3.8-27b"
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+concurrency = 4
+context_window = 262144
+
+[endpoints."or-glm-5.3"]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "z-ai/glm-5.3"
 api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
 
-# Legacy Nebius model IDs: check the catalog for your account before running.
-# Qwen3-32B was removed from Nebius serverless on 2026-08-31.
-[endpoints.nebius-deepseek-v3]
+[endpoints.nebius-deepseek-v4-pro]
 kind = "openai"
 base_url = "https://api.tokenfactory.nebius.com/v1/"
-model = "deepseek-ai/DeepSeek-V3-0324"
+model = "deepseek-ai/DeepSeek-V4-Pro-0813"
 api_key_env = "NEBIUS_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
 
-[endpoints.nebius-qwen3-32b]
+[endpoints."nebius-deepseek-v4.1-flash"]
 kind = "openai"
 base_url = "https://api.tokenfactory.nebius.com/v1/"
-model = "Qwen/Qwen3-32B"
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 api_key_env = "NEBIUS_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
 
-[endpoints.nebius-qwen3-235b]
+[endpoints."nebius-glm-5.4"]
 kind = "openai"
 base_url = "https://api.tokenfactory.nebius.com/v1/"
-model = "Qwen/Qwen3-235B-A22B"
+model = "zai-org/GLM-5.4"
 api_key_env = "NEBIUS_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
+
+[endpoints."nebius-glm-5.3"]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "zai-org/GLM-5.3"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints."nebius-kimi-k3.1-pro"]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "moonshotai/Kimi-K3.1-Pro"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints."nebius-qwen3.8-27b"]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "Qwen/Qwen3.8-27B"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints.nebius-qwen3-embed-8b]
+kind = "openai-embeddings"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "Qwen/Qwen3-Embedding-8B"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 8

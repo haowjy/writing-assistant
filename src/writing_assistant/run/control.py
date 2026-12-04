@@ -30,6 +30,7 @@ from pathlib import Path
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store
+from writing_assistant.episode.tools import ToolFactory
 from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import LOG_FILE, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
@@ -74,13 +75,15 @@ class Unplayed(RuntimeError):
         self.groups = groups
 
 
-async def play_groups(lib: Library, work: list[Work], settings: Settings) -> dict[Work, str]:
+async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
+                      grant_tools: ToolFactory | None = None) -> dict[Work, str]:
     """Play every group of `work` into the library and return each one's group id. Members
     the library's run directory already holds closed are not played again; open ones are
     continued. A group still short after a second pass over what is missing raises
     `Unplayed`; no round is made up here, since a new one would meet the same endpoint and
     code. A world of the `test` split is refused unless `settings.held_out_test`, and
-    logged with it. An account the host refuses stops everything (`AccountError`)."""
+    logged with it. An account the host refuses stops everything (`AccountError`).
+    `grant_tools` adds run-local tools without granting them to later rollouts of the episode."""
     services = services_for(settings.models, "none")
     try:
         cast = cast_from(services.llm.config, settings.cast) if settings.cast else {}
@@ -101,14 +104,14 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings) -> dic
             raise Refused(str(e)) from None
         for (world, suite), sources in by_run.items():
             split = next(iter(sources.values())).split  # the world's: every segment in it has its root's
-            groups |= await _play(lib, world, suite, split, sources, cast, services, settings)
+            groups |= await _play(lib, world, suite, split, sources, cast, services, settings, grant_tools)
         return groups
     finally:
         await services.llm.aclose()
 
 
 async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[Work, Episode], cast: dict[str, str],
-                services: Services, settings: Settings) -> dict[Work, str]:
+                services: Services, settings: Settings, grant_tools: ToolFactory | None) -> dict[Work, str]:
     """One world's work of one suite, through its run directory."""
     ident = identity(services, suite=suite, endpoint=settings.endpoint, split=split,
                      max_tokens=settings.max_tokens, cast=cast, world=world)
@@ -139,7 +142,7 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
             # One runner per round: a runner stamps its round on what it binds.
             runners = {round: Runner(SUITES[suite], services, store, run_dir, run_id=opened.run_id, endpoint=settings.endpoint,
                                      max_tokens=settings.max_tokens,
-                                     concurrency=settings.concurrency, cast=cast, round=round, log=log)
+                                     concurrency=settings.concurrency, cast=cast, round=round, log=log, grant_tools=grant_tools)
                        for round in {w.round for w in sources}}
             short = _missing(store, sources, groups, runners)
             asked, left = sum(w.rollouts for w in sources), sum(map(len, short.values()))

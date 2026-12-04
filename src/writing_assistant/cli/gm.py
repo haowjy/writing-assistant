@@ -50,6 +50,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--library", type=Path, help="default: WA_LIBRARY")
     b.add_argument("--models", type=Path, default=argparse.SUPPRESS)
     b.add_argument("--skills", type=Path, help="Markdown appended to the world builder's system prompt")
+    b.add_argument("--web-search", action=argparse.BooleanOptionalAction, default=True,
+                   help="let the world builder search public references (default: on)")
     b.add_argument("--propose", action="store_true", help="save one situation of each kind on each completed world")
     b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
@@ -78,7 +80,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
             failures = await build_worlds(
                 lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
-                propose_situations=args.propose, export_jsonl=args.export_jsonl,
+                web_search=args.web_search, propose_situations=args.propose, export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))
         if args.cmd == "seed-world":

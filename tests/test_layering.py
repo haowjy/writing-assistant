@@ -15,7 +15,7 @@ ALLOWED = {
     "suites": {"episode", "llm", "search", "judges", "corpus"},
     "harness": {"episode", "llm"},
     "run": {"episode", "llm", "search", "judges", "corpus", "suites", "harness"},
-    "gm": {"episode", "llm", "suites", "harness", "run"},
+    "gm": {"episode", "llm", "search", "suites", "harness", "run"},
     "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "gm"},
     "label_ui": set(),
 }

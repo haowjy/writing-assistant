@@ -141,12 +141,12 @@ class Episode:
         self.events.append(ev)
         return ev
 
-    def deliver(self, actor: str, message: str) -> int:
+    def deliver(self, actor: str, message: str, *, granted_tools: tuple[str, ...] = ()) -> int:
         """Record one delivery to a model actor and return its `turn_idx`; the Turn binding
-        calls this before the harness runs. The delivery snapshots the actor's tools, which
-        `complete()` requires a call of this turn to have advertised."""
+        calls this before the harness runs. The delivery snapshots the actor's tools, including
+        run-local grants. `complete()` checks that a call of this turn advertised those tools."""
         turn_idx = sum(1 for e in self.events if e.kind == "deliver")
-        data = {"turn_idx": turn_idx, "message": message, "tools": list(self.actor_tools.get(actor, []))}
+        data = {"turn_idx": turn_idx, "message": message, "tools": [*self.actor_tools.get(actor, ()), *granted_tools]}
         self.log(actor, "deliver", data, {actor: "full"})
         return turn_idx
 

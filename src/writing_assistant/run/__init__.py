@@ -51,6 +51,7 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.model import norm_path
 from writing_assistant.episode.segments import Store
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, Task, append_jsonl, local_only
+from writing_assistant.episode.tools import ToolFactory
 from writing_assistant.llm.client import AccountError
 from writing_assistant.suites import SUBJECT, Services, Suite, play
 from writing_assistant.suites.registry import SUITES
@@ -158,16 +159,18 @@ def cast_from(config: dict[str, Any], name: str) -> dict[str, str]:
 class Binding:
     """Route deliveries to one harness session per (episode, actor)."""
 
-    def __init__(self, cast: dict[str, str], harness: Harness) -> None:
-        self.cast, self.harness = cast, harness
+    def __init__(self, cast: dict[str, str], harness: Harness, grant_tools: ToolFactory | None = None) -> None:
+        self.cast, self.harness, self.grant_tools = cast, harness, grant_tools
         self.sessions: dict[tuple[str, str], Session] = {}
 
     async def __call__(self, ep: Episode, actor: str, message: str) -> None:
         key = (ep.ep_id, actor)
         if key not in self.sessions:
-            self.sessions[key] = self.harness.open(ep, actor, self.cast[ep.actors[actor]])
-        ep.deliver(actor, message)
-        await self.harness.turn(self.sessions[key], message)
+            granted = self.grant_tools(ep, actor) if self.grant_tools is not None else ()
+            self.sessions[key] = self.harness.open(ep, actor, self.cast[ep.actors[actor]], granted=granted)
+        session = self.sessions[key]
+        ep.deliver(actor, message, granted_tools=session.granted_tools)
+        await self.harness.turn(session, message)
 
     def close(self, ep_ids: set[str]) -> None:
         for key in [k for k in self.sessions if k[0] in ep_ids]:
@@ -249,12 +252,12 @@ class Runner:
 
     def __init__(self, suite: Suite, services: Services, store: Store, run_dir: Path, *, run_id: str, endpoint: str,
                  max_tokens: int, concurrency: int, cast: dict[str, str] | None = None,
-                 round: str = "0", log: Log | None = None) -> None:
+                 round: str = "0", log: Log | None = None, grant_tools: ToolFactory | None = None) -> None:
         self.suite, self.services, self.store, self.run_dir = suite, services, store, run_dir
         self.log = log or Log(run_dir / LOG_FILE)
         self.run_id, self.round = run_id, round
         self.cast = {SUBJECT: endpoint} | (cast or {})
-        self.binding = Binding(self.cast, Harness(services.llm, suite.tools, max_tokens=max_tokens))
+        self.binding = Binding(self.cast, Harness(services.llm, suite.tools, max_tokens=max_tokens), grant_tools)
         code = code_version()
         # Stamped on every episode this run binds, so a run resumed after a code change says which is which.
         self.meta = {"code": code, "endpoint": endpoint,

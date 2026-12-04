@@ -30,9 +30,8 @@ if TYPE_CHECKING:
 N = 8
 FLAG_RUN = 50  # words; provisional until Slice 1's calibration pairs give a distribution
 FLAG_COVERAGE = 0.2
-# Tools whose results are text fetched from outside the episode (search/gateway.py's table,
-# which lands in Slice 3; take the names from there once it exists).
-FETCH_TOOLS = frozenset({"episode_search_web", "episode_read_page", "episode_search_papers", "episode_read_paper"})
+# Tools whose results are text fetched from outside the episode.
+FETCH_TOOLS = frozenset({"search_web", "episode_search_web", "episode_read_page", "episode_search_papers", "episode_read_paper"})
 
 
 def _grams(words: list[str]) -> Iterator[int]:

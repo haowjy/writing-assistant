@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from pydantic_ai import Agent
@@ -33,13 +34,14 @@ class Session:
     ep: Episode
     actor: str
     agent: Agent
+    granted_tools: tuple[str, ...]
 
 
 class Harness:
     def __init__(self, client: LLMClient, tools: ToolFactory | None, *, max_tokens: int = DEFAULT_MAX_TOKENS) -> None:
         self.client, self.tools, self.max_tokens = client, tools, max_tokens
 
-    def open(self, ep: Episode, actor: str, endpoint: str) -> Session:
+    def open(self, ep: Episode, actor: str, endpoint: str, *, granted: tuple[Callable, ...] = ()) -> Session:
         seed = int.from_bytes(hashlib.sha256(f"{ep.ep_id}\0{actor}".encode()).digest()[:4], "big") >> 1
         model = build_model(self.client, endpoint, seed=seed)
 
@@ -68,13 +70,13 @@ class Harness:
             system_prompt=ep.state.get("system_prompts", {}).get(actor, ""),
             model_settings=settings,
             retries={"tools": UNBOUNDED_TOOL_RETRIES},
-            toolsets=[MCPToolset(tool_server(ep, actor, self.tools))],
+            toolsets=[MCPToolset(tool_server(ep, actor, self.tools, granted=granted))],
             capabilities=[
                 traced_compaction(self.client, endpoint, model, self.max_tokens, save, summary_instructions=_SCENE_SUMMARY),
                 Hooks(tool_validate_error=invalid_arguments),
             ],
         )
-        return Session(ep, actor, agent)
+        return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted))
 
     async def turn(self, session: Session, message: str) -> None:
         try:

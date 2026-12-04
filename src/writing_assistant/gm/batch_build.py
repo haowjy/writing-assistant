@@ -6,7 +6,7 @@ import asyncio
 import fcntl
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from writing_assistant.episode import Episode
@@ -17,6 +17,7 @@ from writing_assistant.gm.propose import KINDS, propose
 from writing_assistant.run import LOG_FILE, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
+from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate
 
@@ -27,7 +28,7 @@ _MAX_TOKENS = 8192
 async def build_worlds(
     lib: Library, services: Services, endpoints: Sequence[str], *, count: int, split: str,
     prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
-    skills: Path | None = None, propose_situations: bool = False, export_jsonl: Path | None = None,
+    skills: Path | None = None, web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -63,6 +64,11 @@ async def build_worlds(
             if premise:
                 recent.append(" ".join(premise.split())[:360])
 
+    search = SearchCache(library=lib.root)
+
+    def research(ep: Episode, actor: str) -> tuple[Callable, ...]:
+        return (search.search_web,) if ep.meta.get("task_kind") == "build_world" and actor == "writer" else ()
+
     pending = []
     failures = 0
     with (batch_dir / "run.lock").open("a") as lock:
@@ -70,7 +76,7 @@ async def build_worlds(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
-        log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed)
+        log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed, web_search=web_search)
 
         for i, world in enumerate(worlds):
             began = time.monotonic()
@@ -99,7 +105,7 @@ async def build_worlds(
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
-                        groups = await play_groups(lib, [work], settings)
+                        groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None)
                         with lib.open(world) as store:
                             name, = store.rollouts(source, 0, groups[work])
                             ep = store.load(name)

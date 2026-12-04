@@ -12,10 +12,15 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import json
 import tomllib
 from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
+from time import sleep
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from datetime import UTC, datetime
 
@@ -216,3 +221,46 @@ _killed.Killed = Killed
 @pytest.fixture
 def killed():
     return _killed
+
+
+@pytest.fixture
+def search_server(monkeypatch):
+    from writing_assistant.search import gateway
+
+    requests = []
+    statuses = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(("GET", parse_qs(urlsplit(self.path).query), None))
+            self.reply()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(("POST", body, self.headers.get("Authorization")))
+            self.reply()
+
+        def reply(self):
+            status = statuses.pop(0) if statuses else 200
+            if status is None:  # Stall before headers until the client times out.
+                sleep(0.2)
+                return
+            self.send_response(status)
+            self.end_headers()
+            if status == 200:
+                hit = {"title": "Port history", "url": "https://example.org/port",
+                       "content": "Ships waited at low tide.", "score": 0.95}
+                self.wfile.write(json.dumps({"results": [hit, hit]}).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/search"
+        monkeypatch.setenv("SEARXNG_URL", f"{url}?language=en")
+        monkeypatch.setenv("TAVILY_API_KEY", "")
+        monkeypatch.setattr(gateway, "TAVILY_URL", url)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield requests, statuses
+        finally:
+            server.shutdown()
+            worker.join()

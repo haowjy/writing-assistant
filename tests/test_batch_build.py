@@ -22,7 +22,7 @@ def build_reply(premise):
 
 
 def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fake_llm, monkeypatch):
-    a, b = "or-gemma-4-31b", "or-qwen3.6-27b"
+    a, b = "or-gemma-4-31b", "or-qwen3.8-27b"
     premise = "A river pilot inherits an observatory that can only be entered at low tide."
     later_premise = "A night bus runs through the dreams of the passengers it missed."
     llm = fake_llm({a: [build_reply(premise), "Saved.", build_reply(later_premise), "Saved."], b: []})
@@ -55,7 +55,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert any(premise in m["content"] for m in messages if m["role"] == "user")
     assert any(skills.read_text() in m["content"] for m in messages if m["role"] == "system")
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
-        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end",
+        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "search_web",
     }
 
     new_opening = llm.requests[2]["messages"]
@@ -110,3 +110,31 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     llm.requests.clear()
     assert main(args) == 0
     assert not llm.requests and len(read_jsonl(export)) == 4
+
+
+def test_build_worlds_search_is_available_only_in_enabled_batch(tmp_path, fake_llm, monkeypatch, search_server):
+    monkeypatch.setenv("WA_LIBRARY", str(tmp_path))
+    endpoint = "or-gemma-4-31b"
+    query = {"tool_calls": [{"name": "search_web", "arguments": {"query": "Port history", "num_results": 1}}]}
+    reply = build_reply("A missing ship sails into an inland station.")
+    llm = fake_llm([query, reply, "Saved.", reply, "Saved.", reply, "Saved."])
+    monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
+    args = ["build-worlds", "--count", "1", "--endpoints", endpoint, "--library", str(tmp_path)]
+    assert main([*args, "--prefix", "researched"]) == 0
+    lib = Library(tmp_path)
+    with lib.open("researched-000") as store:
+        rollout, = store.rollouts("researched-000/build_world")
+        search, = [e.data["result"] for e in store.load(rollout).events
+                   if e.kind == "tool" and e.data["name"] == "search_web"]
+    assert search["ok"] is True
+    assert search["results"][0]["snippet"] == "Ships waited at low tide."
+    assert (tmp_path / "cache/search.sqlite").is_file()
+
+    llm.requests.clear()
+    assert main([*args, "--prefix", "offline", "--no-web-search"]) == 0
+    assert "search_web" not in {t["name"] for t in llm.requests[0]["tools"]}
+
+    llm.requests.clear()
+    assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
+    assert "search_web" not in {t["name"] for t in llm.requests[0]["tools"]}
+    assert len(search_server[0]) == 1
