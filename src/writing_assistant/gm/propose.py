@@ -298,6 +298,45 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
     return rows
 
 
+_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_json_object(raw: str) -> dict:
+    """Extract a top-level JSON object from a model reply (raw, fenced, or with surrounding prose)."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("empty reply (model returned no text; do not call tools)")
+    candidates = [text]
+    if m := _FENCE.search(text):
+        candidates.append(m.group(1).strip())
+    last_err: Exception | None = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError as exc:
+            last_err = exc
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+            last_err = ValueError("expected a JSON object keyed by situation kind")
+    # Fall back to scanning for the first JSON object in surrounding prose.
+    decoder = json.JSONDecoder()
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            parsed, _ = decoder.raw_decode(text, pos)
+        except ValueError as exc:
+            last_err = exc
+            pos = text.find("{", pos + 1)
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+            last_err = ValueError("expected a JSON object keyed by situation kind")
+            pos = text.find("{", pos + 1)
+    preview = " ".join(text.split())[:200]
+    raise ValueError(f"{last_err} [raw: {preview!r}]")
+
+
 async def propose_in_session(lib: Library, world: str, at: Episode, services: Services, endpoint: str, *,
                              ask: FollowUp, seed: int, slots: Sequence[str]) -> list[Task]:
     """Draft the three situations in the builder's conversation; save valid rows before repairing."""
@@ -325,18 +364,19 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
         "Keep established facts and character knowledge; leave closed notes out of player-facing text. "
         "Replace hints that don't fit. Each situation starts at this same checkpoint. Do not call tools.\n"
         f"{assignments}\n{_PLAYABLE}\n"
-        "Return only a JSON object keyed by situation kind. Each value must follow this schema:\n"
+        "Return only a raw JSON object keyed by situation kind (no markdown fences, no commentary). "
+        "Each value must follow this schema:\n"
         + json.dumps(_Draft.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
     )
 
     async def accept(raw: str, requested: Sequence[str], attempt: int) -> dict[str, str]:
+        raw_preview: str | None = None
         try:
-            drafts = json.loads(raw)
-            if not isinstance(drafts, dict):
-                raise ValueError("expected a JSON object keyed by situation kind")
+            drafts = _parse_json_object(raw)
         except ValueError as exc:
             drafts = {}
             problem = str(exc)
+            raw_preview = " ".join(raw.split())[:300] or "<empty>"
         else:
             problem = "missing draft"
         failed = {}
@@ -347,7 +387,7 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
                 row = _task(world, kind, at, _Draft.model_validate(drafts[kind]), names[kind], False, tags)
             except ValueError as exc:
                 failed[kind] = " ".join(str(exc).split())[:300]
-                _dropped(log, at.ep_id, kind, "Draft", failed[kind])
+                _dropped(log, at.ep_id, kind, "Draft", failed[kind], raw_preview=raw_preview)
                 continue
             check_seed = random.Random(f"{seed}:{kind}:{attempt}:plausibility").randrange(2**31)
             if reason := await _blocker(services, endpoint, at, row, context, existing, batch, check_seed):
@@ -362,7 +402,8 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
     if failed := await accept(await ask(prompt), KINDS, 0):
         repairs = "\n".join(f"{kind}: {reason}" for kind, reason in failed.items())
         await accept(await ask(f"Fix only these situations; replace hints as needed:\n{repairs}\n"
-                               "Return only the corrected kinds as a JSON object using the same draft schema."),
+                               "Do not call tools. Return only the corrected kinds as a raw JSON object "
+                               "(no markdown fences) using the same draft schema."),
                      list(failed), 1)
     return rows
 
@@ -386,9 +427,11 @@ def _summary(row: Task) -> dict:
     return {"kind": row.kind, "title": row.payload["title"], "request": row.payload["request"]}
 
 
-def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | None = None) -> None:
+def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | None = None,
+             *, raw_preview: str | None = None) -> None:
     title = " ".join(title.split())
-    log("dropped", position=at, kind=kind, title=title, reason=reason, proposal=asdict(row) if row else None)
+    extra = {"raw_preview": raw_preview} if raw_preview is not None else {}
+    log("dropped", position=at, kind=kind, title=title, reason=reason, proposal=asdict(row) if row else None, **extra)
     print(f"Dropped {kind} — {title}: {reason}", file=sys.stderr, flush=True)
 
 

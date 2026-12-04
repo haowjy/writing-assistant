@@ -49,7 +49,7 @@ async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, co
                 "recent_lines": [e.data["text"][:350] for e in at.events if e.kind == "say"][-4:]}
     model = build_model(client, endpoint, seed=seed)
     agent = Agent(model, output_type=PromptedOutput(_Check), retries=2,
-                  model_settings=agent_settings(client, endpoint, max_tokens=4096, temperature=0.2))
+                  model_settings=agent_settings(client, endpoint, max_tokens=16384, temperature=0.2))
     result = await agent.run(
         "Check whether this task can happen at the checkpoint. Reject only on a concrete blocker: "
         "a false fact or unintroduced reference (canon), an already settled or contradicted state (state), "
