@@ -274,6 +274,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.6-27b --prefix pilot --split train [--library DIR] [--skills SKILL.md] [--propose] [--export-jsonl rows.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -302,6 +303,15 @@ uv run wa-bench view --world alder-quay                                        #
   conflict and one real-world twist, and takes no `--mode` or inspirations. The whole prime
   is saved in the root's `meta["prime"]`; the tags record `mode:<mode>` or `existing-world`,
   and `inspired`. `taxonomy-view` shows the same primes and `propose`'s draws for any seed.
+- `build-worlds` plays `idea` starts through the same controller as `run --world`.
+  It assigns endpoints round-robin and gives new starts recent premises from the batch.
+  Reuse the library, prefix, seed, endpoint order and skills to resume; increase `--count`
+  to extend the batch. The rollout's provenance and skill filename are in its meta, and
+  the library's `build-worlds/<prefix>/log.jsonl` records the gate, word count and time.
+  A failed gate does not discard a completed rollout. `--propose` saves one situation of
+  each kind at its closing checkpoint and retries missing proposals on rerun.
+  `--export-jsonl` replaces the file with the completed start rows and saved proposals;
+  study or replay proposed rows with the library, which holds their starting files.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It
   logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
   It prints JSONL unless `--out` names a file and saves rows to the world only with

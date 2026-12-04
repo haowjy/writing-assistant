@@ -1,0 +1,112 @@
+import json
+
+from writing_assistant.cli import main
+from writing_assistant.episode.library import Library
+from writing_assistant.episode.store import read_jsonl
+from writing_assistant.gm import plausibility, propose
+from writing_assistant.llm.client import AccountError
+from writing_assistant.run import directory
+from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
+
+
+def build_reply(premise):
+    section = "Every finch in the estuary travels to the birch grove before the equinox." * 3
+    files = dict.fromkeys(WORLD_SECTIONS, section) | {
+        "kb/world.md": f"# Premise\n\n{premise}\n\n{section}",
+        OPENING_SCENE: "“It's freezing,” said Ren, lifting the trapdoor with a hand that would not close. " * 24,
+        PRIVATE_NOTES: "Tam secretly pawned her father's violin.",
+    }
+    return {"tool_calls": [
+        {"name": "write", "arguments": {"path": path, "text": text}} for path, text in files.items()
+    ] + [{"name": "conversation_end", "arguments": {"reason": "Project saved."}}]}
+
+
+def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fake_llm, monkeypatch):
+    a, b = "or-gemma-4-31b", "or-qwen3.6-27b"
+    premise = "A river pilot inherits an observatory that can only be entered at low tide."
+    later_premise = "A night bus runs through the dreams of the passengers it missed."
+    llm = fake_llm({a: [build_reply(premise), "Saved.", build_reply(later_premise), "Saved."], b: []})
+    monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
+
+    def account_refused(messages, tools, endpoint):
+        raise AccountError("Host refused test account")
+
+    llm.replies[b].append(account_refused)
+    lib = Library(tmp_path / "library")
+    skills = tmp_path / "voice.md"
+    skills.write_text("Give each speaker a different rhythm.")
+    export = tmp_path / "rows.jsonl"
+    log = lib.root / "build-worlds" / "pilot" / "log.jsonl"
+    args = ["build-worlds", "--count", "3", "--endpoints", a, b, "--prefix", "pilot",
+            "--library", str(lib.root), "--skills", str(skills), "--export-jsonl", str(export),
+            "--concurrency", "1", "--models", "models.toml"]
+    assert main(args) == 1
+    assert [row["task_id"] for row in read_jsonl(export)] == ["pilot-000/build_world", "pilot-002/build_world"]
+    assert any(e["world"] == "pilot-001" and "Host refused" in e["error"]
+               for e in read_jsonl(log) if e["event"] == "failed")
+
+    llm.requests.clear()
+    llm.replies[b].extend([build_reply("A stage crew replaces a missing actor with a trained crane."), "Saved.",
+                           build_reply("A locksmith collects locks from decommissioned lifeboats."), "Saved."])
+    args[2] = "4"
+    assert main(args) == 0
+    assert {call["endpoint"] for call in llm.requests} == {b}
+    messages = llm.requests[0]["messages"]
+    assert any(premise in m["content"] for m in messages if m["role"] == "user")
+    assert any(skills.read_text() in m["content"] for m in messages if m["role"] == "system")
+    assert {t["name"] for t in llm.requests[0]["tools"]} == {
+        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end",
+    }
+
+    new_opening = llm.requests[2]["messages"]
+    assert any(premise in m["content"] and later_premise in m["content"] for m in new_opening if m["role"] == "user")
+    for i, endpoint in enumerate((a, b, a, b)):
+        world = f"pilot-{i:03d}"
+        with lib.open(world) as store:
+            name, = store.rollouts(f"{world}/build_world")
+            ep = store.load(name)
+            assert ep.status == "completed"
+            assert ep.calls and all(call.endpoint == endpoint for call in ep.calls)
+            assert ep.meta["generator_endpoint"] == endpoint
+            assert ep.meta["generator_model"] == llm.endpoints[endpoint]["model"]
+            assert (ep.meta["skills"], ep.meta["initial_state"], ep.meta["origin"]) == ("voice.md", "idea", "generated")
+            assert ep.file_readers(PRIVATE_NOTES) == []
+    gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
+    assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
+    assert [row["task_id"] for row in read_jsonl(export)] == [f"pilot-{i:03d}/build_world" for i in range(4)]
+
+
+def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeypatch):
+    endpoint = "or-gemma-4-31b"
+    draft = {
+        "title": "Open the door", "tags": ["setup"], "request": "Open the stage door before the cue.",
+        "actors": [{"id": "author", "cast": "scripted"}, {"id": "writer", "cast": "subject", "brief": "Write what comes next."}],
+        "script": [{"say": "The handle is loose."}], "requires": [OPENING_SCENE], "max_turns": 4, "rubrics": ["counts"],
+    }
+    build = build_reply("A stage hand finds tomorrow's playbill.")
+    build["tool_calls"] = [call for call in build["tool_calls"] if call["arguments"].get("path") != "kb/timeline.md"]
+    llm = fake_llm([build, "Saved.",
+                    {"tool_calls": [{"name": "read", "arguments": {"path": OPENING_SCENE}}]}, "They are on stage.",
+                    *[reply for i in range(3) for reply in (
+                        json.dumps(draft | {"title": f"Scene {i}", "request": f"Develop plot thread {i}."}),
+                        json.dumps({"issue": "none", "reason": "No blocker."}),
+                    )]])
+    monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
+    for module in (propose, plausibility):
+        monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
+    export = tmp_path / "rows.jsonl"
+    args = ["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "pilot", "--library", str(tmp_path),
+            "--propose", "--export-jsonl", str(export)]
+    assert main(args) == 0
+    assert {r["kind"] for r in read_jsonl(export)} == {"build_world", *propose.KINDS}
+    start = read_jsonl(export)[0]
+    assert start["payload"]["skills"] == "none"
+    gate, = [e for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl") if e["event"] == "world_gate"]
+    assert not gate["passed"] and not gate["checks"]["sections"]
+    with Library(tmp_path).open("pilot-000") as store:
+        rollout, = store.rollouts("pilot-000/build_world")
+        assert all(store.chain(row["task_id"])[-2] == store.load(rollout).seg
+                   for row in read_jsonl(export) if row["kind"] != "build_world")
+    llm.requests.clear()
+    assert main(args) == 0
+    assert not llm.requests and len(read_jsonl(export)) == 4

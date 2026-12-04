@@ -44,7 +44,7 @@ from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES, listed_judges
-from writing_assistant.suites.situations.world import PRIVATE_NOTES, world_gate
+from writing_assistant.suites.situations.world import PRIVATE_NOTES, WorldGate, world_gate
 
 __all__ = ["ABOUT", "DEFAULT_JUDGES", "Situations", "listed_judges", "rebuild_kb_delivered", "suite"]
 
@@ -151,6 +151,9 @@ class Situations:
                 if not path.startswith("held/"):
                     restricted[path].append(actor)
         if task.kind == "build_world":
+            for key in ("generator_endpoint", "generator_model", "skills"):
+                if key in p:
+                    ep.meta[key] = p[key]
             ep.state["file_acl"] = restricted
             restricted[PRIVATE_NOTES] = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
         ep.state["script"] = script.script(p.get("script", []))
@@ -230,13 +233,18 @@ def _counts(ep: Episode) -> dict[str, float]:
     return counts
 
 
-def _world_gate(ep: Episode) -> dict[str, float]:
+def build_world_gate(ep: Episode) -> WorldGate:
+    """Check a built world against the start its writer saw."""
     start = [text for path, (text, _) in files_at(ep, 0).items()
              if path != PRIVATE_NOTES and any(ep.readable(actor, path) for actor, cast in ep.actors.items()
                                               if cast == SUBJECT)]
     start.extend(ep.state["system_prompts"].values())
     start.append(ep.state["converse"]["opening"]["text"])
-    gate = world_gate(ep, start_texts=start, finished=_finished(ep))
+    return world_gate(ep, start_texts=start, finished=_finished(ep))
+
+
+def _world_gate(ep: Episode) -> dict[str, float]:
+    gate = build_world_gate(ep)
     return {"passed": float(gate["passed"]), **{check: float(ok) for check, ok in gate["checks"].items()}}
 
 

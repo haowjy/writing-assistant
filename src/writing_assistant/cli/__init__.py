@@ -447,7 +447,7 @@ def parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report": cmd_report, "status": cmd_status, "guardrails": cmd_guardrails,
             "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_gm, "grow": cmd_gm, "seed-world": cmd_gm,
-            "taxonomy-view": cmd_taxonomy_view}
+            "taxonomy-view": cmd_taxonomy_view, "build-worlds": cmd_gm}
 
 
 def main(argv: list[str] | None = None) -> int:

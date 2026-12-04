@@ -1,4 +1,4 @@
-"""CLI for proposing situations and growing a world."""
+"""CLI for building worlds, proposing situations and growing a world."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
+from writing_assistant.gm.batch_build import build_worlds
 from writing_assistant.gm.grow import grow
 from writing_assistant.gm.propose import KINDS, propose
 from writing_assistant.gm.seed import SEED_SPLITS, seed_world
@@ -39,6 +40,18 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--world-premise", metavar="NAME", help="set the story inside this existing fictional world")
     s.add_argument("--synopsis", default="", help="the --world-premise world's synopsis")
     s.add_argument("--premise-tags", default="", metavar="A,B", help="the --world-premise world's tags")
+    b = sub.add_parser("build-worlds", help="play idea starts into a library with a mix of models")
+    b.add_argument("--count", required=True, type=int)
+    b.add_argument("--endpoints", required=True, nargs="+", metavar="EP")
+    b.add_argument("--split", choices=SEED_SPLITS, default="train")
+    b.add_argument("--prefix", required=True, help="world names are PREFIX-000, PREFIX-001, …")
+    b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--concurrency", type=int, default=4, help="maximum worlds in flight")
+    b.add_argument("--library", type=Path, help="default: WA_LIBRARY")
+    b.add_argument("--models", type=Path, default=argparse.SUPPRESS)
+    b.add_argument("--skills", type=Path, help="Markdown appended to the world builder's system prompt")
+    b.add_argument("--propose", action="store_true", help="save one situation of each kind on each completed world")
+    b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
     for parser in (p, g):
@@ -58,9 +71,16 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
 
 
 async def cmd_gm(args: argparse.Namespace) -> int:
-    lib = Library()
+    lib = Library(getattr(args, "library", None))
     services = services_for(args.models, "none")
     try:
+        if args.cmd == "build-worlds":
+            failures = await build_worlds(
+                lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
+                seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
+                propose_situations=args.propose, export_jsonl=args.export_jsonl,
+            )
+            return int(bool(failures))
         if args.cmd == "seed-world":
             works = [Work(title=t) for t in args.inspire]
             try:
@@ -88,7 +108,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
             else:
                 for row in rows:
                     print(json.dumps(asdict(row), ensure_ascii=False))
-    except (LookupError, ValueError, sqlite3.Error, AccountError, Unplayed, UnexpectedModelBehavior) as exc:
+    except (LookupError, ValueError, OSError, sqlite3.Error, AccountError, Unplayed, UnexpectedModelBehavior) as exc:
         sys.exit(f"{args.cmd}: {exc}")
     finally:
         await services.llm.aclose()

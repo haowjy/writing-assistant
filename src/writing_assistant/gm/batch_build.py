@@ -1,0 +1,186 @@
+"""Play batches of idea starts into the library using the normal rollout controller."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import time
+from collections import deque
+from collections.abc import Sequence
+from pathlib import Path
+
+from writing_assistant.episode import Episode
+from writing_assistant.episode.library import Library
+from writing_assistant.episode.store import append_jsonl
+from writing_assistant.gm.initial_states import idea_start
+from writing_assistant.gm.propose import KINDS, propose
+from writing_assistant.run import LOG_FILE, Log, situate
+from writing_assistant.run.control import Settings, Work, play_groups
+from writing_assistant.run.directory import Refused
+from writing_assistant.suites import Services
+from writing_assistant.suites.situations import build_world_gate
+
+_ROUND = "build-worlds-"
+_MAX_TOKENS = 8192
+
+
+async def build_worlds(
+    lib: Library, services: Services, endpoints: Sequence[str], *, count: int, split: str,
+    prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
+    skills: Path | None = None, propose_situations: bool = False, export_jsonl: Path | None = None,
+) -> int:
+    """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
+    if count < 1 or concurrency < 1 or not endpoints:
+        raise Refused("build-worlds needs a positive count and concurrency and at least one endpoint")
+    if split not in {"train", "dev"}:
+        raise Refused("build-worlds only generates train or dev worlds")
+    configured = services.llm.endpoints
+    endpoint_slots = {}
+    for endpoint in endpoints:
+        if endpoint not in configured or configured[endpoint]["kind"] not in {"openai", "anthropic"}:
+            raise Refused(f"{endpoint!r}: no chat endpoint with that name in {models}")
+        endpoint_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
+    lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
+    skill_text = skills.read_text(encoding="utf-8").strip() if skills else ""
+    batch_dir = lib.root / "build-worlds" / prefix
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    log = Log(batch_dir / LOG_FILE)
+    recent: deque[str] = deque(maxlen=8)
+    completed: dict[str, str] = {}
+    worlds = [f"{prefix}-{i:03d}" for i in range(count)]
+    slots = asyncio.Semaphore(concurrency)
+
+    def record(world: str, ep: Episode, began: float, *, skipped: bool = False) -> None:
+        gate = build_world_gate(ep)
+        log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
+            endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
+            seconds=round(time.monotonic() - began, 3), **gate)
+        if ep.status == "completed":
+            completed[world] = ep.ep_id
+            # The opening paragraph is the premise the writer was asked to save.
+            premise = next((line.strip() for line in ep.files.get("kb/world.md", "").splitlines()
+                            if line.strip() and not line.lstrip().startswith("#")), "")
+            if premise:
+                recent.append(" ".join(premise.split())[:360])
+
+    pending = []
+    failures = 0
+    with (batch_dir / "run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
+        log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed)
+
+        for i, world in enumerate(worlds):
+            began = time.monotonic()
+            source = f"{world}/build_world"
+            try:
+                attempt, ep = _progress(lib, world, source, split)
+                if ep is not None:
+                    record(world, ep, began, skipped=True)
+                if ep is None or propose_situations:
+                    pending.append((i, world, source, attempt))
+            except Exception as exc:  # a damaged or conflicting world must not stop its neighbors
+                log("failed", world=world, phase="resume", error=f"{type(exc).__name__}: {exc}")
+                failures += 1
+
+        async def one(i: int, world: str, source: str, attempt: int) -> bool:
+            endpoint = endpoints[i % len(endpoints)]
+            model = configured[endpoint]["model"]
+            provenance = {"generator_endpoint": endpoint, "generator_model": model, "skills": skills.name if skills else "none"}
+            async with endpoint_slots[endpoint], slots:
+                began = time.monotonic()
+                phase = "build"
+                try:
+                    if world not in completed:
+                        log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt)
+                        _start(lib, services, world, source, split, seed + i, provenance, skill_text, tuple(recent))
+                        work = Work(world, source, 1, f"{_ROUND}{attempt}")
+                        settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
+                                            models=models, runs=batch_dir / "runs")
+                        groups = await play_groups(lib, [work], settings)
+                        with lib.open(world) as store:
+                            name, = store.rollouts(source, 0, groups[work])
+                            ep = store.load(name)
+                        record(world, ep, began)
+                        if ep.status != "completed":
+                            raise ValueError(ep.failure_reason or ep.status)
+                    if propose_situations:
+                        phase = "propose"
+                        rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
+                                             seed=seed + i, save=True, slots=_proposal_slots(world))
+                        if len(rows) != len(KINDS):
+                            raise ValueError(f"saved {len(rows)} of {len(KINDS)} situations")
+                    return True
+                except Exception as exc:  # retain progress; cancellation still stops the batch
+                    log("failed", world=world, phase=phase, endpoint=endpoint, seconds=round(time.monotonic() - began, 3),
+                        error=f"{type(exc).__name__}: {exc}")
+                    return False
+
+        failures += (await asyncio.gather(*(one(*work) for work in pending))).count(False)
+        if export_jsonl is not None:
+            _export(lib, worlds, completed, export_jsonl)
+        log.finished(completed=len(completed), failed=failures)
+    print(f"{len(completed)}/{count} worlds completed; {failures} with failed work ({batch_dir / LOG_FILE})")
+    return failures
+
+
+def _progress(lib: Library, world: str, source: str, split: str) -> tuple[int, Episode | None]:
+    """Find the completed build, or the first round without a closed attempt."""
+    if not lib.path(world).exists():
+        return 0, None
+    with lib.open(world) as store, store.reading():
+        root = store.load(world)
+        if root.split != split or root.meta.get("initial_state") != "idea" or "generator_endpoint" not in root.meta:
+            raise Refused(f"{world}: existing world is not a generated {split} idea start from build-worlds")
+        attempts = 0
+        for name in store.rollouts(source, 0):
+            ep = store.load(name)
+            if not ep.meta.get("round", "").startswith(_ROUND):
+                continue
+            if ep.status == "completed":
+                return 0, ep
+            if store.is_closed(name):
+                attempts += 1
+        return attempts, None
+
+
+def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int,
+           provenance: dict[str, str], skill_text: str, avoid: Sequence[str]) -> None:
+    if lib.path(world).exists():
+        with lib.open(world) as store:
+            root = store.load(world)
+            if any(root.meta.get(key) != val for key, val in provenance.items()) or root.meta["prime"]["seed"] != seed:
+                raise Refused(f"{world}: resume with its original endpoint, model, skills and seed")
+            if store.is_closed(source):
+                return
+    root, task = idea_start(world, seed=seed, split=split, avoid=avoid)
+    if not lib.path(world).exists():
+        root.meta.update(provenance)
+        lib.create(root)
+    task.payload.update(provenance)
+    task.payload["request"] += "\nStart kb/world.md with a short paragraph stating the premise."
+    if skill_text:
+        task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text
+    with lib.writing(world) as store:
+        situate(store, services, task.suite, task.kind, task.payload, world, name=source)
+
+
+def _proposal_slots(world: str) -> list[str]:
+    return [f"{world}/proposed-{i + 1}" for i in range(len(KINDS))]
+
+
+def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Path) -> None:
+    """Rebuild the export from the library so a rerun never duplicates a row."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w"):
+        pass
+    for world in worlds:
+        if world not in completed:
+            continue
+        with lib.open(world) as store, store.reading():
+            append_jsonl(tmp, (store.load(name).state["task"] for name in
+                               [f"{world}/build_world", *_proposal_slots(world)] if store.is_closed(name)))
+    tmp.replace(path)

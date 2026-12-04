@@ -208,3 +208,70 @@ s2 = [1.0, 3]
 exa = "EXA_API_KEY"
 tavily = "TAVILY_API_KEY"
 serper = "SERPER_API_KEY"
+
+# -- open-weight subjects for generated worlds ---------------------------------------------
+
+[endpoints.or-deepseek-v3]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-chat-v3-0324" # Change to "deepseek/deepseek-v3.2" to use V3.2.
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints.or-gemma-4-31b]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "google/gemma-4-31b-it"
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints.or-qwen3-32b]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3-32b"
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints."or-qwen3.6-27b"]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3.6-27b"
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+# Legacy Nebius model IDs: check the catalog for your account before running.
+# Qwen3-32B was removed from Nebius serverless on 2026-08-31.
+[endpoints.nebius-deepseek-v3]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "deepseek-ai/DeepSeek-V3-0324"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints.nebius-qwen3-32b]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "Qwen/Qwen3-32B"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
+
+[endpoints.nebius-qwen3-235b]
+kind = "openai"
+base_url = "https://api.tokenfactory.nebius.com/v1/"
+model = "Qwen/Qwen3-235B-A22B"
+api_key_env = "NEBIUS_API_KEY"
+local = false
+concurrency = 4
+context_window = 131072
