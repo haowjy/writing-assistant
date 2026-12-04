@@ -59,14 +59,42 @@ TEXT_FIELDS = {name: suite.text_fields for name, suite in SUITES.items()}  # wha
 
 # -- .env and shared setup -----------------------------------------------------------------
 
-def load_dotenv(path: Path) -> None:
-    """KEY=VALUE lines into the environment, never overriding what is already set."""
-    if not path.exists():
+def _common_repo_dotenv(start: Path) -> Path | None:
+    """Resolve the main checkout's `.env` when running inside a git worktree."""
+    dotgit = start.resolve() / ".git"
+    if not dotgit.is_file():
+        return None
+    line = dotgit.read_text().strip()
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = Path(line.removeprefix("gitdir:").strip())
+    if not gitdir.is_absolute():
+        gitdir = (dotgit.parent / gitdir).resolve()
+    commondir_file = gitdir / "commondir"
+    if not commondir_file.is_file():
+        return None
+    common = (gitdir / commondir_file.read_text().strip()).resolve()
+    return common.parent / ".env"
+
+
+def _apply_dotenv(path: Path) -> None:
+    if not path.is_file():
         return
     for line in path.read_text().splitlines():
         key, sep, value = line.strip().removeprefix("export ").partition("=")
-        if sep and key and not key.startswith("#"):
-            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+        name = key.strip()
+        cleaned = value.strip().strip("'\"")
+        if sep and name and not name.startswith("#") and cleaned and not os.environ.get(name):
+            os.environ[name] = cleaned
+
+
+def load_dotenv(path: Path) -> None:
+    """Load non-empty KEY=VALUE lines into the environment without overriding set values."""
+    _apply_dotenv(path)
+    if not path.is_absolute():
+        fallback = _common_repo_dotenv(path.parent)
+        if fallback and fallback != path.resolve():
+            _apply_dotenv(fallback)
 
 
 # -- run -----------------------------------------------------------------------------------
