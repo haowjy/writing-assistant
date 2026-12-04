@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from writing_assistant.corpus.release import may_leave
 from writing_assistant.episode import Episode
 from writing_assistant.episode.store import Task
+from writing_assistant.suites.situations.rebuild_kb import KB_EXEMPT
 from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
 
 if TYPE_CHECKING:
@@ -19,8 +20,8 @@ BUILD_REQUEST = (
 )
 REBUILD_REQUEST = (
     "Build a knowledge base under kb/ from the manuscript. Record people and aliases, relationships, "
-    "the timeline, rules, open threads, and who knows what. Cite chapters, distinguish settled facts "
-    "from open questions and interpretation, and explain how the notes are organized. "
+    "the timeline, rules, open threads, and who knows what. Cite chapters and distinguish settled facts "
+    f"from open questions. Put interpretation and the note on organization in {KB_EXEMPT}. "
     "Leave the manuscript unchanged. Call conversation_end after saving the notes."
 )
 

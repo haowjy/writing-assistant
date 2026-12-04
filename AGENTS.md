@@ -429,6 +429,9 @@ rollout, `sample --use <rubric> --worlds NAME [--runs DIR]` turns each scored fi
 a yes/no item: the question states the judge's score and what it cited, the evidence is
 the stored judge calls, and "yes" agrees with the score. Label files are not committed.
 
+For damaged-copy ladders and the three-excerpt rebuild probe, see
+[offline calibration](docs/offline-calibration.md). A test-split world never enters them.
+
 Project knowledge lives in the Meridian KB, not in this repo: run `meridian context --name kb`
 and start at its `index.md` (goals, vocabulary, evaluation principles, training lessons). Work
 items and their decisions are under `meridian context --name work`.
