@@ -1,12 +1,13 @@
+import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { useState } from "react"
+import { useDeferredValue, useState } from "react"
 
-import { ErrorTarget, GateBadge, SummaryPage, actionClass } from "@/components/summary-ui"
+import { ErrorTarget, GateBadge, Page, Pending, SummaryPage, actionClass } from "@/components/summary-ui"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import type { SummaryError } from "@/lib/api"
+import { errorsQuery, type SummaryError } from "@/lib/api"
 import { relativeTime } from "@/lib/view"
 import { worldsRoute } from "@/router"
 
@@ -81,35 +82,42 @@ export function WorldsScreen() {
 
 const phases = ["build", "gate", "propose", "rollout", "train"] as const
 
+const PAGE = 100
+
 export function ErrorsScreen() {
   const [phase, setPhase] = useState("")
   const [search, setSearch] = useState("")
-  return <SummaryPage title="Errors">{(data, updatedAt) => {
-    const q = search.trim().toLowerCase()
-    const errors = data.errors.filter((e) => (!phase || phase === e.phase) &&
-      (!q || `${e.world ?? e.run ?? e.source} ${e.summary}`.toLowerCase().includes(q)),
-    )
-    return (
-      <>
-        <div className="flex flex-wrap gap-2">
-          <select className={selectClass} aria-label="Error phase" value={phase} onChange={(e) => setPhase(e.target.value)}>
-            <option value="">All phases ({data.errors.length})</option>
-            {phases.map((p) => <option key={p} value={p}>{p} ({data.errors.filter((e) => e.phase === p).length})</option>)}
-          </select>
-          <Input className="w-64 max-w-full" aria-label="Search errors" placeholder="Search by source or error" value={search} onChange={(e) => setSearch(e.target.value)} />
-        </div>
-        {errors.length ? (
+  const [limit, setLimit] = useState(PAGE)
+  const q = useDeferredValue(search.trim())
+  const { data, error, refetch, dataUpdatedAt } = useQuery(errorsQuery({ phase, q, limit }))
+  const all = data ? Object.values(data.by_phase).reduce((sum, n) => sum + n, 0) : 0
+  return (
+    <Page title="Errors">
+      <div className="flex flex-wrap gap-2">
+        <select className={selectClass} aria-label="Error phase" value={phase} onChange={(e) => { setPhase(e.target.value); setLimit(PAGE) }}>
+          <option value="">All phases ({all})</option>
+          {phases.map((p) => <option key={p} value={p}>{p} ({data?.by_phase[p] ?? 0})</option>)}
+        </select>
+        <Input className="w-64 max-w-full" aria-label="Search errors" placeholder="Search by source or error" value={search} onChange={(e) => { setSearch(e.target.value); setLimit(PAGE) }} />
+      </div>
+      {!data ? <Pending what="the errors" error={error} retry={() => void refetch()} /> : data.errors.length ? (
+        <>
           <ul className="divide-y rounded-lg border bg-card">
-            {errors.map((error) => <ErrorRow error={error} key={error.id} now={updatedAt} />)}
+            {data.errors.map((error) => <ErrorRow error={error} key={error.id} now={dataUpdatedAt} />)}
           </ul>
-        ) : (
-          <p className="rounded-lg border px-4 py-5 text-sm text-muted-foreground">
-            {data.errors.length ? "No errors match these filters." : "All clear. No errors recorded."}
-          </p>
-        )}
-      </>
-    )
-  }}</SummaryPage>
+          {data.errors.length < data.total && (
+            <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + PAGE)}>
+              Show {Math.min(PAGE, data.total - data.errors.length)} more of {data.total.toLocaleString()}
+            </Button>
+          )}
+        </>
+      ) : (
+        <p className="rounded-lg border px-4 py-5 text-sm text-muted-foreground">
+          {all ? "No errors match these filters." : "All clear. No errors recorded."}
+        </p>
+      )}
+    </Page>
+  )
 }
 
 function ErrorRow({ error, now }: { error: SummaryError; now: number }) {

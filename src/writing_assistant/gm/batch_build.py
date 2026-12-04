@@ -85,14 +85,17 @@ async def build_worlds(
         raise Refused("--meld-best-of needs --rewrite-endpoints")
     propose_situations = propose_situations or propose_endpoint is not None
     configured = services.llm.endpoints
-    endpoint_slots = {}
+    # Builds in flight per endpoint, up to its `concurrency`: a build is one long conversation,
+    # and more of them than the server has slots would take turns evicting each other's prompt
+    # cache. Every request, a build's or not, is capped per endpoint by the shared client.
+    build_slots = {}
     chat_endpoints = {*endpoints, *rewrite_endpoints}
     if propose_endpoint is not None:
         chat_endpoints.add(propose_endpoint)
     for endpoint in sorted(chat_endpoints):
         if endpoint not in configured or configured[endpoint]["kind"] not in {"openai", "anthropic"}:
             raise Refused(f"{endpoint!r}: no chat endpoint with that name in {models}")
-        endpoint_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
+        build_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
     if embed_endpoint and configured.get(embed_endpoint, {}).get("kind") != "openai-embeddings":
         raise Refused(f"{embed_endpoint!r}: no embedding endpoint with that name in {models}")
     lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
@@ -153,30 +156,28 @@ async def build_worlds(
         vectors: list[ndarray] = []
         if embed_endpoint and saved_requests:
             vectors.extend(await services.llm.embed(saved_requests, endpoint=embed_endpoint))
-        diversity_lock = asyncio.Lock()
 
         async def rewrite(i: int, prime: dict, world_depth: str, files: dict[str, str], original_request: str) -> tuple[str, dict]:
             request = original_request
             if not rewrite_endpoints and not embed_endpoint:
                 return request, {}
-            from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
+            from writing_assistant.gm.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
 
             for attempt in range(3 if rewrite_endpoints else 1):
                 stamp = {}
                 if rewrite_endpoints:
                     writer = rewrite_endpoints[(i + attempt) % len(rewrite_endpoints)]
-                    async with endpoint_slots[writer]:
-                        request, stamp = await rewrite_author_prompt(
-                            services.llm, writer, prime, depth=world_depth, seed=seed + i + attempt * count,
-                            research_files=tuple(files), request=original_request, meld_best_of=meld_best_of, meld_scorer=meld_scorer,
-                        )
+                    request, stamp = await rewrite_author_prompt(
+                        services.llm, writer, prime, depth=world_depth, seed=seed + i + attempt * count,
+                        research_files=tuple(files), request=original_request, meld_best_of=meld_best_of, meld_scorer=meld_scorer,
+                    )
                 if not embed_endpoint:
                     return request, stamp
-                async with diversity_lock:
-                    diverse, vector = await prompt_is_diverse(services.llm, embed_endpoint, request, vectors)
-                    if diverse:
-                        vectors.append(vector)
-                        return request, stamp
+                vector = await embed_prompt(services.llm, embed_endpoint, request)
+                # No await between the compare and the append: no other start slips in between.
+                if prompt_is_diverse(vector, vectors):
+                    vectors.append(vector)
+                    return request, stamp
             raise Refused("author request is too similar to another start in this batch")
 
         async def one(i: int, world: str, source: str, attempt: int) -> bool:
@@ -218,9 +219,9 @@ async def build_worlds(
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
-                        async with endpoint_slots[endpoint]:
+                        async with build_slots[endpoint]:
                             groups = await play_groups(lib, [work], settings, grant_tools=builder_tools,
-                                                       before_close=_finish_build,
+                                                       before_close=_finish_build, client=services.llm,
                                                        after_push=after_push if propose_situations and propose_endpoint is None else None)
                         if world not in completed:
                             with lib.open(world) as store:
@@ -232,9 +233,8 @@ async def build_worlds(
                     if propose_situations:
                         phase = "propose"
                         if situation_count is None:
-                            async with endpoint_slots[gm_endpoint]:
-                                rows = await propose(lib, world, completed[world], services, gm_endpoint, len(KINDS),
-                                                     seed=world_seed, save=True, slots=_proposal_slots(world))
+                            rows = await propose(lib, world, completed[world], services, gm_endpoint, len(KINDS),
+                                                 seed=world_seed, save=True, slots=_proposal_slots(world))
                             situation_count = len(rows)
                         if not situation_count:
                             raise ValueError(f"saved no situations at {completed[world]}")
@@ -359,8 +359,11 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
                         request=root.meta.get("build_request", task.payload["request"]))
     if skill_text:
         task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text
-    with lib.writing(world) as store:
-        situate(store, services, task.suite, task.kind, task.payload, world, name=source)
+    def save() -> None:
+        with lib.writing(world) as store:
+            situate(store, services, task.suite, task.kind, task.payload, world, name=source)
+
+    await asyncio.to_thread(save)  # the world's write lock can be held elsewhere for up to 60 s
     return mode, depth
 
 

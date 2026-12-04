@@ -1,7 +1,12 @@
+import { useQuery } from "@tanstack/react-query"
+import { useState } from "react"
+
 import { RolloutLink, SummaryPage, WandbLink, rowClass } from "@/components/summary-ui"
 import { SparklineChart } from "@/components/training-chart"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { trainingStepsQuery } from "@/lib/api"
 import { fmt, rolloutTitle } from "@/lib/view"
 import { trainingRoute } from "@/router"
 
@@ -44,26 +49,45 @@ export function TrainingScreen() {
             </ul>
           ) : <p className="text-sm text-muted-foreground">No training rollouts linked.</p>}
         </section>
-        <section className="space-y-2">
-          <h2 className="text-sm font-semibold">Steps</h2>
-          {run.steps.length ? (
-            <div className="max-h-96 overflow-auto rounded-lg border bg-card">
-              <Table>
-                <TableHeader>
-                  <TableRow>{["Step", "Loss", "Reward", "KL"].map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow>
-                </TableHeader>
-                <TableBody>
-                  {run.steps.toReversed().map((s) => (
-                    <TableRow key={s.step} className="font-mono tabular-nums">
-                      <TableCell>{s.step}</TableCell><TableCell>{fmt(s.loss)}</TableCell><TableCell>{fmt(s.reward)}</TableCell><TableCell>{fmt(s.kl)}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          ) : <p className="text-sm text-muted-foreground">No metrics recorded yet.</p>}
-        </section>
+        <Steps run={run.name} count={run.step_count} />
       </>
     )
   }}</SummaryPage>
+}
+
+const PAGE = 200
+
+/** the latest steps, a page more at a time: a long run has tens of thousands */
+function Steps({ run, count }: { run: string; count: number }) {
+  const [limit, setLimit] = useState(PAGE)
+  const { data, error } = useQuery(trainingStepsQuery(run, limit))
+  return (
+    <section className="space-y-2">
+      <h2 className="text-sm font-semibold">Steps <span className="font-normal text-muted-foreground">({count.toLocaleString()})</span></h2>
+      {error ? <p role="alert" className="text-sm text-destructive">Could not load the steps. {error.message}</p> :
+        !count ? <p className="text-sm text-muted-foreground">No metrics recorded yet.</p> : data && (
+          <div className="max-h-96 overflow-auto rounded-lg border bg-card">
+            <Table>
+              <TableHeader>
+                <TableRow>{["Step", "Loss", "Reward", "KL"].map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.steps.map((s) => (
+                  <TableRow key={s.step} className="font-mono tabular-nums">
+                    <TableCell>{s.step}</TableCell><TableCell>{fmt(s.loss)}</TableCell><TableCell>{fmt(s.reward)}</TableCell><TableCell>{fmt(s.kl)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {data.steps.length < data.total && (
+              <div className="border-t p-2 text-center">
+                <Button variant="ghost" size="xs" onClick={() => setLimit((n) => n + PAGE)}>
+                  Show {Math.min(PAGE, data.total - data.steps.length)} earlier steps
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+    </section>
+  )
 }

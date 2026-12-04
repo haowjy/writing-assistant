@@ -409,14 +409,15 @@ export type SummaryTrainingStep = {
   loss: number | null
   reward: number | null
   kl: number | null
-  metrics: Record<string, number>
 }
 
 export type SummaryTraining = {
   name: string
   path: string
   status: "completed" | "running" | "failed"
+  /** the curve: at most ~480 steps, each bucket's lowest and highest values kept */
   steps: SummaryTrainingStep[]
+  step_count: number
   latest: SummaryTrainingStep | null
   wandb_url: string | null
   total_steps: number | null
@@ -437,11 +438,15 @@ export type SummaryError = {
   at: string | null
 }
 
+export type ErrorPhase = SummaryError["phase"]
+
 export type SummaryResponse = {
   library: string
   worlds: SummaryWorld[]
   training: SummaryTraining[]
-  errors: SummaryError[]
+  /** the latest few, `detail` cut short; `errorsQuery` pages through them all */
+  recent_errors: SummaryError[]
+  errors_by_phase: Partial<Record<ErrorPhase, number>>
   wandb_url: string | null
   current_rollout: SummaryRollout | null
   latest_rollouts: SummaryRollout[]
@@ -452,6 +457,8 @@ export type SummaryResponse = {
     worlds_passed: number
     situations_total: number
     errors_total: number
+    /** errors stamped within a day of the server's clock */
+    errors_day: number
   }
 }
 
@@ -461,7 +468,50 @@ export const summaryQuery = queryOptions({
   refetchInterval: 30_000,
 })
 
-export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => get<WorldSummary[]>("worlds", {}) })
+/** what the app bar shows on every screen: small enough to poll */
+export const countsQuery = queryOptions({
+  queryKey: ["counts"],
+  queryFn: () => get<{ library: string; errors_total: number }>("counts", {}),
+  refetchInterval: 30_000,
+})
+
+export type ErrorsPage = {
+  /** errors matching every filter */
+  total: number
+  /** errors of the world asked for (all worlds when none), by phase, before the phase and search filters */
+  by_phase: Partial<Record<ErrorPhase, number>>
+  offset: number
+  errors: SummaryError[]
+}
+
+export const errorsQuery = (filters: { world?: string; phase?: string; q?: string; limit?: number }, enabled = true) =>
+  queryOptions({
+    queryKey: ["errors", filters.world ?? "", filters] as const,
+    queryFn: () =>
+      get<ErrorsPage>("errors", {
+        world: filters.world,
+        phase: filters.phase || undefined,
+        q: filters.q || undefined,
+        limit: filters.limit ? String(filters.limit) : undefined,
+      }),
+    // keep the list on screen while a search or a longer page loads, not another world's
+    placeholderData: (previous, query) => (query?.queryKey[1] === (filters.world ?? "") ? previous : undefined),
+    refetchInterval: 30_000,
+    enabled,
+  })
+
+export type TrainingPage = { name: string; total: number; offset: number; steps: SummaryTrainingStep[] }
+
+/** a run's latest `limit` steps, latest first */
+export const trainingStepsQuery = (run: string, limit: number) =>
+  queryOptions({
+    queryKey: ["training", run, limit],
+    queryFn: () => get<TrainingPage>("training", { run, limit: String(limit) }),
+    placeholderData: (previous, query) => (query?.queryKey[1] === run ? previous : undefined),
+    refetchInterval: 30_000,
+  })
+
+export const worldsQuery = queryOptions({ queryKey: ["worlds"], queryFn: () => get<SummaryWorld[]>("worlds", {}) })
 
 export const worldQuery = (world: string, judges?: string) =>
   queryOptions({

@@ -16,7 +16,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useTheme } from "@/lib/theme"
-import { summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
+import { countsQuery, errorsQuery, summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
 import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
@@ -55,7 +55,7 @@ const tabs = [
 ] as const
 
 function AppBar({ onJump }: { onJump: () => void }) {
-  const { data, isFetching } = useQuery(summaryQuery)
+  const { data, isFetching } = useQuery(countsQuery)
   const client = useQueryClient()
   const { resolved, set } = useTheme()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
@@ -72,8 +72,8 @@ function AppBar({ onJump }: { onJump: () => void }) {
             >
               {label}
               {to === "/errors" && data && (
-                <span className={`rounded-full px-1.5 font-mono text-xs ${data.counts.errors_total ? "bg-destructive/10 text-red-700 dark:text-red-300" : "bg-muted"}`}>
-                  {data.counts.errors_total}
+                <span className={`rounded-full px-1.5 font-mono text-xs ${data.errors_total ? "bg-destructive/10 text-red-700 dark:text-red-300" : "bg-muted"}`}>
+                  {data.errors_total}
                 </span>
               )}
             </Link>
@@ -121,6 +121,8 @@ function AppBar({ onJump }: { onJump: () => void }) {
 function SummaryJump({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const navigate = useNavigate()
   const { data } = useQuery({ ...summaryQuery, enabled: open })
+  const { data: errors } = useQuery(errorsQuery({ limit: 100 }, open))
+  const worldErrors = (errors?.errors ?? []).filter((e) => e.world).slice(0, 20)
 
   const go = (f: () => void) => {
     onOpenChange(false)
@@ -156,12 +158,9 @@ function SummaryJump({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
             </CommandGroup>
           )}
 
-          {data && data.errors.some((e) => e.world) && (
+          {worldErrors.length > 0 && (
             <CommandGroup heading="Errors">
-              {data.errors
-                .filter((e) => e.world)
-                .slice(0, 20)
-                .map((e) => (
+              {worldErrors.map((e) => (
                   <CommandItem
                     key={e.id}
                     value={`error ${e.source} ${e.kind} ${e.world ?? ""} ${e.summary}`}

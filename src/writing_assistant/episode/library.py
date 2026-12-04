@@ -192,8 +192,10 @@ class Library:
         `checkpoints`, `scores`), all zeros when the world held everything. `names` None:
         every closed episode and every start `src` lists. An open episode is refused by
         name, and so is a segment whose root is not the world's: the world is the one the
-        first name's root names. `src` is read in one read transaction (a live run may be
-        writing it), so the names and what is copied are one state of it. `scores=False`
+        first name's root names. A closed episode and its chain never change, so `src` is
+        read twice, briefly: for the names, then for the copy once the world is held. While
+        it waits for the world (a restore, another writer) it holds no read of `src`, whose
+        writer, in a run store's rollback mode, would wait for that read to end. `scores=False`
         leaves the score rows behind and reads none (the controller, which only plays)."""
         with src.reading():
             names = [*src.names(), *src.starts()] if names is None else names
@@ -204,11 +206,11 @@ class Library:
                 raise ValueError(f"{src.path}: {', '.join(still_open)} cannot be pushed: not a closed episode of this store")
             roots = {name: src.chain(name)[0] for name in names}
             world = src.root_of(names[0])
-            with self.writing(world) as store:
-                root = _root(store)[0]
-                if foreign := [name for name, seg in roots.items() if seg != root]:
-                    raise ValueError(f"{', '.join(foreign)}: not of the world {world!r}; one push goes to one world")
-                return src.copy(names, store, scores)
+        with self.writing(world) as store:
+            root = _root(store)[0]
+            if foreign := [name for name, seg in roots.items() if seg != root]:
+                raise ValueError(f"{', '.join(foreign)}: not of the world {world!r}; one push goes to one world")
+            return src.copy(names, store, scores)
 
     # -- keeping a world whole ---------------------------------------------------------------
 

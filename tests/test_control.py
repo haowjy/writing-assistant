@@ -144,3 +144,34 @@ def test_a_test_world_is_played_only_on_the_second_flag_and_each_use_is_logged(w
     assert [(u["world"], u["split"], u["work"]) for u in uses] == [("held", "test", 1), ("held", "test", 2)]
     with world.open("held") as home:
         assert sorted(g["size"] for g in home.groups().values() if g["played"]) == [1, 2, 2]
+
+
+async def test_play_groups_plays_on_the_callers_client(world, monkeypatch):
+    monkeypatch.setattr(directory, "LLMClient", lambda models: pytest.fail("play_groups built a client of its own"))
+    await play_groups(world, [Work("sel", "sel/s1", 2)], world.settings, client=world.llm)
+    assert world.llm.requests
+
+
+async def test_a_sharing_client_keeps_the_endpoint_cap_and_counts_its_own_spend(monkeypatch):
+    """What play_groups is given a batch's client for: gemma-4-26b's `concurrency = 2` holds
+    across both clients, and each run directory records only its own calls."""
+    from writing_assistant.episode import CallRecord
+    from writing_assistant.llm import client as module
+
+    flight = {"now": 0, "most": 0}
+
+    async def adapter(http, ep, headers, messages, temperature, max_tokens, **options):
+        flight["now"] += 1
+        flight["most"] = max(flight["most"], flight["now"])
+        await asyncio.sleep(0.01)
+        flight["now"] -= 1
+        return CallRecord(endpoint="", response="ok", usage={"cost_usd": 1.0})
+
+    monkeypatch.setattr(module, "_openai_compat", adapter)
+    batch = module.LLMClient(MODELS_TOML)
+    run = batch.sharing()
+    call = {"endpoint": "gemma-4-26b", "temperature": 0, "max_tokens": 1}
+    await asyncio.gather(*(client.chat([], **call) for client in [batch, run] * 4))
+    assert flight["most"] == 2
+    assert batch.spent == run.spent == {"gemma-4-26b": 4.0}
+    await batch.aclose()

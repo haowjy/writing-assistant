@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import random
@@ -287,7 +288,7 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                 _dropped(log, at, kind, row.payload["title"], reason, row)
                 continue
             if save:
-                row = _save(lib, world, services, ep, row)
+                row = await asyncio.to_thread(_save, lib, world, services, ep, row)
             used.add(row.task_id)
             batch[row.task_id] = _summary(row)
             rows.append(row)
@@ -353,7 +354,7 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
                 failed[kind] = reason
                 _dropped(log, at.ep_id, kind, row.payload["title"], reason, row)
                 continue
-            row = _save(lib, world, services, at, row)
+            row = await asyncio.to_thread(_save, lib, world, services, at, row)
             batch[row.task_id] = _summary(row)
             rows.append(row)
         return failed
@@ -375,6 +376,7 @@ async def _blocker(services: Services, endpoint: str, at: Episode, row: Task, co
 
 
 def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:
+    """Run in a thread: the world's write lock can be held elsewhere for up to 60 s."""
     with lib.writing(world) as store:
         stored, = situate(store, services, row.suite, row.kind, row.payload, at.ep_id, name=row.task_id)
     return Task(**stored.state["task"])

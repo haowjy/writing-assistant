@@ -11,7 +11,7 @@ function extractSeries(
 ): SeriesPoint[] {
   const out: SeriesPoint[] = []
   for (const s of steps) {
-    const v = s[key] ?? s.metrics?.[key]
+    const v = s[key]
     if (typeof v === "number" && Number.isFinite(v)) {
       out.push({ step: s.step, value: v })
     }
@@ -94,9 +94,7 @@ export function SparklineChart({
               if (stats.coords.length <= 1) return
               const rect = e.currentTarget.getBoundingClientRect()
               const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-              const x = frac * W
-              const nearest = stats.coords.findIndex((c, i) => i === stats.coords.length - 1 || x < (c.x + stats.coords[i + 1].x) / 2)
-              setHoverIdx(nearest)
+              setHoverIdx(nearestIndex(stats.coords, frac * W))
             }}
           >
             <line
@@ -142,4 +140,17 @@ export function SparklineChart({
       )}
     </div>
   )
+}
+
+/** the index of the point nearest `x` in points sorted by x */
+function nearestIndex(coords: { x: number }[], x: number): number {
+  let lo = 0
+  let hi = coords.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (coords[mid + 1].x <= x) lo = mid + 1
+    else hi = mid
+  }
+  // coords[lo].x <= x < coords[lo + 1].x, unless x lies before the first point
+  return lo + 1 < coords.length && x - coords[lo].x > coords[lo + 1].x - x ? lo + 1 : lo
 }

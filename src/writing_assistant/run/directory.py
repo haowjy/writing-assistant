@@ -34,10 +34,11 @@ class Refused(ValueError):
     """A run that may not start as asked. The message is for the person at the command line."""
 
 
-def services_for(models: Path, profile: str) -> Services:
-    """What a run or a judging pass reaches models, judges and the corpus through. `none` is
-    the profile with no judge at all: what anything that only plays is given."""
-    client = LLMClient(models)
+def services_for(models: Path, profile: str, client: LLMClient | None = None) -> Services:
+    """What a run or a judging pass reaches models, judges and the corpus through, over
+    `client` when given. `none` is the profile with no judge at all: what anything that only
+    plays is given."""
+    client = client or LLMClient(models)
     if profile not in client.config["judges"]:
         raise Refused(f"no [judges.{profile}] in {models}; it has {sorted(client.config['judges'])}")
     judges = judges_from(client, profile)

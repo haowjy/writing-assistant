@@ -6,6 +6,7 @@ The local_only guard refuses to send local_dev text to hosted endpoints.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -112,6 +113,15 @@ class LLMClient:
             async with self._slot(endpoint):
                 rows += await _openai_embeddings(self._client(), ep, self._headers(ep), texts[i : i + EMBED_BATCH])
         return np.asarray(rows, dtype=np.float32).reshape(len(texts), -1) if rows else np.zeros((0, 0), np.float32)
+
+    def sharing(self) -> LLMClient:
+        """A client on this one's connections and per-endpoint request caps that counts its
+        own spend: how one batch keeps `concurrency` global while each run directory records
+        what its calls cost. The connections are closed by closing this one, never the other."""
+        self._client(), self.agent_http()  # made now, so both clients hold the same ones
+        other = copy.copy(self)
+        other.spent, other.served = {}, {}
+        return other
 
     async def aclose(self) -> None:
         if self._http is not None:

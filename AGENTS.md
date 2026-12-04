@@ -159,10 +159,22 @@ The Python tests do not need the page built; `view` refuses to start without it.
 The Rollout Viewer opens the Dashboard and discovers every library world by default.
 `--world NAME` limits that list and prints a link directly to World Detail when given one
 world. The Dashboard reads store listings and logs rather than episode histories, and counts
-nonblank rows in top-level library JSONL exports. Opening a world loads its rollouts;
-inspecting a call opens only its episode.
+nonblank rows in top-level library JSONL exports. Opening a world loads each closed rollout
+once for the life of the server (a closed episode never changes) and lists it from that
+digest after; a push loads only what it added. Inspecting a call opens only its episode.
 
-Training reads JSONL under `runs/` and `<library>/training/` (or paths named with `--train`).
+The server answers on several threads (`ThreadingHTTPServer`); every cache in `World`,
+`Logs` and `Summary` is read and swapped under its owner's lock. Every log it reads is
+append-only JSONL and is read from the byte offset where the last read stopped (from the
+start again if the file shrank or its inode changed). `/api/summary` is what the page polls
+and stays small: each training curve downsampled to about 480 steps (each bucket's lowest
+and highest values kept), error counts and the latest five errors. The full lists are paged:
+`/api/errors` (`world`, `phase`, `q`, `limit`, `offset`) and `/api/training` (`run`,
+`limit`, `offset`, latest step first). The app bar polls `/api/counts`. A training run keeps
+only `loss`, `reward` and `kl` per step; other metrics in a row are not shown.
+
+Training reads `metrics.jsonl` under `<library>/training/` and every JSONL a `--train` path
+names (a file, or every `*.jsonl` under a directory).
 Log a `wandb_url` in a metrics row or sibling `run.json`; `--wandb-url` overrides the link for
 the run on the Dashboard. To link a stored rollout from training, log `current_rollout` with
 `world` and `ep_id` in a metrics row.
@@ -332,6 +344,11 @@ uv run wa-bench view --world alder-quay                                        #
   chat endpoints and favors rough notes or rambling messages over polished paragraphs.
   Authors and builders can keep, drop or mix the hints; they're not requirements.
   `--embed-endpoint` checks new author requests against others in the batch.
+  Every request of a batch (builds, rewrites, proposals) goes through one `LLMClient`
+  (`play_groups(client=...)`, `LLMClient.sharing`), so an endpoint's `concurrency` in
+  models.toml caps requests in flight across the whole batch. Builds hold an endpoint
+  slot for their whole conversation (at most `concurrency` builds per endpoint, so they
+  don't evict each other's prompt cache); rewrites, MELD scoring and proposals hold none.
   With `--rewrite-endpoints`, `--meld-best-of N` (N > 1) keeps the lowest-scoring
   local MELD rewrite out of N candidates. Saved starts record the score and candidate
   count in `meta["prompt_rewrite"]`. Cache the model with

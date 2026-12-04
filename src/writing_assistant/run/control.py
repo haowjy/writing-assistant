@@ -32,7 +32,7 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.segments import STORE_FILE, Store
 from writing_assistant.episode.tools import ToolFactory
 from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
-from writing_assistant.llm.client import AccountError
+from writing_assistant.llm.client import AccountError, LLMClient
 from writing_assistant.run import LOG_FILE, Binding, EpisodeHook, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
 from writing_assistant.run.directory import Refused, identity, open_run, record_usage, services_for
 from writing_assistant.suites import Services
@@ -77,7 +77,7 @@ class Unplayed(RuntimeError):
 
 async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
                       grant_tools: ToolFactory | None = None, before_close: EpisodeHook | None = None,
-                      after_push: EpisodeHook | None = None) -> dict[Work, str]:
+                      after_push: EpisodeHook | None = None, client: LLMClient | None = None) -> dict[Work, str]:
     """Play every group of `work` into the library and return each one's group id. Members
     the library's run directory already holds closed are not played again; open ones are
     continued. A group still short after a second pass over what is missing raises
@@ -86,8 +86,10 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
     logged with it. An account the host refuses stops everything (`AccountError`).
     `grant_tools` adds run-local tools without granting them to later rollouts of the episode.
     `before_close` runs after play while the episode is still writable. `after_push` runs
-    only for newly closed episodes, with their sessions still available."""
-    services = services_for(settings.models, "none")
+    only for newly closed episodes, with their sessions still available. `client`: the
+    caller's, whose connections and per-endpoint request caps every call here then shares
+    (`LLMClient.sharing`); else one of its own."""
+    services = services_for(settings.models, "none", client.sharing() if client else None)
     try:
         cast = cast_from(services.llm.config, settings.cast) if settings.cast else {}
         groups: dict[Work, str] = {}
@@ -110,7 +112,8 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
             groups |= await _play(lib, world, suite, split, sources, cast, services, settings, grant_tools, before_close, after_push)
         return groups
     finally:
-        await services.llm.aclose()
+        if client is None:
+            await services.llm.aclose()
 
 
 async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[Work, Episode], cast: dict[str, str],
@@ -130,9 +133,14 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
     log("started", cmd="run --world", world=world, run_dir=str(run_dir), endpoint=settings.endpoint, code=code_version(),
         groups={g: {"source": w.source, "round": w.round, "size": w.rollouts} for w, g in groups.items()})
 
-    def push(names: list[str]) -> None:
-        if lib.push(store, names, scores=False)["episodes"]:
+    def push(src: Store, names: list[str]) -> None:
+        if lib.push(src, names, scores=False)["episodes"]:
             log("pushed", world=world, ep_ids=names)
+
+    def push_apart(names: list[str]) -> None:
+        # On a connection of its own: the run's belongs to the event loop's thread.
+        with Store(run_dir / STORE_FILE, readonly=True) as own:
+            push(own, names)
 
     try:
         with run_info(run_dir) as info:
@@ -157,7 +165,9 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
             print(f"{run_dir}: {left} of {asked} rollouts to play", flush=True)
 
             async def closed(ep: Episode, binding: Binding) -> None:
-                push([ep.ep_id])
+                # Off the event loop: the world's write lock can be held by another process for
+                # up to the store's 60 s timeout, and every stream in the process would wait.
+                await asyncio.to_thread(push_apart, [ep.ep_id])
                 if after_push is not None:
                     await after_push(ep, binding)
 
@@ -178,7 +188,7 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
             # this call's groups: the directory keeps every rollout it ever played.
             if closed := [name for w, source in sources.items() for name in store.rollouts(source.ep_id, 0, groups[w])
                           if store.is_closed(name)]:
-                push(closed)
+                push(store, closed)
             record_usage(run_dir, services)
             log.finished(short=sorted(ep.ep_id for eps in short.values() for ep in eps))
         finally:

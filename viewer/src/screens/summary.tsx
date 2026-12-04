@@ -40,7 +40,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
   const { counts } = data
   const run = data.training[0]
   const latest = run?.latest
-  const errorDay = data.errors.filter((e) => e.at && Date.parse(e.at) >= now - 86_400_000).length
+  const errorDay = counts.errors_day
   const recentWorlds = data.worlds
     .filter((world) => !batch || world.batch === batch)
     .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? "")).slice(0, 4)
@@ -86,9 +86,9 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
         <Panel title="Recent Errors (last 3)" action={counts.errors_total > 0 &&
           <Link to="/errors" className={actionClass}>View all {counts.errors_total} →</Link>
         }>
-          {data.errors.length ? (
+          {data.recent_errors.length ? (
             <ul className="divide-y">
-              {data.errors.slice(0, 3).map((error) => (
+              {data.recent_errors.slice(0, 3).map((error) => (
                 <li key={error.id}>
                   <ErrorTarget error={error} className={rowClass}>
                     <span className="min-w-0 flex-1 truncate" title={error.summary}>

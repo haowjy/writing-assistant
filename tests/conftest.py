@@ -78,6 +78,9 @@ class FakeLLM:
     async def aclose(self) -> None:
         pass
 
+    def sharing(self) -> FakeLLM:
+        return self
+
     def _next(self, endpoint: str) -> Reply:
         queue = self.replies[endpoint] if isinstance(self.replies, dict) else self.replies
         if not queue:

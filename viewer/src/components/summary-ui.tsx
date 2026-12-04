@@ -11,19 +11,31 @@ import { cn } from "@/lib/utils"
 export const rowClass = "flex min-w-0 items-center gap-3 px-2 py-2 text-sm hover:bg-muted/60 focus-visible:bg-muted/60"
 export const actionClass = "shrink-0 rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground hover:underline"
 
-export function SummaryPage({ title, children }: { title: string; children: (data: SummaryResponse, updatedAt: number) => ReactNode }) {
-  const { data, isPending, error, refetch, dataUpdatedAt } = useQuery(summaryQuery)
+export function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
     <main className="mx-auto w-full max-w-[1380px] space-y-4 px-4 py-4 sm:px-6 sm:py-5">
       <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-      {isPending ? <Skeleton className="h-52 w-full" /> :
-        !data ? (
-          <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md border p-4 text-sm">
-            <span>Could not load the library. {error?.message}</span>
-            <Button variant="outline" size="sm" onClick={() => void refetch()}>Retry</Button>
-          </div>
-        ) : children(data, dataUpdatedAt)}
+      {children}
     </main>
+  )
+}
+
+/** a skeleton while the first answer loads, then the failure with a retry */
+export function Pending({ what, error, retry }: { what: string; error: Error | null; retry: () => void }) {
+  return error ? (
+    <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md border p-4 text-sm">
+      <span>Could not load {what}. {error.message}</span>
+      <Button variant="outline" size="sm" onClick={retry}>Retry</Button>
+    </div>
+  ) : <Skeleton className="h-52 w-full" />
+}
+
+export function SummaryPage({ title, children }: { title: string; children: (data: SummaryResponse, updatedAt: number) => ReactNode }) {
+  const { data, error, refetch, dataUpdatedAt } = useQuery(summaryQuery)
+  return (
+    <Page title={title}>
+      {data ? children(data, dataUpdatedAt) : <Pending what="the library" error={error} retry={() => void refetch()} />}
+    </Page>
   )
 }
 

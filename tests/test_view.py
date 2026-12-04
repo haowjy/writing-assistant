@@ -1,9 +1,14 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from urllib.request import urlopen
 
 import pytest
 
 from writing_assistant.cli import parser
 from writing_assistant.cli.view import make_handler
+from writing_assistant.cli.view_summary import SUMMARY_POINTS
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 
@@ -45,7 +50,7 @@ def test_view_training_summary(tmp_path, origin):
         ["--wandb-url", expected_url] if origin == "override" else []
     )])
     handler = make_handler({}, True, None, lib=lib, discover=True, train=[metrics],
-                           auto_train=tmp_path / "runs", wandb_url=args.wandb_url)
+                           auto_train=lib.root / "training", wandb_url=args.wandb_url)
     request = handler.__new__(handler)
     request.path = "/api/summary"
     request.headers = {"Host": "localhost"}
@@ -63,3 +68,60 @@ def test_view_training_summary(tmp_path, origin):
     assert summary["latest_rollouts"] == [ref]
     assert summary["exports"] == [{"name": "batch-sft.jsonl", "rows": 2}]
     assert summary["batches"] == [{"name": "batch", "passed": 1, "total": 1}]
+
+
+def test_view_tails_a_growing_training_log_and_pages_it_on_threads(tmp_path):
+    """A live trainer's log: the summary carries a bounded curve that keeps its spike, the
+    steps and errors come a page at a time, a half-written line is read once whole, a
+    rewritten log is read from its start, and requests on many threads agree."""
+    lib = Library(tmp_path / "library")
+    metrics = lib.root / "training" / "run1" / "metrics.jsonl"
+    metrics.parent.mkdir(parents=True)
+    (lib.root / "training" / "run1" / "notes.jsonl").write_text('{"step": 1, "loss": 9}\n')  # not a training log
+    rows = [{"step": i, "loss": 100.0 if i == 777 else 1.0, "reward": 0.5, "kl": 0.1, "lr": 1e-5} for i in range(5000)]
+    metrics.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
+        {}, True, None, lib=lib, discover=True, train=[], auto_train=lib.root / "training"))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def get(path):
+        with urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}") as response:
+            return json.loads(response.read())
+
+    try:
+        [run] = get("/api/summary")["training"]
+        assert run["step_count"] == 5000 and len(run["steps"]) <= SUMMARY_POINTS + 2
+        assert {"step": 777, "loss": 100.0, "reward": 0.5, "kl": 0.1} in run["steps"]
+        assert run["steps"][-1] == run["latest"] == {"step": 4999, "loss": 1.0, "reward": 0.5, "kl": 0.1}
+
+        with metrics.open("a") as log:
+            log.write('{"step": 5000, "loss": 2.0')
+        assert get("/api/summary")["training"][0]["step_count"] == 5000
+        with metrics.open("a") as log:
+            log.write('}\n{"status": "failed", "error": "CUDA out of memory"}\n')
+        page = get("/api/training?run=run1&limit=3&offset=1")
+        assert page["total"] == 5001 and [s["step"] for s in page["steps"]] == [4999, 4998, 4997]
+
+        def poll(path):
+            return path, get(path)
+
+        paths = ["/api/summary", "/api/counts", "/api/errors?phase=train", "/api/training?run=run1&limit=1"] * 8
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(poll, paths))
+        for path, answer in answers:
+            if path == "/api/summary":
+                assert answer["counts"]["errors_total"] == 1 and answer["errors_by_phase"] == {"train": 1}
+                assert answer["recent_errors"][0]["summary"] == "CUDA out of memory" and "errors" not in answer
+            elif path == "/api/counts":
+                assert answer == {"library": str(lib.root), "errors_total": 1}
+            elif path.startswith("/api/errors"):
+                assert answer["total"] == 1 and answer["errors"][0]["run"] == "run1"
+            else:
+                assert answer["steps"] == [{"step": 5000, "loss": 2.0, "reward": None, "kl": None}]
+        assert get("/api/errors?phase=build")["total"] == 0
+
+        metrics.write_text(json.dumps({"step": 1, "loss": 3.0}) + "\n")  # a new run in the same place
+        [run] = get("/api/summary")["training"]
+        assert run["step_count"] == 1 and run["status"] == "running"
+    finally:
+        server.shutdown()

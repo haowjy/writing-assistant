@@ -37,7 +37,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
-  summaryQuery,
+  errorsQuery,
   worldQuery,
   worldsQuery,
   type WorldGroup,
@@ -350,17 +350,11 @@ export function WorldOverview({
 }) {
   const navigate = useNavigate({ from: FROM })
   const { data: worlds = [] } = useQuery(worldsQuery)
-  const { data: summary } = useQuery(summaryQuery)
   const { data, isPending, error } = useQuery(worldQuery(worldName, judges))
 
-  const summaryWorld = useMemo(
-    () => summary?.worlds.find((w) => w.name === worldName) ?? null,
-    [summary?.worlds, worldName],
-  )
-  const worldErrors = useMemo(
-    () => (summary?.errors ?? []).filter((e) => e.world === worldName),
-    [summary?.errors, worldName],
-  )
+  const summaryWorld = useMemo(() => worlds.find((w) => w.name === worldName) ?? null, [worlds, worldName])
+  const { data: errors } = useQuery(errorsQuery({ world: worldName }, !data))
+  const worldErrors = errors?.errors ?? []
 
   const [railOpen, setRailOpen] = useState(false)
   const [filter, setFilter] = useState<StatusFilter>("all")

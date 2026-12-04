@@ -15,8 +15,13 @@ import difflib
 import json
 import mimetypes
 import sqlite3
-from collections import defaultdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
@@ -24,7 +29,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from writing_assistant.cli.view_summary import (
-    Logs, batch_prefix, error_row, failure_kind, natural, rollout_ref, signature, web_url,
+    Logs, batch_prefix, error_row, failure_kind, natural, rollout_ref, same, signature, web_url,
 )
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Damaged, Library, NAME
@@ -43,6 +48,7 @@ from writing_assistant.suites.situations.world import opening_title, public_file
 DIST = Path(__file__).with_name("view_dist")
 BUILD = "cd viewer && bun install && bun run build"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+JSON = "application/json; charset=utf-8"
 # Metrics the page folds into a "prose profile" (length, readability and copy overlap of every
 # prose output): the same for every task kind, so they would bury the outcome metrics.
 PROSE = ("readability_", "overlap_")
@@ -186,37 +192,86 @@ def _score_view(row: dict | None) -> dict[str, Any]:
             "counts": {k: v for k, v in m.items() if k.startswith("n_")}, "code": row.get("code")}
 
 
+@dataclass(frozen=True)
+class _Rollout:
+    """What the world screen lists of one closed rollout. A closed episode never changes,
+    so this is made once per rollout for the life of the server."""
+
+    summary: dict[str, Any]  # `_rollout_summary` without scores
+    seg: str
+    parent: str | None  # the parent's seg
+    rollout_of: str | None
+    group: str | None
+    meta: dict[str, Any]
+    files: int
+    build: bool  # a completed build_world rollout
+    title: str | None  # its opening title
+
+
+def _digest(ep: Episode) -> _Rollout:
+    build = ep.meta.get("task_kind") == "build_world" and ep.status == "completed"
+    return _Rollout(_rollout_summary(ep), ep.seg, ep.parent[0] if ep.parent else None,
+                    ep.rollout_of[0] if ep.rollout_of else None, ep.group,
+                    {k: ep.meta.get(k) for k in ("group_size", "round", "endpoint", "model", "run", "cast")},
+                    len(ep.files), build, opening_title(public_files(ep)) if build else None)
+
+
 class World:
-    """One library world: its situations and their rollouts, read from the world file and
-    cached until the file changes. Every rollout is loaded to list them, which suits a
-    world a person reads; a world of many thousands wants a list made from the tables."""
+    """One library world: its starts, its rollouts' listing, scores and findings, read from
+    the world file and cached until the file changes. A rollout is loaded whole once, when
+    it is first listed (`_Rollout`), and again only when it is opened. The server answers
+    on several threads: every cache here is read and swapped under the world's lock."""
 
     def __init__(self, lib: Library, name: str) -> None:
         self.lib, self.name, self.path = lib, name, lib.path(name)
         self._store_paths = (self.path, self.path.with_name(self.path.name + "-wal"))
+        self._lock = threading.RLock()
         self._diag_sig = None
         self._diagnostics: tuple[dict, list[dict]] | None = None
         self._sig: tuple = ()
         self._cache: dict[Any, Any] = {}
+        self._inode: int | None = None
+        self._rollouts: dict[str, _Rollout] = {}
 
     def _read(self, key: Any, read: Any) -> Any:
-        # A world keeps a log beside it: a push or a judging pass moves that file first.
-        sig = signature(self._store_paths)
-        if sig != self._sig:
-            self._sig, self._cache = sig, {}
-        if key not in self._cache:
-            with self.lib.open(self.name) as store:
-                self._cache[key] = read(store)
-        return self._cache[key]
+        with self._lock:
+            # A world keeps a log beside it: a push or a judging pass moves that file first.
+            sig = signature(self._store_paths)
+            if sig != self._sig:
+                self._sig, self._cache = sig, {}
+            if key not in self._cache:
+                with self.lib.open(self.name) as store:
+                    self._cache[key] = read(store)
+            return self._cache[key]
 
     def starts(self) -> dict[str, Episode]:
+        """The root and the situations, loaded."""
         return self._read("starts", lambda store: {name: store.load(name) for name in store.starts()})
 
     def situations(self) -> dict[str, Episode]:
-        return self._read("situations", lambda store: {name: store.load(name) for name in store.situations()})
+        return {name: ep for name, ep in self.starts().items() if ep.parent}
 
-    def rollouts(self) -> dict[str, Episode]:
-        return self._read("rollouts", lambda store: {ep.ep_id: ep for ep in store.episodes()})
+    def rollouts(self) -> dict[str, _Rollout]:
+        """Each closed rollout, in the order first saved. Only those not listed before are
+        loaded, so a push costs what it added."""
+        with self._lock:
+            names = self._read("names", lambda store: store.names())
+            inode = self.path.stat().st_ino
+            if inode != self._inode:  # another file under the name: what was listed is not in it
+                self._inode, self._rollouts = inode, {}
+            if missing := [name for name in names if name not in self._rollouts]:
+                with self.lib.open(self.name) as store, store.reading():
+                    for name in missing:
+                        self._rollouts[name] = _digest(store.load(name))
+            if len(self._rollouts) > len(names):
+                self._rollouts = {name: self._rollouts[name] for name in names}
+            return {name: self._rollouts[name] for name in names}
+
+    def files(self, ep_id: str) -> dict[str, str]:
+        """A start's or a closed rollout's files."""
+        if ep := self.starts().get(ep_id):
+            return ep.files
+        return self._read(("files", ep_id), lambda store: store.load(ep_id).files)
 
     def profiles(self) -> list[str]:
         return sorted({split_judging(name)[0] for name in self.judgings()})
@@ -233,6 +288,11 @@ class World:
     def judgments(self, name: str, ep_id: str) -> list[dict]:
         return self._read(("judgments", name, ep_id), lambda store: store.judgments(name, scored=ep_id))
 
+    def points(self, name: str) -> dict[str, dict[str, dict[str, Any]]]:
+        """ep_id -> `_points` of its findings under the judging `name`, in one query."""
+        return self._read(("points", name), lambda store: {
+            ep_id: _points(items) for ep_id, items in store.judgments_by_episode(name)})
+
     def profile(self, asked: str | None) -> str:
         have = self.profiles()
         return asked if asked in have else (have[0] if have else "")
@@ -240,27 +300,37 @@ class World:
     def metadata(self) -> dict:
         def read(store):
             with store.reading():
-                split = self.lib.root_split(store)
                 source = f"{self.name}/build_world"
-                played = store.names()
-                build_rollout = next((ep for ep in reversed(played) if ep.startswith(source + "@")), None)
-                return {"split": split, "situations": len(store.situations()),
+                return {"split": self.lib.root_split(store), "situations": len(store.situations()),
                         "rollouts": store.play_counts()["rollouts"], "profiles": sorted({
                             split_judging(name)[0] for name in store.judgings()}),
-                        "build_start": store.is_closed(source), "build_rollout": build_rollout, "played": set(played)}
+                        "build_start": store.is_closed(source),
+                        "build_rollout": next((n for n in reversed(store.rollouts(source)) if store.is_played(n)), None)}
         return self._read("metadata", read)
+
+    def played(self, names: Iterable[str], limit: int | None = None) -> list[str]:
+        """Of `names`, in order, the first `limit` (all: None) the world lists as closed
+        played episodes; none when the store cannot be read."""
+        try:
+            with self.lib.open(self.name) as store, store.reading():
+                return list(islice((n for n in names if store.is_played(n)), limit))
+        except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error):
+            return []
 
     def log(self, logs: Logs) -> list[dict]:
         return sorted(logs.rows(self.lib.log_path(self.name)) + logs.batch(self.name),
                       key=lambda r: r.get("at") or "")
 
     def diagnostics(self, logs: Logs) -> tuple[dict, list[dict]]:
-        sig = signature((*self._store_paths, self.lib.log_path(self.name), self.path.with_suffix(".proposals.jsonl")))
-        batch = logs.batch(self.name)
-        if self._diagnostics is None or self._diag_sig != (sig, batch):
-            self._diagnostics = self._diagnose(logs, batch)
-            self._diag_sig = (sig, batch)
-        return self._diagnostics
+        """(the world's summary row, its errors); the same object while nothing it is made
+        of changed."""
+        with self._lock:
+            sig = signature((*self._store_paths, self.lib.log_path(self.name), self.path.with_suffix(".proposals.jsonl")))
+            batch = logs.batch(self.name)
+            if self._diagnostics is None or self._diag_sig != (sig, batch):
+                self._diagnostics = self._diagnose(logs, batch)
+                self._diag_sig = (sig, batch)
+            return self._diagnostics
 
     def _diagnose(self, logs: Logs, batch: list[dict]) -> tuple[dict, list[dict]]:
         events = self.log(logs)
@@ -321,15 +391,18 @@ class World:
                 detail = str(row.get("reason") or "Proposal rejected")
                 errors.append(error_row(f"world:{self.name}:drop:{i}", "proposal", "proposal_rejected",
                                         detail, row, world=self.name, severity="warn"))
-        played = metadata.get("played", set())
         completed = {
             row["ep_id"]: rollout_ref(self.name, row["ep_id"], row.get("at"))
             for row in events
             if row.get("event") in ("closed", "world_gate") and row.get("status") == "completed"
-            and not row.get("skipped") and row.get("ep_id") in played
+            and not row.get("skipped") and row.get("ep_id")
         }
+        newest = sorted(completed.values(), key=lambda r: r["at"] or "", reverse=True)
+        latest = {name: completed[name] for name in self.played((r["ep_id"] for r in newest), 4)}
+        # An error links its rollout only when the world holds it.
+        linked = set(self.played({e["ep_id"] for e in errors if e["ep_id"]}))
         for error in errors:
-            if error["ep_id"] not in played:
+            if error["ep_id"] not in linked:
                 error["ep_id"] = None
         return {
             "name": self.name, "batch": batch_prefix(self.name), "title": gate_row.get("title") or self.name, "split": split,
@@ -337,7 +410,7 @@ class World:
             "model": gate_row.get("model") or fields.get("model"),
             "depth": fields.get("depth"), "mode": fields.get("mode"), "words": gate_row.get("words"),
             "at": events[-1].get("at") if events else None, "build_rollout": metadata.get("build_rollout"),
-            "latest_rollouts": sorted(completed.values(), key=lambda r: r["at"] or "", reverse=True)[:4],
+            "latest_rollouts": list(latest.values()),
             "situations": metadata.get("situations", 0), "rollouts": metadata.get("rollouts", 0),
             "profiles": metadata.get("profiles", []), "gate": gate, "error": failure,
             "status": "error" if failure else "gate_fail" if gate and not gate["passed"] else "ok",
@@ -355,29 +428,35 @@ class World:
             return None
 
 
-def _rubric_scores(world: World, profile: str, ep_id: str) -> dict[str, dict[str, Any]]:
+def _points(judgments: list[dict]) -> dict[str, dict[str, Any]]:
+    """metric -> what its rate in a score row's `metrics` was made of: the scored findings'
+    summed `value`, its `max` (2 each), their `count`, and the first cited note."""
+    points: dict[str, dict[str, Any]] = {}
+    for j in judgments:
+        if "criterion" in j and "value" in j:
+            p = points.setdefault(j["metric"], {"value": 0, "max": 0, "count": 0, "note": None})
+            p["value"] += j["value"]
+            p["max"] += 2
+            p["count"] += 1
+            p["note"] = p["note"] or next((c["note"] for c in j.get("cites", []) if c.get("note")), None)
+    return points
+
+
+def _rubric_scores(world: World, profile: str, ep_id: str,
+                   points: Callable[[str], dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
     """rubric -> the episode's row under it as the page shows it, for the rubrics it has a row
-    under. `points` is what each finding metric's rate in `metrics` was made of: the scored
-    findings' summed `value`, its `max` (2 each), their `count`, and the first cited note."""
+    under; `points(judging)` gives the episode's `_points` there."""
     out = {}
     for rubric in world.rubrics(profile):
         name = judging(profile, rubric)
         row = world.scores(name).get(ep_id)
         if row is not None:
-            points: dict[str, dict[str, Any]] = {}
-            for j in world.judgments(name, ep_id):
-                if "criterion" in j and "value" in j:
-                    p = points.setdefault(j["metric"], {"value": 0, "max": 0, "count": 0, "note": None})
-                    p["value"] += j["value"]
-                    p["max"] += 2
-                    p["count"] += 1
-                    p["note"] = p["note"] or next((c["note"] for c in j.get("cites", []) if c.get("note")), None)
             out[rubric or "(unnamed)"] = _score_view(row) | {
                 "judges": row.get("judges") or [],
                 "scored_at": row.get("scored_at"),
                 "code": row.get("code"),
                 "error": "error" in row,
-                "points": points,
+                "points": points(name),
             }
     return out
 
@@ -391,7 +470,7 @@ def _rubric_docs() -> dict[str, dict[str, str]]:
             for name, text in RUBRIC_PROMPTS.items()}
 
 
-def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _rollout_summary(ep: Episode) -> dict[str, Any]:
     """Compact diagnostic summary of one rollout for group triage and variance inspection."""
     finishes: dict[str, int] = defaultdict(int)
     in_tok = out_tok = tool_calls = tool_errors = 0
@@ -426,17 +505,20 @@ def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str
         "tool_errors": tool_errors,
         "files_changed": files_changed,
         "has_thinking": any(bool(c.reasoning) for c in ep.calls),
-        "scores": {
-            rubric: {
-                "metrics": sc.get("metrics", {}),
-                "not_scored": sc.get("not_scored"),
-                "judged": bool(sc.get("judges")),
-                "error": bool(sc.get("error")),
-                "points": sc.get("points", {}),
-                "unscored": _unscored(sc.get("counts", {})),
-            }
-            for rubric, sc in scores.items()
-        },
+    }
+
+
+def _scores_summary(scores: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        rubric: {
+            "metrics": sc.get("metrics", {}),
+            "not_scored": sc.get("not_scored"),
+            "judged": bool(sc.get("judges")),
+            "error": bool(sc.get("error")),
+            "points": sc.get("points", {}),
+            "unscored": _unscored(sc.get("counts", {})),
+        }
+        for rubric, sc in scores.items()
     }
 
 
@@ -463,20 +545,25 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error):
         return detail | {"profile": "", "rubrics": [], "rubric_docs": {}, "root": None,
                          "states": [], "situations": []}
-    seg_to_id = {ep.seg: ep.ep_id for ep in (*starts.values(), *rollouts.values())}
+    situations = world.situations()
+    seg_to_id = {ep.seg: ep.ep_id for ep in starts.values()} | {r.seg: name for name, r in rollouts.items()}
+    parent_seg = {name: ep.parent[0] if ep.parent else None for name, ep in starts.items()} | {
+        name: r.parent for name, r in rollouts.items()}
     root = next((ep for ep in starts.values() if ep.parent is None), None)
-    by_source: dict[str, dict[str, list[Episode]]] = defaultdict(lambda: defaultdict(list))
-    for ep in rollouts.values():
-        if ep.rollout_of and ep.group:
-            by_source[ep.rollout_of[0]][ep.group].append(ep)
+    by_source: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for name, r in rollouts.items():
+        if r.rollout_of and r.group:
+            by_source[r.rollout_of][r.group].append(name)
     out = []
-    for name, sit in world.situations().items():
+    for name, sit in situations.items():
         task = sit.state.get("task", {})
         groups = []
-        for group, eps in by_source.get(name, {}).items():
-            ordered = sorted(eps, key=lambda ep: ep.ep_id)
-            first = ordered[0]
-            r_items = [_rollout_summary(ep, _rubric_scores(world, profile, ep.ep_id)) for ep in ordered]
+        for group, members in by_source.get(name, {}).items():
+            ordered = sorted(members)
+            first = rollouts[ordered[0]].meta
+            r_items = [rollouts[ep_id].summary | {"scores": _scores_summary(_rubric_scores(
+                world, profile, ep_id, lambda judging_, ep_id=ep_id: world.points(judging_).get(ep_id, {})))}
+                for ep_id in ordered]
             metric_vals: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
             for r in r_items:
                 for rub, sc in r["scores"].items():
@@ -490,12 +577,12 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             }
             groups.append({
                 "group": group,
-                "size": first.meta.get("group_size"),
-                "round": first.meta.get("round"),
-                "endpoint": first.meta.get("endpoint"),
-                "model": first.meta.get("model"),
-                "run": first.meta.get("run"),
-                "cast": first.meta.get("cast") or {},
+                "size": first["group_size"],
+                "round": first["round"],
+                "endpoint": first["endpoint"],
+                "model": first["model"],
+                "run": first["run"],
+                "cast": first["cast"] or {},
                 "stats": {
                     "completed": sum(1 for r in r_items if r["status"] == "completed"),
                     "truncated": sum(1 for r in r_items if r["status"] == "truncated"),
@@ -509,10 +596,9 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
                 "rollouts": r_items,
             })
         payload = task.get("payload", {})
-        parent_seg = sit.parent[0] if sit.parent else None
-        parent_id = seg_to_id.get(parent_seg) if parent_seg else None
-        parent_obj = starts.get(parent_id) or rollouts.get(parent_id) if parent_id else None
-        extra_files = sorted(p for p in sit.files if parent_obj is None or sit.files[p] != parent_obj.files.get(p))
+        parent_id = seg_to_id.get(sit.parent[0])
+        parent_files = world.files(parent_id) if parent_id else None
+        extra_files = sorted(p for p in sit.files if parent_files is None or sit.files[p] != parent_files.get(p))
         rows = payload.get("actors", {})
         heard_by = sit.state.get("heard_by", {})
         out.append({
@@ -540,58 +626,55 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     for s in out:
         if s["parent_ep"]:
             sits_by_state[s["parent_ep"]].append(s["name"])
-    by_seg = {ep.seg: ep for ep in (*starts.values(), *rollouts.values())}
     state_ids: list[str] = []
     seen_states: set[str] = set()
 
-    def _add_state(ep: Episode | None) -> None:
-        if ep is None or ep.ep_id in seen_states:
+    def _add_state(ep_id: str | None) -> None:
+        if ep_id is None or ep_id in seen_states:
             return
         # Walk parent state first so ancestors always precede descendants.
-        if ep.parent and ep.parent[0] in by_seg:
-            parent = by_seg[ep.parent[0]]
+        if (pid := seg_to_id.get(parent_seg[ep_id])) is not None:
             # If parent is a situation (start with parent), its state is its own parent.
-            if parent.parent and parent.ep_id in world.situations():
-                _add_state(by_seg.get(parent.parent[0]))
+            if pid in situations:
+                _add_state(seg_to_id.get(parent_seg[pid]))
             else:
-                _add_state(parent)
-        seen_states.add(ep.ep_id)
-        state_ids.append(ep.ep_id)
+                _add_state(pid)
+        seen_states.add(ep_id)
+        state_ids.append(ep_id)
 
-    _add_state(root)
-    _add_state(rollouts.get(summary["build_rollout"]))
+    _add_state(root.ep_id if root else None)
+    _add_state(summary["build_rollout"] if summary["build_rollout"] in rollouts else None)
     for pid in sits_by_state:
-        _add_state(starts.get(pid) or rollouts.get(pid))
+        _add_state(pid if pid in starts or pid in rollouts else None)
 
-    def _parent_state_of(ep: Episode) -> str | None:
-        if not ep.parent or ep.parent[0] not in by_seg:
+    def _parent_state_of(ep_id: str) -> str | None:
+        pid = seg_to_id.get(parent_seg[ep_id])
+        if pid is None:
             return None
-        p = by_seg[ep.parent[0]]
-        if p.ep_id in world.situations() and p.parent and p.parent[0] in by_seg:
-            return by_seg[p.parent[0]].ep_id
-        return p.ep_id if p.ep_id in seen_states else None
+        if pid in situations and parent_seg[pid] in seg_to_id:
+            return seg_to_id[parent_seg[pid]]
+        return pid if pid in seen_states else None
 
     states = []
     depth_of: dict[str, int] = {}
     for sid in state_ids:
-        ep = starts.get(sid) or rollouts[sid]
-        ps = _parent_state_of(ep)
+        ps = _parent_state_of(sid)
         depth = 0 if ps is None else depth_of.get(ps, 0) + 1
         depth_of[sid] = depth
+        start, rollout = starts.get(sid), rollouts.get(sid)
         states.append({
             "ep_id": sid,
             "kind": "root" if root and sid == root.ep_id else "rollout",
             "parent_state": ps,
             "depth": depth,
-            "files_count": len(ep.files),
+            "files_count": len(start.files) if start else rollout.files,
             "situations": sits_by_state.get(sid, []),
-            "endpoint": ep.meta.get("endpoint"),
-            "status": ep.status if sid in rollouts else None,
-            "rollout_of": ep.rollout_of[0] if ep.rollout_of else None,
+            "endpoint": start.meta.get("endpoint") if start else rollout.meta["endpoint"],
+            "status": rollout.summary["status"] if rollout else None,
+            "rollout_of": (start.rollout_of[0] if start.rollout_of else None) if start else rollout.rollout_of,
         })
-    build = next((ep for ep in reversed(rollouts.values()) if ep.status == "completed" and
-                  ep.meta.get("task_kind") == "build_world"), root)
-    title = opening_title(public_files(build)) if build else None
+    build = next((r for r in reversed(rollouts.values()) if r.build), None)
+    title = build.title if build else opening_title(public_files(root)) if root else None
     return detail | {
         "title": title or summary["title"],
         "profile": profile,
@@ -687,7 +770,7 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     if ep is None:
         return None
     profile = world.profile(asked)
-    scores = _rubric_scores(world, profile, ep_id)
+    scores = _rubric_scores(world, profile, ep_id, lambda name: _points(world.judgments(name, ep_id)))
     score: dict[str, Any] = {"metrics": {}, "prose": {}, "counts": {}}
     for rubric, sc in scores.items():
         # What no judge scored (the counts) is folded with the other measures, below the findings' metrics.
@@ -777,20 +860,18 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
     """The workspace KB files at a world checkpoint (world root, any situation start, or any
     closed rollout), with diffs against its immediate parent checkpoint."""
     starts = world.starts()
-    rollouts = world.rollouts()
-    all_eps = starts | rollouts
     root = next((ep for ep in starts.values() if ep.parent is None), None)
-    ep = all_eps.get(at) if at else root
+    ep = (starts.get(at) or world.rollout(at)) if at else root
     if ep is None:
         return None
-    by_seg = {e.seg: e for e in all_eps.values()}
-    parent = by_seg.get(ep.parent[0]) if ep.parent else None
-    parent_files = parent.files if parent else {}
+    seg_to_id = {e.seg: e.ep_id for e in starts.values()} | {r.seg: name for name, r in world.rollouts().items()}
+    parent = seg_to_id.get(ep.parent[0]) if ep.parent else None
+    parent_files = world.files(parent) if parent else {}
     acl = ep.state.get("file_acl") or {}
     files = []
     for path in sorted(ep.files):
         text = ep.files[path]
-        prev = parent_files.get(path) if parent else None
+        prev = parent_files.get(path)
         created = parent is not None and path not in parent_files
         changed = parent is not None and not created and prev != text
         files.append({
@@ -805,7 +886,7 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
         })
     return {
         "ep_id": ep.ep_id,
-        "parent_ep": parent.ep_id if parent else None,
+        "parent_ep": parent,
         "kind": "root" if root and ep.ep_id == root.ep_id else ("situation" if ep.ep_id in starts else "rollout"),
         "split": ep.split,
         "actors": ep.actors,
@@ -832,35 +913,48 @@ def visible_world(world: World, loopback: bool) -> bool:
         return False  # With no trusted split, do not serve this world's logs off loopback.
 
 
-def overview(worlds: list[World], logs: Logs, train: list[Path], auto_train: Path,
-             loopback: bool, wandb_url: str | None) -> dict:
+RECENT_ERRORS = 5
+DETAIL_CHARS = 300  # of a recent error's detail in the summary; /api/errors has it whole
+
+
+def _since(at: Any, cutoff: datetime) -> bool:
+    try:
+        when = datetime.fromisoformat(str(at))
+    except ValueError:
+        return False
+    return (when if when.tzinfo else when.replace(tzinfo=UTC)) >= cutoff
+
+
+def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], training: list[dict],
+             training_errors: list[dict], exports: list[dict], library: str, wandb_url: str | None) -> dict:
+    """The library at a glance, with every error: `summary` is what the page polls."""
     summaries, errors, rollouts = [], [], []
     batches = {}
-    for world in worlds:
-        row, failures = world.diagnostics(logs)
+    for row, failures in diagnostics:
         summaries.append({k: v for k, v in row.items() if k != "latest_rollouts"})
         errors.extend(failures)
         rollouts.extend(row["latest_rollouts"])
         batch = batches.setdefault(row["batch"], {"name": row["batch"], "passed": 0, "total": 0})
         batch["total"] += 1
         batch["passed"] += bool(row["gate"] and row["gate"]["passed"])
-
-    training, training_errors = logs.training(train, auto_train, loopback)
     errors.extend(training_errors)
-    played = {world.name: world.metadata()["played"] for world, row in zip(worlds, summaries, strict=True)
-              if row["build_rollout"] or row["rollouts"]}
-    training = [run | {"rollouts": [ref for ref in run["rollouts"]
-                                    if ref["ep_id"] in played.get(ref["world"], ())][-4:]}
-                for run in training]
-    latest = training[0] if training else {}
+    by_name = {world.name: world for world, row in zip(worlds, summaries, strict=True)
+               if row["build_rollout"] or row["rollouts"]}
+    shown = []
+    for run in training:
+        refs = run["rollouts"]
+        held = {(world, name) for world in {r["world"] for r in refs} & by_name.keys()
+                for name in by_name[world].played(r["ep_id"] for r in refs if r["world"] == world)}
+        shown.append(run | {"rollouts": [r for r in refs if (r["world"], r["ep_id"]) in held][-4:]})
+    latest = shown[0] if shown else {}
+    errors.sort(key=lambda e: str(e["at"] or ""), reverse=True)
     return {
-        "library": str(logs.library) if loopback else logs.library.name,
-        "worlds": summaries, "training": training,
-        "errors": sorted(errors, key=lambda e: str(e["at"] or ""), reverse=True),
+        "library": library,
+        "worlds": summaries, "training": shown, "errors": errors,
         "wandb_url": wandb_url or latest.get("wandb_url"),
         "current_rollout": next(iter(reversed(latest.get("rollouts", []))), None),
         "latest_rollouts": sorted(rollouts, key=lambda r: r["at"] or "", reverse=True)[:4],
-        "exports": logs.exports(),
+        "exports": exports,
         "batches": sorted(batches.values(), key=lambda b: natural(b["name"])),
         "counts": {
             "worlds_total": len(summaries),
@@ -871,10 +965,83 @@ def overview(worlds: list[World], logs: Logs, train: list[Path], auto_train: Pat
     }
 
 
+def summary_of(full: dict, now: datetime) -> dict:
+    """What `/api/summary` sends: `full` without its error list, with counts of the errors by
+    phase and in the last day, and the latest few with their detail cut short."""
+    errors = full["errors"]
+    cutoff = now - timedelta(days=1)
+    return {k: v for k, v in full.items() if k != "errors"} | {
+        "counts": full["counts"] | {"errors_day": sum(_since(e["at"], cutoff) for e in errors)},
+        "errors_by_phase": dict(Counter(e["phase"] for e in errors)),
+        "recent_errors": [e | {"detail": e["detail"][:DETAIL_CHARS]} for e in errors[:RECENT_ERRORS]],
+    }
+
+
+def errors_page(errors: list[dict], q: dict[str, str]) -> dict:
+    """`/api/errors`: the errors of one `world` or `phase`, or matching `q`, a page at a time."""
+    phase, world, text = q.get("phase"), q.get("world"), (q.get("q") or "").strip().casefold()
+    scoped = [e for e in errors if not world or e["world"] == world]
+    matched = [e for e in scoped if (not phase or e["phase"] == phase) and (
+        not text or text in f"{e['world'] or e['run'] or e['source']} {e['summary']}".casefold())]
+    offset, limit = _page(q, 100)
+    return {"total": len(matched), "by_phase": dict(Counter(e["phase"] for e in scoped)), "offset": offset,
+            "errors": matched[offset:offset + limit]}
+
+
+def _page(q: dict[str, str], limit: int) -> tuple[int, int]:
+    try:
+        return max(int(q.get("offset") or 0), 0), min(max(int(q.get("limit") or limit), 1), 1000)
+    except ValueError:
+        return 0, limit
+
+
+class Summary:
+    """The overview and its encoded summary, rebuilt only when a part of it was: every part
+    (a world's diagnostics, the training runs, the exports) is the same object while its
+    files did not change, so comparing the parts by identity costs nothing."""
+
+    def __init__(self, logs: Logs, train: list[Path], auto_train: Path, loopback: bool, wandb_url: str | None) -> None:
+        self.logs, self.train, self.auto_train, self.loopback, self.wandb_url = logs, train, auto_train, loopback, wandb_url
+        self._lock = threading.Lock()
+        self._key: tuple = ()
+        self.full: dict = {}
+        self.body = b""
+        self.counts = b""
+
+    def refresh(self, worlds: list[World]) -> Summary:
+        with self._lock:
+            diagnostics = [w.diagnostics(self.logs) for w in worlds]
+            training, training_errors = self.logs.training(self.train, self.auto_train, self.loopback)
+            exports = self.logs.exports()
+            now = datetime.now(UTC)
+            minute = now.replace(second=0, microsecond=0)  # the last day's errors move with the clock
+            key = (minute, training, training_errors, exports, *diagnostics)
+            if not (self._key and self._key[0] == minute and same(key[1:], self._key[1:])):
+                library = str(self.logs.library) if self.loopback else self.logs.library.name
+                self.full = overview(worlds, diagnostics, training, training_errors, exports, library, self.wandb_url)
+                self.body = json.dumps(summary_of(self.full, now), ensure_ascii=False).encode("utf-8")
+                self.counts = json.dumps({"library": library, "errors_total": len(self.full["errors"])}).encode("utf-8")
+                self._key = key
+            return self
+
+
 def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
                  lib: Library, discover: bool, train: list[Path], auto_train: Path,
                  wandb_url: str | None = None) -> type[BaseHTTPRequestHandler]:
+    """The request handler. `train` are the `--train` paths (a file, or every JSONL under a
+    directory); under `auto_train` only `metrics.jsonl` files are training logs."""
     logs = Logs(lib.root)
+    summary = Summary(logs, train, auto_train, loopback, wandb_url)
+    found = threading.Lock()  # around discovery, which replaces `worlds`
+
+    def current() -> dict[str, World]:
+        nonlocal worlds
+        logs.refresh_batches()
+        if discover:
+            with found:
+                worlds = discover_worlds(lib, worlds)
+        return worlds
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
@@ -884,19 +1051,25 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             if not url.path.startswith("/api/"):
                 return self._static(url.path)
-            nonlocal worlds
-            if "world" in q or url.path in ("/api/worlds", "/api/summary"):
-                logs.refresh_batches()
-                if discover:
-                    worlds = discover_worlds(lib, worlds)
-            if url.path in ("/api/worlds", "/api/summary"):
-                visible = [w for w in worlds.values() if visible_world(w, loopback)]
+            if url.path in ("/api/worlds", "/api/summary", "/api/counts", "/api/errors", "/api/training"):
+                visible = [w for w in current().values() if visible_world(w, loopback)]
                 if url.path == "/api/worlds":
                     return self._json([{k: v for k, v in w.diagnostics(logs)[0].items() if k != "latest_rollouts"}
                                        for w in visible])
-                return self._json(overview(visible, logs, train, auto_train, loopback, wandb_url))
+                built = summary.refresh(visible)
+                if url.path == "/api/summary":
+                    return self._send(200, built.body, JSON)
+                if url.path == "/api/counts":
+                    return self._send(200, built.counts, JSON)
+                if url.path == "/api/errors":
+                    return self._json(errors_page(built.full["errors"], q))
+                run = next((r for r in built.full["training"] if r["name"] == q.get("run")), None)
+                if run is None:
+                    return self._send(404, b"no such training run", "text/plain")
+                offset, limit = _page(q, 200)
+                return self._json({"name": run["name"]} | logs.steps(run["path"], offset, limit))
             if "world" in q:
-                world = worlds.get(q["world"])
+                world = current().get(q["world"])
                 if world is None or not visible_world(world, loopback):
                     return self._send(404, b"no such world", "text/plain")
                 if url.path == "/api/world":
@@ -948,7 +1121,7 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
             self._send(200, (DIST / "index.html").read_bytes(), "text/html; charset=utf-8")
 
         def _json(self, data: Any) -> None:
-            self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), JSON)
 
         def _send(self, code: int, data: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -984,9 +1157,9 @@ def cmd_view(args: argparse.Namespace) -> int:
         if private:
             raise SystemExit(f"{', '.join(private)} cannot be verified free of local_dev text: serve on loopback only")
     shown_worlds = {n: w for n, w in worlds.items() if visible_world(w, loopback)}
-    roots = [lib.root / "training", *(Path(p) for p in args.train)]
-    server = HTTPServer((args.host, args.port), make_handler(
-        worlds, loopback, client, lib=lib, discover=discover, train=roots, auto_train=Path("runs"), wandb_url=wandb_url))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(
+        worlds, loopback, client, lib=lib, discover=discover, train=[Path(p) for p in args.train],
+        auto_train=lib.root / "training", wandb_url=wandb_url))
     shown = "localhost" if loopback else args.host
     count = len(shown_worlds)
     landing = f"worlds/{quote(next(iter(worlds)), safe='')}" if not discover and len(worlds) == 1 else ""

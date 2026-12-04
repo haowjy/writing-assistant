@@ -518,14 +518,15 @@ class Store:
         """Copy each named episode into another store as it is here: its segment and every
         ancestor (`copy_chain`), its listing (a start stays one), and every score row of it
         with its judge items, skipping the rows already there. A name that is an unlisted segment's `seg`
-        arrives unlisted and brings no rows. This store is read in one read transaction, so
-        what is copied is one state of a file another process may be writing, and the other
-        is written in one transaction: an episode is there with its rows or not at all.
+        arrives unlisted and brings no rows. The other store is written in one transaction,
+        taken first, so this one is not held in a read while that waits: an episode is there
+        with its rows or not at all. This one is then read in one read transaction, one state
+        of a file another process may be writing.
         Returns what the other store gained: `episodes`, `segments`, `checkpoints`, `scores`.
         `scores=False` copies the episodes alone and reads no score row: what play does."""
         added: Counter[str] = Counter(episodes=0, segments=0, checkpoints=0, scores=0)
         copied: set[str] = set()
-        with self.reading(), into._write():
+        with into._write(), self.reading():
             for name in names:
                 listed = self.db.execute("SELECT ep_id, start FROM episodes WHERE seg = ?", (self._seg(name),)).fetchone()
                 self._copy_chain(name, into, listed, added, copied)
@@ -617,6 +618,15 @@ class Store:
             tuple(v for v in tests.values() if v is not None))
         for (body,) in rows:
             yield JudgmentBatch(**_unpack(body))
+
+    def judgments_by_episode(self, judging: str) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+        """(`ep_id`, judge items) of each current score row under `judging` that has items,
+        in one query: what lists a whole world's findings without a query per episode."""
+        rows = self.db.execute(
+            f"SELECT s.ep_id, j.body FROM judgments j JOIN scores s ON s.id = j.score WHERE {_current('s')} "
+            "AND s.profile = ? ORDER BY s.rowid", (judging,))
+        for ep_id, body in rows:
+            yield ep_id, _unpack(body)["items"]
 
     def groups(self, group: str | None = None) -> dict[str, dict[str, Any]]:
         """Every group of rollouts stored here, or the one named: group id -> `size` (the

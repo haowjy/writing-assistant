@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from writing_assistant.gm.initial_states import idea_start
-from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
+from writing_assistant.gm.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
 from writing_assistant.gm.taxonomy import STORY_POOLS, WORLD_POOLS, Work, world_prime
 from writing_assistant.gm.user_styles import pick_user_style
 
@@ -37,14 +37,13 @@ async def test_rewrite_rejects_harness_instructions(fake_llm):
 
 async def test_embedding_diversity_uses_cosine_and_returns_unit_vector(fake_llm):
     client = fake_llm([], vectors={"first": [3.0, 4.0], "same direction": [6.0, 8.0], "another": [-4.0, 3.0]})
-    accepted, first = await prompt_is_diverse(client, "local-embedding", "first", [])
-    assert accepted
+    first = await embed_prompt(client, "local-embedding", "first")
+    assert prompt_is_diverse(first, [])
     np.testing.assert_allclose(first, [0.6, 0.8])
-    accepted, duplicate = await prompt_is_diverse(client, "local-embedding", "same direction", [first * 5])
-    assert not accepted
+    duplicate = await embed_prompt(client, "local-embedding", "same direction")
+    assert not prompt_is_diverse(duplicate, [first * 5])
     np.testing.assert_allclose(duplicate, first)
-    accepted, _ = await prompt_is_diverse(client, "local-embedding", "another", [first])
-    assert accepted
+    assert prompt_is_diverse(await embed_prompt(client, "local-embedding", "another"), [first])
 
 
 def test_idea_primes_allow_open_starts_and_mixed_inspirations():

@@ -198,25 +198,29 @@ async def _rewrite(
     return message, {"style": style.name, "length": style.length, "endpoint": endpoint}
 
 
-async def prompt_is_diverse(
-    client: LLMClient, embed_endpoint: str, text: str, existing_vectors: Sequence[np.ndarray], *,
-    max_cosine: float = 0.92, soft_floor: float = 0.65,
-) -> tuple[bool, np.ndarray]:
-    """Return the unit vector and accept probabilistically as similarity climbs."""
+async def embed_prompt(client: LLMClient, embed_endpoint: str, text: str) -> np.ndarray:
+    """The text's unit embedding."""
     import numpy as np
 
     vector, = await client.embed([text], endpoint=embed_endpoint)
     norm = np.linalg.norm(vector)
     if not np.isfinite(norm) or norm == 0:
         raise ValueError(f"{embed_endpoint}: expected a finite, nonzero embedding")
-    vector = vector / norm
+    return vector / norm
+
+
+def prompt_is_diverse(vector: np.ndarray, existing_vectors: Sequence[np.ndarray], *,
+                      max_cosine: float = 0.92, soft_floor: float = 0.65) -> bool:
+    """Accept a unit vector probabilistically as its similarity to the others climbs."""
+    import numpy as np
+
     if len(existing_vectors) == 0:
-        return True, vector
+        return True
     prior = np.asarray(existing_vectors)
     peak = float(np.max((prior @ vector) / np.linalg.norm(prior, axis=1)))
     if peak <= soft_floor:
-        return True, vector
+        return True
     if peak >= max_cosine:
-        return False, vector
+        return False
     keep_prob = ((max_cosine - peak) / (max_cosine - soft_floor)) ** 2
-    return random.random() < keep_prob, vector
+    return random.random() < keep_prob

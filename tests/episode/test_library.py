@@ -202,9 +202,10 @@ def test_a_stale_push_after_a_rescore_adds_a_row_no_reader_takes(lib, tmp_path):
             assert world.db.execute("SELECT COUNT(*) FROM scores WHERE ep_id = ?", (first,)).fetchone() == (2,)
 
 
-def test_a_push_takes_one_state_of_a_store_a_live_run_is_writing(lib, tmp_path, monkeypatch):
-    """The names are read and then copied in one read transaction: a writer that commits in
-    between waits for it, and what it wrote goes with the next push."""
+def test_a_push_holds_no_read_of_a_store_a_live_run_is_writing_while_it_waits(lib, tmp_path, monkeypatch):
+    """The names are read, and then copied once the world is held, in two short reads: a
+    writer that commits in between does not wait for the push (the run is in rollback mode),
+    and what it wrote goes with the next push."""
     with played(lib, tmp_path / "a.db", "a") as a:
         copy, late = Store.copy, []
 
@@ -213,8 +214,9 @@ def test_a_push_takes_one_state_of_a_store_a_live_run_is_writing(lib, tmp_path, 
                 with played(lib, tmp_path / "a.db", "later", n=1):
                     pass
 
-            late.append(after(0.3, close))
-            assert late[0].is_alive()  # its commit waits for this read
+            late.append(after(0, close))
+            late[0].join(5)
+            assert not late[0].is_alive()  # its commit did not wait for the push
             return copy(self, names, into, scores)
 
         monkeypatch.setattr(Store, "copy", the_run_closes_another)
