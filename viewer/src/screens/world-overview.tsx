@@ -438,23 +438,17 @@ export function WorldOverview({
     return [...byModel.values()]
   }, [activeSituations])
 
-  const multiModel = modelSummaries.length > 1
   const sharedEndpoint = modelSummaries.length === 1 ? modelSummaries[0].endpoint : null
 
-  const situationRows = useMemo(() => {
-    const rows: { sit: WorldSituation; group: WorldGroup | null; key: string }[] = []
+  // One block per situation: its model groups that match the filter (a situation not run yet
+  // shows only under "All").
+  const situationBlocks = useMemo(() => {
+    const blocks: { sit: WorldSituation; groups: WorldGroup[] }[] = []
     for (const sit of activeSituations) {
-      if (sit.groups.length === 0) {
-        if (filter === "all") rows.push({ sit, group: null, key: sit.name })
-        continue
-      }
-      for (const group of sit.groups) {
-        const matching = group.rollouts.filter((r) => matchesFilter(r, filter))
-        if (filter !== "all" && matching.length === 0) continue
-        rows.push({ sit, group, key: `${sit.name}:${group.group}:${group.endpoint ?? ""}` })
-      }
+      const groups = sit.groups.filter((g) => filter === "all" || g.rollouts.some((r) => matchesFilter(r, filter)))
+      if (groups.length || (filter === "all" && sit.groups.length === 0)) blocks.push({ sit, groups })
     }
-    return rows
+    return blocks
   }, [activeSituations, filter])
 
   const openCompare = (a: string, b: string) => {
@@ -803,6 +797,19 @@ export function WorldOverview({
                     </Empty>
                   ) : (
                     <>
+                      {activeState?.kind === "rollout" && (
+                        <p className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground">
+                          {activeState.ep_id === data.build_rollout ? "World built by" : "Continues the story from"}
+                          {activeState.ep_id === data.build_rollout
+                            ? <span className="font-mono text-foreground">{activeState.endpoint ?? "an unknown model"}</span>
+                            : <span className="text-foreground">{stateLabel(activeState, data)}</span>}
+                          <span>·</span>
+                          <button type="button" className="font-medium text-foreground hover:underline" onClick={() => openRollout(activeState.ep_id)}>
+                            {activeState.ep_id === data.build_rollout ? "Read the build" : "Read that rollout"} →
+                          </button>
+                          <span>· {activeState.files_count} {activeState.files_count === 1 ? "file" : "files"} · {activeSituations.length} {activeSituations.length === 1 ? "situation" : "situations"} placed on it</span>
+                        </p>
+                      )}
                       {/* High-level Model Summary across all situations at this state */}
                       {modelSummaries.length > 0 && (
                         <section className="overflow-hidden rounded-lg border bg-card">
@@ -878,9 +885,9 @@ export function WorldOverview({
                         </section>
                       )}
 
-                      {/* Compact 1-row-per-situation table — click a row to open #0 directly */}
+                      {/* One block per situation: its heading and request, then a row per model */}
                       <section className="overflow-hidden rounded-lg border bg-card">
-                        {situationRows.length === 0 ? (
+                        {situationBlocks.length === 0 ? (
                           <div className="px-4 py-6 text-center text-xs text-muted-foreground">
                             No situations match this filter.
                           </div>
@@ -888,9 +895,8 @@ export function WorldOverview({
                           <Table className="tabular-nums">
                             <TableHeader>
                               <TableRow className="hover:bg-transparent">
-                                <TableHead className="pl-4 text-xs">Situation</TableHead>
-                                {multiModel && <TableHead className="text-sm">Model</TableHead>}
-                                <TableHead className="text-sm">Rollouts</TableHead>
+                                <TableHead className="pl-4 text-xs">Model</TableHead>
+                                <TableHead className="text-xs">Rollouts</TableHead>
                                 {capabilities.map((cap) => {
                                   const doc = data.rubric_docs?.[cap.rubric]
                                   return (
@@ -923,26 +929,16 @@ export function WorldOverview({
                                 </TableHead>
                               </TableRow>
                             </TableHeader>
-                            <TableBody>
-                              {situationRows.map(({ sit, group, key }) => {
-                                const headline = situationHeadline(sit)
-                                const rollouts = group?.rollouts ?? []
-                                const firstTarget =
-                                  rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
-                                return (
-                                  <TableRow
-                                    key={key}
-                                    onClick={firstTarget ? () => openRollout(firstTarget.ep_id) : undefined}
-                                    className={firstTarget ? "cursor-pointer" : undefined}
-                                  >
-                                    <TableCell className="max-w-lg pl-4">
+                            {situationBlocks.map(({ sit, groups }) => {
+                              const headline = situationHeadline(sit)
+                              const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
+                              return (
+                                <TableBody key={sit.name} className="border-t-4 border-muted/60 first-of-type:border-t-0">
+                                  <TableRow className="hover:bg-transparent">
+                                    <TableCell colSpan={capabilities.length + 3} className="px-4 pt-3 pb-1.5 whitespace-normal">
                                       <div className="flex min-w-0 items-center gap-2">
-                                        <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-                                          <TaskTypePill situation={sit} />
-                                        </div>
-                                        <span className="truncate text-sm font-medium text-foreground">
-                                          {headline.shortTitle}
-                                        </span>
+                                        <TaskTypePill situation={sit} />
+                                        <span className="truncate text-sm font-semibold text-foreground">{headline.shortTitle}</span>
                                         {sit.extra_files.length > 0 && (
                                           <Tooltip>
                                             <TooltipTrigger asChild>
@@ -950,10 +946,7 @@ export function WorldOverview({
                                                 variant="ghost"
                                                 size="xs"
                                                 className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
-                                                onClick={(e) => {
-                                                  e.stopPropagation()
-                                                  openSituationStartKb(sit.name)
-                                                }}
+                                                onClick={() => openSituationStartKb(sit.name)}
                                               >
                                                 <FileText className="size-3" aria-hidden="true" />
                                                 +{sit.extra_files.length}
@@ -965,108 +958,58 @@ export function WorldOverview({
                                           </Tooltip>
                                         )}
                                       </div>
-                                    </TableCell>
-
-                                    {multiModel && (
-                                      <TableCell className="font-mono text-sm text-muted-foreground">
-                                        {group?.endpoint ?? "–"}
-                                      </TableCell>
-                                    )}
-
-                                    <TableCell onClick={(e) => e.stopPropagation()}>
-                                      {rollouts.length === 0 ? (
-                                        <span className="text-xs text-muted-foreground">Not run yet</span>
-                                      ) : rollouts.length > 8 ? (
-                                        (() => {
-                                          const completed = rollouts.filter((r) => r.status === "completed").length
-                                          const outliers = rollouts
-                                            .map((r, idx) => ({ r, idx }))
-                                            .filter(({ r }) => r.status !== "completed" || rolloutHasJudgeError(r))
-                                            .slice(0, 6)
-                                          return (
-                                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                                              <span className="font-mono text-muted-foreground tabular-nums">
-                                                {completed}/{rollouts.length} ok
-                                              </span>
-                                              {outliers.map(({ r, idx }) => (
-                                                <Tooltip key={r.ep_id}>
-                                                  <TooltipTrigger asChild>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => openRollout(r.ep_id)}
-                                                      className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
-                                                        rolloutHasJudgeError(r) ? "border-destructive/50" : "border-border"
-                                                      }`}
-                                                    >
-                                                      <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                                                      <span>{rolloutLabel(r.ep_id, idx)}</span>
-                                                    </button>
-                                                  </TooltipTrigger>
-                                                  <TooltipContent>{rolloutTooltipText(r, idx)}</TooltipContent>
-                                                </Tooltip>
-                                              ))}
-                                            </div>
-                                          )
-                                        })()
-                                      ) : (
-                                        <div className="flex flex-wrap items-center gap-1">
-                                          {rollouts.map((r, idx) => {
-                                            const dimmed = filter !== "all" && !matchesFilter(r, filter)
-                                            const hasErr = rolloutHasJudgeError(r)
-                                            return (
-                                              <Tooltip key={r.ep_id}>
-                                                <TooltipTrigger asChild>
-                                                  <button
-                                                    type="button"
-                                                    onClick={() => openRollout(r.ep_id)}
-                                                    className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
-                                                      dimmed ? "opacity-35" : ""
-                                                    } ${hasErr ? "border-destructive/50" : "border-border"}`}
-                                                  >
-                                                    <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                                                    <span>{rolloutLabel(r.ep_id, idx)}</span>
-                                                  </button>
-                                                </TooltipTrigger>
-                                                <TooltipContent>{rolloutTooltipText(r, idx)}</TooltipContent>
-                                              </Tooltip>
-                                            )
-                                          })}
-                                        </div>
-                                      )}
-                                    </TableCell>
-
-                                    {capabilities.map((cap) => (
-                                      <TableCell key={cap.id} className="text-right">
-                                        <CapabilityScoreCell
-                                          cell={
-                                            group
-                                              ? summarizeGroupCapability(group, cap.id, sit.actor_names)
-                                              : null
-                                          }
-                                        />
-                                      </TableCell>
-                                    ))}
-
-                                    <TableCell
-                                      className="pr-4 text-right"
-                                      onClick={(e) => e.stopPropagation()}
-                                    >
-                                      {rollouts.length >= 2 && (
-                                        <Button
-                                          variant="outline"
-                                          size="xs"
-                                          className="h-6 gap-1 px-2 text-xs"
-                                          onClick={() => openCompare(rollouts[0].ep_id, rollouts[1].ep_id)}
-                                        >
-                                          <Columns2 className="size-3" aria-hidden="true" />
-                                          Compare
-                                        </Button>
+                                      {brief && (
+                                        <p className="mt-1 line-clamp-2 max-w-[100ch] text-sm text-muted-foreground" title={brief}>
+                                          {brief}
+                                        </p>
                                       )}
                                     </TableCell>
                                   </TableRow>
-                                )
-                              })}
-                            </TableBody>
+                                  {groups.length === 0 ? (
+                                    <TableRow className="hover:bg-transparent">
+                                      <TableCell colSpan={capabilities.length + 3} className="px-4 pb-3 text-xs text-muted-foreground">
+                                        Not run yet
+                                      </TableCell>
+                                    </TableRow>
+                                  ) : groups.map((group) => {
+                                    const rollouts = group.rollouts
+                                    const first = rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
+                                    return (
+                                      <TableRow
+                                        key={`${group.group}:${group.endpoint ?? ""}`}
+                                        onClick={first ? () => openRollout(first.ep_id) : undefined}
+                                        className={first ? "cursor-pointer" : undefined}
+                                      >
+                                        <TableCell className="pl-4 font-mono text-sm text-muted-foreground">
+                                          {group.endpoint ?? "Unknown model"}
+                                        </TableCell>
+                                        <TableCell onClick={(e) => e.stopPropagation()}>
+                                          <RolloutMarks rollouts={rollouts} filter={filter} onOpen={openRollout} />
+                                        </TableCell>
+                                        {capabilities.map((cap) => (
+                                          <TableCell key={cap.id} className="text-right">
+                                            <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
+                                          </TableCell>
+                                        ))}
+                                        <TableCell className="pr-4 text-right" onClick={(e) => e.stopPropagation()}>
+                                          {rollouts.length >= 2 && (
+                                            <Button
+                                              variant="outline"
+                                              size="xs"
+                                              className="h-6 gap-1 px-2 text-xs"
+                                              onClick={() => openCompare(rollouts[0].ep_id, rollouts[1].ep_id)}
+                                            >
+                                              <Columns2 className="size-3" aria-hidden="true" />
+                                              Compare
+                                            </Button>
+                                          )}
+                                        </TableCell>
+                                      </TableRow>
+                                    )
+                                  })}
+                                </TableBody>
+                              )
+                            })}
                           </Table>
                         )}
                       </section>
@@ -1112,6 +1055,46 @@ export function WorldOverview({
         docs={data?.rubric_docs}
         onClose={() => setRubricOpen(null)}
       />
+    </div>
+  )
+}
+
+/** A group's rollouts as clickable marks coloured by how each ended; past eight, only the
+ *  completed count and the outliers. */
+function RolloutMarks({ rollouts, filter, onOpen }: {
+  rollouts: WorldRollout[]
+  filter: StatusFilter
+  onOpen: (epId: string) => void
+}) {
+  const many = rollouts.length > 8
+  const shown = rollouts
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ r }) => !many || r.status !== "completed" || rolloutHasJudgeError(r))
+    .slice(0, many ? 6 : undefined)
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {many && (
+        <span className="mr-1 font-mono text-xs text-muted-foreground tabular-nums">
+          {rollouts.filter((r) => r.status === "completed").length}/{rollouts.length} ok
+        </span>
+      )}
+      {shown.map(({ r, idx }) => (
+        <Tooltip key={r.ep_id}>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={() => onOpen(r.ep_id)}
+              className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
+                filter !== "all" && !matchesFilter(r, filter) ? "opacity-35" : ""
+              } ${rolloutHasJudgeError(r) ? "border-destructive/50" : "border-border"}`}
+            >
+              <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
+              <span>{rolloutLabel(r.ep_id, idx)}</span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>{rolloutTooltipText(r, idx)}</TooltipContent>
+        </Tooltip>
+      ))}
     </div>
   )
 }
