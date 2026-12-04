@@ -843,22 +843,20 @@ def episode_call(ep: Episode | None, call_idx: int, *, prepare_with: LLMClient |
 
 
 
-def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None,
+def world_judge_record(world: World, ep_id: str, rubric: str, actor: str | None, turn: int | None,
                        asked: str | None = None) -> dict[str, Any] | None:
-    """The stored model calls behind a finding, including the evidence the tools returned."""
-    ep = world.rollout(ep_id)
-    if ep is None or actor not in ep.actors:
+    """The stored judge calls behind one rubric's score, with the evidence the tools returned:
+    the asked actor and turn's trace when it exists, else the first, plus which traces exist."""
+    if world.rollout(ep_id) is None:
         return None
-    profile = world.profile(asked)
-    calls = []
-    names = [rubric] if rubric else world.rubrics(profile)
     with world.lib.open(world.name) as store:
-        for name in names:
-            batch = next(store.judgment_batches(judging(profile, name), scored=ep_id), None)
-            if batch is not None and (key := judge_trace_key(actor, turn, name)) in batch.traces:
-                calls = batch.traces[key]
-                break
-    return {"ep_id": ep_id, "actor": actor, "turn": turn, "rubric": rubric, "calls": calls}
+        batch = next(store.judgment_batches(judging(world.profile(asked), rubric), scored=ep_id), None)
+    stored = batch.traces if batch else {}
+    keys = [(a, t) for a, t, use in map(json.loads, stored) if use == rubric]
+    pick = (actor, turn) if (actor, turn) in keys else keys[0] if keys else None
+    return {"ep_id": ep_id, "rubric": rubric, "actor": pick and pick[0], "turn": pick and pick[1],
+            "traces": [{"actor": a, "turn": t} for a, t in keys],
+            "calls": stored[judge_trace_key(*pick, rubric)] if pick else []}
 
 
 def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
@@ -1101,14 +1099,12 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
                 if url.path == "/api/call":
                     return self._call(q, lambda: world.rollout(q.get("ep", "")))
                 if url.path == "/api/judge-record":
-                    turn = None
-                    if "turn" in q and q["turn"] != "":
-                        try:
-                            turn = int(q["turn"])
-                        except ValueError:
-                            return self._send(400, b"bad turn", "text/plain")
-                    rec = world_judge_record(world, q.get("ep", ""), q.get("actor", ""), turn, q.get("rubric"), q.get("judges"))
-                    return self._json(rec) if rec else self._send(404, b"no such actor or rollout", "text/plain")
+                    turn = q.get("turn")
+                    if turn and not turn.isdigit():
+                        return self._send(400, b"bad turn", "text/plain")
+                    rec = world_judge_record(world, q.get("ep", ""), q.get("rubric", ""), q.get("actor"),
+                                             int(turn) if turn else None, q.get("judges"))
+                    return self._json(rec) if rec else self._send(404, b"no such rollout", "text/plain")
                 return self._send(404, b"not found", "text/plain")
 
             self._send(404, b"not found", "text/plain")

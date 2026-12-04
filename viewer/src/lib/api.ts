@@ -375,9 +375,12 @@ export type RawCallRecord = {
 
 export type JudgeRecord = {
   ep_id: string
-  actor?: string
+  rubric: string
+  /** the trace shown, null when the judge stored none */
+  actor: string | null
   turn: number | null
-  rubric: string | null
+  /** every actor and turn this rubric's judge left a trace for */
+  traces: { actor: string; turn: number | null }[]
   calls: Omit<RawCallRecord, "ep_id" | "call_idx">[]
 }
 
@@ -553,16 +556,16 @@ export const callQuery = (world: string, ep: string, call: number, full = false)
     queryFn: () => get<RawCallRecord>("call", { world, ep, call: String(call), full: full ? "1" : undefined }),
   })
 
-export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?: number, rubric?: string, judges?: string) =>
+export const judgeRecordQuery = (world: string, ep: string, rubric: string, actor?: string, turn?: number, judges?: string) =>
   queryOptions({
-    queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null, judges ?? null],
+    queryKey: ["judge-record", world, ep, rubric, actor ?? null, turn ?? null, judges ?? null],
     queryFn: () =>
       get<JudgeRecord>("judge-record", {
         world,
         ep,
+        rubric,
         actor,
         turn: turn !== undefined ? String(turn) : undefined,
-        rubric: rubric || undefined,
         judges: judges || undefined,
       }),
   })

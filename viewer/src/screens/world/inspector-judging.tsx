@@ -321,19 +321,14 @@ export function InspectorJudging({
                     {score?.not_scored || "No findings recorded for this rubric."}
                   </p>
                 )}
+                {score && !score.not_scored && rubric !== "__other__" && (
+                  <JudgeTrace worldName={worldName} epId={epId} rubric={rubric} profile={family.profile} actorNames={episode.actor_names} />
+                )}
               </section>
             )
           })}
         </div>
       )}
-
-      {/* Readable judge trace */}
-      <JudgeInputInspector
-        worldName={worldName}
-        epId={epId}
-        family={family}
-        episode={episode}
-      />
     </div>
   )
 }
@@ -660,50 +655,23 @@ function summarizeJudgeInspected(calls: JudgeCallItem[]): string[] {
   return items
 }
 
-function JudgeInputInspector({
-  worldName,
-  epId,
-  family,
-  episode,
-}: {
+/** A rubric's stored judge calls, loaded when opened: the first trace, with buttons for the
+ *  other actor and turn traces the judge left. */
+function JudgeTrace({ worldName, epId, rubric, profile, actorNames }: {
   worldName: string
   epId: string
-  family: WorldFamily
-  episode: Episode
+  rubric: string
+  profile?: string | null
+  actorNames: Record<string, string>
 }) {
-  const actors = useMemo(() => {
-    const all = Object.keys(episode.actors)
-    const nonScripted = all.filter((a) => episode.actors[a] !== "scripted")
-    return nonScripted.length > 0 ? nonScripted : all
-  }, [episode.actors])
-  const modelActor = actors[0] ?? ""
-  const turnIndices = useMemo(
-    () =>
-      [...new Set(episode.turns.map((t) => t.turn_idx).filter((n): n is number => n !== null))].sort(
-        (a, b) => a - b,
-      ),
-    [episode.turns],
-  )
-  const rubrics = useMemo(
-    () => [...new Set([...(family.rubrics ?? []), ...Object.keys(family.rubric_scores ?? {})])],
-    [family.rubrics, family.rubric_scores],
-  )
-
-  const [actor, setActor] = useState(modelActor)
-  const [scope, setScope] = useState("all")
-  const [rubric, setRubric] = useState(rubrics[0] ?? "")
-  const [requested, setRequested] = useState(false)
+  const [open, setOpen] = useState(false)
+  const [pick, setPick] = useState<{ actor: string; turn: number | null } | null>(null)
   const [copied, setCopied] = useState(false)
-
-  const parsedTurn = scope === "all" ? undefined : Number(scope)
-
-  const { data, isFetching, error, refetch } = useQuery({
-    ...judgeRecordQuery(worldName, epId, actor, parsedTurn, rubric || undefined, family.profile),
-    enabled: requested && !!actor,
+  const { data, isFetching, error } = useQuery({
+    ...judgeRecordQuery(worldName, epId, rubric, pick?.actor, pick?.turn ?? undefined, profile ?? undefined),
+    enabled: open,
   })
-
   const inspected = useMemo(() => (data ? summarizeJudgeInspected(data.calls) : []), [data])
-
   const copyRecord = () => {
     if (!data) return
     void navigator.clipboard.writeText(JSON.stringify(data.calls, null, 2)).then(() => {
@@ -711,70 +679,29 @@ function JudgeInputInspector({
       window.setTimeout(() => setCopied(false), 1500)
     })
   }
+  const traceLabel = (t: { actor: string; turn: number | null }) =>
+    `${actorName(t.actor, actorNames)} · ${t.turn === null ? "whole task" : `turn ${t.turn + 1}`}`
 
   return (
-    <section className="space-y-2.5 border-t pt-4">
-      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-        Judge trace
-      </h3>
-      <div className="grid grid-cols-2 gap-2">
-        <Select value={actor} onValueChange={(v) => setActor(v)}>
-          <SelectTrigger size="sm" className="h-7 w-full text-xs" aria-label="Judge record actor">
-            <SelectValue placeholder="Actor" />
-          </SelectTrigger>
-          <SelectContent>
-            {actors.map((a) => (
-              <SelectItem key={a} value={a} className="text-xs">
-                {actorName(a, episode.actor_names)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select value={scope} onValueChange={(v) => setScope(v)}>
-          <SelectTrigger size="sm" className="h-7 w-full text-xs" aria-label="Judge record scope">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" className="text-xs">
-              Whole task
-            </SelectItem>
-            {turnIndices.map((t) => (
-              <SelectItem key={t} value={String(t)} className="text-xs">
-                Turn {t + 1}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        {rubrics.length > 0 && (
-          <Select value={rubric} onValueChange={(v) => setRubric(v)}>
-            <SelectTrigger size="sm" className="col-span-2 h-7 w-full text-xs" aria-label="Judge record rubric">
-              <SelectValue placeholder="Rubric" />
-            </SelectTrigger>
-            <SelectContent>
-              {rubrics.map((r) => (
-                <SelectItem key={r} value={r} className="text-xs">
-                  {readable(r)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-      </div>
-
-      <Button
-        size="sm"
-        variant="outline"
-        className="w-full text-xs"
-        disabled={!actor || isFetching}
-        onClick={() => {
-          if (requested) void refetch()
-          else setRequested(true)
-        }}
-      >
-        {isFetching ? "Loading judge trace…" : requested ? "Reload judge trace" : "Load judge trace"}
-      </Button>
+    <Collapsible open={open} onOpenChange={setOpen} className="group/jtrace">
+      <CollapsibleTrigger className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
+        <ChevronDown className="size-3 -rotate-90 transition-transform group-data-[state=open]/jtrace:rotate-0" aria-hidden="true" />
+        Judge&apos;s work
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-1.5 space-y-2">
+      {data && data.traces.length > 1 && (
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Judge trace">
+          {data.traces.map((t) => {
+            const on = t.actor === data.actor && t.turn === data.turn
+            return (
+              <Button key={`${t.actor}:${t.turn}`} size="xs" variant={on ? "secondary" : "ghost"} aria-pressed={on}
+                className="h-6 px-2 text-xs font-normal" onClick={() => setPick(t)}>
+                {traceLabel(t)}
+              </Button>
+            )
+          })}
+        </div>
+      )}
 
       {error && (
         <p className="rounded border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
@@ -782,7 +709,7 @@ function JudgeInputInspector({
         </p>
       )}
 
-      {isFetching && !data && <Skeleton className="h-28 w-full" />}
+      {isFetching && !data && <Skeleton className="h-16 w-full" />}
 
       {data && (data.calls.length ? (
         <div className="space-y-2">
@@ -889,7 +816,8 @@ function JudgeInputInspector({
             )
           })}
         </div>
-      ) : <p className="text-xs text-muted-foreground">No judge calls were stored for this selection.</p>)}
-    </section>
+      ) : <p className="text-xs text-muted-foreground">The judge stored no calls for this rubric.</p>)}
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
