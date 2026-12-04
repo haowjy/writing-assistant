@@ -49,9 +49,13 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--concurrency", type=int, default=4, help="maximum worlds in flight")
     b.add_argument("--library", type=Path, help="default: WA_LIBRARY")
     b.add_argument("--models", type=Path, default=argparse.SUPPRESS)
-    b.add_argument("--skills", type=Path, help="Markdown appended to the world builder's system prompt")
+    b.add_argument("--mode", choices=(*MODES, "mixed"), default="original",
+                   help="mixed alternates original and real-world by seed")
+    b.add_argument("--inspire-file", type=Path, metavar="JSONL", help="reference works in seed-world's JSONL format")
+    b.add_argument("--skills", type=Path, action="append", default=[],
+                   help="Markdown file or directory of Markdown files to append to the builder brief (repeatable)")
     b.add_argument("--web-search", action=argparse.BooleanOptionalAction, default=True,
-                   help="let the world builder search public references (default: on)")
+                   help="let the world builder search and read public references (default: on)")
     b.add_argument("--propose", action="store_true", help="save one situation of each kind on each completed world")
     b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
@@ -76,19 +80,22 @@ async def cmd_gm(args: argparse.Namespace) -> int:
     lib = Library(getattr(args, "library", None))
     services = services_for(args.models, "none")
     try:
+        references = []
+        if args.cmd in {"seed-world", "build-worlds"} and args.inspire_file:
+            try:
+                references = read_works(args.inspire_file)
+            except (OSError, ValueError) as exc:
+                sys.exit(f"--inspire-file: {exc}")
         if args.cmd == "build-worlds":
             failures = await build_worlds(
                 lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
+                mode=args.mode, inspirations=references,
                 web_search=args.web_search, propose_situations=args.propose, export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))
         if args.cmd == "seed-world":
-            works = [Work(title=t) for t in args.inspire]
-            try:
-                works += read_works(args.inspire_file) if args.inspire_file else []
-            except (OSError, ValueError) as exc:
-                sys.exit(f"--inspire-file: {exc}")
+            works = [Work(title=t) for t in args.inspire] + references
             premise = Work(title=args.world_premise, synopsis=args.synopsis,
                            tags=[t for t in args.premise_tags.split(",") if t.strip()]) if args.world_premise else None
             ep = await seed_world(lib, args.name, services.llm, args.endpoint, seed=args.seed, split=args.split,

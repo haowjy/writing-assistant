@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from writing_assistant.corpus.text import norm_words
 from writing_assistant.episode import strings
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
+from writing_assistant.search import TOOLS as WEB_TOOLS
 
 if TYPE_CHECKING:
     from writing_assistant.episode import Episode
@@ -31,7 +32,7 @@ N = 8
 FLAG_RUN = 50  # words; provisional until Slice 1's calibration pairs give a distribution
 FLAG_COVERAGE = 0.2
 # Tools whose results are text fetched from outside the episode.
-FETCH_TOOLS = frozenset({"search_web", "episode_search_web", "episode_read_page", "episode_search_papers", "episode_read_paper"})
+FETCH_TOOLS = WEB_TOOLS | frozenset({"episode_search_web", "episode_read_page", "episode_search_papers", "episode_read_paper"})
 
 
 def _grams(words: list[str]) -> Iterator[int]:

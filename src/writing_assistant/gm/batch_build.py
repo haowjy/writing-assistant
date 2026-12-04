@@ -8,12 +8,14 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TypedDict
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.gm.initial_states import idea_start
 from writing_assistant.gm.propose import KINDS, propose
+from writing_assistant.gm.taxonomy import MODES, Work as ReferenceWork
 from writing_assistant.run import LOG_FILE, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
@@ -25,16 +27,25 @@ _ROUND = "build-worlds-"
 _MAX_TOKENS = 8192
 
 
+class _Provenance(TypedDict):
+    generator_endpoint: str
+    generator_model: str
+    skills: list[str]
+
+
 async def build_worlds(
     lib: Library, services: Services, endpoints: Sequence[str], *, count: int, split: str,
     prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
-    skills: Path | None = None, web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
+    skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
+    web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
         raise Refused("build-worlds needs a positive count and concurrency and at least one endpoint")
     if split not in {"train", "dev"}:
         raise Refused("build-worlds only generates train or dev worlds")
+    if mode not in (*MODES, "mixed"):
+        raise Refused(f"unknown build mode {mode!r}")
     configured = services.llm.endpoints
     endpoint_slots = {}
     for endpoint in endpoints:
@@ -42,7 +53,7 @@ async def build_worlds(
             raise Refused(f"{endpoint!r}: no chat endpoint with that name in {models}")
         endpoint_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
     lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
-    skill_text = skills.read_text(encoding="utf-8").strip() if skills else ""
+    skill_names, skill_text = _load_skills(skills)
     batch_dir = lib.root / "build-worlds" / prefix
     batch_dir.mkdir(parents=True, exist_ok=True)
     log = Log(batch_dir / LOG_FILE)
@@ -55,7 +66,7 @@ async def build_worlds(
         gate = build_world_gate(ep)
         log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
             endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
-            seconds=round(time.monotonic() - began, 3), **gate)
+            skills=ep.meta["skills"], seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
             # The opening paragraph is the premise the writer was asked to save.
@@ -67,7 +78,7 @@ async def build_worlds(
     search = SearchCache(library=lib.root)
 
     def research(ep: Episode, actor: str) -> tuple[Callable, ...]:
-        return (search.search_web,) if ep.meta.get("task_kind") == "build_world" and actor == "writer" else ()
+        return (search.search_web, search.fetch_page) if ep.meta.get("task_kind") == "build_world" and actor == "writer" else ()
 
     pending = []
     failures = 0
@@ -76,7 +87,8 @@ async def build_worlds(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
-        log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed, web_search=web_search)
+        log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
+            mode=mode, skills=skill_names, web_search=web_search)
 
         for i, world in enumerate(worlds):
             began = time.monotonic()
@@ -94,14 +106,18 @@ async def build_worlds(
         async def one(i: int, world: str, source: str, attempt: int) -> bool:
             endpoint = endpoints[i % len(endpoints)]
             model = configured[endpoint]["model"]
-            provenance = {"generator_endpoint": endpoint, "generator_model": model, "skills": skills.name if skills else "none"}
+            world_seed = seed + i
+            world_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else mode
+            provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names)
             async with endpoint_slots[endpoint], slots:
                 began = time.monotonic()
                 phase = "build"
                 try:
                     if world not in completed:
-                        log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt)
-                        _start(lib, services, world, source, split, seed + i, provenance, skill_text, tuple(recent))
+                        log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
+                            mode=world_mode, skills=skill_names)
+                        _start(lib, services, world, source, split, world_seed, world_mode, inspirations,
+                               provenance, skill_text, tuple(recent))
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
@@ -115,7 +131,7 @@ async def build_worlds(
                     if propose_situations:
                         phase = "propose"
                         rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
-                                             seed=seed + i, save=True, slots=_proposal_slots(world))
+                                             seed=world_seed, save=True, slots=_proposal_slots(world))
                         if len(rows) != len(KINDS):
                             raise ValueError(f"saved {len(rows)} of {len(KINDS)} situations")
                     return True
@@ -152,20 +168,36 @@ def _progress(lib: Library, world: str, source: str, split: str) -> tuple[int, E
         return attempts, None
 
 
-def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int,
-           provenance: dict[str, str], skill_text: str, avoid: Sequence[str]) -> None:
+def _load_skills(paths: Sequence[Path]) -> tuple[list[str], str]:
+    names, texts = [], []
+    for path in paths:
+        if path.is_dir():
+            for file in sorted(path.rglob("*.md")):
+                if file.is_file():
+                    names.append(file.relative_to(path).as_posix())
+                    texts.append(file.read_text(encoding="utf-8").strip())
+        else:
+            names.append(path.name)
+            texts.append(path.read_text(encoding="utf-8").strip())
+    return names, "\n\n".join(text for text in texts if text)
+
+
+def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
+           inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, avoid: Sequence[str]) -> None:
+    root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations, avoid=avoid)
+    prime = root.meta["prime"]
     if lib.path(world).exists():
         with lib.open(world) as store:
-            root = store.load(world)
-            if any(root.meta.get(key) != val for key, val in provenance.items()) or root.meta["prime"]["seed"] != seed:
-                raise Refused(f"{world}: resume with its original endpoint, model, skills and seed")
+            saved = store.load(world)
+            if (any(saved.meta.get(key) != val for key, val in provenance.items())
+                    or any(saved.meta["prime"][key] != prime[key] for key in ("seed", "mode", "inspirations"))):
+                raise Refused(f"{world}: resume with its original endpoint, model, skills, seed, mode and inspirations")
             if store.is_closed(source):
                 return
-    root, task = idea_start(world, seed=seed, split=split, avoid=avoid)
-    if not lib.path(world).exists():
+    else:
         root.meta.update(provenance)
         lib.create(root)
-    task.payload.update(provenance)
+    task.payload.update(provenance, prime=prime)
     task.payload["request"] += "\nStart kb/world.md with a short paragraph stating the premise."
     if skill_text:
         task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text

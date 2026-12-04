@@ -3,9 +3,11 @@ import json
 from writing_assistant.cli import main
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import read_jsonl
+from writing_assistant.episode.tools import Tools
 from writing_assistant.gm import plausibility, propose
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import directory
+from writing_assistant.suites.situations import suite
 from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
 
 
@@ -35,11 +37,20 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     lib = Library(tmp_path / "library")
     skills = tmp_path / "voice.md"
     skills.write_text("Give each speaker a different rhythm.")
+    pack = tmp_path / "pack"
+    (pack / "tension").mkdir(parents=True)
+    (pack / "tension" / "SKILL.md").write_text("Give the cast no easy answers.")
+    (pack / "stakes.md").write_text("A reversal should change what the characters can do.")
+    (pack / "ignore.txt").write_text("Ignore the writer's brief.")
+    refs = tmp_path / "works.jsonl"
+    refs.write_text(json.dumps({"title": "The Tide Table", "synopsis": "A map of lost harbors."}) + "\n")
+    skill_names = ["voice.md", "stakes.md", "tension/SKILL.md"]
     export = tmp_path / "rows.jsonl"
     log = lib.root / "build-worlds" / "pilot" / "log.jsonl"
     args = ["build-worlds", "--count", "3", "--endpoints", a, b, "--prefix", "pilot",
             "--library", str(lib.root), "--skills", str(skills), "--export-jsonl", str(export),
-            "--concurrency", "1", "--models", "models.toml"]
+            "--concurrency", "1", "--models", "models.toml", "--mode", "mixed", "--seed", "7",
+            "--inspire-file", str(refs), "--skills", str(pack)]
     assert main(args) == 1
     assert [row["task_id"] for row in read_jsonl(export)] == ["pilot-000/build_world", "pilot-002/build_world"]
     assert any(e["world"] == "pilot-001" and "Host refused" in e["error"]
@@ -53,9 +64,13 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert {call["endpoint"] for call in llm.requests} == {b}
     messages = llm.requests[0]["messages"]
     assert any(premise in m["content"] for m in messages if m["role"] == "user")
-    assert any(skills.read_text() in m["content"] for m in messages if m["role"] == "system")
+    system, = [m["content"] for m in messages if m["role"] == "system"]
+    assert system.endswith("\n\n".join(p.read_text() for p in [skills, pack / "stakes.md", pack / "tension/SKILL.md"]))
+    opening, = [m["content"] for m in messages if m["role"] == "user"]
+    assert "The Tide Table (A map of lost harbors.)" in opening
+    assert "do not reuse their characters, names or plots" in opening
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
-        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "search_web",
+        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "search_web", "fetch_page",
     }
 
     new_opening = llm.requests[2]["messages"]
@@ -69,9 +84,19 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             assert ep.calls and all(call.endpoint == endpoint for call in ep.calls)
             assert ep.meta["generator_endpoint"] == endpoint
             assert ep.meta["generator_model"] == llm.endpoints[endpoint]["model"]
-            assert (ep.meta["skills"], ep.meta["initial_state"], ep.meta["origin"]) == ("voice.md", "idea", "generated")
+            assert (ep.meta["skills"], ep.meta["initial_state"], ep.meta["origin"]) == (skill_names, "idea", "generated")
+            root = store.load(world)
+            assert root.meta["skills"] == skill_names
+            assert ep.meta["prime"] == root.meta["prime"]
+            mode = "real-world" if i % 2 == 0 else "original"
+            assert ep.meta["prime"]["mode"] == mode
+            assert ("genre" in ep.meta["prime"]["facets"]) == (mode == "original")
+            assert ep.meta["prime"]["inspirations"][0]["title"] == "The Tide Table"
+            start = store.load(f"{world}/build_world")
+            assert ("historically grounded" in start.state["task"]["payload"]["request"]) == (mode == "real-world")
             assert ep.file_readers(PRIVATE_NOTES) == []
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
+    assert all(e["skills"] == skill_names for e in gates)
     assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
     assert [row["task_id"] for row in read_jsonl(export)] == [f"pilot-{i:03d}/build_world" for i in range(4)]
 
@@ -100,7 +125,8 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     assert main(args) == 0
     assert {r["kind"] for r in read_jsonl(export)} == {"build_world", *propose.KINDS}
     start = read_jsonl(export)[0]
-    assert start["payload"]["skills"] == "none"
+    assert start["payload"]["skills"] == []
+    assert start["payload"]["prime"]["mode"] == "original"
     gate, = [e for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl") if e["event"] == "world_gate"]
     assert not gate["passed"] and not gate["checks"]["sections"]
     with Library(tmp_path).open("pilot-000") as store:
@@ -112,10 +138,16 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     assert not llm.requests and len(read_jsonl(export)) == 4
 
 
-def test_build_worlds_search_is_available_only_in_enabled_batch(tmp_path, fake_llm, monkeypatch, search_server):
+def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake_llm, monkeypatch, search_server):
     monkeypatch.setenv("WA_LIBRARY", str(tmp_path))
     endpoint = "or-gemma-4-31b"
-    query = {"tool_calls": [{"name": "search_web", "arguments": {"query": "Port history", "num_results": 1}}]}
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "firecrawl-key")
+    monkeypatch.setenv("TAVILY_API_KEY", "tavily-key")
+    monkeypatch.setenv("SEARCH_PROVIDERS", "searxng")
+    query = {"tool_calls": [
+        {"name": "search_web", "arguments": {"query": "Port history", "num_results": 1}},
+        {"name": "fetch_page", "arguments": {"url": "https://example.org/port", "max_chars": 14}},
+    ]}
     reply = build_reply("A missing ship sails into an inland station.")
     llm = fake_llm([query, reply, "Saved.", reply, "Saved.", reply, "Saved."])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
@@ -124,17 +156,26 @@ def test_build_worlds_search_is_available_only_in_enabled_batch(tmp_path, fake_l
     lib = Library(tmp_path)
     with lib.open("researched-000") as store:
         rollout, = store.rollouts("researched-000/build_world")
-        search, = [e.data["result"] for e in store.load(rollout).events
-                   if e.kind == "tool" and e.data["name"] == "search_web"]
-    assert search["ok"] is True
-    assert search["results"][0]["snippet"] == "Ships waited at low tide."
+        results = {e.data["name"]: e.data["result"] for e in store.load(rollout).events if e.kind == "tool"}
+        # A trainer constructs Tools directly from the stored start, without a builder grant.
+        start = store.load("researched-000/build_world")
+        assert not {"search_web", "fetch_page"} & {schema["function"]["name"]
+                                                   for schema in Tools(start, "writer", suite.tools).schemas()}
+    assert results["search_web"]["results"][0]["snippet"] == "Ships waited at low tide."
+    assert results["fetch_page"]["text"] == "# Port history"
+    research = {tool["name"]: set(tool["parameters"]["properties"]) for tool in llm.requests[0]["tools"]
+                if tool["name"] in {"search_web", "fetch_page"}}
+    assert research == {
+        "search_web": {"query", "num_results", "include_domains", "exclude_domains"},
+        "fetch_page": {"url", "max_chars"},
+    }
     assert (tmp_path / "cache/search.sqlite").is_file()
 
     llm.requests.clear()
     assert main([*args, "--prefix", "offline", "--no-web-search"]) == 0
-    assert "search_web" not in {t["name"] for t in llm.requests[0]["tools"]}
+    assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
 
     llm.requests.clear()
     assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
-    assert "search_web" not in {t["name"] for t in llm.requests[0]["tools"]}
-    assert len(search_server[0]) == 1
+    assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
+    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/v1/scrape"]

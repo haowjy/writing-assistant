@@ -274,7 +274,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--skills SKILL.md] [--no-web-search] [--propose] [--export-jsonl rows.jsonl]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--export-jsonl rows.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -305,13 +305,21 @@ uv run wa-bench view --world alder-quay                                        #
   and `inspired`. `taxonomy-view` shows the same primes and `propose`'s draws for any seed.
 - `build-worlds` plays `idea` starts through the same controller as `run --world`.
   It assigns endpoints round-robin and gives new starts recent premises from the batch.
-  Only these builders get `search_web`: lookups use Tavily when `TAVILY_API_KEY` is set,
-  otherwise `SEARXNG_URL` (default loopback port 8080, JSON enabled). Successful lookups
-  are cached in `<library>/cache/search.sqlite`. Use `--no-web-search` to keep the tool off;
-  it is not available when the same situation is played by `run` or by training.
-  Reuse the library, prefix, seed, endpoint order and skills to resume; increase `--count`
-  to extend the batch. The rollout's provenance and skill filename are in its meta, and
-  the library's `build-worlds/<prefix>/log.jsonl` records the gate, word count and time.
+  Only the builder session gets `search_web` and `fetch_page`; `--no-web-search` removes both.
+  Replays and training never get either tool. On a cache miss, `SEARCH_PROVIDERS` defaults to
+  `tavily,searxng,firecrawl`; `FETCH_PROVIDERS` defaults to `firecrawl,tavily`. Both accept a
+  comma-separated order. Hosted providers need their API keys (`TAVILY_API_KEY`,
+  `FIRECRAWL_API_KEY`); `SEARXNG_URL` defaults to loopback port 8080 with JSON enabled.
+  Successful answers and their providers are cached in `<library>/cache/search.sqlite`;
+  the first lookup replaces the older, unattributed cache.
+  `--mode` defaults to `original`; `mixed` alternates by world seed, with even seeds
+  `original` and odd seeds `real-world`. `--inspire-file` uses the same JSONL as `seed-world`.
+  Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
+  order with each directory's Markdown files sorted by relative path (including subdirectories).
+  Reuse the library, prefix, seed, endpoint order, mode, references and skills to resume;
+  increase `--count` to extend the batch. A world's meta records the selected prime and skill
+  names. Its batch log (`build-worlds/<prefix>/log.jsonl` under the library) records loaded
+  skills, gate, word count and time.
   A failed gate does not discard a completed rollout. `--propose` saves one situation of
   each kind at its closing checkpoint and retries missing proposals on rerun.
   `--export-jsonl` replaces the file with the completed start rows and saved proposals;

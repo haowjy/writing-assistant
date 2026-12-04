@@ -434,6 +434,17 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     return prime
 
 
+def inspiration_brief(prime: dict) -> str:
+    works = prime["inspirations"]
+    if not works:
+        return ""
+    listed = " and ".join(w["title"] + (f" ({w['synopsis']})" if w["synopsis"] else "")
+                         + (f" [tags: {', '.join(w['tags'])}]" if w["tags"] else "") for w in works)
+    return (f" Take inspiration from {listed}: detail, structure or atmosphere, blended with the prompts; "
+            "do not reuse their characters, names or plots. End kb/world.md with an Inspirations section "
+            "saying what each one contributed.")
+
+
 FACETS = (
     ("pressure", ("a closing window", "a missing resource", "an obligation comes due", "unexpected scrutiny")),
     ("tension", ("loyalty versus candor", "mercy versus duty", "certainty versus speed", "pride versus need")),

@@ -151,7 +151,7 @@ class Situations:
                 if not path.startswith("held/"):
                     restricted[path].append(actor)
         if task.kind == "build_world":
-            for key in ("generator_endpoint", "generator_model", "skills"):
+            for key in ("generator_endpoint", "generator_model", "skills", "prime"):
                 if key in p:
                     ep.meta[key] = p[key]
             ep.state["file_acl"] = restricted

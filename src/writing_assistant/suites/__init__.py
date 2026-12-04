@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from writing_assistant.judges import Judge, Judges
     from writing_assistant.judges.embed import ReferenceIndex
     from writing_assistant.llm.client import LLMClient
-    from writing_assistant.search.gateway import SearchGateway
+    from writing_assistant.search.gateway import SearchCache
 
 # (episode, actor, message): one delivery, made and answered. `run.Binding` appends
 # the `deliver` event (`Episode.deliver`) before the harness runs, so every delivery is on the
@@ -76,7 +76,7 @@ class Services:
 
     llm: LLMClient
     judges: Judges
-    search: SearchGateway | None  # None for suites that expose no search tools
+    search: SearchCache | None  # None for suites that expose no search tools
     refs: ReferenceIndex | None  # same-split reference maps + train-only novelty index (Suite 2)
     corpus: Corpus
 

@@ -24,7 +24,7 @@ from writing_assistant.corpus.text import decode, gutenberg_body
 from writing_assistant.episode.store import split_of
 
 if TYPE_CHECKING:
-    from writing_assistant.search.gateway import SearchGateway
+    from writing_assistant.search.gateway import SearchCache
 
 log = logging.getLogger(__name__)
 
@@ -198,7 +198,7 @@ def collect(
     corpus: Corpus,
     sources: dict[str, dict[str, Any]],
     since: dt.date | None = None,
-    gateway: SearchGateway | None = None,
+    gateway: SearchCache | None = None,
     *,
     http: httpx.Client | None = None,
     delay: float = DELAY,

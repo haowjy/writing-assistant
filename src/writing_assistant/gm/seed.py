@@ -91,12 +91,7 @@ def brief(name: str, prime: dict, tags: Sequence[str] = ()) -> str:
                    f"Creative prompts: {facets}. Tone: {prime['tone']}. Suggested names: {names}.")
         if prime["mode"] == "real-world":
             opening += " Set it in the real world, historically grounded: no magic, no invented technology."
-    if works := prime["inspirations"]:
-        listed = " and ".join(w["title"] + (f" ({w['synopsis']})" if w["synopsis"] else "")
-                           + (f" [tags: {', '.join(w['tags'])}]" if w["tags"] else "") for w in works)
-        opening += (f" Take inspiration from {listed}: detail, structure or atmosphere, blended with the prompts; "
-                    "do not reuse their characters, names or plots. End kb/world.md with an Inspirations section "
-                    "saying what each one contributed.")
+    opening += taxonomy.inspiration_brief(prime)
     return (
         f"{opening} User tags: {', '.join(tags) or 'none'}. "
         "The prompts and names are starting suggestions, not a checklist: drop or adapt any that do not fit "

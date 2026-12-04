@@ -24,8 +24,8 @@ by the 50-word minimum body. Front matter before the first heading is dropped to
 
 ## Seams
 
-- `overlap.FETCH_TOOLS` duplicates the search tool names until `search/gateway.py` lands.
-  Take them from its `TOOLS` then.
+- `overlap.FETCH_TOOLS` takes current web research tool names from `search.TOOLS` and
+  recognizes the older `episode_*` names in stored evidence.
 - `overlap` counts every `deliver` message as benchmark text, following the convention in
   `episode/model.py`. If a suite ever relays a model actor's reply through `Turn` (the
   Slice 2 co-actors), the `deliver` event cannot say who wrote it. That actor's words would

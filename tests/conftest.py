@@ -232,12 +232,13 @@ def search_server(monkeypatch):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            requests.append(("GET", parse_qs(urlsplit(self.path).query), None))
+            url = urlsplit(self.path)
+            requests.append((url.path, parse_qs(url.query), None))
             self.reply()
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append(("POST", body, self.headers.get("Authorization")))
+            requests.append((self.path, body, self.headers.get("Authorization")))
             self.reply()
 
         def reply(self):
@@ -248,15 +249,34 @@ def search_server(monkeypatch):
             self.send_response(status)
             self.end_headers()
             if status == 200:
-                hit = {"title": "Port history", "url": "https://example.org/port",
-                       "content": "Ships waited at low tide.", "score": 0.95}
-                self.wfile.write(json.dumps({"results": [hit, hit]}).encode())
+                text = "Ships waited at low tide."
+                hit = {"title": "Port history", "url": "https://example.org/port", "content": text}
+                outsider = {"url": "https://unrelated.org/port", "title": "Another port", "content": text}
+                blocked = {"url": "https://blocked.example.org/port", "title": "Blocked", "content": text}
+                hits = [hit, hit, outsider, blocked]
+                match urlsplit(self.path).path:
+                    case "/v1/search":
+                        data = {"success": True, "data": [r | {"description": text} for r in hits]}
+                    case "/v1/scrape":
+                        data = {"success": True, "data": {"markdown": f"# Port history\n\n{text}"}}
+                    case "/extract":
+                        data = {"results": [{"url": hit["url"], "raw_content": text}], "failed_results": []}
+                    case _:
+                        data = {"results": hits}
+                self.wfile.write(json.dumps(data).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        url = f"http://127.0.0.1:{server.server_port}/search"
-        monkeypatch.setenv("SEARXNG_URL", f"{url}?language=en")
-        monkeypatch.setenv("TAVILY_API_KEY", "")
-        monkeypatch.setattr(gateway, "TAVILY_URL", url)
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("SEARXNG_URL", f"{url}/searx?language=en")
+        for env in ("TAVILY_API_KEY", "FIRECRAWL_API_KEY"):
+            monkeypatch.setenv(env, "")
+        for env in ("SEARCH_PROVIDERS", "FETCH_PROVIDERS"):
+            monkeypatch.delenv(env, raising=False)
+        monkeypatch.setattr(gateway, "TAVILY_URL", f"{url}/search")
+        monkeypatch.setattr(gateway, "TAVILY_EXTRACT_URL", f"{url}/extract")
+        monkeypatch.setattr(gateway, "FIRECRAWL_SEARCH_URL", f"{url}/v1/search")
+        monkeypatch.setattr(gateway, "FIRECRAWL_SCRAPE_URL", f"{url}/v1/scrape")
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
