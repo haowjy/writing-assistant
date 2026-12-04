@@ -139,6 +139,10 @@ class Library:
                 out.append(World(found.stem, _root(store)[1], found))
         return out
 
+    def root_split(self, store: Store) -> str:
+        """The world's split, without loading the root's checkpoint body."""
+        return _root(store)[1]
+
     def log_path(self, world: str) -> Path:
         """Where what happens to the world is logged (`run.Log`)."""
         return self.worlds_dir / f"{world}.log.jsonl"

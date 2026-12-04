@@ -10,12 +10,15 @@ from writing_assistant.gm import plausibility, propose
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import directory
 from writing_assistant.suites.situations import suite
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
+from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES
+
+
+_SECTIONS = ("kb/world.md", "cast.md", "chronology.md", "themes.md", "plot/threads.md", "plot/outline.md")
 
 
 def build_reply(premise):
     section = "Every finch in the estuary travels to the birch grove before the equinox." * 3
-    files = dict.fromkeys(WORLD_SECTIONS, section) | {
+    files = dict.fromkeys(_SECTIONS, section) | {
         "kb/world.md": f"# Premise\n\n{premise}\n\n{section}",
         OPENING_SCENE: "“It's freezing,” said Ren, lifting the trapdoor with a hand that would not close. " * 24,
         PRIVATE_NOTES: "Tam secretly pawned her father's violin.",
@@ -65,7 +68,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert main(args) == 0
     assert {call["endpoint"] for call in llm.requests} == {b}
     messages = llm.requests[0]["messages"]
-    assert any(premise in m["content"] for m in messages if m["role"] == "user")
+    assert not any(premise in m["content"] for m in messages if m["role"] == "user")
     system, = [m["content"] for m in messages if m["role"] == "system"]
     assert system.endswith("\n\n".join(p.read_text() for p in [skills, pack / "stakes.md", pack / "tension/SKILL.md"]))
     opening, = [m["content"] for m in messages if m["role"] == "user"]
@@ -76,7 +79,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     }
 
     new_opening = llm.requests[2]["messages"]
-    assert any(premise in m["content"] and later_premise in m["content"] for m in new_opening if m["role"] == "user")
+    assert not any(premise in m["content"] or later_premise in m["content"] for m in new_opening if m["role"] == "user")
     for i, endpoint in enumerate((a, b, a, b)):
         world = f"pilot-{i:03d}"
         with lib.open(world) as store:
@@ -90,7 +93,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             root = store.load(world)
             assert root.meta["skills"] == skill_names
             assert ep.meta["prime"] == root.meta["prime"]
-            mode = "real-world" if i % 2 == 0 else "original"
+            mode = "original" if i < 2 else "real-world"
             assert ep.meta["prime"]["mode"] == mode
             assert ("genre" in ep.meta["prime"]["facets"]) == (mode == "original")
             assert ep.meta["prime"]["inspirations"][0]["title"] == "The Tide Table"
@@ -112,7 +115,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
         "script": [{"say": "The handle is loose."}], "requires": [OPENING_SCENE], "max_turns": 4, "rubrics": ["counts"],
     }
     build = build_reply("A stage hand finds tomorrow's playbill.")
-    build["tool_calls"] = [call for call in build["tool_calls"] if call["arguments"].get("path") != "kb/timeline.md"]
+    build["tool_calls"] = [call for call in build["tool_calls"] if call["arguments"].get("path") not in set(_SECTIONS[2:])]
     drafts = {kind: draft | {"title": kind, "request": f"Develop the {kind} thread."} for kind in propose.KINDS}
     kind = "advance_scene"
     accepted = json.dumps({"issue": "none", "reason": "No blocker."})

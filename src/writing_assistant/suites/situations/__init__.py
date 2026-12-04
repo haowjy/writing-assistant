@@ -44,7 +44,7 @@ from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES, listed_judges
-from writing_assistant.suites.situations.world import PRIVATE_NOTES, WorldGate, world_gate
+from writing_assistant.suites.situations.world import PRIVATE_DIR, PRIVATE_NOTES, WorldGate, world_gate
 
 __all__ = ["ABOUT", "DEFAULT_JUDGES", "Situations", "listed_judges", "rebuild_kb_delivered", "suite"]
 
@@ -155,7 +155,8 @@ class Situations:
                 if key in p:
                     ep.meta[key] = p[key]
             ep.state["file_acl"] = restricted
-            restricted[PRIVATE_NOTES] = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
+            for path in (PRIVATE_DIR, PRIVATE_NOTES):
+                restricted[path] = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
         ep.state["script"] = script.script(p.get("script", []))
         opening = {"actor": p.get("opening", next(iter(actors))), "text": p["request"]} | ({"to": p["to"]} if "to" in p else {})
         ep.state["converse"] = converse.conversation(list(actors), opening, p["max_turns"])
@@ -164,7 +165,8 @@ class Situations:
     async def next_delivery(self, ep: Episode, last_reply: str) -> tuple[str, str] | None:
         delivery = await converse.converse(ep, last_reply, hears=_hears)
         if delivery is None and ep.meta.get("task_kind") == "build_world":
-            ep.state["file_acl"][PRIVATE_NOTES] = []
+            for path in (PRIVATE_DIR, PRIVATE_NOTES):
+                ep.state["file_acl"][path] = []
         return delivery
 
     async def score(self, ep: Episode, services, tallies, twin: Episode | None = None) -> dict[str, dict[str, float]]:
@@ -236,7 +238,7 @@ def _counts(ep: Episode) -> dict[str, float]:
 def build_world_gate(ep: Episode) -> WorldGate:
     """Check a built world against the start its writer saw."""
     start = [text for path, (text, _) in files_at(ep, 0).items()
-             if path != PRIVATE_NOTES and any(ep.readable(actor, path) for actor, cast in ep.actors.items()
+             if any(ep.readable(actor, path) for actor, cast in ep.actors.items()
                                               if cast == SUBJECT)]
     start.extend(ep.state["system_prompts"].values())
     start.append(ep.state["converse"]["opening"]["text"])

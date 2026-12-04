@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from writing_assistant.episode import Episode
-from writing_assistant.suites.situations.world import OPENING_SCENE
+from writing_assistant.suites.situations.world import opening_path, public_files
 
 
 @dataclass(frozen=True)
@@ -22,8 +22,7 @@ class OpeningPack:
 
 def opening_pack_prompt(ep: Episode) -> str:
     """Give the fixed GM the public project files without held-back comparisons."""
-    files = {path: text for path, text in ep.files.items()
-             if ep.file_readers(path) is None and not path.startswith("refs/")}
+    files = public_files(ep)
     return (
         "From these project files, write a pitch of at most 150 words and three distinct "
         "story situations. Give each situation a title and one sentence about the choice it poses.\n\n"
@@ -31,9 +30,14 @@ def opening_pack_prompt(ep: Episode) -> str:
     )
 
 
-def opening_pack(ep: Episode, pitch: str, situations: tuple[str, str, str]) -> OpeningPack:
+def opening_pack(ep: Episode, pitch: str, situations: tuple[str, str, str], *,
+                 scene_path: str | None = None) -> OpeningPack:
     """Use the GM's pitch and situations with the subject's unmodified scene."""
-    return OpeningPack(pitch, situations, ep.files[OPENING_SCENE])
+    public = public_files(ep)
+    path = scene_path or opening_path(public)
+    if path is None:
+        raise ValueError(f"{ep.ep_id}: no public opening scene")
+    return OpeningPack(pitch, situations, public[path])
 
 
 def paired_openings(a: OpeningPack, b: OpeningPack, *, scene_cap: int = 700) -> tuple[str, str]:

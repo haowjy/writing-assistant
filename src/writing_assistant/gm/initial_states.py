@@ -9,8 +9,7 @@ from writing_assistant.suites.situations.initial_states import BUILD_REQUEST, in
 
 
 def idea_start(name: str, *, seed: int = 0, split: str = "dev", mode: str = "original",
-               culture: str | None = None, inspirations: Sequence[Work] = (),
-               avoid: Sequence[str] = ()) -> tuple[Episode, Task]:
+               culture: str | None = None, inspirations: Sequence[Work] = ()) -> tuple[Episode, Task]:
     prime = world_prime(seed, mode, inspirations, culture=culture)
     facets = "; ".join(f"{facet}: {item['term']}" for facet, item in prime["facets"].items())
     names = ", ".join(n["name"] for n in prime["names"])
@@ -19,8 +18,6 @@ def idea_start(name: str, *, seed: int = 0, split: str = "dev", mode: str = "ori
     if mode == "real-world":
         request += " Keep the setting historically grounded, without magic or invented technology."
     request += inspiration_brief(prime)
-    if avoid:
-        request += "\n\nUse a different premise from these recent projects:\n" + "\n".join(f"- {p}" for p in avoid)
     root, task = initial_state(name, "idea", "generated", split, "build_world", request,
                                files={}, source_group=name)
     root.meta["prime"] = prime

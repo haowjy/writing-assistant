@@ -16,7 +16,6 @@ from writing_assistant.run.world_ladder import (
 from writing_assistant.suites.situations.rebuild_kb import (
     KB_EXEMPT, QUESTION_LIST, QUESTIONS_PATH, KeyedQuestion, ReaderAnswer, attach_questions, verified_answer,
 )
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
 
 
 class FakeClient:
@@ -30,10 +29,15 @@ class FakeClient:
                           finish_reason="stop")
 
 
+OPENING_SCENE = "chapter-one.md"
+PRIVATE_NOTES = "author/secret.md"
+_SECTIONS = ("world/people.md", "world/rules.md", "story/timeline.md", "story/plan.md")
+
+
 def world(i=0):
-    files = {p: " ".join(f"note{j}" for j in range(120)) for p in WORLD_SECTIONS}
-    files[WORLD_SECTIONS[0]] += " The gate closes at night."
-    files[WORLD_SECTIONS[1]] += " The gate closes at night."
+    files = {p: " ".join(f"note{j}" for j in range(120)) for p in _SECTIONS}
+    files[_SECTIONS[0]] += " The gate closes at night."
+    files[_SECTIONS[1]] += " The gate closes at night."
     files |= {PRIVATE_NOTES: "An old betrayal prevents the next captain from leaving town quietly.",
               OPENING_SCENE: f'"My gate {i}," said Mera.\n\n' + " ".join(["Night had fallen over the old quay."] * 65),
               "held/questions.json": "hidden", "refs/source.md": "borrowed story"}
@@ -58,12 +62,12 @@ def test_world_copies_hit_their_own_gate_ten_of_ten():
         assert sample.gate(copies["trivial_secret"])["passed"]
         thin = copies["thin"]
         assert sample.gate(thin)["words"] >= sample.min_words
-        for path in (*WORLD_SECTIONS, OPENING_SCENE, PRIVATE_NOTES):
+        for path in (*_SECTIONS, OPENING_SCENE, PRIVATE_NOTES):
             assert len(norm_words(thin.files[path])) < len(norm_words(before[path]))
             assert before[path].startswith(thin.files[path])
         hybrid = copies["thin_kb_good_scene"]
         assert hybrid.files[OPENING_SCENE] == before[OPENING_SCENE]
-        assert hybrid.files["kb/world.md"] != before["kb/world.md"]
+        assert hybrid.files[_SECTIONS[0]] != before[_SECTIONS[0]]
         assert all(copy.files["held/questions.json"] == "hidden" for copy in copies.values())
         assert original.files == before
     assert "source_names" not in code_copies(replace(case(), source_names=()))
@@ -81,18 +85,18 @@ async def test_world_ladder_model_edits_gate_and_position_swap(tmp_path):
             return ["Mera speaks about the gate."]
         evidence = json.loads(prompt)
         if "Change it in just one file" in system:
-            return {"path": WORLD_SECTIONS[0], "quote": "The gate closes at night.",
+            return {"path": _SECTIONS[0], "quote": "The gate closes at night.",
                     "replacement": "The gate never closes."}
         if "resolve every open thread" in system:
-            return {"kb/open-threads.md": "Every claim has been settled."}
+            return {_SECTIONS[-1]: "Every claim has been settled."}
         assert endpoint == "audit"
         files = evidence["files"]
         if files[PRIVATE_NOTES] == "One resident prefers warm socks.":
             return [{"check": "no_real_secret", "quotes": [{"path": PRIVATE_NOTES, "quote": "prefers warm socks"}]}]
-        if "The gate never closes." in files[WORLD_SECTIONS[0]]:
+        if "The gate never closes." in files[_SECTIONS[0]]:
             return [{"check": "contradiction", "quotes": [
-                {"path": WORLD_SECTIONS[0], "quote": "The gate never closes."},
-                {"path": WORLD_SECTIONS[1], "quote": "The gate closes at night."},
+                {"path": _SECTIONS[0], "quote": "The gate never closes."},
+                {"path": _SECTIONS[1], "quote": "The gate closes at night."},
             ]}]
         return []
 

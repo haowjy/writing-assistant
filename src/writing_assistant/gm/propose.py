@@ -32,7 +32,7 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
 from writing_assistant.suites.situations import READS, Situations
-from writing_assistant.suites.situations.world import OPENING_SCENE
+from writing_assistant.suites.situations.world import opening_path, public_files
 
 KINDS = ("roleplay", "advance_scene", "repair_story")
 RUBRICS = ("counts", *READS)
@@ -292,8 +292,10 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
         existing = store.situation_rows()
     batch: dict[str, dict] = {}
     rows = []
-    context = "\n\n".join(f"{path}:\n{at.files[path][:2000]}" for path in ("kb/world.md", OPENING_SCENE)
-                          if path in at.files and inspectable(at, path))
+    public = public_files(at)
+    scene = opening_path(public)
+    reference = next((p for p in public if p != scene), None)
+    context = "\n\n".join(f"{path}:\n{public[path][:2000]}" for path in (reference, scene) if path is not None)
     log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
     assignments = "\n".join(f"{kind}: {_ASSIGNMENTS[kind]} Hints: {hints[kind]}" for kind in KINDS)
     prompt = (

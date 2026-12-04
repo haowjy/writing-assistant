@@ -98,7 +98,8 @@ imports them all.
 `suites/situations/` runs roleplay, writing, and project tasks on the shared conversation step.
 The `idea` start has no files and leads to `build_world`; the `story` start mounts licensed corpus
 chapters and leads to `rebuild_kb`. Both tasks finish by saving files and calling
-`conversation_end`. The builder can write private notes during play; they close at the end.
+`conversation_end`. Public files have no prescribed names. The builder can write under `private/` during play;
+the directory closes at the end.
 `situate` sets up tasks on a world's files. `held/` never opens to actors. The GM can inspect
 cast-restricted files but not `held/` or other files closed to everyone. GM proposals and
 growth do not use `test` or `local_dev` worlds.
@@ -137,7 +138,7 @@ uv run wa-bench score --run runs/<id> --judges eval|train [--all|--pending]   # 
 uv run wa-bench report --run runs/<id> [--group-by kind,condition] [--baseline runs/<base>]
 uv run wa-bench status --run runs/<id> | --world NAME   # what ran, how far it got, what failed, what is next
 uv run wa-bench guardrails --endpoint gemma-4-26b [--run runs/<id>]  # IFEval, HumanEval+, BFCL; docker; hours locally (scripts/guardrails/.context)
-uv run wa-bench view [--run runs/<id> runs/<id2> ...] [--world NAME ...] [--port 8766]  # read-only page: task rows, scores, episodes, judges; a world's situations, rollouts and findings
+uv run wa-bench view [--run runs/<id> runs/<id2> ...] [--world NAME ...] [--train PATH] [--port 8766]  # read-only page: worlds, runs, training and errors
 ```
 
 `run --suite` on task rows and `run --from` on a run directory are the older flow, and
@@ -159,8 +160,11 @@ run holds `local_dev` episodes) with a JSON API under `/api/`. A task row is sho
 the suite's own `setup` and `suites.play()` with a turn that answers nothing, so what the
 page shows is what a run would make; `test` rows appear only behind the page's switch,
 `local_dev` rows never. The words that say what a kind tests and a metric measures live in
-the suite (`ABOUT`). `view --world NAME` adds `/world/<name>`; it loads every rollout of the
-world, so it is for a world a person reads. Adding a shadcn component with `bunx shadcn add`
+the suite (`ABOUT`). The overview discovers library worlds unless `--world` selects them,
+and lists errors and gate results from the logs without loading episode histories. Training
+metrics come from JSONL under `runs/` and `<library>/training/`, or paths named with `--train`.
+The detail page for a world loads its rollouts on demand; an individual call opens only
+its episode. Adding a shadcn component with `bunx shadcn add`
 imports `cn` from an npm package named `cn`; point it back at `@/lib/utils` and `bun remove cn`.
 
 `--judges none` names no judge: with no judge served, `run` plays, saves and scores only what
@@ -304,7 +308,7 @@ uv run wa-bench view --world alder-quay                                        #
   is saved in the root's `meta["prime"]`; the tags record `mode:<mode>` or `existing-world`,
   and `inspired`. `taxonomy-view` shows the same primes and `propose`'s draws for any seed.
 - `build-worlds` plays `idea` starts through the same controller as `run --world`.
-  It assigns endpoints round-robin and gives new starts recent premises from the batch.
+  It assigns endpoints round-robin.
   Only the builder session gets `search_web` and `fetch_page`; `--no-web-search` removes both.
   Replays and training never get either tool. On a cache miss, `SEARCH_PROVIDERS` defaults to
   `tavily,searxng,firecrawl`; `FETCH_PROVIDERS` defaults to `firecrawl,tavily`. Both accept a
@@ -312,8 +316,8 @@ uv run wa-bench view --world alder-quay                                        #
   `FIRECRAWL_API_KEY`); `SEARXNG_URL` defaults to loopback port 8080 with JSON enabled.
   Successful answers and their providers are cached in `<library>/cache/search.sqlite`;
   the first lookup replaces the older, unattributed cache.
-  `--mode` defaults to `original`; `mixed` alternates by world seed, with even seeds
-  `original` and odd seeds `real-world`. `--inspire-file` uses the same JSONL as `seed-world`.
+  `--mode` defaults to `original`; `mixed` alternates between `original` and `real-world`
+  after each pass over the endpoints. `--inspire-file` uses the same JSONL as `seed-world`.
   Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
   order with each directory's Markdown files sorted by relative path (including subdirectories).
   Reuse the library, prefix, seed, endpoint order, mode, references and skills to resume;

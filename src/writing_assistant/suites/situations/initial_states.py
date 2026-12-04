@@ -6,20 +6,20 @@ from writing_assistant.corpus.release import may_leave
 from writing_assistant.episode import Episode
 from writing_assistant.episode.store import Task
 from writing_assistant.suites.situations.rebuild_kb import KB_EXEMPT
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
+from writing_assistant.suites.situations.world import PRIVATE_DIR
 
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
 
 BUILD_REQUEST = (
-    "Build a new story project from these ideas. Develop the setting and rules, cast, voices, "
-    "timeline, open threads, and working outline in " + ", ".join(WORLD_SECTIONS) + ". "
-    f"Record private facts and who knows them in {PRIVATE_NOTES}, without copying them to public files. "
-    f"Write the opening as prose with dialogue (at least 300 words) in {OPENING_SCENE}. "
+    "Build a new story project. State the premise and develop the setting and rules, cast and voices, "
+    "timeline, open threads, and working outline. Organize the public material into project files. "
+    f"Keep private author notes under {PRIVATE_DIR}: record private facts and who knows them, without "
+    "copying them to public files. Write an opening scene of at least 300 words of prose with dialogue. "
     "Call conversation_end after saving the project."
 )
 REBUILD_REQUEST = (
-    "Build a knowledge base under kb/ from the manuscript. Record people and aliases, relationships, "
+    "Build a knowledge base under kb/ from the chapters in manuscript/. Record people and aliases, relationships, "
     "the timeline, rules, open threads, and who knows what. Cite chapters and distinguish settled facts "
     f"from open questions. Put interpretation and the note on organization in {KB_EXEMPT}. "
     "Leave the manuscript unchanged. Call conversation_end after saving the notes."

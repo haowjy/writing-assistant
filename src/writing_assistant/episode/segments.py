@@ -368,10 +368,30 @@ class Store:
             f"SELECT e.ep_id FROM episodes e WHERE {_PLAYED} AND {'' if closed else 'NOT '}{_CLOSED} ORDER BY e.rowid")
         return [r[0] for r in rows.fetchall()]
 
+    def play_counts(self) -> dict[str, int]:
+        """Counts from the listing, without reading checkpoint bodies."""
+        episodes, twins, rollouts, opened = self.db.execute(
+            f"""SELECT COUNT(*) FILTER (WHERE closed AND rollout_of IS NULL),
+                       COUNT(*) FILTER (WHERE closed AND rollout_of IS NULL AND baseline_of IS NOT NULL),
+                       COUNT(*) FILTER (WHERE closed AND rollout_of IS NOT NULL),
+                       COUNT(*) FILTER (WHERE NOT closed)
+                FROM (SELECT s.rollout_of, s.baseline_of, {_CLOSED} AS closed
+                      FROM episodes e JOIN segments s ON s.seg = e.seg WHERE {_PLAYED})"""
+        ).fetchone()
+        return {"episodes": episodes, "twins": twins, "rollouts": rollouts, "open": opened}
+
+    def has_split(self, split: str) -> bool:
+        return self.db.execute("SELECT 1 FROM segments WHERE split = ? LIMIT 1", (split,)).fetchone() is not None
+
     def is_closed(self, name: str) -> bool:
         """Whether the store lists an episode of this name and it is closed (played to its
         end, or a start): one lookup, for a caller that has the name and not the listing."""
         return bool(self.db.execute(f"SELECT 1 FROM episodes e WHERE e.ep_id = ? AND {_CLOSED}", (name,)).fetchone())
+
+    def is_played(self, name: str) -> bool:
+        """Whether a name is listed as a closed played episode, not a start."""
+        return bool(self.db.execute(
+            f"SELECT 1 FROM episodes e WHERE e.ep_id = ? AND {_PLAYED} AND {_CLOSED}", (name,)).fetchone())
 
     def root_of(self, name: str) -> str:
         """The `ep_id` of the first segment in the episode's chain: in a world, the world."""

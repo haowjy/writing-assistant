@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import time
-from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TypedDict
@@ -22,6 +21,7 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate
+from writing_assistant.suites.situations.world import opening_title, public_files
 
 _ROUND = "build-worlds-"
 _MAX_TOKENS = 65536
@@ -57,7 +57,6 @@ async def build_worlds(
     batch_dir = lib.root / "build-worlds" / prefix
     batch_dir.mkdir(parents=True, exist_ok=True)
     log = Log(batch_dir / LOG_FILE)
-    recent: deque[str] = deque(maxlen=8)
     completed: dict[str, str] = {}
     worlds = [f"{prefix}-{i:03d}" for i in range(count)]
     slots = asyncio.Semaphore(concurrency)
@@ -66,14 +65,10 @@ async def build_worlds(
         gate = build_world_gate(ep)
         log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
             endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
-            skills=ep.meta["skills"], seconds=round(time.monotonic() - began, 3), **gate)
+            skills=ep.meta["skills"], mode=(ep.meta.get("prime") or {}).get("mode"),
+            title=opening_title(public_files(ep)), seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
-            # The opening paragraph is the premise the writer was asked to save.
-            premise = next((line.strip() for line in ep.files.get("kb/world.md", "").splitlines()
-                            if line.strip() and not line.lstrip().startswith("#")), "")
-            if premise:
-                recent.append(" ".join(premise.split())[:360])
 
     search = SearchCache(library=lib.root)
 
@@ -107,7 +102,7 @@ async def build_worlds(
             endpoint = endpoints[i % len(endpoints)]
             model = configured[endpoint]["model"]
             world_seed = seed + i
-            world_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else mode
+            world_mode = MODES[(i // len(endpoints)) % len(MODES)] if mode == "mixed" else mode
             provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names)
             async with endpoint_slots[endpoint], slots:
                 began = time.monotonic()
@@ -128,10 +123,11 @@ async def build_worlds(
 
                 try:
                     if world not in completed:
+                        legacy_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else None
+                        actual_mode = _start(lib, services, world, source, split, world_seed, world_mode, inspirations,
+                                             provenance, skill_text, legacy_mode=legacy_mode)
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
-                            mode=world_mode, skills=skill_names)
-                        _start(lib, services, world, source, split, world_seed, world_mode, inspirations,
-                               provenance, skill_text, tuple(recent))
+                            mode=actual_mode, skills=skill_names)
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
@@ -201,26 +197,35 @@ def _load_skills(paths: Sequence[Path]) -> tuple[list[str], str]:
 
 
 def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
-           inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, avoid: Sequence[str]) -> None:
-    root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations, avoid=avoid)
-    prime = root.meta["prime"]
+           inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, *,
+           legacy_mode: str | None) -> str:
+    saved = None
+    closed = False
     if lib.path(world).exists():
         with lib.open(world) as store:
             saved = store.load(world)
-            if (any(saved.meta.get(key) != val for key, val in provenance.items())
-                    or any(saved.meta["prime"][key] != prime[key] for key in ("seed", "mode", "inspirations"))):
-                raise Refused(f"{world}: resume with its original endpoint, model, skills, seed, mode and inspirations")
-            if store.is_closed(source):
-                return
+            closed = store.is_closed(source)
+        # A pre-fix mixed batch already minted this world's start under seed parity.
+        if legacy_mode and not saved.meta.get("batch_schedule") and saved.meta["prime"]["mode"] == legacy_mode:
+            mode = legacy_mode
+
+    root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations)
+    prime = root.meta["prime"]
+    if saved is not None:
+        if (any(saved.meta.get(key) != val for key, val in provenance.items())
+                or any(saved.meta["prime"][key] != prime[key] for key in ("seed", "mode", "inspirations"))):
+            raise Refused(f"{world}: resume with its original endpoint, model, skills, seed, mode and inspirations")
+        if closed:
+            return mode
     else:
-        root.meta.update(provenance)
+        root.meta.update(provenance, batch_schedule="endpoint_pass")
         lib.create(root)
     task.payload.update(provenance, prime=prime)
-    task.payload["request"] += "\nStart kb/world.md with a short paragraph stating the premise."
     if skill_text:
         task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text
     with lib.writing(world) as store:
         situate(store, services, task.suite, task.kind, task.payload, world, name=source)
+    return mode
 
 
 def _proposal_slots(world: str) -> list[str]:

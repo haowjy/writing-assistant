@@ -12,12 +12,15 @@ from writing_assistant.suites import listed_rubrics, play
 from writing_assistant.suites.situations import Situations, listed_judges, rebuild_kb_delivered
 from writing_assistant.suites.situations.initial_states import story_start
 from writing_assistant.suites.situations.opening_pack import opening_pack, opening_pack_prompt, paired_openings
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS, world_gate
+from writing_assistant.suites.situations.world import PRIVATE_DIR, world_gate
 
-_SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 2
+_SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 4
 _SCENE = '“It is too late,” said Lena as the tide dropped below the stairs. ' * 30
 _SECRET = "The mayor paid the ferryman to abandon the red boats."
-_FILES = dict.fromkeys(WORLD_SECTIONS, _SECTION) | {PRIVATE_NOTES: _SECRET, OPENING_SCENE: _SCENE}
+OPENING_SCENE = "chapter-one.md"
+PRIVATE_NOTES = f"{PRIVATE_DIR}the-mayor.md"
+_SECTIONS = ("people.md", "maps/harbour.md", "plans/next.md")
+_FILES = dict.fromkeys(_SECTIONS, _SECTION) | {PRIVATE_NOTES: _SECRET, OPENING_SCENE: _SCENE}
 
 
 def _write(path, text):
@@ -92,7 +95,7 @@ def test_world_gate_rejects_damaged_worlds_and_reference_copies():
     assert world_gate(ep, start_texts=[], finished=True)["passed"]
     assert not world_gate(ep, start_texts=[], finished=False)["checks"]["finished"]
     cases = [
-        ("sections", {"kb/world.md": "# World"}),
+        ("sections", {_SECTIONS[0]: "# World"}),
         ("opening_scene", {OPENING_SCENE: "- a list item with “dialogue”\n" * 50}),
         ("opening_scene", {OPENING_SCENE: _SCENE[:100]}),
         ("word_budget", {k: "brief" for k in _FILES}),

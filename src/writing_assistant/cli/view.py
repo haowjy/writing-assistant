@@ -1,34 +1,11 @@
-"""`wa-bench view`: a local, read-only page for reading task rows and runs.
+"""Read-only viewer for benchmark runs and library worlds.
 
-    uv run wa-bench view [--run runs/base-1a-qwen3.5-9b runs/base-1a-gemma-4-26b ...] [--world NAME ...]
-                         [--port 8766] [--host 127.0.0.1]
+The overview reads store metadata, build and run logs, and training metrics. Episode
+histories are read on demand; the episode view shows replies, reasoning, and tool results.
+The call inspector can also return the recorded exchange and reconstruct its full context.
 
-Serves the page built from `viewer/` (React; `bun run build` there writes `view_dist/` beside
-this file) and a JSON API under `/api/`. The page asks for one thing at a time (a run's
-report, its episode list, one task's episodes, one task across runs, one task row): an
-episode's call records hold whole message histories, so a run is never shipped to the
-browser at once, and the histories never are (each call contributes its reply, reasoning,
-tool calls and their results).
-
-Runs are read through the same loader, twin pairing and report aggregation as `wa-bench
-report` (`build_report`), and re-read when a file the page reads changes (the store's size
-and modification time move with every checkpoint), so a run still being written can be watched:
-its episodes appear as their tasks close. Fields an older build did not record load as their empty defaults
-and show as "not recorded". A task row is shown by running the suite's own `setup` and
-`play` with a Turn that answers nothing (`_no_model`): the episodes, forks, twin swaps and
-delivered messages are the ones a run would make. Held-out `test` rows are served only when
-the page asks for them by name (`test=held-out`); `local_dev` rows never are.
-
-A library world (`--world NAME`, from the library `WA_LIBRARY` names) has its own screen:
-its situations, each one's groups of rollouts with what every rubric scored, and a rollout
-opened on the episode screen with every judge's findings (`World`, `world_view`,
-`world_episode`). A world's rollouts are in no run's lists or comparisons.
-
-Read-only: only GET is served and nothing is written. Bound to loopback by default, and
-then only Host headers naming loopback are answered (a page elsewhere cannot rebind a name
-onto this server and read book text); `--host` binds another address (the tailnet one),
-which is refused while any run holds `local_dev` episodes. The page makes no external
-requests (its CSP forbids them): fonts and libraries are bundled by the build.
+The frontend is built from `viewer/` into `view_dist/`. The server checks the Host header
+on loopback to prevent DNS rebinding and never serves local_dev worlds or runs off loopback.
 """
 
 from __future__ import annotations
@@ -50,19 +27,21 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from writing_assistant.cli.report import build_report, guardrails_line
+from writing_assistant.cli.view_summary import Logs, error_row, failure_kind, natural, signature
 from writing_assistant.corpus import Corpus
 from writing_assistant.episode import CallRecord, Episode, strings
-from writing_assistant.episode.library import Library
+from writing_assistant.episode.library import Damaged, Library, NAME
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.replay import replay
-from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judge_trace_key, judging, open_episodes, read_run, split_judging
+from writing_assistant.episode.segments import STORE_FILE, Unreadable, closed_episodes, judge_trace_key, judging, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
 from writing_assistant.judges.findings import PROMPTS as RUBRIC_PROMPTS
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import prepare_context
-from writing_assistant.run import ERRORS_FILE, row_meta
+from writing_assistant.run import ERRORS_FILE, LOG_FILE, row_meta
 from writing_assistant.suites import PROSE_ABOUT, Services, listed_rubrics, play
 from writing_assistant.suites.registry import SUITES
+from writing_assistant.suites.situations.world import opening_title, public_files
 
 # The built page; any path that is not an API call or a built file is the page's own route.
 DIST = Path(__file__).with_name("view_dist")
@@ -89,7 +68,7 @@ class Run:
         # The files the page reads, by name: these are only ever replaced whole or appended to.
         # A live run's journal and `.tmp` files come and go between a listing and a stat.
         files = [self.path / name for name in (RUN_FILE, STORE_FILE, ERRORS_FILE, "guardrails.json")]
-        sig = tuple((p.name, stat.st_mtime_ns, stat.st_size) for p in files if p.exists() for stat in [p.stat()])
+        sig = signature(files)
         if sig != self._sig:
             self._sig, self._cache = sig, {}
         if key not in self._cache:
@@ -159,17 +138,32 @@ class Run:
         return self._cached(("report", profile, rubric), lambda: build_report(
             self.path, profile, ["kind", "condition"], None, None, self.passed, rubric))
 
-    def summary(self) -> dict[str, Any]:
+    def private(self) -> bool:
+        return self.info().get("split") == LOCAL_DEV or self._cached(
+            "private", lambda: read_run(self.path, lambda store: store.has_split(LOCAL_DEV), False))
+
+    def errors(self, logs: Logs) -> list[dict]:
+        items = logs.rows(self.path / ERRORS_FILE) or [
+            r for r in logs.rows(self.path / LOG_FILE) if r.get("event") == "failed"]
+        out = []
+        for i, row in enumerate(items):
+            detail = str(row.get("error") or "Run failed")
+            out.append(error_row(f"run:{self.name}:{i}", "run", failure_kind(detail),
+                                 detail, row, run=self.name))
+        return out
+
+    def summary(self, logs: Logs | None = None) -> dict[str, Any]:
         info = self.info()
+        common = {"name": self.name, "errors": len(self.errors(logs)) if logs else 0}
         if not info:
-            return {"name": self.name, "guardrails": guardrails_line(self.path / "guardrails.json")}
-        # The suite's judged metrics in its own order: the page's default metric per task kind.
-        return {"name": self.name, "suite": info["suite"], "endpoint": info["endpoint"], "model": info["model"],
-                "split": info["split"], "started": info.get("started"), "profiles": self.profiles(),
-                "episodes": len(self.episodes()), "twins": len(self.twins()), "rollouts": len(self.rollouts()),
-                # in play, or left by a killed run: the page shows none of them and says how many
-                "open": len(self._cached("open", lambda: open_episodes(self.path))),
-                "judged": list(SUITES[info["suite"]].judged_by)}
+            return common | {"guardrails": guardrails_line(self.path / "guardrails.json")}
+        counts = self._cached("counts", lambda: read_run(
+            self.path, lambda store: store.play_counts(), dict.fromkeys(("episodes", "twins", "rollouts", "open"), 0)))
+        return common | counts | {
+            "suite": info["suite"], "endpoint": info["endpoint"], "model": info["model"],
+            "split": info["split"], "started": info.get("started"), "profiles": self.profiles(),
+            "judged": list(SUITES[info["suite"]].judged_by),
+        }
 
 
 # -- what the page shows of an episode -----------------------------------------------------------
@@ -213,29 +207,30 @@ def _tool_result(content: Any) -> dict[str, Any] | None:
             "summary": json.dumps(data, ensure_ascii=False, indent=2), "text": body if isinstance(body, str) else ""}
 
 
+def _call_view(ep: Episode, idx: int) -> dict[str, Any]:
+    c = ep.calls[idx]
+    end = ep.calls[idx + 1].at_event if idx + 1 < len(ep.calls) else len(ep.events)
+    events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
+    tools = []
+    for t in c.tool_calls:
+        name, args = t.get("name"), t.get("arguments")
+        matched = next((i for i, e in enumerate(events)
+                        if e.data.get("name") == name and e.data.get("args") == args), None)
+        result = _tool_result(events.pop(matched).data.get("result")) if matched is not None else None
+        tools.append(t | {"args": args, "result": result})
+    return {"call_idx": idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
+            "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning,
+            "reply": c.response, "response": c.response, "tool_calls": tools,
+            "served": c.ext.get("served"), "error": c.ext.get("error"),
+            "reasoning_chars": len(c.reasoning or ""), "response_chars": len(c.response or "")}
+
+
 def _turns(ep: Episode) -> list[dict[str, Any]]:
     """Each delivery with the calls that served it; calls outside a delivery come last."""
-    def call_view(call_idx: int, c: CallRecord, following: CallRecord | None) -> dict[str, Any]:
-        end = following.at_event if following is not None else len(ep.events)
-        events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
-        tools = []
-        for i, t in enumerate(c.tool_calls):
-            event = events[i] if i < len(events) else None
-            recorded = None
-            if event and event.data.get("name") == t.get("name") and event.data.get("args") == t.get("arguments"):
-                recorded = event.data.get("result")
-            result = _tool_result(recorded)
-            tools.append({"name": t.get("name"), "arguments": t.get("arguments"), "result": result})
-        return {"call_idx": call_idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
-                "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning, "response": c.response,
-                "tool_calls": tools, "served": c.ext.get("served"), "error": c.ext.get("error"),
-                "reasoning_chars": len(c.reasoning or ""),
-                "response_chars": len(c.response or "")}
-
     by_turn = defaultdict(list)
     loose = []
     for i, call in enumerate(ep.calls):
-        view = call_view(i, call, ep.calls[i + 1] if i + 1 < len(ep.calls) else None)
+        view = _call_view(ep, i)
         if call.turn_idx is None:
             loose.append(view)
         else:
@@ -507,13 +502,15 @@ class World:
 
     def __init__(self, lib: Library, name: str) -> None:
         self.lib, self.name, self.path = lib, name, lib.path(name)
+        self._store_paths = (self.path, self.path.with_name(self.path.name + "-wal"))
+        self._diag_sig = None
+        self._diagnostics: tuple[dict, list[dict]] | None = None
         self._sig: tuple = ()
         self._cache: dict[Any, Any] = {}
 
     def _read(self, key: Any, read: Any) -> Any:
         # A world keeps a log beside it: a push or a judging pass moves that file first.
-        files = [self.path, self.path.with_name(self.path.name + "-wal")]
-        sig = tuple((p.name, stat.st_mtime_ns, stat.st_size) for p in files if p.exists() for stat in [p.stat()])
+        sig = signature(self._store_paths)
         if sig != self._sig:
             self._sig, self._cache = sig, {}
         if key not in self._cache:
@@ -549,12 +546,106 @@ class World:
         have = self.profiles()
         return asked if asked in have else (have[0] if have else "")
 
-    def summary(self) -> dict[str, Any]:
-        split = next((ep.split for ep in self.situations().values()), None)
-        if split is None:
-            split = next((ep.split for ep in self.starts().values()), None)
-        return {"name": self.name, "split": split, "situations": len(self.situations()), "rollouts": len(self.rollouts()),
-                "profiles": self.profiles()}
+    def metadata(self) -> dict:
+        def read(store):
+            with store.reading():
+                split = self.lib.root_split(store)
+                source = f"{self.name}/build_world"
+                return {"split": split, "situations": len(store.situations()),
+                        "rollouts": store.play_counts()["rollouts"], "profiles": sorted({
+                            split_judging(name)[0] for name in store.judgings()}),
+                        "build_start": store.is_closed(source), "build_rollout": any(store.is_played(n) for n in store.rollouts(source, 0))}
+        return self._read("metadata", read)
+
+    def log(self, logs: Logs) -> list[dict]:
+        return sorted(logs.rows(self.lib.log_path(self.name)) + logs.batch(self.name),
+                      key=lambda r: r.get("at") or "")
+
+    def diagnostics(self, logs: Logs) -> tuple[dict, list[dict]]:
+        sig = signature((*self._store_paths, self.lib.log_path(self.name), self.path.with_suffix(".proposals.jsonl")))
+        batch = logs.batch(self.name)
+        if self._diagnostics is None or self._diag_sig != (sig, batch):
+            self._diagnostics = self._diagnose(logs, batch)
+            self._diag_sig = (sig, batch)
+        return self._diagnostics
+
+    def _diagnose(self, logs: Logs, batch: list[dict]) -> tuple[dict, list[dict]]:
+        events = self.log(logs)
+        gate_row = next((r for r in reversed(batch) if r.get("event") == "world_gate"), {})
+        fields = {}
+        for row in reversed(events):
+            for k in ("mode", "endpoint", "split"):
+                if k not in fields and row.get(k):
+                    fields[k] = row[k]
+        split = fields.get("split")
+        metadata, store_error = {}, None
+        try:
+            metadata = self.metadata()
+            split = metadata["split"]
+        except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error) as exc:
+            store_error = str(exc)
+
+        has_build = metadata.get("build_start") or any(
+            r.get("event") == "opened" or r.get("phase") == "build" for r in batch)
+        build_incomplete = (gate_row.get("status") not in (None, "completed")
+                            or (not gate_row and has_build and not metadata.get("build_rollout")))
+        errors = []
+        gate = None
+        if gate_row:
+            checks = gate_row["checks"]
+            gate = {"passed": gate_row["passed"], "checks": checks,
+                    "failed_checks": [k for k, value in checks.items() if not value]}
+            if not gate["passed"]:
+                detail = "Failed world checks: " + ", ".join(gate["failed_checks"])
+                errors.append(error_row(f"world:{self.name}:gate", "world", "gate_fail", detail,
+                                        gate_row, world=self.name, severity="warn"))
+        failure = None
+        if store_error or build_incomplete:
+            failed = [r for r in events if r.get("event") == "failed" and (
+                r.get("phase") in ("build", "resume") or "/build_world@" in (r.get("name") or ""))]
+            # The controller's timeout is more useful than the batch's pointer back to it.
+            event = next((r for r in reversed(failed) if failure_kind(r.get("error", "")) == "timeout"),
+                         failed[-1] if failed else {})
+            failure = str(event.get("error") or store_error or "No completed build rollout")
+            errors.append(error_row(f"world:{self.name}:build", "build" if build_incomplete or event else "world",
+                                    failure_kind(failure, "build_error"), failure, event, world=self.name))
+
+        for i, row in enumerate(events):
+            phase, event = row.get("phase"), row.get("event")
+            ep = row.get("name") or row.get("ep_id") or ""
+            if event == "failed" and phase == "propose":
+                detail = str(row.get("error") or "Proposal failed")
+                errors.append(error_row(f"world:{self.name}:proposal:{i}", "proposal",
+                                        "proposal_error", detail, row, world=self.name))
+            elif ((event == "failed" and phase not in ("build", "resume", "propose"))
+                  or (event == "closed" and row.get("status") in ("failed", "truncated"))) and "/build_world@" not in ep:
+                detail = str(row.get("error") or f"Rollout {row.get('status', 'failed')}")
+                errors.append(error_row(f"world:{self.name}:rollout:{i}", "run",
+                                        failure_kind(detail), detail, row, world=self.name))
+        drops = logs.rows(self.path.with_suffix(".proposals.jsonl"))
+        for i, row in enumerate(drops):
+            if row.get("event") == "dropped":
+                detail = str(row.get("reason") or "Proposal rejected")
+                errors.append(error_row(f"world:{self.name}:drop:{i}", "proposal", "proposal_rejected",
+                                        detail, row, world=self.name, severity="warn"))
+        return {
+            "name": self.name, "title": gate_row.get("title") or self.name, "split": split,
+            "endpoint": fields.get("endpoint"), "mode": fields.get("mode"), "words": gate_row.get("words"),
+            "situations": metadata.get("situations", 0), "rollouts": metadata.get("rollouts", 0),
+            "profiles": metadata.get("profiles", []), "gate": gate, "error": failure,
+            "status": "error" if failure else "gate_fail" if gate and not gate["passed"] else "ok",
+        }, errors
+
+    def rollout(self, ep_id: str) -> Episode | None:
+        def read(store):
+            with store.reading():
+                return store.load(ep_id) if store.is_played(ep_id) else None
+        try:
+            # Do not retain a cache entry for each clicked episode or missing ID.
+            with self.lib.open(self.name) as store:
+                return read(store)
+        except (LookupError, Unreadable, sqlite3.Error):
+            return None
 
 
 def _rubric_scores(world: World, profile: str, ep_id: str) -> dict[str, dict[str, Any]]:
@@ -641,12 +732,19 @@ def _rollout_summary(ep: Episode, scores: dict[str, dict[str, Any]]) -> dict[str
     }
 
 
-def world_view(world: World, asked: str | None) -> dict[str, Any]:
+def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     """A world's situations, each with its groups of rollouts and diagnostic/score summaries
     under every rubric the profile has rows for."""
-    profile = world.profile(asked)
-    starts = world.starts()
-    rollouts = world.rollouts()
+    summary, errors = world.diagnostics(logs)
+    detail = summary | {"log": world.log(logs), "errors": errors}
+    try:
+        world.metadata()
+        profile = world.profile(asked)
+        starts = world.starts()
+        rollouts = world.rollouts()
+    except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error):
+        return detail | {"profile": "", "rubrics": [], "rubric_docs": {}, "root": None,
+                         "states": [], "situations": []}
     seg_to_id = {ep.seg: ep.ep_id for ep in (*starts.values(), *rollouts.values())}
     root = next((ep for ep in starts.values() if ep.parent is None), None)
     by_source: dict[str, dict[str, list[Episode]]] = defaultdict(lambda: defaultdict(list))
@@ -776,7 +874,11 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
             "status": ep.status if sid in rollouts else None,
             "rollout_of": ep.rollout_of[0] if ep.rollout_of else None,
         })
-    return world.summary() | {
+    build = next((ep for ep in reversed(rollouts.values()) if ep.status == "completed" and
+                  ep.meta.get("task_kind") == "build_world"), root)
+    title = opening_title(public_files(build)) if build else None
+    return detail | {
+        "title": title or summary["title"],
         "profile": profile,
         "rubrics": world.rubrics(profile),
         "rubric_docs": _rubric_docs(),
@@ -859,7 +961,7 @@ def _finding(j: dict[str, Any], rubric: str) -> dict[str, Any]:
 def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any] | None:
     """One rollout of a world with full trajectory, workspace history, metadata, rubric scores,
     and every judge's findings."""
-    ep = world.rollouts().get(ep_id)
+    ep = world.rollout(ep_id)
     if ep is None:
         return None
     profile = world.profile(asked)
@@ -914,29 +1016,14 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
     }
 
 
-def world_call(world: World, ep_id: str, call_idx: int, *, prepare_with: LLMClient | None = None) -> dict[str, Any] | None:
+def episode_call(ep: Episode | None, call_idx: int, *, prepare_with: LLMClient | None = None) -> dict[str, Any] | None:
     """Recorded exchange and, on request, its complete PydanticAI input context."""
-    ep = world.rollouts().get(ep_id)
     if ep is None or call_idx < 0 or call_idx >= len(ep.calls):
         return None
     c = ep.calls[call_idx]
-    result = {
-        "ep_id": ep.ep_id,
-        "call_idx": call_idx,
-        "actor": c.actor,
-        "turn_idx": c.turn_idx,
-        "at_event": c.at_event,
-        "endpoint": c.endpoint,
-        "finish_reason": c.finish_reason,
-        "usage": c.usage,
-        "tools_advertised": c.tools_advertised,
-        "request": c.request,
-        "model_response": c.model_response,
-        "history": c.history,
-        "reasoning": c.reasoning,
-        "response": c.response,
-        "tool_calls": c.tool_calls,
-        "ext": c.ext,
+    result = _call_view(ep, call_idx) | {
+        "ep_id": ep.ep_id, "turn_idx": c.turn_idx, "tools_advertised": c.tools_advertised,
+        "request": c.request, "model_response": c.model_response, "history": c.history, "ext": c.ext,
     }
     if prepare_with is not None:
         history = replay(ep.calls, c.actor, at_call=call_idx)
@@ -952,7 +1039,7 @@ def world_call(world: World, ep_id: str, call_idx: int, *, prepare_with: LLMClie
 def world_judge_record(world: World, ep_id: str, actor: str, turn: int | None, rubric: str | None,
                        asked: str | None = None) -> dict[str, Any] | None:
     """The stored model calls behind a finding, including the evidence the tools returned."""
-    ep = world.rollouts().get(ep_id)
+    ep = world.rollout(ep_id)
     if ep is None or actor not in ep.actors:
         return None
     profile = world.profile(asked)
@@ -1234,8 +1321,24 @@ def _scored_in(task: Task, runs: dict[str, Run]) -> list[dict[str, Any]]:
 
 # -- the server -------------------------------------------------------------------------------
 
-def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World], client: LLMClient) -> type[BaseHTTPRequestHandler]:
+def discover_worlds(lib: Library, worlds: dict[str, World]) -> dict[str, World]:
+    names = (p.stem for p in lib.worlds_dir.glob("*.db") if NAME.fullmatch(p.stem))
+    return {name: worlds.get(name) or World(lib, name) for name in sorted(names, key=lambda n: (natural(n), n))}
+
+
+def visible_world(world: World, loopback: bool) -> bool:
+    if loopback:
+        return True
+    try:
+        return world.metadata()["split"] != LOCAL_DEV
+    except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error):
+        return False  # With no trusted split, do not serve this world's logs off loopback.
+
+
+def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World], client: LLMClient, *,
+                 lib: Library, discover: bool, train: list[Path], auto_train: Path) -> type[BaseHTTPRequestHandler]:
     tasks = Tasks()
+    logs = Logs(lib.root)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -1248,32 +1351,55 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World],
                 return self._static(url.path)
             if url.path == "/api/suites":
                 return self._json(sorted(SUITES))
+            nonlocal worlds
+            if "world" in q or url.path in ("/api/worlds", "/api/summary"):
+                logs.refresh_batches()
+                if discover:
+                    worlds = discover_worlds(lib, worlds)
             if url.path == "/api/runs":
-                return self._json([r.summary() for r in runs.values()])
-            if url.path == "/api/worlds":
-                return self._json([w.summary() for w in worlds.values()])
+                return self._json([r.summary(logs) for r in runs.values() if loopback or not r.private()])
+            if url.path in ("/api/worlds", "/api/summary"):
+                entries = [w.diagnostics(logs) for w in worlds.values() if visible_world(w, loopback)]
+                summaries = [row for row, _ in entries]
+                if url.path == "/api/worlds":
+                    return self._json(summaries)
+                run_list = [r for r in runs.values() if loopback or not r.private()]
+                errors = [e for _, items in entries for e in items]
+                errors.extend(e for run in run_list for e in run.errors(logs))
+                training_rows, training_errors = logs.training(train, auto_train, loopback)
+                errors.extend(training_errors)
+                errors.sort(key=lambda e: str(e["at"] or ""), reverse=True)
+                return self._json({
+                    "worlds": summaries, "runs": [r.summary(logs) for r in run_list],
+                    "training": training_rows, "errors": errors,
+                    "counts": {
+                        "worlds_total": len(summaries),
+                        **{f"worlds_{status}": sum(w["status"] == status for w in summaries)
+                           for status in ("ok", "gate_fail", "error")},
+                        "runs_total": len(run_list), "training_total": len(training_rows),
+                        "errors_total": len(errors),
+                    },
+                })
+            # A run may be written or replaced while the viewer is open.
+            available_runs = {name: r for name, r in runs.items() if loopback or not r.private()}
             if "world" in q:
                 world = worlds.get(q["world"])
-                if world is None:
+                if world is None or not visible_world(world, loopback):
                     return self._send(404, b"no such world", "text/plain")
                 if url.path == "/api/world":
-                    return self._json(world_view(world, q.get("judges")))
+                    return self._json(world_view(world, q.get("judges"), logs))
                 if url.path == "/api/world-kb":
+                    try:
+                        world.metadata()
+                    except (Damaged, LookupError, OSError, ValueError, Unreadable, sqlite3.Error):
+                        return self._send(404, b"world store not readable", "text/plain")
                     kb = world_kb(world, q.get("at") or None)
                     return self._json(kb) if kb else self._send(404, b"no such checkpoint", "text/plain")
                 if url.path == "/api/episode":
                     fam = world_episode(world, q.get("ep", ""), q.get("judges"))
                     return self._json(fam) if fam else self._send(404, b"no such rollout", "text/plain")
                 if url.path == "/api/call":
-                    try:
-                        idx = int(q.get("call", "-1"))
-                    except ValueError:
-                        return self._send(400, b"bad call index", "text/plain")
-                    try:
-                        rec = world_call(world, q.get("ep", ""), idx, prepare_with=client if q.get("full") == "1" else None)
-                    except KeyError as e:
-                        return self._send(400, f"Use the run's --models file to prepare call context. {e}".encode(), "text/plain")
-                    return self._json(rec) if rec else self._send(404, b"no such call", "text/plain")
+                    return self._call(q, lambda: world.rollout(q.get("ep", "")))
                 if url.path == "/api/judge-record":
                     turn = None
                     if "turn" in q and q["turn"] != "":
@@ -1288,7 +1414,7 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World],
                 suite = q.get("suite", "")
                 if suite not in SUITES:
                     return self._send(404, b"no such suite", "text/plain")
-                return self._json(kinds(tasks, suite, runs))
+                return self._json(kinds(tasks, suite, available_runs))
             if url.path in ("/api/tasks", "/api/task"):
                 suite = q.get("suite", "")
                 if suite not in SUITES:
@@ -1300,12 +1426,16 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World],
                 task = tasks.find(suite, q.get("id", ""))
                 if task is None or task.split not in splits:
                     return self._send(404, b"no such task (test rows need the held-out switch)", "text/plain")
-                return self._json(task_family(task, runs))
+                return self._json(task_family(task, available_runs))
             if url.path == "/api/compare":
-                return self._json(compare(runs, q.get("task", ""), json.loads(q.get("profiles", "{}"))))
-            run = runs.get(q.get("run", ""))
+                return self._json(compare(available_runs, q.get("task", ""), json.loads(q.get("profiles", "{}"))))
+            run = available_runs.get(q.get("run", ""))
             if run is None or not run.info():
                 return self._send(404, b"no such run", "text/plain")
+            if url.path == "/api/call":
+                ep_id = q.get("ep", "")
+                return self._call(q, lambda: read_run(
+                    run.path, lambda store: store.load(ep_id) if store.is_played(ep_id) else None, None))
             # What is read: `judges` and `rubric` name a judging. With no `rubric` the profile's
             # first is read (the unnamed one, for suites 1a and 3), and a report lists the rest.
             profile = run.profile(q.get("judges"))
@@ -1320,9 +1450,20 @@ def make_handler(runs: dict[str, Run], loopback: bool, worlds: dict[str, World],
                 return self._json({"profile": profile, "rubric": rubric, "episodes": episode_list(run, name),
                                    "rollouts": episode_list(run, name, rollouts=True)})
             if url.path == "/api/episode":
-                fam = episode_family(run, q.get("ep", ""), name, runs)
+                fam = episode_family(run, q.get("ep", ""), name, available_runs)
                 return self._json(fam | read) if fam else self._send(404, b"no such episode", "text/plain")
             self._send(404, b"not found", "text/plain")
+
+        def _call(self, q, episode) -> None:
+            try:
+                idx = int(q.get("call", "-1"))
+            except ValueError:
+                return self._send(400, b"bad call index", "text/plain")
+            try:
+                rec = episode_call(episode(), idx, prepare_with=client if q.get("full") == "1" else None)
+            except KeyError as e:
+                return self._send(400, f"Use the run's --models file to prepare call context. {e}".encode(), "text/plain")
+            return self._json(rec) if rec else self._send(404, b"no such call", "text/plain")
 
         def _static(self, path: str) -> None:
             """A built file, else the page itself: the page routes its own paths."""
@@ -1376,29 +1517,22 @@ def cmd_view(args: argparse.Namespace) -> int:
     passed = set(client.config.get("gates", {}).get("passed", []))
     runs = load_runs([Path(p) for p in args.run], passed)
     lib = Library()
-    worlds = {name: World(lib, name) for name in args.world}
-    try:
-        for world in worlds.values():  # read once before the page is served, as the runs are
-            world.summary()
-    except (LookupError, ValueError, sqlite3.Error) as e:
-        raise SystemExit(f"--world: {e}") from None
-    # Every run is read once before the page is served: one this build does not read is
-    # refused here, not on the first click. (The first screen lists them all anyway.)
-    private = [r.name for r in runs.values() if r.info() and (any(e.split == LOCAL_DEV for e in r.closed())
-                                                              or r.info().get("split") == LOCAL_DEV)]
-    private += [w.name for w in worlds.values() if w.summary()["split"] == LOCAL_DEV]
+    discover = not args.world
+    worlds = discover_worlds(lib, {}) if discover else {name: World(lib, name) for name in args.world}
     loopback = args.host in LOOPBACK
-    if private and not loopback:
-        raise SystemExit(f"{', '.join(private)} hold{'s' * (len(private) == 1)} local_dev text: "
-                         f"serve {'it' if len(private) == 1 else 'them'} on loopback only")
-    server = HTTPServer((args.host, args.port), make_handler(runs, loopback, worlds, client))
+    if not loopback:
+        private = [r.name for r in runs.values() if r.private()]
+        if not discover:
+            private += [w.name for w in worlds.values() if not visible_world(w, loopback)]
+        if private:
+            raise SystemExit(f"{', '.join(private)} cannot be verified free of local_dev text: serve on loopback only")
+    shown_worlds = {n: w for n, w in worlds.items() if visible_world(w, loopback)}
+    roots = [lib.root / "training", *(Path(p) for p in args.train)]
+    server = HTTPServer((args.host, args.port), make_handler(
+        runs, loopback, worlds, client, lib=lib, discover=discover, train=roots, auto_train=Path("runs")))
     shown = "localhost" if loopback else args.host
-    # The URL opens the first run's own suite and split (a `local_dev` run is on no other
-    # screen), or the first world when no run is loaded; the page's sidebar lists the rest.
-    scope = next((f"{i['suite']}/{i['split']}" for r in runs.values() if (i := r.info())),
-                 f"world/{next(iter(worlds))}" if worlds else "")
-    what = [f"{len(n)} {word}{'s' * (len(n) != 1)}" for n, word in ((runs, "run"), (worlds, "world")) if n]
-    print(f"viewing {' and '.join(what) or '0 runs'} at http://{shown}:{server.server_address[1]}/{scope}", flush=True)
+    what = [f"{len(n)} {word}{'s' * (len(n) != 1)}" for n, word in ((runs, "run"), (shown_worlds, "world")) if n]
+    print(f"viewing {' and '.join(what) or '0 runs'} at http://{shown}:{server.server_address[1]}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
