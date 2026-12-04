@@ -212,7 +212,7 @@ export function TrajectoryTimeline({
           No conversation recorded in this rollout.
         </p>
       ) : (
-        <ol className="space-y-4" aria-label="Rollout conversation">
+        <ol className="divide-y divide-border/70" aria-label="Rollout conversation">
           {items.map((item) => {
             if (item.kind === "event") {
               return (
@@ -278,9 +278,9 @@ function ScriptedMessage({
 
   return (
     <li
-      className={`space-y-1.5 rounded-lg border border-border/70 bg-muted/25 px-4 py-3 transition-opacity ${
-        !visible ? "border-dashed opacity-45" : ""
-      } ${priv && actorLens && visible ? "border-amber-500/35 bg-amber-500/5" : ""}`}
+      className={`space-y-1.5 py-4 transition-opacity ${!visible ? "opacity-45" : ""} ${
+        priv && actorLens && visible ? "-mx-3 rounded-md bg-amber-500/5 px-3" : ""
+      }`}
     >
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-semibold text-foreground">{display}</span>
@@ -421,9 +421,7 @@ function ActorTurnMessage({
   return (
     <li
       id={turnIdx !== null ? `turn-${turnIdx}` : undefined}
-      className={`space-y-2.5 rounded-lg border bg-card px-4 py-3 transition-opacity ${
-        !anyVisibleToLens ? "border-dashed opacity-45" : "border-border/80"
-      }`}
+      className={`space-y-2.5 py-4 transition-opacity ${!anyVisibleToLens ? "opacity-45" : ""}`}
     >
       {/* Clean single-line speaker header */}
       <div className="flex flex-wrap items-center gap-2 text-sm">

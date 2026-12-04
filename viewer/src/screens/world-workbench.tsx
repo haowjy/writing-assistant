@@ -7,6 +7,7 @@ import {
   Columns2,
   Eye,
   FolderOpen,
+  MessagesSquare,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
@@ -486,7 +487,7 @@ export function WorldWorkbench({
           <>
             <ResizablePanelGroup
               orientation={stacked ? "vertical" : "horizontal"}
-              className="min-w-0 flex-1"
+              className="min-w-0 flex-1 bg-muted px-2 pt-1"
               defaultLayout={split.defaultLayout}
               onLayoutChanged={split.onLayoutChanged}
             >
@@ -499,7 +500,28 @@ export function WorldWorkbench({
                     minSize={stacked ? "20%" : "18rem"}
                   >
                     <section aria-label="Conversation" className="flex h-full min-h-0 flex-col">
-                      <div className="min-h-0 flex-1 overflow-y-auto">
+                      <div className="flex h-9 shrink-0 items-end pl-1">
+                        <div className="relative z-10 -mb-px flex h-8 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
+                          <MessagesSquare className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          Conversation
+                          <span className="text-xs font-normal text-muted-foreground tabular-nums">{episode.turns.length === 1 ? "1 turn" : `${episode.turns.length} turns`}</span>
+                        </div>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              className="mb-1 ml-auto size-7 shrink-0 text-muted-foreground"
+                              onClick={() => setHideConversation(true)}
+                              aria-label="Hide conversation"
+                            >
+                              <PanelLeftClose className="size-3.5" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>Hide conversation</TooltipContent>
+                        </Tooltip>
+                      </div>
+                      <div className="min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
                         <TrajectoryTimeline
                           key={ep}
                           family={family}
@@ -515,7 +537,7 @@ export function WorldWorkbench({
                     </section>
                   </ResizablePanel>
 
-                  <ResizableHandle withHandle />
+                  <ResizableHandle className="w-2 bg-transparent aria-[orientation=horizontal]:h-2" />
                 </>
               )}
 
@@ -533,36 +555,32 @@ export function WorldWorkbench({
                   className="flex h-full min-h-0 flex-col gap-0"
                 >
                   <TabsList
-                    variant="line"
+                    variant="folder"
                     aria-label="Rollout artifacts and judging"
-                    className="h-9 w-full shrink-0 items-center justify-start gap-1 overflow-hidden rounded-none border-b px-2"
+                    className="h-9 w-full shrink-0 justify-start overflow-hidden"
                   >
-                    <Tooltip>
+                    {hideConversation && <Tooltip>
                       <TooltipTrigger asChild>
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          className="mr-0.5 size-7 shrink-0"
-                          onClick={() => setHideConversation((v) => !v)}
-                          aria-label={hideConversation ? "Show conversation" : "Hide conversation"}
+                          className="mb-1 mr-0.5 size-7 shrink-0 self-end text-muted-foreground"
+                          onClick={() => setHideConversation(false)}
+                          aria-label="Show conversation"
                         >
-                          {hideConversation ? (
-                            <PanelLeftOpen className="size-3.5" />
-                          ) : (
-                            <PanelLeftClose className="size-3.5" />
-                          )}
+                          <PanelLeftOpen className="size-3.5" />
                         </Button>
                       </TooltipTrigger>
-                      <TooltipContent>{hideConversation ? "Show conversation" : "Hide conversation"}</TooltipContent>
-                    </Tooltip>
-                    <TabsTrigger value="kb" className="h-full flex-none gap-1.5 px-2.5 text-sm">
+                      <TooltipContent>Show conversation</TooltipContent>
+                    </Tooltip>}
+                    <TabsTrigger value="kb" className="gap-1.5 text-sm">
                       <FolderOpen className="size-3.5" aria-hidden="true" />
                       <span>Files</span>
                       <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                         {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
                       </Badge>
                     </TabsTrigger>
-                    <TabsTrigger value="judging" className="h-full flex-none gap-1.5 px-2.5 text-sm">
+                    <TabsTrigger value="judging" className="gap-1.5 text-sm">
                       <Scale className="size-3.5" aria-hidden="true" />
                       <span>Findings</span>
                       {judgeErrorCount > 0 ? (
@@ -577,7 +595,7 @@ export function WorldWorkbench({
                     </TabsTrigger>
                   </TabsList>
 
-                  <TabsContent value="kb" className="mt-0 min-h-0 flex-1 overflow-hidden">
+                  <TabsContent value="kb" className="mt-0 min-h-0 flex-1 overflow-hidden rounded-t-lg border border-b-0 bg-background">
                     {family.workspace ? (
                       <FinalKbPane
                         key={ep}
@@ -592,7 +610,7 @@ export function WorldWorkbench({
                     )}
                   </TabsContent>
 
-                  <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+                  <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
                     <InspectorJudging
                       key={`${ep}-${family.profile}`}
                       worldName={worldName}

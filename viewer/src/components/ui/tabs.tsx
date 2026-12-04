@@ -30,6 +30,8 @@ const tabsListVariants = cva(
       variant: {
         default: "bg-muted",
         line: "gap-1 bg-transparent p-0",
+        // Tabs over a page sheet: the active tab is the top of the sheet below it.
+        folder: "items-end gap-0.5 rounded-none bg-transparent p-0 pl-1",
       },
     },
     defaultVariants: {
@@ -65,6 +67,7 @@ function TabsTrigger({
         "relative inline-flex h-[calc(100%-1px)] flex-1 items-center justify-center gap-1.5 rounded-md border border-transparent px-1.5 py-0.5 text-sm font-medium whitespace-nowrap text-foreground/60 transition-all group-data-vertical/tabs:w-full group-data-vertical/tabs:justify-start hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 has-data-[icon=inline-end]:pr-1 has-data-[icon=inline-start]:pl-1 dark:text-muted-foreground dark:hover:text-foreground group-data-[variant=default]/tabs-list:data-active:shadow-sm group-data-[variant=line]/tabs-list:data-active:shadow-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         "group-data-[variant=line]/tabs-list:bg-transparent group-data-[variant=line]/tabs-list:hover:bg-muted/70 group-data-[variant=line]/tabs-list:data-active:bg-transparent dark:group-data-[variant=line]/tabs-list:data-active:border-transparent dark:group-data-[variant=line]/tabs-list:data-active:bg-transparent cursor-pointer",
         "data-active:bg-background data-active:text-foreground dark:data-active:border-input dark:data-active:bg-input/30 dark:data-active:text-foreground",
+        "group-data-[variant=folder]/tabs-list:h-8 group-data-[variant=folder]/tabs-list:flex-none group-data-[variant=folder]/tabs-list:rounded-b-none group-data-[variant=folder]/tabs-list:px-3 group-data-[variant=folder]/tabs-list:hover:bg-foreground/5 group-data-[variant=folder]/tabs-list:data-active:z-10 group-data-[variant=folder]/tabs-list:data-active:-mb-px group-data-[variant=folder]/tabs-list:data-active:border-border group-data-[variant=folder]/tabs-list:data-active:border-b-transparent group-data-[variant=folder]/tabs-list:data-active:bg-background group-data-[variant=folder]/tabs-list:data-active:hover:bg-background group-data-[variant=folder]/tabs-list:data-active:shadow-none cursor-pointer",
         "after:absolute after:bg-foreground after:opacity-0 after:transition-opacity group-data-horizontal/tabs:after:inset-x-0 group-data-horizontal/tabs:after:bottom-0 group-data-horizontal/tabs:after:h-0.5 group-data-vertical/tabs:after:inset-y-0 group-data-vertical/tabs:after:-right-1 group-data-vertical/tabs:after:w-0.5 group-data-[variant=line]/tabs-list:data-active:after:opacity-100",
         className
       )}
