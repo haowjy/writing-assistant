@@ -9,6 +9,7 @@ import {
   ChevronsUpDown,
   Columns2,
   FileText,
+  FolderOpen,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 
@@ -496,7 +497,7 @@ export function WorldOverview({
               </Tooltip>
             )}
 
-            {activeTab === "kb" && <span className="truncate text-sm text-muted-foreground">Files at <span className="font-medium text-foreground">{lineageText}</span></span>}
+            {activeTab === "kb" && <span className="truncate text-sm text-muted-foreground">Workspace at <span className="font-medium text-foreground">{lineageText}</span></span>}
           </>
         }
         right={
@@ -699,7 +700,7 @@ export function WorldOverview({
                     {viewingStartKbSituation && (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
                         <span>
-                          Viewing starting KB for{" "}
+                          The starting workspace for{" "}
                           <span className="font-medium text-foreground">
                             {situationHeadline(viewingStartKbSituation).shortTitle}
                           </span>{" "}
@@ -713,7 +714,7 @@ export function WorldOverview({
                           onClick={() => selectTab("kb")}
                         >
                           <ArrowLeft className="size-3" aria-hidden="true" />
-                          State KB
+                          The state's workspace
                         </Button>
                       </div>
                     )}
@@ -848,23 +849,20 @@ function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onO
         return (
           <li key={st.ep_id} className="relative pl-6" style={{ marginLeft: `${st.depth * 1.5}rem` }}>
             <span aria-hidden="true" className="absolute top-3 left-0 size-[11px] rounded-full border-2 border-background bg-foreground/70" />
-            <div className="mb-2 flex items-center gap-2 rounded-md hover:bg-muted/60">
-              <button type="button" onClick={() => onToggleState(sits.map((x) => x.name))} disabled={sits.length === 0}
-                aria-expanded={sits.length > 0 && sits.every((x) => open.has(x.name))}
-                className="flex min-w-0 flex-1 items-baseline gap-x-2 px-2 py-1.5 text-left disabled:cursor-default">
-                <h2 className="text-base font-semibold text-foreground">
-                  {stateLabel(st, world)}
-                </h2>
-                <span className="text-xs text-muted-foreground">
-                  {st.kind === "root" && !world.build_rollout ? "written by hand · " : ""}
-                  {sits.length} {sits.length === 1 ? "situation" : "situations"}
-                </span>
-              </button>
-              <Button variant="outline" size="sm" className="h-8 shrink-0 gap-1.5 px-3 tabular-nums" onClick={() => onOpenFiles(st.ep_id)}
-                disabled={st.files_count === 0}>
-                <FileText className="size-4" aria-hidden="true" />
-                {st.files_count === 0 ? "No files" : `${st.files_count} ${st.files_count === 1 ? "file" : "files"}`}
+            <div role="button" tabIndex={sits.length ? 0 : -1} aria-expanded={sits.length > 0 && sits.every((x) => open.has(x.name))}
+              onClick={() => sits.length && onToggleState(sits.map((x) => x.name))}
+              onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggleState(sits.map((x) => x.name)) } }}
+              className={`mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-2 py-1.5 ${sits.length ? "cursor-pointer hover:bg-muted/60" : ""}`}>
+              <h2 className="text-base font-semibold text-foreground">{stateLabel(st, world)}</h2>
+              <Button variant="outline" size="sm" className="h-8 gap-1.5 px-3 tabular-nums" disabled={st.files_count === 0}
+                onClick={(e) => { e.stopPropagation(); onOpenFiles(st.ep_id) }}>
+                <FolderOpen className="size-4" aria-hidden="true" />
+                {st.files_count === 0 ? "Workspace empty" : <>Workspace <span className="text-muted-foreground">{st.files_count} {st.files_count === 1 ? "file" : "files"}</span></>}
               </Button>
+              <span className="text-xs text-muted-foreground">
+                {st.kind === "root" && !world.build_rollout ? "written by hand · " : ""}
+                {sits.length} {sits.length === 1 ? "situation" : "situations"}
+              </span>
             </div>
             {sits.length === 0 ? (
               <p className="text-sm text-muted-foreground">No situations placed here yet.</p>

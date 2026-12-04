@@ -550,7 +550,7 @@ export function WorldWorkbench({
                     </Tooltip>}
                     <TabsTrigger value="kb" className="gap-1.5 text-sm">
                       <FolderOpen className="size-3.5" aria-hidden="true" />
-                      <span>Files</span>
+                      <span>Workspace</span>
                       <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                         {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
                       </Badge>
