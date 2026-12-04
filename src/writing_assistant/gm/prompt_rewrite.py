@@ -184,9 +184,9 @@ async def _rewrite(
 
 async def prompt_is_diverse(
     client: LLMClient, embed_endpoint: str, text: str, existing_vectors: Sequence[np.ndarray], *,
-    max_cosine: float = 0.88,
+    max_cosine: float = 0.92, soft_floor: float = 0.65,
 ) -> tuple[bool, np.ndarray]:
-    """Return the unit vector and accept only if no prior cosine exceeds the limit."""
+    """Return the unit vector and accept probabilistically as similarity climbs."""
     import numpy as np
 
     vector, = await client.embed([text], endpoint=embed_endpoint)
@@ -197,5 +197,10 @@ async def prompt_is_diverse(
     if len(existing_vectors) == 0:
         return True, vector
     prior = np.asarray(existing_vectors)
-    cosine = (prior @ vector) / np.linalg.norm(prior, axis=1)
-    return bool(np.all(cosine <= max_cosine)), vector
+    peak = float(np.max((prior @ vector) / np.linalg.norm(prior, axis=1)))
+    if peak <= soft_floor:
+        return True, vector
+    if peak >= max_cosine:
+        return False, vector
+    keep_prob = ((max_cosine - peak) / (max_cosine - soft_floor)) ** 2
+    return random.random() < keep_prob, vector
