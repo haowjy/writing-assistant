@@ -797,6 +797,11 @@ export function WorldOverview({
                     </Empty>
                   ) : (
                     <>
+                      {activeState?.kind === "root" && !data.build_rollout && (
+                        <p className="text-sm text-muted-foreground">
+                          Written by hand · {activeState.files_count} {activeState.files_count === 1 ? "file" : "files"} · {activeSituations.length} {activeSituations.length === 1 ? "situation" : "situations"} placed on it
+                        </p>
+                      )}
                       {activeState?.kind === "rollout" && (
                         <p className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground">
                           {activeState.ep_id === data.build_rollout ? "World built by" : "Continues the story from"}
@@ -885,122 +890,76 @@ export function WorldOverview({
                         </section>
                       )}
 
-                      {/* One block per situation: its heading and request, then a row per model */}
-                      <section className="overflow-hidden rounded-lg border bg-card">
-                        {situationBlocks.length === 0 ? (
-                          <div className="px-4 py-6 text-center text-xs text-muted-foreground">
-                            No situations match this filter.
-                          </div>
-                        ) : (
-                          <Table className="tabular-nums">
-                            <TableHeader>
-                              <TableRow className="hover:bg-transparent">
-                                <TableHead className="pl-4 text-xs">Model</TableHead>
-                                <TableHead className="text-xs">Rollouts</TableHead>
-                                {capabilities.map((cap) => {
-                                  const doc = data.rubric_docs?.[cap.rubric]
-                                  return (
-                                    <TableHead key={cap.id} className="w-32 text-right text-xs">
-                                      <HoverCard openDelay={120} closeDelay={80}>
-                                        <HoverCardTrigger asChild>
-                                          <button
-                                            type="button"
-                                            onClick={doc ? () => setRubricOpen(cap.rubric) : undefined}
-                                            className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-sm font-medium text-foreground hover:text-foreground/80"
-                                          >
-                                            {cap.label}
-                                          </button>
-                                        </HoverCardTrigger>
-                                        {doc && (
-                                          <HoverCardContent align="end" className="w-72 space-y-1.5 text-xs">
-                                            <div className="font-semibold text-foreground">{doc.title}</div>
-                                            <p className="text-muted-foreground">{rubricExcerpt(doc.markdown, cap.id)}</p>
-                                            <p className="text-xs text-muted-foreground">
-                                              Click header to read full rubric.
-                                            </p>
-                                          </HoverCardContent>
-                                        )}
-                                      </HoverCard>
-                                    </TableHead>
-                                  )
-                                })}
-                                <TableHead className="w-24 pr-4 text-right text-xs">
-                                  <span className="sr-only">Actions</span>
-                                </TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            {situationBlocks.map(({ sit, groups }) => {
-                              const headline = situationHeadline(sit)
-                              const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
-                              return (
-                                <TableBody key={sit.name} className="border-t-4 border-muted/60 first-of-type:border-t-0">
+                      {/* One bordered block per situation: header with its request, then a row per model
+                          under that situation's own rubric columns */}
+                      {situationBlocks.length === 0 ? (
+                        <p className="rounded-lg border bg-card px-4 py-6 text-center text-xs text-muted-foreground">
+                          No situations match this filter.
+                        </p>
+                      ) : situationBlocks.map(({ sit, groups }) => {
+                        const headline = situationHeadline(sit)
+                        const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
+                        const caps = collectCapabilities([sit])
+                        return (
+                          <section key={sit.name} className="overflow-hidden rounded-lg border bg-card">
+                            <header className="border-b bg-muted/40 px-4 py-2.5">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <TaskTypePill situation={sit} />
+                                <h3 className="truncate text-sm font-semibold text-foreground">{headline.shortTitle}</h3>
+                                {sit.extra_files.length > 0 && (
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button variant="ghost" size="xs" className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
+                                        onClick={() => openSituationStartKb(sit.name)}>
+                                        <FileText className="size-3" aria-hidden="true" />+{sit.extra_files.length}
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Extra files added on top of this state: {sit.extra_files.join(", ")}</TooltipContent>
+                                  </Tooltip>
+                                )}
+                              </div>
+                              {brief && (
+                                <p className="mt-1 line-clamp-2 max-w-[100ch] text-sm text-muted-foreground" title={brief}>{brief}</p>
+                              )}
+                            </header>
+                            {groups.length === 0 ? (
+                              <p className="px-4 py-2.5 text-xs text-muted-foreground">Not run yet</p>
+                            ) : (
+                              <Table className="tabular-nums">
+                                <TableHeader>
                                   <TableRow className="hover:bg-transparent">
-                                    <TableCell colSpan={capabilities.length + 3} className="px-4 pt-3 pb-1.5 whitespace-normal">
-                                      <div className="flex min-w-0 items-center gap-2">
-                                        <TaskTypePill situation={sit} />
-                                        <span className="truncate text-sm font-semibold text-foreground">{headline.shortTitle}</span>
-                                        {sit.extra_files.length > 0 && (
-                                          <Tooltip>
-                                            <TooltipTrigger asChild>
-                                              <Button
-                                                variant="ghost"
-                                                size="xs"
-                                                className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
-                                                onClick={() => openSituationStartKb(sit.name)}
-                                              >
-                                                <FileText className="size-3" aria-hidden="true" />
-                                                +{sit.extra_files.length}
-                                              </Button>
-                                            </TooltipTrigger>
-                                            <TooltipContent>
-                                              Extra files added on top of this state: {sit.extra_files.join(", ")}
-                                            </TooltipContent>
-                                          </Tooltip>
-                                        )}
-                                      </div>
-                                      {brief && (
-                                        <p className="mt-1 line-clamp-2 max-w-[100ch] text-sm text-muted-foreground" title={brief}>
-                                          {brief}
-                                        </p>
-                                      )}
-                                    </TableCell>
+                                    <TableHead className="h-8 pl-4 text-xs">Model</TableHead>
+                                    <TableHead className="h-8 text-xs">Rollouts</TableHead>
+                                    {caps.map((cap) => (
+                                      <TableHead key={cap.id} className="h-8 w-32 text-right text-xs">
+                                        <RubricHeader cap={cap} doc={data.rubric_docs?.[cap.rubric]} onOpen={() => setRubricOpen(cap.rubric)} />
+                                      </TableHead>
+                                    ))}
+                                    <TableHead className="h-8 w-24 pr-4"><span className="sr-only">Actions</span></TableHead>
                                   </TableRow>
-                                  {groups.length === 0 ? (
-                                    <TableRow className="hover:bg-transparent">
-                                      <TableCell colSpan={capabilities.length + 3} className="px-4 pb-3 text-xs text-muted-foreground">
-                                        Not run yet
-                                      </TableCell>
-                                    </TableRow>
-                                  ) : groups.map((group) => {
+                                </TableHeader>
+                                <TableBody>
+                                  {groups.map((group) => {
                                     const rollouts = group.rollouts
                                     const first = rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
                                     return (
-                                      <TableRow
-                                        key={`${group.group}:${group.endpoint ?? ""}`}
+                                      <TableRow key={`${group.group}:${group.endpoint ?? ""}`}
                                         onClick={first ? () => openRollout(first.ep_id) : undefined}
-                                        className={first ? "cursor-pointer" : undefined}
-                                      >
-                                        <TableCell className="pl-4 font-mono text-sm text-muted-foreground">
-                                          {group.endpoint ?? "Unknown model"}
-                                        </TableCell>
+                                        className={first ? "cursor-pointer" : undefined}>
+                                        <TableCell className="pl-4 font-mono text-sm text-muted-foreground">{group.endpoint ?? "Unknown model"}</TableCell>
                                         <TableCell onClick={(e) => e.stopPropagation()}>
                                           <RolloutMarks rollouts={rollouts} filter={filter} onOpen={openRollout} />
                                         </TableCell>
-                                        {capabilities.map((cap) => (
+                                        {caps.map((cap) => (
                                           <TableCell key={cap.id} className="text-right">
                                             <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
                                           </TableCell>
                                         ))}
                                         <TableCell className="pr-4 text-right" onClick={(e) => e.stopPropagation()}>
                                           {rollouts.length >= 2 && (
-                                            <Button
-                                              variant="outline"
-                                              size="xs"
-                                              className="h-6 gap-1 px-2 text-xs"
-                                              onClick={() => openCompare(rollouts[0].ep_id, rollouts[1].ep_id)}
-                                            >
-                                              <Columns2 className="size-3" aria-hidden="true" />
-                                              Compare
+                                            <Button variant="outline" size="xs" className="h-6 gap-1 px-2 text-xs"
+                                              onClick={() => openCompare(rollouts[0].ep_id, rollouts[1].ep_id)}>
+                                              <Columns2 className="size-3" aria-hidden="true" />Compare
                                             </Button>
                                           )}
                                         </TableCell>
@@ -1008,11 +967,11 @@ export function WorldOverview({
                                     )
                                   })}
                                 </TableBody>
-                              )
-                            })}
-                          </Table>
-                        )}
-                      </section>
+                              </Table>
+                            )}
+                          </section>
+                        )
+                      })}
                     </>
                   )
                 ) : (
@@ -1096,5 +1055,30 @@ function RolloutMarks({ rollouts, filter, onOpen }: {
         </Tooltip>
       ))}
     </div>
+  )
+}
+
+/** A rubric column's name: hover shows the rubric's gist, click opens the whole rubric. */
+function RubricHeader({ cap, doc, onOpen }: {
+  cap: CapabilityColumn
+  doc?: { title: string; markdown: string }
+  onOpen: () => void
+}) {
+  return (
+    <HoverCard openDelay={120} closeDelay={80}>
+      <HoverCardTrigger asChild>
+        <button type="button" onClick={doc ? onOpen : undefined}
+          className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-xs font-medium text-foreground hover:text-foreground/80">
+          {cap.label}
+        </button>
+      </HoverCardTrigger>
+      {doc && (
+        <HoverCardContent align="end" className="w-72 space-y-1.5 text-xs">
+          <div className="font-semibold text-foreground">{doc.title}</div>
+          <p className="text-muted-foreground">{rubricExcerpt(doc.markdown, cap.id)}</p>
+          <p className="text-xs text-muted-foreground">Click to read the whole rubric.</p>
+        </HoverCardContent>
+      )}
+    </HoverCard>
   )
 }

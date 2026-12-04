@@ -22,12 +22,12 @@ export function WorldScreen() {
   const { judges } = search
   const { data } = useQuery(worldQuery(world, judges))
   const build = data?.build_rollout
-  const ep = search.ep ?? (!search.wtab && !search.state && !search.kb ? build : null)
-  const active = ep ? ep === build ? "Build" : "Situations" :
-    search.wtab === "kb" || search.kb ? "Files" : search.wtab === "situations" || search.state ? "Situations" : "Build"
+  // Every world opens on its situations; the build is one click away, for worlds that had one.
+  const ep = search.ep ?? null
+  const active = ep ? ep === build ? "Build" : "Situations" : search.wtab === "kb" || search.kb ? "Files" : "Situations"
   const at = data && worldStateView(data, search.state)
   const sections: { label: string; count?: number; search: WorldSearch; icon: typeof Boxes }[] = [
-    { label: "Build", search: {}, icon: Boxes },
+    ...(build ? [{ label: "Build", search: { ep: build }, icon: Boxes }] : []),
     { label: "Situations", count: at?.situations.length, search: { wtab: "situations", state: build ?? undefined }, icon: MessagesSquare },
     { label: "Files", count: at?.fileCount, search: { wtab: "kb", state: build ?? undefined }, icon: FileText },
   ]
