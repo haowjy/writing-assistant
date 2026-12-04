@@ -40,7 +40,7 @@ def test_search_falls_back_and_recreates_unattributed_cache(tmp_path, monkeypatc
         ("/search", {"query": "Port history", "max_results": 1, "include_domains": ["example.org"],
                      "exclude_domains": ["blocked.example.org"]}, "Bearer tavily-key"),
         ("/searx", {"language": ["en"], "format": ["json"], "q": [query]}, None),
-        ("/v1/search", {"query": query, "limit": 1}, "Bearer firecrawl-key"),
+        ("/v2/search", {"query": query, "limit": 1}, "Bearer firecrawl-key"),
     ]
     with closing(sqlite3.connect(cache.path)) as db:
         assert db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("web_cache",)]
@@ -59,7 +59,7 @@ def test_search_provider_override_and_normalized_domain_cache_keys(tmp_path, mon
     assert cache.search_web("port history", 5, ["example.org", "extra.org"],
                             ["BLOCKED.EXAMPLE.ORG", "unrelated.org"]) == two_hits
     assert requests == [
-        ("/v1/search", {"query": "Port history (site:example.org OR site:extra.org) "
+        ("/v2/search", {"query": "Port history (site:example.org OR site:extra.org) "
                         "-site:blocked.example.org -site:unrelated.org", "limit": 5}, "Bearer firecrawl-key"),
     ]
     assert len(cache.search_web("Port history", 5, ["example.org", "extra.org"], [])["results"]) == 3
@@ -91,7 +91,7 @@ def test_fetch_falls_back_and_caches_text_for_other_lengths(tmp_path, monkeypatc
     assert cache.fetch_page(URL, 5) == {"ok": True, "url": URL, "text": "Ships"}
     assert cache.fetch_page(URL) == {"ok": True, "url": URL, "text": RESULT["snippet"]}
     assert requests == [
-        ("/v1/scrape", {"url": URL, "formats": ["markdown"], "onlyMainContent": True}, "Bearer firecrawl-key"),
+        ("/v2/scrape", {"url": URL, "formats": ["markdown"], "onlyMainContent": True}, "Bearer firecrawl-key"),
         ("/extract", {"urls": [URL]}, "Bearer tavily-key"),
     ]
     with closing(sqlite3.connect(cache.path)) as db:
@@ -118,5 +118,5 @@ def test_fetch_connection_failure(tmp_path, monkeypatch, search_server):
     cache = gateway.SearchCache(tmp_path / "search.sqlite")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        monkeypatch.setattr(gateway, "FIRECRAWL_SCRAPE_URL", f"http://127.0.0.1:{listener.getsockname()[1]}/v1/scrape")
+        monkeypatch.setattr(gateway, "FIRECRAWL_SCRAPE_URL", f"http://127.0.0.1:{listener.getsockname()[1]}/v2/scrape")
         assert cache.fetch_page(URL) == {"ok": False, "error": "fetch unavailable", "url": URL, "text": ""}

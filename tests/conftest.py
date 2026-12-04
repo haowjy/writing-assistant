@@ -267,9 +267,9 @@ def search_server(monkeypatch):
                 blocked = {"url": "https://blocked.example.org/port", "title": "Blocked", "content": text}
                 hits = [hit, hit, outsider, blocked]
                 match urlsplit(self.path).path:
-                    case "/v1/search":
-                        data = {"success": True, "data": [r | {"description": text} for r in hits]}
-                    case "/v1/scrape":
+                    case "/v2/search":
+                        data = {"success": True, "data": {"web": [r | {"description": text} for r in hits]}}
+                    case "/v2/scrape":
                         data = {"success": True, "data": {"markdown": f"# Port history\n\n{text}"}}
                     case "/extract":
                         data = {"results": [{"url": hit["url"], "raw_content": text}], "failed_results": []}
@@ -287,8 +287,8 @@ def search_server(monkeypatch):
             monkeypatch.delenv(env, raising=False)
         monkeypatch.setattr(gateway, "TAVILY_URL", f"{url}/search")
         monkeypatch.setattr(gateway, "TAVILY_EXTRACT_URL", f"{url}/extract")
-        monkeypatch.setattr(gateway, "FIRECRAWL_SEARCH_URL", f"{url}/v1/search")
-        monkeypatch.setattr(gateway, "FIRECRAWL_SCRAPE_URL", f"{url}/v1/scrape")
+        monkeypatch.setattr(gateway, "FIRECRAWL_SEARCH_URL", f"{url}/v2/search")
+        monkeypatch.setattr(gateway, "FIRECRAWL_SCRAPE_URL", f"{url}/v2/scrape")
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:

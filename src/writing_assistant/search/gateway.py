@@ -17,8 +17,8 @@ from writing_assistant.episode.library import Library
 
 TAVILY_URL = "https://api.tavily.com/search"
 TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
-FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v1/search"
-FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v1/scrape"
+FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
+FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
 SEARXNG_URL = "http://127.0.0.1:8080/search?format=json"
 TIMEOUT = 5.0
 
@@ -170,7 +170,8 @@ def _search(provider: str, token: str, query: str, count: int,
             hits = _json(httpx.get(url.copy_merge_params({"format": "json", "q": query}),
                                    timeout=TIMEOUT, trust_env=False)).get("results")
         else:
-            hits = _post(FIRECRAWL_SEARCH_URL, token, {"query": query, "limit": count}).get("data")
+            data = _post(FIRECRAWL_SEARCH_URL, token, {"query": query, "limit": count}).get("data")
+            hits = data.get("web") if isinstance(data, dict) else None
 
     if not isinstance(hits, list):
         raise ValueError("invalid search response")

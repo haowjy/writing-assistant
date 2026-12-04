@@ -256,7 +256,7 @@ def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake
     llm.requests.clear()
     assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
     assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
-    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/v1/scrape"]
+    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/v2/scrape"]
 
 
 def test_build_worlds_saves_chat_when_no_project_file_was_written(tmp_path, fake_llm, monkeypatch):
