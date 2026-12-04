@@ -323,6 +323,13 @@ uv run wa-bench view --world alder-quay                                        #
   material, not the seed notes. `--rewrite-endpoints` rotates author prompt rewrites across
   chat endpoints. Authors and builders can keep, drop or mix the hints; they're not requirements.
   `--embed-endpoint` checks new author requests against others in the batch.
+  With `--rewrite-endpoints`, `--meld-best-of N` (N > 1) keeps the lowest-scoring
+  local MELD rewrite out of N candidates. Saved starts record the score and candidate
+  count in `meta["prompt_rewrite"]`. Cache the model with
+  `uvx --from huggingface-hub hf download odeveloper/meld`, then run
+  `uv run --with torch --with transformers --with safetensors --with huggingface-hub wa-bench build-worlds ...`.
+  MELD uses a bfloat16 backbone on CUDA and falls back to CPU if CUDA is unavailable.
+  The default, N=1, needs neither the model nor those packages.
   Reuse the library, prefix, seed, endpoint order, mode, depth, references and skills to
   resume; increase `--count` to extend the batch. Saved starts keep their original request.
   If the build is unfinished or fails its gate, the batch asks for a fix once in the same
@@ -339,6 +346,9 @@ uv run wa-bench view --world alder-quay                                        #
   It never exports `test` or `local_dev` worlds.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It
   logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
+  Both proposal paths fix catalog judge overrides and up to three situation-specific
+  `request_met` questions in the task row before play. Unknown catalog names are ignored;
+  `addressed_to_grader` cannot be dropped.
   It prints JSONL unless `--out` names a file and saves rows to the world only with
   `--situate`. `grow`
   plays every candidate with the subject endpoint and follows one that changed files.

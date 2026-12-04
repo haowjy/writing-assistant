@@ -56,6 +56,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
                    help="mixed cycles rich, minimal, and research starts")
     b.add_argument("--rewrite-endpoints", nargs="+", metavar="ENDPOINT", default=[],
                    help="rotate author prompt rewrites across these chat endpoints")
+    b.add_argument("--meld-best-of", type=int, default=1, metavar="N",
+                   help="with --rewrite-endpoints, keep the lowest local MELD score of N rewrites (default: off)")
     b.add_argument("--embed-endpoint", metavar="ENDPOINT", help="reject author requests too similar to earlier starts")
     b.add_argument("--export-sft", type=Path, metavar="PATH",
                    help="export completed open-weight build traces that passed the gate")
@@ -100,6 +102,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
                 mode=args.mode, inspirations=references, depth=args.depth,
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
+                meld_best_of=args.meld_best_of,
                 web_search=args.web_search, propose_situations=args.propose, export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))

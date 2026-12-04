@@ -30,6 +30,8 @@ from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVA
 if TYPE_CHECKING:
     from numpy import ndarray
 
+    from writing_assistant.gm.prompt_rewrite import MeldScorer
+
 _ROUND = "build-worlds-"
 _MAX_TOKENS = 65536
 _BARE_SYSTEM = "You are the co-writer."
@@ -62,7 +64,7 @@ async def build_worlds(
     skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
     web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
     depth: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
-    export_sft: Path | None = None,
+    export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -73,6 +75,10 @@ async def build_worlds(
         raise Refused(f"unknown build mode {mode!r}")
     if depth not in (*DEPTHS, "mixed"):
         raise Refused(f"unknown build depth {depth!r}")
+    if meld_best_of < 1:
+        raise Refused("--meld-best-of must be positive")
+    if meld_best_of > 1 and not rewrite_endpoints:
+        raise Refused("--meld-best-of needs --rewrite-endpoints")
     configured = services.llm.endpoints
     endpoint_slots = {}
     for endpoint in (*endpoints, *rewrite_endpoints):
@@ -116,7 +122,7 @@ async def build_worlds(
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
             mode=mode, depth=depth, skills=skill_names, web_search=web_search,
-            rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint)
+            rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of)
 
         saved_requests = []
         check_saved_requests = embed_endpoint and any(not lib.path(world).exists() for world in worlds)
@@ -152,7 +158,7 @@ async def build_worlds(
                     async with endpoint_slots[writer]:
                         request, stamp = await rewrite_author_prompt(
                             services.llm, writer, prime, depth=world_depth, seed=seed + i + attempt * count,
-                            research_files=tuple(files),
+                            research_files=tuple(files), meld_best_of=meld_best_of, meld_scorer=meld_scorer,
                         )
                 if not embed_endpoint:
                     return request, stamp

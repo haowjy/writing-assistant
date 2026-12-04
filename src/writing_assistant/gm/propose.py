@@ -32,6 +32,7 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
 from writing_assistant.suites.situations import READS, Situations
+from writing_assistant.suites.situations.catalog import ALWAYS_ON, DEFAULT_JUDGES, JUDGE_DESCRIPTIONS
 from writing_assistant.suites.situations.world import opening_path, public_files
 
 KINDS = ("roleplay", "advance_scene", "repair_story")
@@ -47,7 +48,11 @@ _ASSIGNMENTS = {
 _PLAYABLE = (
     "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
     "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
-    f"Rubrics: {', '.join(RUBRICS)}."
+    f"Bench rubrics (separate from the judge catalog): {', '.join(RUBRICS)}.\n"
+    "Use rubrics_add for catalog judges that apply beyond the kind's defaults, and rubrics_drop for defaults "
+    "that do not apply. Never drop addressed_to_grader. Write 1–3 concrete yes/no questions in request_met "
+    "that can be answered from the result and check the specific request.\n"
+    "Judge catalog:\n" + "\n".join(f"{name}: {description}" for name, description in JUDGE_DESCRIPTIONS.items())
 )
 _WRITES = {"write", "edit"}
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -82,6 +87,9 @@ class _Draft(_DraftModel):
     save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and scripted lines.")
     rubrics: list[str] = Field(min_length=1)
+    rubrics_add: list[str] = Field(default_factory=list)
+    rubrics_drop: list[str] = Field(default_factory=list)
+    request_met: list[_Text] = Field(default_factory=list, max_length=3)
 
 
 def checkpoint(lib: Library, world: str, at: str, services: Services, *endpoints: str) -> Episode:
@@ -198,12 +206,22 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
                 raise ValueError("an existing save_to file needs a subject with access, read, and write or edit")
         elif not any("write" in tools for tools in offered):
             raise ValueError("a new save_to file needs a subject with write")
-    payload = draft.model_dump(exclude_none=True, exclude={"actors", "save_to"}) | {
+    payload = draft.model_dump(
+        exclude_none=True, exclude={"actors", "save_to", "rubrics_add", "rubrics_drop", "request_met"},
+    ) | {
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
         "opening": opening,
         "source_group": world,
         "tags": list(dict.fromkeys([*tags, *(t for t in draft.tags if t not in {"seeded", "grown"})])),
     }
+    for key, names in (
+        ("rubrics_add", draft.rubrics_add),
+        ("rubrics_drop", (name for name in draft.rubrics_drop if name != ALWAYS_ON)),
+    ):
+        if valid := list(dict.fromkeys(name for name in names if name in JUDGE_DESCRIPTIONS)):
+            payload[key] = valid
+    if draft.request_met:
+        payload["request_met"] = draft.request_met
     if draft.save_to:
         payload["request"] += f" Save the result in `{path}` before replying."
     row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
@@ -297,7 +315,10 @@ async def propose_in_session(lib: Library, world: str, at: Episode, services: Se
     reference = next((p for p in public if p != scene), None)
     context = "\n\n".join(f"{path}:\n{public[path][:2000]}" for path in (reference, scene) if path is not None)
     log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
-    assignments = "\n".join(f"{kind}: {_ASSIGNMENTS[kind]} Hints: {hints[kind]}" for kind in KINDS)
+    assignments = "\n".join(
+        f"{kind}: {_ASSIGNMENTS[kind]} Hints: {hints[kind]} Defaults: {', '.join(DEFAULT_JUDGES[kind])}."
+        for kind in KINDS
+    )
     prompt = (
         "Draft three playable situations at the world and opening scene you just saved. "
         "Keep established facts and character knowledge; leave closed notes out of player-facing text. "
@@ -394,6 +415,7 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
         f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
         f"Create one {kind} situation in {world}. {_ASSIGNMENTS[kind]} "
         f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
+        f"Default judges: {', '.join(DEFAULT_JUDGES[kind])}.\n"
         + _PLAYABLE
     )
     return row

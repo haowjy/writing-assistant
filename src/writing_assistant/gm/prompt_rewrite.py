@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import random
 import re
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, TypedDict
 
 from writing_assistant.gm.user_styles import pick_user_style
 
@@ -94,12 +96,44 @@ def fallback_request(prime: dict, depth: str) -> str:
     return request
 
 
+class _MeldRank(TypedDict):
+    score: float
+
+
+MeldScorer = Callable[[str], _MeldRank]
+
+
 async def rewrite_author_prompt(
     client: LLMClient, endpoint: str, prime: dict, *, depth: str = "rich",
     research_files: Sequence[str] = (), seed: int | None = None,
-) -> tuple[str, dict[str, str]]:
-    """Ask a model to write the author's first message, not the story itself."""
+    meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
+) -> tuple[str, dict[str, str | int | float]]:
+    """Write the author's first message; optionally keep the lowest-scoring MELD rewrite."""
+    if meld_best_of < 1:
+        raise ValueError("meld_best_of must be positive")
     seed = prime["seed"] if seed is None else seed
+    if meld_best_of == 1:
+        return await _rewrite(client, endpoint, prime, depth, research_files, seed)
+    if meld_scorer is None:
+        from writing_assistant.llm.meld import score_meld
+
+        meld_scorer = score_meld
+
+    candidates = []
+    for i in range(meld_best_of):
+        message, stamp = await _rewrite(client, endpoint, prime, depth, research_files, seed + i, sampled=True)
+        score = (await asyncio.to_thread(meld_scorer, message))["score"]
+        if not math.isfinite(score):
+            raise ValueError("MELD did not return a finite score")
+        candidates.append((score, message, stamp))
+    score, message, stamp = min(candidates, key=lambda item: item[0])
+    return message, {**stamp, "meld_score": score, "meld_candidates": meld_best_of}
+
+
+async def _rewrite(
+    client: LLMClient, endpoint: str, prime: dict, depth: str, research_files: Sequence[str], seed: int, *,
+    sampled: bool = False,
+) -> tuple[str, dict[str, str | int | float]]:
     style = pick_user_style(seed)
     notes: dict[str, str | list[str]] = {"request": fallback_request(prime, depth)}
     preserve_opening = ""
@@ -137,7 +171,7 @@ async def rewrite_author_prompt(
                 f"Notes: {json.dumps(notes, ensure_ascii=False)}{preserve_opening}"
             )},
         ],
-        endpoint=endpoint, temperature=0.8, max_tokens=2048,
+        endpoint=endpoint, temperature=0.8, max_tokens=2048, seed=seed if sampled else None,
     )
     message = result.response.strip()
     if not message or result.finish_reason in {"length", "refusal"} or _HARNESS_TALK.search(message):

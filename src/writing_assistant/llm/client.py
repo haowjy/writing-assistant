@@ -86,16 +86,17 @@ class LLMClient:
         endpoint: str,
         temperature: float,
         max_tokens: int,
+        seed: int | None = None,
     ) -> CallRecord:
         ep = self._guard(endpoint)
         if ep["kind"] == "openai":
-            adapter = _openai_compat
+            adapter, options = _openai_compat, {"seed": seed}
         elif ep["kind"] == "anthropic":
-            adapter = _anthropic
+            adapter, options = _anthropic, {}
         else:
             raise ValueError(f"endpoint {endpoint!r} is kind {ep['kind']!r}, not a chat endpoint")
         async with self._slot(endpoint):
-            rec = await adapter(self._client(), ep, self._headers(ep), messages, temperature, max_tokens)
+            rec = await adapter(self._client(), ep, self._headers(ep), messages, temperature, max_tokens, **options)
         rec.endpoint = endpoint
         self.spent[endpoint] = self.spent.get(endpoint, 0.0) + rec.usage.get("cost_usd", 0.0)
         if served := rec.ext.get("served"):
@@ -255,7 +256,7 @@ def _usage(usage: dict[str, Any], names: tuple[tuple[str, str], ...]) -> dict[st
     return out
 
 
-async def _openai_compat(http, ep, headers, messages, temperature, max_tokens) -> CallRecord:
+async def _openai_compat(http, ep, headers, messages, temperature, max_tokens, *, seed=None) -> CallRecord:
     body: dict[str, Any] = {
         "model": ep["model"],
         "messages": messages,
@@ -263,6 +264,8 @@ async def _openai_compat(http, ep, headers, messages, temperature, max_tokens) -
         "max_tokens": max_tokens,
     }
     body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
+    if seed is not None:
+        body["seed"] = seed
     body["stream"] = True
     if body.setdefault("stream_options", {"include_usage": True}) is None:
         del body["stream_options"]
