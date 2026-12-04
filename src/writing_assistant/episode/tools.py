@@ -301,4 +301,11 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
         ep.write_file(actor, path, None)
         return {"ok": True, "path": path}
 
+    restricted_dirs = [f"`{path}`" for path, readers in ep.state.get("file_acl", {}).items()
+                       if actor in readers and path.endswith("/") and not path.startswith("held/")]
+    if restricted_dirs:
+        write.__doc__ = (
+            f"{inspect.getdoc(write) or ''}\nOnly actors granted access can read files under {', '.join(restricted_dirs)}."
+        )
+
     return read, write, edit, grep, ls, move, delete

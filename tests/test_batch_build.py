@@ -79,6 +79,8 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
         "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "roll_inspiration",
     }
+    write, = [t for t in llm.requests[0]["tools"] if t["name"] == "write"]
+    assert "Only actors granted access can read files under `private/`." in write["description"]
 
     new_opening = llm.requests[2]["messages"]
     assert not any(premise in m["content"] or later_premise in m["content"] for m in new_opening if m["role"] == "user")

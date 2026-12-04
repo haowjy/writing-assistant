@@ -76,8 +76,8 @@ def world_gate(
 ) -> WorldGate:
     """Score the delivered project, not the unchanged reference or scorer files.
 
-    Supply the visible start (including the brief and opening request) and, for reference
-    starts, the source's held-back names and optional source 8-grams. Caps are inclusive,
+    Supply the author request and visible reference text, not the system brief. For reference
+    starts, supply the source's held-back names and optional source 8-grams. Caps are inclusive,
     in words of the longest shared run; calibrate the provisional defaults on the ladder.
     """
     if depth not in DEPTHS:

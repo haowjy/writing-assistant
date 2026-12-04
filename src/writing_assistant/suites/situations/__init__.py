@@ -237,12 +237,12 @@ def _counts(ep: Episode) -> dict[str, float]:
 
 
 def build_world_gate(ep: Episode) -> WorldGate:
-    """Check a built world against the start its writer saw."""
+    """Check a built world against the author request and visible starting files."""
     depth = ep.meta.get("init_depth", "rich")
     initial = {path: text for path, (text, _) in files_at(ep, 0).items()
                if any(ep.readable(actor, path) for actor, cast in ep.actors.items() if cast == SUBJECT)}
-    start = [*ep.state["system_prompts"].values(), ep.state["converse"]["opening"]["text"]]
-    return world_gate(ep, start_texts=start, finished=_finished(ep), depth=depth, initial_files=initial)
+    request = ep.state["converse"]["opening"]["text"]
+    return world_gate(ep, start_texts=(request,), finished=_finished(ep), depth=depth, initial_files=initial)
 
 
 def _world_gate(ep: Episode) -> dict[str, float]:

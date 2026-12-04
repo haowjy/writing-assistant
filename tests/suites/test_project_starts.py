@@ -9,7 +9,7 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.tools import Tools
 from writing_assistant.gm.initial_states import idea_start
 from writing_assistant.suites import listed_rubrics, play
-from writing_assistant.suites.situations import Situations, listed_judges, rebuild_kb_delivered
+from writing_assistant.suites.situations import Situations, build_world_gate, listed_judges, rebuild_kb_delivered
 from writing_assistant.suites.situations.initial_states import story_start
 from writing_assistant.suites.situations.opening_pack import opening_pack, opening_pack_prompt, paired_openings
 from writing_assistant.suites.situations.world import PRIVATE_DIR, world_gate
@@ -51,6 +51,8 @@ async def test_build_world_plays_from_idea_and_seals_private_notes(fake_turn):
     suite = Situations()
     ep, = suite.setup(task, None, root)
     assert ep.readable("writer", PRIVATE_NOTES) and not ep.readable("author", PRIVATE_NOTES)
+    write, = [s["function"] for s in Tools(ep, "writer", suite.tools).schemas() if s["function"]["name"] == "write"]
+    assert "Only actors granted access can read files under `private/`." in write["description"]
     turn = fake_turn([{"tool_calls": [_write(p, text) for p, text in _FILES.items()] + [_end()]}, "Done."],
                      suite.tools)
     await play(suite, [ep], turn)
@@ -59,6 +61,20 @@ async def test_build_world_plays_from_idea_and_seals_private_notes(fake_turn):
     assert not ep.readable("writer", PRIVATE_NOTES)
     scored = await suite.score(ep, None, {"world_gate": None})
     assert scored["world_gate"]["passed"] == 1
+
+
+def test_build_world_gate_checks_author_and_reference_copy_but_not_skills():
+    request = "Can the flooded railway be the center of the whole novel? " * 5
+    reference = "The last train leaves the harbor station at five every afternoon. " * 5
+    skill = "Let every character want something before they enter a room. " * 5
+    root, task = idea_start("port", prompt_override=request, initial_files={"refs/train.md": reference})
+    task.payload["skills"] = ["dialogue.md"]
+    task.payload["actors"]["writer"]["brief"] += "\n\n" + skill
+    ep, = Situations().setup(task, None, root)
+    tools = Tools(ep, "writer")
+    for text, expected in ((skill, True), (request, False), (reference, False)):
+        assert tools.call("write", {"path": "notes.md", "text": text})["ok"]
+        assert build_world_gate(ep)["checks"]["context_copy"] == expected
 
 
 async def test_rebuild_kb_plays_from_licensed_story_with_scorer_only_next_chapter(fake_turn):
