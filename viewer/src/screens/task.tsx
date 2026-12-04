@@ -306,7 +306,7 @@ export function Chapter({
               .map((f) => (
                 <div key={f.path} className="mb-4">
                   <h4 className="mb-1 font-mono text-xs text-muted-foreground">
-                    {f.path} · written by {f.writers!.join(", ")}
+                    {f.path}{f.final === null ? " · deleted" : ""} · changed by {f.writers!.join(", ")}
                   </h4>
                   {f.diff ? <Diff lines={f.diff} /> : <pre className="max-h-[32rem] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">{f.final}</pre>}
                 </div>

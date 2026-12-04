@@ -11,7 +11,7 @@
 Every line is a `say` event by the actor that spoke. A public line is visible to the actors
 that hear its speaker (`hears(ep, speaker)`; everyone when the kind gives none) and to the
 speaker. An addressed line names its listeners in `data["to"]` and is visible to them and
-its speaker only, whatever `hears` says: a model actor makes one by calling `say_to` during
+its speaker only, whatever `hears` says: a model actor makes one by calling `message` during
 its turn, a scripted line or the opening by a `to` on its entry. A kind built on this step
 logs no other `say` event. One call of `converse` is one step:
 
@@ -29,7 +29,7 @@ logs no other `say` event. One call of `converse` is one step:
    actor that has heard nothing is passed over.
 
 `turns` counts the opening, each scripted line and each delivery answered, whatever was or
-was not said in it, so actors that only speak to each other with `say_to` still reach
+was not said in it, so actors that only speak to each other with `message` still reach
 `max_turns`.
 
 `ended` says who or what ended it: an actor's name, `turn_budget`, `script`, or `silence`
@@ -134,7 +134,7 @@ def _heard(ep: Episode, actor: str) -> str:
     return "\n\n".join(lines)
 
 
-SCENE_TOOLS = ("say_to", "conversation_end")
+SCENE_TOOLS = ("message", "conversation_end")
 
 
 def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
@@ -146,7 +146,7 @@ def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
             conv["ended"] = actor
         return {"ok": True}
 
-    def say_to(actors: list[str], text: Nonempty) -> dict:
+    def message(actors: list[str], text: Nonempty) -> dict:
         """Say something privately to one or more characters by name. Your final reply is public.
         Leave it empty if the private line is all you want to say."""
         recipients = actors
@@ -166,4 +166,4 @@ def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
         _say(ep, actor, text, to)
         return {"ok": True}
 
-    return say_to, conversation_end
+    return message, conversation_end

@@ -75,7 +75,7 @@ async def test_rebuild_kb_plays_from_licensed_story_with_scorer_only_next_chapte
     await play(suite, [ep], turn)
     assert rebuild_kb_delivered(ep)
     assert ep.files == root.files | {"kb/notes.md": _SECTION}
-    ep.write_file("writer", "manuscript/chapter-001.md", "Wrong edit.")
+    assert tools.call("move", {"src": "manuscript/chapter-001.md", "dst": "kb/chapter.md"})["ok"]
     assert not rebuild_kb_delivered(ep)
 
     with pytest.raises(ValueError, match="needs a story start"):

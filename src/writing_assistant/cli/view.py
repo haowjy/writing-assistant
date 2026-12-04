@@ -53,6 +53,7 @@ from writing_assistant.cli.report import build_report, guardrails_line
 from writing_assistant.corpus import Corpus
 from writing_assistant.episode import CallRecord, Episode, strings
 from writing_assistant.episode.library import Library
+from writing_assistant.episode.model import files_at
 from writing_assistant.episode.replay import replay
 from writing_assistant.episode.segments import STORE_FILE, closed_episodes, judge_trace_key, judging, open_episodes, read_run, split_judging
 from writing_assistant.episode.store import LOCAL_DEV, RUN_FILE, SPLITS, Task, task_rows
@@ -260,7 +261,8 @@ def _system(ep: Episode) -> dict[str, str]:
 def _event_text(e: Any) -> str:
     d = e.data
     if e.kind == "file_write":
-        return f"writes {d.get('path')} (rev {d.get('rev')})"
+        action = "deletes" if d["after"] is None else "writes"
+        return f"{action} {d['path']} (rev {d['rev']})"
     if e.kind == "tool":
         return f"{d.get('name')} {json.dumps(d.get('args'), ensure_ascii=False)[:200]}"
     if e.kind == "deliver":
@@ -269,18 +271,21 @@ def _event_text(e: Any) -> str:
 
 
 def _files(ep: Episode) -> list[dict[str, Any]]:
-    """Every file: the ones written in play with their text before the first write and after the
-    last; the ones nobody wrote by path and size (a model that read one has it in a tool result)."""
+    """Files at the end and files touched in play, with net diffs."""
+    by_path = defaultdict(list)
+    for e in ep.events:
+        if e.kind == "file_write":
+            by_path[e.data["path"]].append(e)
     out = []
-    for path, text in ep.files.items():
-        writes = [e for e in ep.events if e.kind == "file_write" and e.data.get("path") == path]
-        if not writes:
-            out.append({"path": path, "chars": len(text)})
-            continue
-        before = writes[0].data.get("before")
-        out.append({"path": path, "chars": len(text), "final": text, "initial": before,
-                    "writers": sorted({e.actor for e in writes}),
-                    "diff": diff_lines(before, text) if before is not None else None})
+    for path in dict.fromkeys((*ep.files, *by_path)):
+        text = ep.files.get(path)
+        writes = by_path.get(path)
+        row = {"path": path, "chars": len(text or "")}
+        if writes:
+            before = writes[0].data["before"]
+            row.update(final=text, initial=before, writers=sorted({e.actor for e in writes}),
+                       diff=diff_lines(before, text or "") if before is not None else None)
+        out.append(row)
     return out
 
 
@@ -303,11 +308,7 @@ def _prompt(ep: Episode) -> str:
 
 def _mounted(ep: Episode) -> dict[str, str]:
     """Each file as the benchmark mounted it: its text before the first write, else as it is."""
-    out = dict(ep.files)
-    for e in reversed(ep.events):
-        if e.kind == "file_write" and e.data.get("before") is not None:
-            out[e.data["path"]] = e.data["before"]
-    return out
+    return {p: text for p, (text, _) in files_at(ep, 0).items()}
 
 
 def _shown(ep: Episode, against: Episode | None) -> dict[str, Any]:
@@ -788,14 +789,7 @@ def world_view(world: World, asked: str | None) -> dict[str, Any]:
 def _workspace(ep: Episode) -> dict[str, Any]:
     """Initial files, final files, every write diff and file read stamped with event/turn index,
     and per-actor file readability so the viewer can scrub workspace state per turn."""
-    initial = dict(ep.files)
-    for e in reversed(ep.events):
-        if e.kind == "file_write":
-            path = e.data["path"]
-            if e.data.get("before") is None:
-                initial.pop(path, None)
-            else:
-                initial[path] = e.data["before"]
+    initial = _mounted(ep)
     writes: list[dict[str, Any]] = []
     reads: list[dict[str, Any]] = []
     cur_turn: int | None = None
@@ -804,7 +798,7 @@ def _workspace(ep: Episode) -> dict[str, Any]:
             cur_turn = e.data.get("turn_idx")
         elif e.kind == "file_write":
             before = e.data.get("before")
-            after = e.data.get("after", "")
+            after = e.data["after"]
             writes.append({
                 "event_idx": e.idx,
                 "turn_idx": cur_turn,
@@ -814,7 +808,7 @@ def _workspace(ep: Episode) -> dict[str, Any]:
                 "created": before is None,
                 "before": before,
                 "after": after,
-                "diff": diff_lines(before or "", after, context=3),
+                "diff": diff_lines(before or "", after or "", context=3),
             })
         elif e.kind == "tool":
             tname = str(e.data.get("name") or "")

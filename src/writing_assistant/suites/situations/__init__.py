@@ -18,11 +18,11 @@ are `<dimension>.<criterion>` on 0 to 1, per actor (`.<actor>`) when the subject
         "max_turns": int,               # lines spoken by all actors together, the request included
         "actors": {actor: {             # in speaking order
             "cast": "scripted" | "subject" | another cast name,
-            "name": str,                # optional character name shown in the conversation and used by say_to
+            "name": str,                # optional character name shown in the conversation and used by message
             "brief": str,               # a model actor's system prompt
             "heard_by": [actor, ...],   # who hears this actor's lines (default: everyone)
             "reads": [path, ...],       # restricted files of the position this actor may read
-            "tools": [name, ...],       # default: the workspace tools and conversation_end
+            "tools": [name, ...],       # default: workspace and conversation tools
         }},
         "script": [{"say": str, "to": [actor, ...]?}, ...],  # the scripted actors' lines, in the order they come to speak
     }
@@ -249,9 +249,10 @@ def rebuild_kb_delivered(ep: Episode) -> bool:
     if not _finished(ep):
         return False
     before = files_at(ep, 0)
-    changed = {p for p, text in ep.files.items() if p not in before or before[p][0] != text}
+    changed = {p for p in before.keys() | ep.files.keys()
+               if (before[p][0] if p in before else None) != ep.files.get(p)}
     return (all(p.startswith("kb/") for p in changed)
-            and any(len(ep.files[p].split()) >= 25 for p in changed))
+            and any(len(ep.files.get(p, "").split()) >= 25 for p in changed))
 
 
 COUNTED = {"counts": _counts, "world_gate": _world_gate}

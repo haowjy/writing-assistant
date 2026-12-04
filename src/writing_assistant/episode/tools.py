@@ -8,9 +8,11 @@ the same `Tools` behind FastMCP for PydanticAI; only it imports `fastmcp`.
 from __future__ import annotations
 
 import inspect
+import re
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any
+from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import regex
 from pydantic import Field, StrictStr, TypeAdapter, ValidationError
@@ -24,13 +26,13 @@ if TYPE_CHECKING:
 ToolFactory = Callable[[Episode, str], tuple[Callable, ...]]
 Nonempty = Annotated[StrictStr, Field(min_length=1)]
 PathArg = Annotated[StrictStr, Field(min_length=1, description="Relative workspace path, separated by '/'; cannot leave the workspace.")]
-WORKSPACE_TOOLS = ("read", "write", "edit", "grep", "list_files")
+WORKSPACE_TOOLS = ("read", "write", "edit", "grep", "ls", "move", "delete")
 GREP_LIMIT = 50
 GREP_SECONDS = 2.0
 
 
 class ToolRefused(Exception):
-    """A call that never ran: unknown tool or invalid arguments. Already logged."""
+    """A call that never ran: unknown tool, invalid arguments, or a refused mutation."""
 
 
 class _Untitled(GenerateJsonSchema):
@@ -72,6 +74,8 @@ class Tools:
                 result = self._args[name].validate_python(arguments)
             except ValidationError as exc:
                 error = f"Input validation error for {name!r}: {exc}"
+            except ToolRefused as exc:
+                error = str(exc)
             else:
                 self._log(name, arguments, result)
                 return result
@@ -125,7 +129,44 @@ def path_blocked(path: str, files: dict[str, str]) -> bool:
     return bool(parents & files.keys()) or any(p.startswith(path + "/") for p in files)
 
 
+_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _outline(text: str) -> list[dict]:
+    """ATX headings in document order. A section includes the body of its subsections."""
+    headings = []
+    sections = []
+    words = 0
+    fence = ""
+    for line_no, line in enumerate(text.splitlines(), 1):
+        marker = _FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+                continue
+        elif marker:
+            fence = marker[1]
+            continue
+        elif heading := _HEADING.fullmatch(line):
+            level = len(heading[1])
+            while sections and sections[-1][0]["level"] >= level:
+                row, start = sections.pop()
+                row["words"] = words - start
+            title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", heading[2] or "").strip()
+            row = {"level": level, "line": line_no, "heading": title}
+            headings.append(row)
+            sections.append((row, words))
+            continue
+        words += len(line.split())
+    for row, start in sections:
+        row["words"] = words - start
+    return headings
+
+
 def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
+    readonly = not set(ep.actor_tools.get(actor, ())).intersection(("write", "edit", "move", "delete"))
+
     def mark_read(path: str, rev: int) -> None:
         ep.state.setdefault("file_reads", {}).setdefault(actor, {})[path] = rev
 
@@ -137,14 +178,16 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
             return _err(f"{path} changed since you last read it; read it again")
         return None
 
-    def read(path: PathArg) -> dict:
-        """Read a workspace file. Returns its text."""
+    def read(path: PathArg, format: Literal["full", "outline"] = "full") -> dict:
+        """Read a file. Use outline for Markdown headings, line numbers and section word counts.
+        Read the full text before editing it."""
         path, error = _reachable(ep, actor, path)
         if error:
             return error
+        if format == "outline":
+            return {"ok": True, "path": path, "outline": _outline(ep.files[path])}
         mark_read(path, ep.file_revs[path])
         return {"ok": True, "path": path, "text": ep.files[path]}
-
 
     def write(path: PathArg, text: str) -> dict:
         """Create or replace a whole workspace file with text. Read an existing file before
@@ -161,10 +204,10 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
         mark_read(path, ep.write_file(actor, path, text))
         return {"ok": True, "path": path}
 
-
-    def edit(path: PathArg, old: Nonempty, new: str) -> dict:
-        """Replace old with new in an existing file. Read the file first unless you wrote
-        or edited its current contents. The old text must occur exactly once."""
+    def edit(path: PathArg, old: Nonempty, new: str,
+             position: Literal["before", "after"] | None = None, all: bool = False) -> dict:
+        """Replace old with new, or insert new before or after old. Read the file first unless
+        you wrote or edited its current contents. old must occur exactly once unless all is true."""
         path, error = _reachable(ep, actor, path)
         if error:
             return error
@@ -172,11 +215,14 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
             return error
         text = ep.files[path]
         n = text.count(old)
-        if n != 1:
-            return _err(f"'old' occurs {n} times in {path}; it must occur exactly once")
-        mark_read(path, ep.write_file(actor, path, text.replace(old, new, 1)))
+        if not n or (n != 1 and not all):
+            return _err(f"'old' occurs {n} times in {path}; it must occur {'at least' if all else 'exactly'} once")
+        if position == "before":
+            new += old
+        elif position == "after":
+            new = old + new
+        mark_read(path, ep.write_file(actor, path, text.replace(old, new, n)))
         return {"ok": True, "path": path}
-
 
     def grep(pattern: Nonempty, prefix: str = "") -> dict:
         """Search workspace paths starting with prefix, line by line, using a Python regex.
@@ -201,14 +247,55 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
                         return {"ok": True, "matches": matches, "truncated": True}
         return {"ok": True, "matches": matches, "truncated": False}
 
-
-    def list_files(prefix: str = "") -> dict:
-        """List paths starting with prefix, with length in characters."""
-        files = [
-            {"path": p, "chars": len(ep.files[p])}
-            for p in sorted(ep.files)
-            if p.startswith(prefix) and ep.readable(actor, p)
-        ]
+    def ls(path: Nonempty | None = None, glob: Nonempty | None = None, verbose: bool = False) -> dict:
+        """List visible files with word counts and whether they are read-only. Omit path or use
+        / for the whole workspace. glob matches filenames, or workspace paths if it contains /.
+        Set verbose for line counts and revisions."""
+        prefix = ""
+        if path not in (None, "/", ".", "./"):
+            try:
+                prefix = norm_path(path) + "/"
+            except ValueError as exc:
+                return _err(str(exc))
+        files = []
+        for name in sorted(ep.files):
+            if not name.startswith(prefix) or not ep.readable(actor, name):
+                continue
+            if glob is not None and not fnmatchcase(name if "/" in glob else name.rsplit("/", 1)[-1], glob):
+                continue
+            content = ep.files[name]
+            row = {"path": name, "words": len(content.split()), "readonly": readonly}
+            if verbose:
+                row.update(lines=len(content.splitlines()), rev=ep.file_revs[name])
+            files.append(row)
         return {"ok": True, "files": files}
 
-    return read, write, edit, grep, list_files
+    def move(src: PathArg, dst: PathArg) -> dict:
+        """Move or rename a file to an unused path. Both paths must be accessible and the
+        destination cannot expose the file to more actors."""
+        src, error = _reachable(ep, actor, src)
+        if error:
+            raise ToolRefused(error["error"])
+        try:
+            dst = norm_path(dst)
+        except ValueError as exc:
+            raise ToolRefused(str(exc)) from exc
+        if not ep.readable(actor, dst) or dst in ep.files or path_blocked(dst, ep.files):
+            raise ToolRefused(f"cannot move to {dst}: destination unavailable")
+        src_readers, dst_readers = ep.file_readers(src), ep.file_readers(dst)
+        if src_readers is not None and (dst_readers is None or set(dst_readers) - set(src_readers)):
+            raise ToolRefused("move would expose a restricted file")
+        text = ep.files[src]
+        ep.write_file(actor, src, None)
+        ep.write_file(actor, dst, text)
+        return {"ok": True, "src": src, "dst": dst}
+
+    def delete(path: PathArg) -> dict:
+        """Delete a workspace file. Use edit to remove part of a file."""
+        path, error = _reachable(ep, actor, path)
+        if error:
+            raise ToolRefused(error["error"])
+        ep.write_file(actor, path, None)
+        return {"ok": True, "path": path}
+
+    return read, write, edit, grep, ls, move, delete

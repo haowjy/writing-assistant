@@ -115,17 +115,18 @@ class RolloutTools:
                 text = self.revisions[path, revision]
             except KeyError:
                 raise ToolError(f"No revision {revision} of {path!r} in this judgment.") from None
+            if text is None:
+                raise ToolError(f"{path!r} was deleted at revision {revision}.")
             self.opened.add(path)
             return text
 
         @server.tool
         def diff_file(path: str, from_revision: int, to_revision: int) -> str:
             """Read the unified diff between two available revisions of a workspace file."""
-            before = self.revisions.get((path, from_revision))
-            after = self.revisions.get((path, to_revision))
-            if before is None or after is None:
+            if (path, from_revision) not in self.revisions or (path, to_revision) not in self.revisions:
                 raise ToolError(f"Both revisions of {path!r} must be available in this judgment.")
             self.opened.add(path)
+            before, after = (self.revisions[path, rev] or "" for rev in (from_revision, to_revision))
             return "".join(unified_diff(
                 before.splitlines(keepends=True), after.splitlines(keepends=True),
                 f"{path} (revision {from_revision})", f"{path} (revision {to_revision})",
@@ -135,7 +136,7 @@ class RolloutTools:
 def _event(e: Event) -> dict[str, Any]:
     if e.kind == "file_write":
         return {"idx": e.idx, "actor": e.actor, "kind": e.kind, "visible_to": e.visible_to,
-                "data": {"path": e.data["path"], "revision": e.data["rev"]}}
+                "data": {"path": e.data["path"], "revision": e.data["rev"], "deleted": e.data["after"] is None}}
     row = asdict(e)
     if e.kind == "tool" and e.data["result"].get("ok") is False:
         row["status"] = _FAILED

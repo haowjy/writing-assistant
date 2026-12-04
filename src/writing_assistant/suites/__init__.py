@@ -368,10 +368,11 @@ def reply_output(ep: Episode, actor: str, words: int | None = None) -> str:
 def file_output(ep: Episode, actor: str, path: str) -> str:
     """The text of `path`, which `actor` must have written after its last delivery."""
     after = _last_delivery(ep, actor)
-    if not any(e.kind == "file_write" and e.actor == actor and e.data["path"] == path and e.idx > after
+    if not any(e.kind == "file_write" and e.actor == actor and e.data["path"] == path
+               and e.data["after"] is not None and e.idx > after
                for e in ep.events):
         raise NoOutput("empty_output")
-    text = ep.files[path]
+    text = ep.files.get(path, "")
     if not text.strip():
         raise NoOutput("empty_output")
     return text

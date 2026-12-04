@@ -116,7 +116,7 @@ def benchmark_texts(ep: Episode) -> Iterable[str]:
                 first_write[path] = ev.idx
                 if ev.data["before"] is not None:
                     yield ev.data["before"]  # placed in ep.files before any logged write
-            if ev.actor not in models:
+            if ev.actor not in models and ev.data["after"] is not None:
                 yield _added(ev.data["before"], ev.data["after"])
         elif ev.kind == "deliver":
             if ev.actor in models:

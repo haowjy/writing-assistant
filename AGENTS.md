@@ -79,13 +79,14 @@ Two rules live in `run/`:
   (default 0.7) and the run's output budget (default 32768; a cast endpoint needs a larger
   context window). Compaction triggers at `min(budget_tokens, context_window) - min(max_tokens, 65536)`.
   A cutoff in text keeps the partial reply; an incomplete tool call stops the episode.
-  Workspace writes and edits of existing files require a read by that actor at the current
-  revision (or that actor's own last write or edit). The checkpoint keeps these revisions
-  so resume and fork enforce the same rule.
+  Replacing or editing an existing file requires a full read at its current revision
+  (or the actor's own last write or edit). An outline does not count. A move records a removal
+  and a write without widening file access. A removal advances the path's revision so a stale
+  read cannot authorize an edit after the path is reused.
 
 A conversation among any number of actors is one shared step, `suites/converse.py`: actors
 speak in table order, every line is a `say` event visible to the actors that hear it
-(`data["to"]` addresses it to some), a model actor is delivered what it was shown since its
+(use `message` for a private line; the event records `data["to"]`), a model actor is delivered what it was shown since its
 last delivery, and a scripted actor speaks from `state["script"]`. It ends at `max_turns`,
 on `conversation_end`, on an empty script or when every actor was passed over
 (`state["converse"]["ended"]`). A delivery to an actor that is not the subject's that leaves

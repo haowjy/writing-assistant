@@ -231,10 +231,10 @@ def _collab(ep: Episode) -> dict[str, float]:
             if ev.actor == AUTHOR:
                 close()
                 old = {norm(p) for p in paragraphs(doc)}
-                authored.update(p for p in map(norm, paragraphs(ev.data["after"])) if p not in old)
+                authored.update(p for p in map(norm, paragraphs(ev.data["after"] or "")) if p not in old)
             elif open_turn is not None:
                 wrote = True
-            doc = ev.data["after"]
+            doc = ev.data["after"] or ""
     close()
 
     out = {k: v for k, v in missing.items() if v}

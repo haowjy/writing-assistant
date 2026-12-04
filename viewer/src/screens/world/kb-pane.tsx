@@ -1,4 +1,4 @@
-import { Check, Copy, Eye, FileCode2, FilePenLine, FilePlus2, LockKeyhole } from "lucide-react"
+import { Check, Copy, Eye, FileCode2, FileMinus2, FilePenLine, FilePlus2, LockKeyhole } from "lucide-react"
 import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
@@ -24,7 +24,7 @@ type FinalFile = {
   path: string
   content: string
   initialContent: string | null
-  status: "created" | "modified" | "unchanged"
+  status: "created" | "deleted" | "modified" | "unchanged"
   rev: number | null
   readCount: number
   diff: DiffLine[] | null
@@ -61,7 +61,7 @@ export function FinalKbPane({
   const [copied, setCopied] = useState(false)
 
   const files = useMemo<FinalFile[]>(() => {
-    const paths = Object.keys(workspace.final_files).sort()
+    const paths = [...new Set([...Object.keys(workspace.initial_files), ...Object.keys(workspace.final_files)])].sort()
     return paths.map((path) => {
       const content = workspace.final_files[path] ?? ""
       const initialContent = path in workspace.initial_files ? workspace.initial_files[path] : null
@@ -69,7 +69,9 @@ export function FinalKbPane({
       const readCount = workspace.reads.filter((r) => r.path === path).length
       const lastWrite = writes.at(-1)
       const status: FinalFile["status"] =
-        initialContent === null ? "created" : content !== initialContent ? "modified" : "unchanged"
+        !(path in workspace.final_files) ? "deleted"
+          : initialContent === null ? "created"
+          : content !== initialContent ? "modified" : "unchanged"
       const diff =
         status === "unchanged"
           ? null
@@ -100,7 +102,8 @@ export function FinalKbPane({
   }, [files, changedFiles, selectedPath])
 
   const effectiveMode: ViewMode =
-    viewMode === "diff" && activeFile?.status === "unchanged" ? "read" : viewMode
+    activeFile?.status === "deleted" ? "diff"
+      : viewMode === "diff" && activeFile?.status === "unchanged" ? "read" : viewMode
 
   const activeLocked = useMemo(() => {
     if (!activeFile || !actorLens) return false
@@ -142,6 +145,8 @@ export function FinalKbPane({
                 >
                   {f.status === "created" ? (
                     <FilePlus2 className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  ) : f.status === "deleted" ? (
+                    <FileMinus2 className="size-3 shrink-0 text-destructive" aria-hidden="true" />
                   ) : (
                     <FilePenLine className="size-3 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
                   )}
@@ -187,6 +192,7 @@ export function FinalKbPane({
                         {f.status === "modified" && (
                           <span className="text-[10px] text-amber-600 dark:text-amber-400">edited</span>
                         )}
+                        {f.status === "deleted" && <span className="text-[10px] text-destructive">deleted</span>}
                         {locked && <LockKeyhole className="size-3 text-destructive" aria-hidden="true" />}
                       </span>
                     </SelectItem>
@@ -221,6 +227,7 @@ export function FinalKbPane({
                   edited{activeFile.rev ? ` · ${activeFile.rev} ${activeFile.rev === 1 ? "save" : "saves"}` : ""}
                 </Badge>
               )}
+              {activeFile.status === "deleted" && <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">Deleted</Badge>}
               {activeFile.readCount > 0 && (
                 <span className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground tabular-nums">
                   <Eye className="size-3" aria-hidden="true" />
@@ -245,7 +252,7 @@ export function FinalKbPane({
                 onValueChange={(v) => v && setViewMode(v as ViewMode)}
                 aria-label="File display mode"
               >
-                <ToggleGroupItem value="read" className="h-6 px-2 text-[11px]">
+                <ToggleGroupItem value="read" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-[11px]">
                   Read
                 </ToggleGroupItem>
                 <ToggleGroupItem
@@ -255,7 +262,7 @@ export function FinalKbPane({
                 >
                   Diff
                 </ToggleGroupItem>
-                <ToggleGroupItem value="raw" className="h-6 px-2 text-[11px]">
+                <ToggleGroupItem value="raw" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-[11px]">
                   Raw
                 </ToggleGroupItem>
               </ToggleGroup>
@@ -265,6 +272,7 @@ export function FinalKbPane({
                 size="icon-xs"
                 className="size-6"
                 onClick={copyActive}
+                disabled={activeFile.status === "deleted"}
                 aria-label="Copy file content"
               >
                 {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
@@ -273,8 +281,8 @@ export function FinalKbPane({
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
-            {effectiveMode === "diff" && activeFile.diff ? (
-              <DiffView lines={activeFile.diff} />
+            {effectiveMode === "diff" ? (
+              activeFile.diff?.length ? <DiffView lines={activeFile.diff} /> : <p className="text-xs text-muted-foreground">Empty file</p>
             ) : effectiveMode === "raw" ? (
               <pre className="font-mono text-xs leading-5 whitespace-pre-wrap wrap-break-word text-foreground/90">
                 {activeFile.content || "(empty)"}

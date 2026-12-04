@@ -169,7 +169,7 @@ export type Episode = {
   system: Record<string, string>
   written: { label: string; text: string }[]
   turns: Turn[]
-  files: { path: string; chars: number; final?: string; initial?: string | null; writers?: string[]; diff?: DiffLine[] | null }[]
+  files: { path: string; chars: number; final?: string | null; initial?: string | null; writers?: string[]; diff?: DiffLine[] | null }[]
   events: EventView[]
   score: Score
   judgments: Judgment[] | null
@@ -482,7 +482,7 @@ export type WorkspaceWrite = {
   rev: number | null
   created: boolean
   before: string | null
-  after: string
+  after: string | null
   diff: DiffLine[]
 }
 

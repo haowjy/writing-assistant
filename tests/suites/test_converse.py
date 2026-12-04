@@ -29,8 +29,8 @@ def talk(actors: dict[str, dict], max_turns: int, lines: int = 0, **payload) -> 
         "script": [{"say": f"scripted line {n}"} for n in range(lines)]} | payload)
 
 
-def say_to(actors: list[str], text: str) -> dict:
-    return {"name": "say_to", "arguments": {"actors": actors, "text": text}}
+def message(actors: list[str], text: str) -> dict:
+    return {"name": "message", "arguments": {"actors": actors, "text": text}}
 
 
 def numbered():
@@ -98,12 +98,12 @@ async def test_an_actor_that_has_heard_nothing_is_passed_over(fake_turn):
 
 
 async def test_an_addressed_line_reaches_its_listeners_and_its_speaker_and_nobody_else(fake_turn):
-    """The opening, a model actor's `say_to` and a script entry, each addressed. bo hears nobody's
+    """The opening, a model actor's `message` and a script entry, each addressed. bo hears nobody's
     public lines here (`heard_by`), and is still told what ana says to it."""
     actors = {"gm": "scripted", "ana": {"cast": SUBJECT, "heard_by": ["gm", "cy"]}, "bo": "counterpart", "cy": "counterpart"}
     task = talk(actors, 6, to=["ana"], script=[{"say": "A word, cy.", "to": ["cy", "ana"]}])
-    refused = [say_to(["zed"], "x"), say_to(["ana"], "x"), say_to([], "x")]
-    turn = fake_turn({"subject-endpoint": [{"tool_calls": [*refused, say_to(["bo", "bo"], "Hold the rope.")]}, "We cross at dawn.", "Agreed."],
+    refused = [message(["zed"], "x"), message(["ana"], "x"), message([], "x")]
+    turn = fake_turn({"subject-endpoint": [{"tool_calls": [*refused, message(["bo", "bo"], "Hold the rope.")]}, "We cross at dawn.", "Agreed."],
                       "other-endpoint": ["bo answers", "cy answers"]}, converse.tools, CAST)
     ep = await played(task, turn)
     said = [(e.actor, e.data["text"], e.data.get("to"), sorted(e.visible_to)) for e in ep.events if e.kind == "say"]
@@ -131,8 +131,8 @@ async def test_named_private_replies_route_to_the_right_character_and_show_their
         "runner": {"cast": "counterpart", "name": "Tom"},
     }
     replies = [
-        {"tool_calls": [say_to(["Tom"], "Wrong Tom.")]},
-        {"tool_calls": [say_to([" TOM  ROOK ", "Tom Rook"], "Hold the rope."), say_to(["Eda"], "Watch the gate.")]},
+        {"tool_calls": [message(["Tom"], "Wrong Tom.")]},
+        {"tool_calls": [message([" TOM  ROOK ", "Tom Rook"], "Hold the rope."), message(["Eda"], "Watch the gate.")]},
         "We cross at dawn.",
     ]
     turn = fake_turn({"subject-endpoint": replies, "other-endpoint": ["Agreed.", "I'll wait."]}, converse.tools, CAST)
@@ -143,18 +143,18 @@ async def test_named_private_replies_route_to_the_right_character_and_show_their
     assert "Hold the rope." not in heard["runner"]
     assert "Wrong Tom." not in {e.data["text"] for e in ep.events if e.kind == "say"}
     calls = _turns(ep)[0]
-    assert "say_to" in calls["available_tools"]
+    assert "message" in calls["available_tools"]
     results = [tool["result"] for call in calls["calls"] for tool in call["tool_calls"]]
     assert [result["ok"] for result in results] == [False, True, True]
     assert "Which Tom?" in results[0]["error"]
 
 
 async def test_two_actors_that_only_whisper_to_each_other_stop_at_the_turn_budget(fake_turn):
-    """Each replies "" after its `say_to`, so no public line is ever logged after the opening;
+    """Each replies "" after its `message`, so no public line is ever logged after the opening;
     turns are still counted."""
     def whisper(messages, tools, endpoint):
         mine = "ana" if endpoint == "subject-endpoint" else "bo"
-        return "" if messages[-1]["role"] == "tool" else {"tool_calls": [say_to(["bo" if mine == "ana" else "ana"], f"from {mine}")]}
+        return "" if messages[-1]["role"] == "tool" else {"tool_calls": [message(["bo" if mine == "ana" else "ana"], f"from {mine}")]}
 
     turn = fake_turn({"subject-endpoint": [whisper] * 20, "other-endpoint": [whisper] * 20}, converse.tools, CAST)
     ep = await played(talk({"ana": SUBJECT, "bo": "counterpart"}, 7), turn)
@@ -194,7 +194,7 @@ async def test_an_actor_ends_the_conversation_by_calling_conversation_end(fake_t
 
 async def test_another_actor_cut_off_fails_the_episode_so_the_subject_is_not_scored_on_it(fake_turn):
     actors = {"author": "scripted", "writer": SUBJECT, "critic": "counterpart"}
-    turn = fake_turn({"subject-endpoint": ["A first draft."], "other-endpoint": [{"tool_calls": [{"name": "say_to", "arguments": '{"to":'}], "finish": "length"}]},
+    turn = fake_turn({"subject-endpoint": ["A first draft."], "other-endpoint": [{"tool_calls": [{"name": "message", "arguments": '{"to":'}], "finish": "length"}]},
                      converse.tools, CAST, max_tokens=64)
     ep = await played(talk(actors, 50, lines=10), turn)
     assert ep.status == "failed" and ep.failure_reason.startswith("critic: critic ") and "64" in ep.failure_reason
@@ -204,7 +204,7 @@ async def test_another_actor_cut_off_fails_the_episode_so_the_subject_is_not_sco
 
 async def test_a_model_cut_off_in_the_middle_of_a_tool_call_ends_the_turn_without_running_it(fake_turn):
     """Practice Run 1: the call was run and its broken arguments sent back, and the server answered HTTP 500."""
-    turn = fake_turn([{"tool_calls": [{"name": "say_to", "arguments": '{"to":'}], "finish": "length"}], converse.tools, max_tokens=64)
+    turn = fake_turn([{"tool_calls": [{"name": "message", "arguments": '{"to":'}], "finish": "length"}], converse.tools, max_tokens=64)
     ep = await played(talk(TWO, 50, lines=10), turn)
     assert ep.status == "truncated" and "64" in ep.calls[-1].ext["error"]
     assert [e for e in ep.events if e.kind == "tool"] == [] and len(turn.llm.requests) == 1
@@ -235,9 +235,9 @@ async def test_a_conversation_of_eight_saved_at_any_delivery_goes_on_as_the_orig
     """Killed after any delivery returned and continued from the store, the conversation asks
     the models the same things and ends as the same episode: the step's place is in the
     episode, and the scripted lines it spoke between two deliveries were saved with it. Every
-    third turn says a line to the gm with `say_to` before it replies, which puts a line on the
+    third turn says a line to the gm with `message` before it replies, which puts a line on the
     log in the middle of the turn."""
-    replies = [r for n in range(40) for r in ([{"tool_calls": [say_to(["gm"], f"aside {n}")]}] if n % 3 == 0 else []) + [f"reply {n}"]]
+    replies = [r for n in range(40) for r in ([{"tool_calls": [message(["gm"], f"aside {n}")]}] if n % 3 == 0 else []) + [f"reply {n}"]]
     killed = []
 
     async def finish(store, ep, turn, copies=False):

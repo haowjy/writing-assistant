@@ -25,7 +25,7 @@ _SCENE_SUMMARY = (
 
 
 class _SilentReply(Exception):
-    """A scene actor may finish without a public line after using say_to."""
+    """A scene actor may finish without a public line after using message."""
 
 
 @dataclass

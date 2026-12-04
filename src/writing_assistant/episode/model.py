@@ -15,6 +15,8 @@ Conventions other packages rely on:
 - An event's `data["redacted"]`, when present, is what a `redacted` perceiver sees.
 - `rollout_evidence(ep, actor)` is what a judge is given of a stored rollout: the timeline's
   turns (deliveries, calls, and events), plus the judged actor's brief and file access.
+- A file removal is a `file_write` with `after: None`. Its revision stays in
+  `file_revs` so recreating the path cannot reuse a revision an actor already read.
 - Who wrote a text is on the record: a `deliver` event's message and a file's content before
   its first `file_write` came from the benchmark; `file_write` events and `tool` events
   carry the actor that caused them.
@@ -164,13 +166,16 @@ class Episode:
                 return next((c.response for c in reversed(self.calls) if (c.actor, c.turn_idx) == turn), "")
         return ""
 
-    def write_file(self, actor: str, path: str, text: str, visible_to: dict[str, str] | None = None) -> int:
-        """Write a file (no ACL or revision check: callers acting for a model go through
-        `tools.py`) and log a `file_write` event with before/after. Returns the new rev."""
+    def write_file(self, actor: str, path: str, text: str | None, visible_to: dict[str, str] | None = None) -> int:
+        """Write a file (None removes it) and log before/after. Actor tools enforce ACLs
+        and revision checks before calling this. Returns the new revision."""
         path = norm_path(path)
         rev = self.file_revs.get(path, 0) + 1
         data = {"path": path, "before": self.files.get(path), "after": text, "rev": rev}
-        self.files[path] = text
+        if text is None:
+            del self.files[path]
+        else:
+            self.files[path] = text
         self.file_revs[path] = rev
         self.log(actor, "file_write", data, {actor: "full"} if visible_to is None else visible_to)
         return rev
@@ -185,7 +190,7 @@ class Episode:
     def file_readers(self, path: str) -> list[str] | None:
         """Readers of a path: nobody under held/, else the most specific ACL or None (open)."""
         path = norm_path(path)
-        if path.startswith("held/"):
+        if path == "held" or path.startswith("held/"):
             return []
         best, readers = -1, None
         for key, actors in self.state.get("file_acl", {}).items():
@@ -304,18 +309,17 @@ class Episode:
             self.status = "completed"
 
 
-def files_at(ep: Episode, n_events: int) -> dict[str, list]:
-    """path -> [text, rev] as the episode's files stood when it held `n_events` events: its
-    files now, with every later `file_write` undone."""
-    files = {path: [text, ep.file_revs[path]] for path, text in ep.files.items()}
+def files_at(ep: Episode, n_events: int, *, include_deleted: bool = False) -> dict[str, list]:
+    """path -> [text, rev] after n_events. Store checkpoints include removed paths' revisions."""
+    files = {path: [ep.files.get(path), rev] for path, rev in ep.file_revs.items()}
     for event in reversed(ep.events[n_events:]):
         if event.kind == "file_write":
             data = event.data
-            if data["before"] is None:
+            if data["rev"] == 1 and data["before"] is None:
                 del files[data["path"]]
             else:
                 files[data["path"]] = [data["before"], data["rev"] - 1]
-    return files
+    return files if include_deleted else {p: v for p, v in files.items() if v[0] is not None}
 
 
 # -- what a judge is given -------------------------------------------------------------------

@@ -23,7 +23,7 @@ def check_cite(turn: Turn | None, quote: str, note: str, *, thinking: bool) -> d
         for e in turn.events:
             if e.kind == "say":
                 output.append(e.data["text"])
-            elif e.kind == "tool" and e.data["name"] == "read" and e.data["result"]["ok"]:
+            elif e.kind == "tool" and e.data["name"] == "read" and "text" in e.data["result"]:
                 output.append(e.data["result"]["text"])
             elif e.kind == "file_write":
                 output.extend(text for text in (e.data["before"], e.data["after"]) if text is not None)

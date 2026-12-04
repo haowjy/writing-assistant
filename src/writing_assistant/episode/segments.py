@@ -309,7 +309,7 @@ class Store:
                 raise ValueError(f"{self.path}: {ep.ep_id} is closed; nothing is appended to a closed episode")
             raise ValueError(f"{self.path}: {ep.ep_id} is stored here, and this is not the Episode this process loaded "
                              "at its last checkpoint: it cannot be appended to (fork it to play on from an earlier one)")
-        files = files_at(ep, ep.parent[1] if ep.parent else 0)
+        files = files_at(ep, ep.parent[1] if ep.parent else 0, include_deleted=True)
         replaced: dict[str, list] = {}
         if ep.parent:
             seg, n_events, n_calls = ep.parent
@@ -326,7 +326,7 @@ class Store:
                                  f"calls, past the {events} events and {calls} calls stored of it; checkpoint the "
                                  "parent first, or fork one of its stored checkpoints")
             if ep.forked_from is not None:
-                was_events, was_files = ep.forked_from.events[:n_events], files_at(ep.forked_from, n_events)
+                was_events, was_files = ep.forked_from.events[:n_events], files_at(ep.forked_from, n_events, include_deleted=True)
             else:
                 was_events, _, was_files = self._rebuild(seg, cut=(n_events, n_calls))[:3]
             replaced = {str(i): _event_out(e) for i, (e, was) in enumerate(zip(ep.events[:n_events], was_events, strict=True))
@@ -420,7 +420,8 @@ class Store:
                      parent=(parent, parent_events, parent_calls) if parent else None, baseline_of=baseline_of,
                      rollout_of=(rollout_of, rollout_at) if rollout_of else None, group=group,
                      condition=condition, meta=json.loads(meta), events=events, calls=calls,
-                     files={p: text for p, (text, _) in files.items()}, file_revs={p: rev for p, (_, rev) in files.items()},
+                     files={p: text for p, (text, _) in files.items() if text is not None},
+                     file_revs={p: rev for p, (_, rev) in files.items()},
                      **copy.deepcopy(tip))
         # The episode can be appended to when it is at its last checkpoint, open, and no Episode
         # this process loaded or saved earlier is still continuing the segment.

@@ -38,12 +38,14 @@ export function readable(value: string) {
 }
 
 const toolLabels: Record<string, string> = {
-  list_files: "List workspace files",
+  ls: "List workspace files",
   read: "Read file",
   write: "Write file",
   edit: "Edit file",
+  move: "Move file",
+  delete: "Delete file",
   grep: "Search workspace",
-  say_to: "Send private line",
+  message: "Send private line",
   conversation_end: "End conversation",
 }
 

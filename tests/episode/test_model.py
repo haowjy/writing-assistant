@@ -5,7 +5,7 @@ import pytest
 from writing_assistant.episode import CallRecord, Episode
 from writing_assistant.episode.tools import Tools
 
-WS = ["read", "write", "edit", "grep", "list_files"]
+WS = ["read", "write", "edit", "grep", "ls"]
 
 
 def _ep(**kw) -> Episode:
@@ -48,7 +48,7 @@ def test_acl_hides_files_from_every_workspace_tool():
     assert not call("read", {"path": "./secrets.json"})["ok"]
     grep = call("grep", {"pattern": "key"})
     assert [m["path"] for m in grep["matches"]] == ["notes.md"]
-    listing = call("list_files", {})
+    listing = call("ls", {})
     assert [f["path"] for f in listing["files"]] == ["notes.md"]
     for tool, args in [("write", {"path": "secrets.json", "text": "x"}),
                        ("edit", {"path": "secrets.json", "old": "red", "new": "blue"})]:

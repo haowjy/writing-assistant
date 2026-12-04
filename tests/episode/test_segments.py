@@ -3,7 +3,9 @@ from dataclasses import MISSING, fields
 import pytest
 
 from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.model import files_at
 from writing_assistant.episode.segments import FORMAT, JudgmentBatch, Store, Unreadable
+from writing_assistant.episode.tools import Tools
 
 
 def test_a_saved_episode_loads_back_whole(tmp_path):
@@ -182,3 +184,28 @@ def test_settled_answers_from_one_state_of_a_store_a_group_is_arriving_in(tmp_pa
             assert reader.settled("eval") == {"g": {"size": 1, "sources": {"s": 1}, "settled": True}}
             monkeypatch.setattr(Store, "groups", groups)
             assert set(reader.settled("eval")) == {"g", "late"}
+
+
+def test_move_delete_and_recreate_survive_checkpoints(tmp_path):
+    path = tmp_path / "store.db"
+    ep = Episode("e", "t", "1a", "dev", files={"a.md": "first"}, file_revs={"a.md": 4},
+                 actor_tools={"w": ["read", "edit"], "other": ["move", "delete", "write"]})
+    assert Tools(ep, "w").call("read", {"path": "a.md"})["ok"]
+    with Store(path) as store:
+        store.append(ep)
+        call = Tools(ep, "other").call
+        assert call("move", {"src": "a.md", "dst": "b.md"})["ok"]
+        assert call("delete", {"path": "b.md"})["ok"]
+        store.append(ep)
+    with Store(path) as store:
+        resumed = store.load("e")
+        assert resumed.files == {}
+        assert files_at(resumed, 0) == {"a.md": ["first", 4]}
+        fork = resumed.fork("recreated")
+        assert Tools(fork, "other").call("write", {"path": "a.md", "text": "second"})["ok"]
+        assert not Tools(fork, "w").call("edit", {"path": "a.md", "old": "second", "new": "stale"})["ok"]
+        store.close(fork)
+        reloaded = store.load(fork.ep_id)
+        assert reloaded.files == {"a.md": "second"}
+        assert reloaded.file_revs["a.md"] == 6
+        assert files_at(reloaded, fork.parent[1]) == {}

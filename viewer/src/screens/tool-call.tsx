@@ -8,11 +8,11 @@ export function ToolCallView({ tool, inPopover }: { tool: ToolCall; inPopover: b
   const { name, arguments: input, result } = tool
   const args = input && typeof input === "object" ? input as Record<string, unknown> : {}
   const rawRecipients = args.actors
-  const recipients = name === "say_to" && Array.isArray(rawRecipients) ? rawRecipients.join(", ") : ""
+  const recipients = name === "message" && Array.isArray(rawRecipients) ? rawRecipients.join(", ") : ""
   const note = typeof args.path === "string" ? args.path : recipients
-  const message = name === "say_to" && typeof args.text === "string" ? args.text : null
+  const message = name === "message" && typeof args.text === "string" ? args.text : null
   const failed = result?.ok === false
-  const success = name === "say_to" ? "Sent" : "Succeeded"
+  const success = name === "message" ? "Sent" : "Succeeded"
   const status = failed ? "Failed" : result?.ok === true ? success : result ? "Returned" : "No result"
   const Icon = failed ? CircleAlert : result?.ok === true ? CircleCheck : result ? Wrench : CircleHelp
   const code = `rounded-md border bg-muted/40 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere ${inPopover ? "" : "max-h-64 overflow-auto"}`

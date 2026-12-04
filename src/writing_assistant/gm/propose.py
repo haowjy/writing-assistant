@@ -35,7 +35,7 @@ KINDS = ("roleplay", "advance_scene", "repair_story")
 RUBRICS = ("counts", *READS)
 MAX_TOKENS = 8192
 ATTEMPTS = 3
-READ_TOOLS = ("list_files", "read", "grep")
+READ_TOOLS = ("ls", "read", "grep")
 _WRITES = {"write", "edit"}
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]

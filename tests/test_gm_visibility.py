@@ -16,7 +16,7 @@ async def test_gm_inspection_and_plausibility_never_receive_held_files(fake_llm,
                  state={"file_acl": {"closed/": [], "cast.md": ["tomas"]}})
     ep.write_file("tomas", "held/key.md", "CHANGED ANSWER")
     llm = fake_llm([
-        {"tool_calls": [{"name": "checkpoint_summary"}, {"name": "list_files"},
+        {"tool_calls": [{"name": "checkpoint_summary"}, {"name": "ls"},
                         {"name": "read", "arguments": {"path": "public.md"}}]},
         "The tide turned.",
         json.dumps({"issue": "none", "reason": "No blocker."}),

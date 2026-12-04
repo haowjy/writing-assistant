@@ -383,11 +383,11 @@ function ActorTurnMessage({
         }
         if (tc.name === "read" && path) {
           if (!readPaths.includes(path)) readPaths.push(path)
-        } else if (tc.name === "list_files") {
+        } else if (tc.name === "ls") {
           listed = true
         } else if ((tc.name === "write" || tc.name === "edit") && path) {
           if (!editedPaths.includes(path)) editedPaths.push(path)
-        } else if (tc.name !== "say_to") {
+        } else if (tc.name !== "message") {
           otherTools.push({ callIdx: c.call_idx, tool: tc })
         }
       }
@@ -488,7 +488,7 @@ function ActorTurnMessage({
             {/* Quick clickable chips for edited files */}
             {summary.editedPaths.length > 0 && (
               <span className="inline-flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">Edited</span>
+                <span className="text-[11px] text-muted-foreground">Changed</span>
                 {summary.editedPaths.map((p) => (
                   <button
                     key={p}
@@ -573,7 +573,7 @@ function ActorTurnMessage({
         const args = tool.arguments && typeof tool.arguments === "object" ? (tool.arguments as Record<string, unknown>) : {}
         const rawRecipients = args.actors
         const target =
-          tool.name === "say_to" && Array.isArray(rawRecipients)
+          tool.name === "message" && Array.isArray(rawRecipients)
             ? `(${rawRecipients.join(", ")})`
             : typeof args.path === "string"
               ? `(${args.path})`
@@ -624,7 +624,7 @@ function ActorTurnMessage({
         </div>
       ))}
 
-      {/* Private say_to messages */}
+      {/* Private message messages */}
       {privateSays.map((ev) => {
         const visible = eventVisibleToActor(ev, actorLens)
         const audience = privateAudience(ev, allActors)
