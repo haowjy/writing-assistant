@@ -223,7 +223,7 @@ export function InspectorJudging({
                   <AlertCircle className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
                   <span className="min-w-0 truncate font-semibold text-foreground">{titles}</span>
                   <span className="shrink-0 text-destructive">· {summary}</span>
-                  <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                  <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
                     <span>Error</span>
                     <ChevronDown
                       className="size-3 -rotate-90 transition-transform group-data-[state=open]/jerr:rotate-0"
@@ -232,7 +232,7 @@ export function InspectorJudging({
                   </span>
                 </CollapsibleTrigger>
                 <CollapsibleContent className="border-t border-destructive/20 px-2.5 py-2">
-                  <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
+                  <pre className="max-h-48 overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-destructive wrap-break-word">
                     {grp.errorText}
                   </pre>
                 </CollapsibleContent>
@@ -271,15 +271,15 @@ export function InspectorJudging({
                 <Collapsible className="group/rprompt">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
                     <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                      <h3 className="text-xs font-semibold text-foreground">{title}</h3>
+                      <h3 className="text-sm font-semibold text-foreground">{title}</h3>
                       {judgesText && (
-                        <span className="truncate font-mono text-[11px] text-muted-foreground">
+                        <span className="truncate font-mono text-xs text-muted-foreground">
                           judged by {judgesText}
                         </span>
                       )}
                     </div>
                     {doc && (
-                      <CollapsibleTrigger className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground">
+                      <CollapsibleTrigger className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
                         <span>Rubric prompt</span>
                         <ChevronDown
                           className="size-3 -rotate-90 transition-transform group-data-[state=open]/rprompt:rotate-0"
@@ -289,8 +289,8 @@ export function InspectorJudging({
                     )}
                   </div>
                   {doc && (
-                    <CollapsibleContent className="mt-2 space-y-2 rounded-md border bg-background p-2.5 text-xs">
-                      <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] font-normal">
+                    <CollapsibleContent className="mt-2 space-y-2 rounded-md border bg-background p-2.5 text-sm">
+                      <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-xs font-normal">
                         {rubricPath(rubric, doc)}
                       </Badge>
                       <MarkdownView content={rubricBody(doc.markdown)} variant="note" />
@@ -401,7 +401,7 @@ function FindingCard({
   return (
     <li
       id={`finding-${finding.id}`}
-      className={`rounded-md border p-2.5 text-xs transition-colors ${
+      className={`rounded-md border p-2.5 text-sm transition-colors ${
         highlighted ? "border-foreground/50 bg-muted/50 ring-1 ring-ring" : "bg-card"
       }`}
     >
@@ -412,7 +412,7 @@ function FindingCard({
               {readable(finding.criterion ?? finding.metric)}
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="cursor-help">{scope}</span>
@@ -443,7 +443,7 @@ function FindingCard({
               <TooltipTrigger asChild>
                 <Badge
                   variant="outline"
-                  className={`cursor-help font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(finding)}`}
+                  className={`cursor-help font-mono text-xs tabular-nums ${findingScoreBadgeClass(finding)}`}
                 >
                   {findingResultText(finding)}
                 </Badge>
@@ -455,7 +455,7 @@ function FindingCard({
           ) : (
             <Badge
               variant="outline"
-              className={`font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(finding)}`}
+              className={`font-mono text-xs tabular-nums ${findingScoreBadgeClass(finding)}`}
             >
               {findingResultText(finding)}
             </Badge>
@@ -490,7 +490,7 @@ function FindingCard({
                 type="button"
                 disabled={!cite.turn_exists}
                 onClick={() => onJumpToTurn(cite.turn)}
-                className="mt-0.5 shrink-0 rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground hover:bg-muted tabular-nums disabled:pointer-events-none disabled:opacity-50"
+                className="mt-0.5 shrink-0 rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-foreground hover:bg-muted tabular-nums disabled:pointer-events-none disabled:opacity-50"
               >
                 Turn {cite.turn + 1}
               </button>
@@ -539,7 +539,7 @@ function FindingCard({
                   key={key}
                   type="button"
                   onClick={() => setOpenFileKey(isOpen ? null : key)}
-                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs transition-colors ${
                     isOpen
                       ? "border-foreground/50 bg-foreground text-background"
                       : "bg-muted/40 text-foreground hover:bg-muted"
@@ -560,7 +560,7 @@ function FindingCard({
 
           {activeFileRef && (
             <div className="overflow-hidden rounded-md border bg-muted/20">
-              <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
                 <span className="truncate">
                   {activeFileRef.path} · save {activeFileRef.revision}
                 </span>
@@ -568,7 +568,7 @@ function FindingCard({
                   <button
                     type="button"
                     onClick={() => onSelectFile(activeFileRef.path)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-foreground hover:bg-muted"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-xs text-foreground hover:bg-muted"
                   >
                     <span>Final KB</span>
                     <ExternalLink className="size-2.5" aria-hidden="true" />
@@ -576,7 +576,7 @@ function FindingCard({
                   <button
                     type="button"
                     onClick={() => setOpenFileKey(null)}
-                    className="rounded px-1.5 py-0.5 font-sans text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="rounded px-1.5 py-0.5 font-sans text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
                     Hide
                   </button>
@@ -791,10 +791,10 @@ function JudgeInputInspector({
               {inspected.length > 0 && (
                 <p className="text-foreground/90">
                   <span className="font-medium text-muted-foreground">Inspected: </span>
-                  <span className="font-mono text-[11px]">{inspected.join(", ")}</span>
+                  <span className="font-mono text-xs">{inspected.join(", ")}</span>
                 </p>
               )}
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 {data.calls.length} judge {data.calls.length === 1 ? "call" : "calls"}
               </p>
             </div>
@@ -820,20 +820,20 @@ function JudgeInputInspector({
                     className="size-3.5 shrink-0 -rotate-90 text-muted-foreground transition-transform group-data-[state=open]/call:rotate-0"
                     aria-hidden="true"
                   />
-                  <span className="shrink-0 font-mono text-[11px] text-muted-foreground">#{i + 1}</span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
+                  <span className="shrink-0 font-mono text-xs text-muted-foreground">#{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
                     {callSummary}
                   </span>
                   {tokens && (
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                    <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                       {tokens}
                     </span>
                   )}
                 </CollapsibleTrigger>
-                <CollapsibleContent className="space-y-2.5 border-t p-2.5 text-xs">
+                <CollapsibleContent className="space-y-2.5 border-t p-2.5 text-sm">
                   {call.reasoning?.trim() && (
                     <Collapsible className="group/jreason">
-                      <CollapsibleTrigger className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                      <CollapsibleTrigger className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground">
                         <ChevronDown
                           className="size-3 -rotate-90 transition-transform group-data-[state=open]/jreason:rotate-0"
                           aria-hidden="true"
@@ -841,7 +841,7 @@ function JudgeInputInspector({
                         <span>Reasoning ({formatCharsCompact(call.reasoning.length)} chars)</span>
                       </CollapsibleTrigger>
                       <CollapsibleContent>
-                        <pre className="mt-1.5 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
+                        <pre className="mt-1.5 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
                           {call.reasoning}
                         </pre>
                       </CollapsibleContent>
@@ -851,11 +851,11 @@ function JudgeInputInspector({
                     <div className="space-y-1.5">
                       {call.tool_calls.map((tc, tIdx) => (
                         <div key={tc.id ?? tIdx} className="rounded border bg-muted/20 p-2">
-                          <div className="font-mono text-[11px] font-medium text-foreground">
+                          <div className="font-mono text-xs font-medium text-foreground">
                             {formatJudgeToolCall(tc)}
                           </div>
                           {tc.arguments !== undefined && (
-                            <pre className="mt-1 max-h-40 overflow-auto font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
+                            <pre className="mt-1 max-h-40 overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground wrap-break-word">
                               {typeof tc.arguments === "string"
                                 ? tc.arguments
                                 : JSON.stringify(tc.arguments, null, 2)}
@@ -866,12 +866,12 @@ function JudgeInputInspector({
                     </div>
                   )}
                   {call.response?.trim() && (
-                    <pre className="max-h-60 overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground/90 wrap-break-word">
+                    <pre className="max-h-60 overflow-auto rounded bg-muted/30 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground/90 wrap-break-word">
                       {call.response}
                     </pre>
                   )}
                   <Collapsible className="group/jraw">
-                    <CollapsibleTrigger className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground">
+                    <CollapsibleTrigger className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
                       <ChevronDown
                         className="size-3 -rotate-90 transition-transform group-data-[state=open]/jraw:rotate-0"
                         aria-hidden="true"
@@ -879,7 +879,7 @@ function JudgeInputInspector({
                       <span>Raw JSON</span>
                     </CollapsibleTrigger>
                     <CollapsibleContent>
-                      <pre className="mt-1.5 max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+                      <pre className="mt-1.5 max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word">
                         {JSON.stringify(call, null, 2)}
                       </pre>
                     </CollapsibleContent>

@@ -28,6 +28,7 @@ import {
   type WorldRollout,
 } from "@/lib/api"
 import { fmt } from "@/lib/view"
+import { WorkspaceFilePicker } from "@/screens/world/file-tree"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import { InspectorJudging, JudgeProfilePicker } from "@/screens/world/inspector-judging"
@@ -121,7 +122,7 @@ function CompareScoreDiffBar({
 
   return (
     <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
-      <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+      <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
         Score diff (A → B)
       </span>
       {rows.map((row) => {
@@ -130,13 +131,13 @@ function CompareScoreDiffBar({
         const delta = row.aVal !== null && row.bVal !== null ? row.bVal - row.aVal : null
         const deltaEl =
           delta === null ? null : Math.abs(delta) < 0.005 ? (
-            <span className="font-mono text-[11px] text-muted-foreground">=</span>
+            <span className="font-mono text-xs text-muted-foreground">=</span>
           ) : delta > 0 ? (
-            <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+            <span className="font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400">
               +{fmt(delta, 2)}
             </span>
           ) : (
-            <span className="font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+            <span className="font-mono text-xs font-semibold text-rose-700 dark:text-rose-400">
               {fmt(delta, 2)}
             </span>
           )
@@ -150,7 +151,7 @@ function CompareScoreDiffBar({
             }`}
           >
             <span className="font-medium text-foreground">{row.label}</span>
-            <span className="font-mono text-[11px] text-muted-foreground">
+            <span className="font-mono text-xs text-muted-foreground">
               {aTxt} → {bTxt}
             </span>
             {deltaEl}
@@ -185,7 +186,7 @@ function CompareColumnHeader({
         </span>
         {fileStatus && (
           <span
-            className={`font-sans text-[11px] font-normal ${
+            className={`font-sans text-xs font-normal ${
               fileStatus === "new"
                 ? "text-emerald-700 dark:text-emerald-400"
                 : fileStatus === "modified"
@@ -197,8 +198,8 @@ function CompareColumnHeader({
           </span>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-        <Badge variant="outline" className={`h-4.5 px-1.5 font-sans text-[10px] font-normal ${statusBadgeClass(status)}`}>
+      <div className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+        <Badge variant="outline" className={`h-4.5 px-1.5 font-sans text-xs font-normal ${statusBadgeClass(status)}`}>
           {statusLabel(status)}
         </Badge>
         <span>
@@ -335,7 +336,7 @@ export function WorldCompare({
             </Link>
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             {situation && <TaskTypePill situation={situation} />}
-            <span className="truncate text-xs font-medium text-foreground">{title}</span>
+            <span className="truncate text-sm font-medium text-foreground">{title}</span>
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="shrink-0 text-xs text-muted-foreground">Compare</span>
 
@@ -418,15 +419,15 @@ export function WorldCompare({
           {/* Compact 1-line mode bar */}
           <div className="flex flex-wrap items-center gap-3 border-b bg-muted/20 px-4 py-1.5">
             <TabsList variant="line" className="h-7 gap-1 border-0 p-0">
-              <TabsTrigger value="kb" className="h-7 gap-1.5 px-2.5 text-xs">
+              <TabsTrigger value="kb" className="h-7 gap-1.5 px-2.5 text-sm">
                 <FolderOpen className="size-3.5" aria-hidden="true" />
                 Final KB
               </TabsTrigger>
-              <TabsTrigger value="conversation" className="h-7 gap-1.5 px-2.5 text-xs">
+              <TabsTrigger value="conversation" className="h-7 gap-1.5 px-2.5 text-sm">
                 <MessageSquare className="size-3.5" aria-hidden="true" />
                 Conversation
               </TabsTrigger>
-              <TabsTrigger value="judging" className="h-7 gap-1.5 px-2.5 text-xs">
+              <TabsTrigger value="judging" className="h-7 gap-1.5 px-2.5 text-sm">
                 <Scale className="size-3.5" aria-hidden="true" />
                 Judging
               </TabsTrigger>
@@ -435,18 +436,17 @@ export function WorldCompare({
             <div className="ml-auto flex items-center gap-2">
               {tab === "kb" && allPaths.length > 0 && (
                 <>
-                  <Select value={activePath ?? ""} onValueChange={setSelectedPath}>
-                    <SelectTrigger size="sm" className="h-7 w-48 font-mono text-xs" aria-label="Compare file">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {allPaths.map((p) => (
-                        <SelectItem key={p} value={p} className="font-mono text-xs">
-                          {p}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <WorkspaceFilePicker
+                    label="Compare file"
+                    files={allPaths.map((path) => ({ path }))}
+                    activePath={activePath}
+                    onSelect={setSelectedPath}
+                    metadata={({ path }) => {
+                      const left = famA.workspace?.final_files[path]
+                      const right = famB.workspace?.final_files[path]
+                      return left !== right ? { label: "differs" } : { text: left }
+                    }}
+                  />
                   <ToggleGroup
                     type="single"
                     variant="outline"

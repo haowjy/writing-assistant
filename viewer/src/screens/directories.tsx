@@ -136,7 +136,7 @@ function ErrorRow({ error, now }: { error: SummaryError; now: number }) {
             <SheetDescription>{error.at ?? "Time unknown"}</SheetDescription>
           </SheetHeader>
           <div className="space-y-4 p-4">
-            <pre className="whitespace-pre-wrap wrap-anywhere text-xs">{error.detail}</pre>
+            <pre className="whitespace-pre-wrap wrap-anywhere text-sm">{error.detail}</pre>
             <ErrorTarget error={error} className={actionClass}>Inspect {error.world ? "world" : "training run"} →</ErrorTarget>
           </div>
         </SheetContent>

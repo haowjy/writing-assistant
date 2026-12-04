@@ -251,7 +251,7 @@ export function WorldWorkbench({
               to={FROM}
               params={{ world: worldName }}
               search={(prev) => ({ judges: prev.judges, state: situation?.parent_ep ?? prev.state, wtab: "situations" })}
-              className="shrink-0 text-xs font-semibold tracking-tight text-foreground hover:underline"
+              className="shrink-0 text-sm font-semibold tracking-tight text-foreground hover:underline"
             >
               {worldName}
             </Link>
@@ -269,7 +269,7 @@ export function WorldWorkbench({
                   <Button
                     variant="ghost"
                     size="xs"
-                    className="h-7 min-w-0 gap-1 px-1.5 text-xs font-medium text-foreground"
+                    className="h-7 min-w-0 gap-1 px-1.5 text-sm font-medium text-foreground"
                   >
                     <span className="truncate">{title}</span>
                     <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -285,7 +285,7 @@ export function WorldWorkbench({
                       className="flex items-center justify-between gap-2 text-xs"
                     >
                       <span className="truncate font-medium">{situationHeadline(s).shortTitle}</span>
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
                         {s.groups.reduce((n, g) => n + g.rollouts.length, 0)} rollouts
                       </span>
                     </DropdownMenuItem>
@@ -293,7 +293,7 @@ export function WorldWorkbench({
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <span className="truncate text-xs font-medium text-foreground">{title}</span>
+              <span className="truncate text-sm font-medium text-foreground">{title}</span>
             )}
 
             {/* Sibling rollout switcher pills */}
@@ -310,7 +310,7 @@ export function WorldWorkbench({
                         <button
                           type="button"
                           onClick={() => goRollout(r.ep_id)}
-                          className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors ${
+                          className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-xs tabular-nums transition-colors ${
                             active
                               ? "bg-background font-semibold text-foreground shadow-2xs"
                               : "text-muted-foreground hover:text-foreground"
@@ -488,22 +488,22 @@ export function WorldWorkbench({
                     aria-label="Rollout artifacts and judging"
                     className="h-9 w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b px-2.5"
                   >
-                    <TabsTrigger value="kb" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+                    <TabsTrigger value="kb" className="h-9 flex-none gap-1.5 px-2.5 text-sm">
                       <FolderOpen className="size-3.5" aria-hidden="true" />
                       <span>Files</span>
-                      <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                      <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                         {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
                       </Badge>
                     </TabsTrigger>
-                    <TabsTrigger value="judging" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+                    <TabsTrigger value="judging" className="h-9 flex-none gap-1.5 px-2.5 text-sm">
                       <Scale className="size-3.5" aria-hidden="true" />
                       <span>Findings</span>
                       {judgeErrorCount > 0 ? (
-                        <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                        <Badge variant="destructive" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                           {judgeErrorCount} err
                         </Badge>
                       ) : (
-                        <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                        <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
                           {findingCount}
                         </Badge>
                       )}

@@ -21,7 +21,7 @@ export function TaskTypePill({
         <button
           type="button"
           onClick={(e) => e.stopPropagation()}
-          className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-muted/60 px-2 text-[11px] font-medium text-foreground/85 transition-colors hover:border-foreground/30 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-muted/60 px-2 text-xs font-medium text-foreground/85 transition-colors hover:border-foreground/30 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           aria-label={`Task type: ${label}`}
         >
           {label}
@@ -38,10 +38,10 @@ export function TaskTypePill({
         {info && <p className="leading-relaxed text-muted-foreground">{info.summary}</p>}
         {situation.rubrics.length > 0 && (
           <div className="space-y-1 border-t pt-2">
-            <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">Rubrics</div>
+            <div className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Rubrics</div>
             <div className="flex flex-wrap gap-1">
               {situation.rubrics.map((rubric) => (
-                <Badge key={rubric} variant="secondary" className="h-4.5 px-1.5 text-[10px] font-normal">
+                <Badge key={rubric} variant="secondary" className="h-4.5 px-1.5 text-xs font-normal">
                   {readable(rubric)}
                 </Badge>
               ))}

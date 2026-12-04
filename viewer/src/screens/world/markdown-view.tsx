@@ -281,12 +281,12 @@ export function MarkdownView({
 
   const proseClass =
     resolvedVariant === "manuscript"
-      ? "max-w-[66ch] space-y-3.5 font-serif text-[15.5px] leading-[1.75] text-foreground/95"
+      ? "max-w-[66ch] space-y-3.5 font-serif text-[15px] leading-[1.75] text-foreground/95"
       : resolvedVariant === "chat"
-        ? "max-w-[70ch] space-y-2.5 text-[14px] leading-[1.65] text-foreground/95"
+        ? "max-w-[70ch] space-y-2.5 text-sm leading-[1.65] text-foreground/95"
         : resolvedVariant === "compact"
-          ? "max-w-[70ch] space-y-1.5 text-[12.5px] leading-[1.45] text-muted-foreground"
-          : "max-w-[70ch] space-y-3 text-[13.5px] leading-[1.65] text-foreground/90"
+          ? "max-w-[70ch] space-y-1.5 text-sm leading-relaxed text-muted-foreground"
+          : "max-w-[70ch] space-y-3 text-sm leading-[1.65] text-foreground/90"
   const listSpacing = resolvedVariant === "compact" ? "space-y-0.5 pl-4" : "space-y-1.5 pl-5"
 
   return (

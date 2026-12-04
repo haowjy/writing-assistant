@@ -150,7 +150,7 @@ export function WorldStateRail({
         <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
           <GitBranch className="size-3.5 text-muted-foreground" aria-hidden="true" />
           <span>World states</span>
-          <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs font-normal text-muted-foreground tabular-nums">
             {states.length}
           </span>
         </div>
@@ -292,7 +292,7 @@ export function WorldStateRail({
                 <div className={`truncate text-xs leading-tight ${isSelected ? "font-semibold" : "font-medium"}`}>
                   {label}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[10.5px] leading-tight text-muted-foreground tabular-nums">
+                <div className="mt-0.5 truncate font-mono text-xs leading-tight text-muted-foreground tabular-nums">
                   {sub}
                 </div>
               </div>

@@ -2,13 +2,13 @@ import type { DiffLine } from "@/lib/api"
 
 export function DiffView({ lines, maxHeightClass = "max-h-none" }: { lines: DiffLine[]; maxHeightClass?: string }) {
   if (!lines.length) {
-    return <p className="rounded-md border border-dashed px-3 py-4 text-xs text-muted-foreground">No line differences.</p>
+    return <p className="rounded-md border border-dashed px-3 py-4 text-sm text-muted-foreground">No line differences.</p>
   }
   return (
-    <pre className={`${maxHeightClass} overflow-auto rounded-md border bg-muted/30 py-2 font-mono text-xs leading-5`}>
+    <pre className={`${maxHeightClass} overflow-auto rounded-md border bg-muted/30 py-2 font-mono text-sm leading-relaxed`}>
       {lines.map(([op, t], i) =>
         op === "@" ? (
-          <div key={i} className="my-0.5 border-y border-border/50 bg-muted/50 px-3 py-0.5 text-[11px] text-muted-foreground select-none">
+          <div key={i} className="my-0.5 border-y border-border/50 bg-muted/50 px-3 py-0.5 text-xs text-muted-foreground select-none">
             {t || "⋯"}
           </div>
         ) : (

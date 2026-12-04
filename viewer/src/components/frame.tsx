@@ -62,7 +62,7 @@ function AppBar({ onJump }: { onJump: () => void }) {
 
   return (
     <header className="sticky top-0 z-20 grid h-(--app-nav-height) grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[2.75rem_1fr] items-center gap-x-2 border-b bg-background px-3 sm:grid-cols-[auto_auto_minmax(0,1fr)_auto] sm:grid-rows-1 sm:gap-x-4">
-      <span className="font-semibold tracking-tight">wa-bench</span>
+      <span className="text-base font-semibold tracking-tight">wa-bench</span>
       <nav aria-label="Main navigation" className="col-span-3 row-start-2 flex h-full min-w-0 items-stretch gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1">
         {tabs.map(({ to, label }) => {
           const active = pathname === to || (to !== "/" && pathname.startsWith(to + "/"))
@@ -86,7 +86,7 @@ function AppBar({ onJump }: { onJump: () => void }) {
       <div className="flex items-center gap-0.5">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="xs" aria-label="Refresh library" aria-busy={isFetching}
+            <Button variant="ghost" size="sm" aria-label="Refresh library" aria-busy={isFetching}
               onClick={() => void client.invalidateQueries()}>
               <RefreshCw className="size-3.5" aria-hidden="true" />
               <span className="hidden md:inline">Refresh</span>

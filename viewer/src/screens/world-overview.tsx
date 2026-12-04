@@ -281,7 +281,7 @@ function CapabilityScoreCell({ cell }: { cell: CapabilityCell | null }) {
       return (
         <Badge
           variant="outline"
-          className="h-5 border-destructive/40 bg-destructive/10 px-1.5 font-normal text-[11px] text-destructive"
+          className="h-5 border-destructive/40 bg-destructive/10 px-1.5 font-normal text-xs text-destructive"
         >
           {label}
         </Badge>
@@ -542,7 +542,7 @@ export function WorldOverview({
                 </SelectTrigger>
                 <SelectContent>
                   {worlds.map((w) => (
-                    <SelectItem key={w.name} value={w.name} className="text-xs">
+                    <SelectItem key={w.name} value={w.name} className="text-sm">
                       {w.name}
                     </SelectItem>
                   ))}
@@ -557,7 +557,7 @@ export function WorldOverview({
             {data?.split && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Badge variant="outline" className="h-5 cursor-help px-1.5 font-mono text-[10px] font-normal">
+                  <Badge variant="outline" className="h-5 cursor-help px-1.5 font-mono text-xs font-normal">
                     {data.split}
                   </Badge>
                 </TooltipTrigger>
@@ -581,7 +581,7 @@ export function WorldOverview({
                       <Button
                         variant="ghost"
                         size="xs"
-                        className="h-7 max-w-72 gap-1 px-2 text-xs font-medium text-foreground"
+                        className="h-7 max-w-72 gap-1 px-2 text-sm font-medium text-foreground"
                         aria-label="Switch world state"
                       >
                         <span className="truncate">{lineageText}</span>
@@ -604,7 +604,7 @@ export function WorldOverview({
                               {st.depth > 0 ? "↳ " : ""}
                               {name}
                             </span>
-                            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                            <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                               {st.files_count} {st.files_count === 1 ? "file" : "files"} · {st.situations.length}{" "}
                               {st.situations.length === 1 ? "situation" : "situations"}
                             </span>
@@ -616,7 +616,7 @@ export function WorldOverview({
                 ) : (
                   <Tooltip>
                     <TooltipTrigger asChild>
-                      <span className="max-w-72 cursor-help truncate px-1 text-xs font-medium text-foreground">
+                      <span className="max-w-72 cursor-help truncate px-1 text-sm font-medium text-foreground">
                         {lineageText}
                       </span>
                     </TooltipTrigger>
@@ -701,7 +701,7 @@ export function WorldOverview({
                         <h1 className="text-sm font-semibold text-foreground">{worldName}</h1>
                         <Badge
                           variant="outline"
-                          className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-[10px] text-destructive"
+                          className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-xs text-destructive"
                         >
                           {(data?.status ?? summaryWorld?.status) === "error" ? "build error" : "load error"}
                         </Badge>
@@ -744,14 +744,14 @@ export function WorldOverview({
                       {(data?.errors?.length ? data.errors : worldErrors).map((e) => (
                         <div key={e.id} className="space-y-1.5 p-3 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-xs">
                               {e.source}
                             </Badge>
-                            <span className="font-mono text-[11px] text-muted-foreground">{e.kind}</span>
+                            <span className="font-mono text-xs text-muted-foreground">{e.kind}</span>
                             <span className="text-foreground">{e.summary}</span>
                           </div>
                           {e.detail && (
-                            <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                            <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
                               {e.detail}
                             </pre>
                           )}
@@ -783,7 +783,7 @@ export function WorldOverview({
                       {summaryWorld.status === "error" ? "World error:" : "Gate failed:"}
                     </span>
                     {summaryWorld.gate?.failed_checks?.length ? (
-                      <span className="font-mono text-[11px]">
+                      <span className="font-mono text-xs">
                         {summaryWorld.gate.failed_checks.join(", ")}
                       </span>
                     ) : (
@@ -795,10 +795,10 @@ export function WorldOverview({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b">
                   <Tabs value={activeTab} onValueChange={(v) => selectTab(v as WorldViewTab)}>
                     <TabsList variant="line" aria-label="World state sections" className="h-9">
-                      <TabsTrigger value="situations" className="px-3 text-xs">
+                      <TabsTrigger value="situations" className="px-3 text-sm">
                         Situations ({activeSituations.length})
                       </TabsTrigger>
-                      <TabsTrigger value="kb" className="px-3 text-xs">
+                      <TabsTrigger value="kb" className="px-3 text-sm">
                         KB at this state ({stateFileCount} {stateFileCount === 1 ? "file" : "files"})
                       </TabsTrigger>
                     </TabsList>
@@ -845,7 +845,7 @@ export function WorldOverview({
                       {/* High-level Model Summary across all situations at this state */}
                       {modelSummaries.length > 0 && (
                         <section className="overflow-hidden rounded-lg border bg-card">
-                          <div className="border-b bg-muted/20 px-4 py-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+                          <div className="border-b bg-muted/20 px-4 py-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
                             Overview across {activeSituations.length}{" "}
                             {activeSituations.length === 1 ? "situation" : "situations"}
                           </div>
@@ -853,7 +853,7 @@ export function WorldOverview({
                             <TableHeader>
                               <TableRow className="hover:bg-transparent">
                                 <TableHead className="pl-4 text-xs">Model</TableHead>
-                                <TableHead className="text-xs">Rollouts</TableHead>
+                                <TableHead className="text-sm">Rollouts</TableHead>
                                 {capabilities.length > 0 ? (
                                   capabilities.map((cap) => (
                                     <TableHead key={cap.id} className="w-32 pr-4 text-right text-xs">
@@ -864,7 +864,7 @@ export function WorldOverview({
                                             ? () => setRubricOpen(cap.rubric)
                                             : undefined
                                         }
-                                        className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-xs font-medium text-foreground hover:text-foreground/80"
+                                        className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-sm font-medium text-foreground hover:text-foreground/80"
                                       >
                                         {cap.label}
                                       </button>
@@ -878,7 +878,7 @@ export function WorldOverview({
                             <TableBody>
                               {modelSummaries.map((m) => (
                                 <TableRow key={m.endpoint} className="hover:bg-transparent">
-                                  <TableCell className="pl-4 font-mono text-xs font-semibold text-foreground">
+                                  <TableCell className="pl-4 font-mono text-sm font-semibold text-foreground">
                                     {m.endpoint}
                                   </TableCell>
                                   <TableCell className="text-xs text-muted-foreground">
@@ -928,8 +928,8 @@ export function WorldOverview({
                             <TableHeader>
                               <TableRow className="hover:bg-transparent">
                                 <TableHead className="pl-4 text-xs">Situation</TableHead>
-                                {multiModel && <TableHead className="text-xs">Model</TableHead>}
-                                <TableHead className="text-xs">Rollouts</TableHead>
+                                {multiModel && <TableHead className="text-sm">Model</TableHead>}
+                                <TableHead className="text-sm">Rollouts</TableHead>
                                 {capabilities.map((cap) => {
                                   const doc = data.rubric_docs?.[cap.rubric]
                                   return (
@@ -939,7 +939,7 @@ export function WorldOverview({
                                           <button
                                             type="button"
                                             onClick={doc ? () => setRubricOpen(cap.rubric) : undefined}
-                                            className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-xs font-medium text-foreground hover:text-foreground/80"
+                                            className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-sm font-medium text-foreground hover:text-foreground/80"
                                           >
                                             {cap.label}
                                           </button>
@@ -948,7 +948,7 @@ export function WorldOverview({
                                           <HoverCardContent align="end" className="w-72 space-y-1.5 text-xs">
                                             <div className="font-semibold text-foreground">{doc.title}</div>
                                             <p className="text-muted-foreground">{rubricExcerpt(doc.markdown, cap.id)}</p>
-                                            <p className="text-[11px] text-muted-foreground">
+                                            <p className="text-xs text-muted-foreground">
                                               Click header to read full rubric.
                                             </p>
                                           </HoverCardContent>
@@ -979,7 +979,7 @@ export function WorldOverview({
                                         <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
                                           <TaskTypePill situation={sit} />
                                         </div>
-                                        <span className="truncate text-xs font-medium text-foreground">
+                                        <span className="truncate text-sm font-medium text-foreground">
                                           {headline.shortTitle}
                                         </span>
                                         {sit.extra_files.length > 0 && (
@@ -988,7 +988,7 @@ export function WorldOverview({
                                               <Button
                                                 variant="ghost"
                                                 size="xs"
-                                                className="h-5 shrink-0 gap-1 px-1.5 font-mono text-[10px] text-muted-foreground"
+                                                className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
                                                 onClick={(e) => {
                                                   e.stopPropagation()
                                                   openSituationStartKb(sit.name)
@@ -1007,7 +1007,7 @@ export function WorldOverview({
                                     </TableCell>
 
                                     {multiModel && (
-                                      <TableCell className="font-mono text-xs text-muted-foreground">
+                                      <TableCell className="font-mono text-sm text-muted-foreground">
                                         {group?.endpoint ?? "–"}
                                       </TableCell>
                                     )}
@@ -1033,7 +1033,7 @@ export function WorldOverview({
                                                     <button
                                                       type="button"
                                                       onClick={() => openRollout(r.ep_id)}
-                                                      className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-[11px] transition-colors hover:bg-muted ${
+                                                      className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
                                                         rolloutHasJudgeError(r) ? "border-destructive/50" : "border-border"
                                                       }`}
                                                     >
@@ -1058,7 +1058,7 @@ export function WorldOverview({
                                                   <button
                                                     type="button"
                                                     onClick={() => openRollout(r.ep_id)}
-                                                    className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-[11px] transition-colors hover:bg-muted ${
+                                                    className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
                                                       dimmed ? "opacity-35" : ""
                                                     } ${hasErr ? "border-destructive/50" : "border-border"}`}
                                                   >

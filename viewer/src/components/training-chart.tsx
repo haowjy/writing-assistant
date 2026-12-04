@@ -70,7 +70,7 @@ export function SparklineChart({
 
   return (
     <div className={`space-y-1.5 ${compact ? "px-1.5" : "rounded-md border bg-card p-2.5"}`}>
-      <div className="flex items-baseline justify-between gap-2 text-xs">
+      <div className="flex items-baseline justify-between gap-2 text-sm">
         <span className="text-muted-foreground">{label}</span>
         <span className="font-mono font-medium text-foreground tabular-nums">
           {active ? fmt(active.value) : latest != null ? fmt(latest) : "–"}
@@ -78,7 +78,7 @@ export function SparklineChart({
       </div>
 
       {!stats ? (
-        <div className={`flex items-center justify-center text-xs text-muted-foreground ${compact ? "h-8" : "h-24"}`}>
+        <div className={`flex items-center justify-center text-sm text-muted-foreground ${compact ? "h-8" : "h-24"}`}>
           No data
         </div>
       ) : (

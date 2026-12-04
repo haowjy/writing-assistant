@@ -506,39 +506,6 @@ export function normalizeRecipients(to?: string[] | string): string[] {
   return Array.isArray(to) ? to : [to]
 }
 
-const FOLDER_ORDER = ["kb/", "outline/", "manuscript/"]
-
-export type FolderGroup<T> = {
-  folder: string
-  items: T[]
-}
-
-/** Group workspace files by top-level folder (`kb/`, `outline/`, `manuscript/`, then others). */
-export function groupFilesByFolder<T extends { path: string }>(files: T[]): FolderGroup<T>[] {
-  const byFolder = new Map<string, T[]>()
-  for (const file of files) {
-    const slash = file.path.indexOf("/")
-    const folder = slash >= 0 ? file.path.slice(0, slash + 1) : ""
-    const list = byFolder.get(folder) ?? []
-    list.push(file)
-    byFolder.set(folder, list)
-  }
-  const folders = [...byFolder.keys()].sort((a, b) => {
-    const ia = FOLDER_ORDER.indexOf(a)
-    const ib = FOLDER_ORDER.indexOf(b)
-    if (ia !== -1 && ib !== -1) return ia - ib
-    if (ia !== -1) return -1
-    if (ib !== -1) return 1
-    if (a === "") return 1
-    if (b === "") return -1
-    return a.localeCompare(b)
-  })
-  return folders.map((folder) => ({
-    folder,
-    items: (byFolder.get(folder) ?? []).slice().sort((a, b) => a.path.localeCompare(b.path)),
-  }))
-}
-
 /** Compute a compact unified diff between two texts for final-vs-start or compare views. */
 export function computeUnifiedDiff(before: string, after: string, context = 3): DiffLine[] {
   const a = before ? before.split("\n") : []

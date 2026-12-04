@@ -155,17 +155,17 @@ export function InspectorCall({
                 {data.finish_reason && (
                   <Badge
                     variant="outline"
-                    className={`h-4 px-1.5 font-mono text-[10px] ${finishReasonBadgeClass(data.finish_reason)}`}
+                    className={`h-4 px-1.5 font-mono text-xs ${finishReasonBadgeClass(data.finish_reason)}`}
                   >
                     {data.finish_reason}
                   </Badge>
                 )}
-                <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+                <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
                   {formatTokens(data.usage?.input_tokens)} in → {formatTokens(data.usage?.output_tokens)} out
                 </span>
               </div>
               {served && (
-                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                <div className="truncate font-mono text-xs text-muted-foreground">
                   served: {served}
                 </div>
               )}
@@ -173,7 +173,7 @@ export function InspectorCall({
                 <div className="flex flex-wrap items-center gap-1 pt-0.5">
                   <Terminal className="mr-0.5 size-3 text-muted-foreground" aria-hidden="true" />
                   {data.tools_advertised.map((tool) => (
-                    <Badge key={tool} variant="secondary" className="h-4 px-1.5 font-mono text-[10px] font-normal">
+                    <Badge key={tool} variant="secondary" className="h-4 px-1.5 font-mono text-xs font-normal">
                       {tool}
                     </Badge>
                   ))}
@@ -184,7 +184,7 @@ export function InspectorCall({
             {extError !== undefined && extError !== null && (
               <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
                 <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <pre className="min-w-0 flex-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+                <pre className="min-w-0 flex-1 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word">
                   {formatErrorValue(extError)}
                 </pre>
               </div>
@@ -288,12 +288,12 @@ function ModelOutputSection({
                   {tc.name || "tool_call"}
                 </span>
                 {finishReason === "length" && (
-                  <Badge variant="outline" className="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-[10px] text-amber-700 dark:text-amber-400">
+                  <Badge variant="outline" className="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-xs text-amber-700 dark:text-amber-400">
                     cut off
                   </Badge>
                 )}
               </div>
-              <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
+              <pre className="max-h-72 overflow-auto p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
                 {formatToolArgs(tc.arguments) || "(empty arguments)"}
               </pre>
             </div>
@@ -303,10 +303,10 @@ function ModelOutputSection({
 
       {response.trim() && (
         <div className="rounded-md border bg-card text-xs">
-          <div className="border-b bg-muted/20 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
+          <div className="border-b bg-muted/20 px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
             Assistant reply ({formatCharsCompact(response.length)} chars)
           </div>
-          <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
+          <pre className="max-h-72 overflow-auto p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
             {response}
           </pre>
         </div>
@@ -318,7 +318,7 @@ function ModelOutputSection({
           onOpenChange={setShowReasoning}
           className="rounded-md border bg-card text-xs"
         >
-          <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground">
+          <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground">
             <span>Reasoning ({formatCharsCompact(reasoning.length)} chars)</span>
             <ChevronDown
               className={`size-3.5 transition-transform ${showReasoning ? "rotate-180" : ""}`}
@@ -326,7 +326,7 @@ function ModelOutputSection({
             />
           </CollapsibleTrigger>
           <CollapsibleContent>
-            <pre className="max-h-72 overflow-auto border-t p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground">
+            <pre className="max-h-72 overflow-auto border-t p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground">
               {reasoning}
             </pre>
           </CollapsibleContent>
@@ -341,12 +341,12 @@ function RawPartCard({ part }: { part: RawCallPart }) {
   return (
     <li className="rounded-md border bg-card text-xs">
       <div className="flex items-center gap-2 border-b bg-muted/20 px-2.5 py-1.5">
-        <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+        <Badge variant="outline" className="h-4 px-1.5 text-xs">
           {partLabels[part.part_kind] ?? part.part_kind}
         </Badge>
-        {part.tool_name && <span className="font-mono text-[11px]">{part.tool_name}</span>}
+        {part.tool_name && <span className="font-mono text-xs">{part.tool_name}</span>}
       </div>
-      <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word">
+      <pre className="max-h-72 overflow-auto p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-break-word">
         {body || "(empty content)"}
       </pre>
     </li>

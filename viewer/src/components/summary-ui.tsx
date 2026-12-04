@@ -13,7 +13,7 @@ export const actionClass = "shrink-0 rounded-sm text-sm font-medium text-muted-f
 
 export function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <main className="mx-auto w-full max-w-[1380px] space-y-4 px-4 py-4 sm:px-6 sm:py-5">
+    <main className="mx-auto w-full max-w-[1380px] space-y-2.5 px-4 py-2.5 sm:space-y-4 sm:px-6 sm:py-5">
       <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
       {children}
     </main>

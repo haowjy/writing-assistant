@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Check, Copy, FileText, LockKeyhole } from "lucide-react"
+import { Check, Copy, LockKeyhole } from "lucide-react"
 import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
@@ -9,8 +9,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { worldKbQuery } from "@/lib/api"
 import { DiffView } from "@/screens/world/diff-view"
+import { WorkspaceFileTree } from "@/screens/world/file-tree"
 import { MarkdownView } from "@/screens/world/markdown-view"
-import { actorName, basename, groupFilesByFolder } from "@/screens/world/utils"
+import { actorName } from "@/screens/world/utils"
 
 type ViewMode = "read" | "diff" | "raw"
 
@@ -27,7 +28,6 @@ export function KBExplorer({
   const [copied, setCopied] = useState(false)
 
   const files = useMemo(() => kb?.files ?? [], [kb])
-  const grouped = useMemo(() => groupFilesByFolder(files), [files])
 
   const activeFile = useMemo(() => {
     if (selectedPath) {
@@ -78,68 +78,19 @@ export function KBExplorer({
       {/* Left folder tree */}
       <aside
         aria-label="KB files"
-        className="w-full shrink-0 overflow-y-auto border-b bg-muted/15 p-2 md:w-56 md:border-r md:border-b-0"
+        className="w-full shrink-0 overflow-y-auto border-b bg-muted/15 p-2 max-md:h-54 md:w-72 md:border-r md:border-b-0"
       >
-        <div className="space-y-3">
-          {grouped.map(({ folder, items }) => (
-            <div key={folder || "__root__"}>
-              {folder && (
-                <div className="px-2 pb-1 font-mono text-[11px] font-medium text-muted-foreground">
-                  {folder}
-                </div>
-              )}
-              <ul className="space-y-0.5">
-                {items.map((file) => {
-                  const selected = activeFile?.path === file.path
-                  const allowedActors = file.readable_by?.map((a) => actorName(a, kb.actor_names)) ?? []
-                  return (
-                    <li key={file.path}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPath(file.path)}
-                        className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
-                          selected
-                            ? "bg-secondary font-medium text-foreground"
-                            : "text-foreground/80 hover:bg-muted/70 hover:text-foreground"
-                        }`}
-                      >
-                        <FileText className="size-3.5 shrink-0 text-muted-foreground/75" aria-hidden="true" />
-                        <span className="min-w-0 flex-1 truncate">{basename(file.path)}</span>
-                        {file.locked && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span
-                                className="inline-flex shrink-0 items-center text-amber-600 dark:text-amber-400"
-                                aria-label="Restricted file"
-                              >
-                                <LockKeyhole className="size-3" aria-hidden="true" />
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              {allowedActors.length > 0
-                                ? `Readable by ${allowedActors.join(", ")}`
-                                : "Restricted access"}
-                            </TooltipContent>
-                          </Tooltip>
-                        )}
-                        {file.created && (
-                          <span className="shrink-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
-                            new
-                          </span>
-                        )}
-                        {file.changed && !file.created && (
-                          <span className="shrink-0 font-mono text-[10px] text-amber-700 dark:text-amber-400">
-                            edited
-                          </span>
-                        )}
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            </div>
-          ))}
-        </div>
+        <WorkspaceFileTree
+          key={kb.ep_id}
+          files={files}
+          activePath={activeFile?.path}
+          onSelect={setSelectedPath}
+          metadata={(file) => ({
+            locked: file.locked,
+            status: file.created ? "new" : file.changed ? "edited" : undefined,
+            text: file.text,
+          })}
+        />
       </aside>
 
       {/* Right reader */}
@@ -147,13 +98,13 @@ export function KBExplorer({
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/10 px-4 py-2">
             <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-mono text-xs font-medium text-foreground">
+              <span className="truncate font-mono text-sm font-medium text-foreground">
                 {activeFile.path}
               </span>
               {activeFile.created && (
                 <Badge
                   variant="outline"
-                  className="h-4 border-emerald-500/30 bg-emerald-500/10 px-1.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400"
+                  className="min-h-5 border-emerald-500/30 bg-emerald-500/10 px-1.5 font-mono text-xs text-emerald-700 dark:text-emerald-400"
                 >
                   new
                 </Badge>
@@ -161,13 +112,13 @@ export function KBExplorer({
               {activeFile.changed && !activeFile.created && (
                 <Badge
                   variant="outline"
-                  className="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-[10px] text-amber-700 dark:text-amber-400"
+                  className="min-h-5 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-xs text-amber-700 dark:text-amber-400"
                 >
                   changed vs parent
                 </Badge>
               )}
               {activeFile.locked && activeFile.readable_by && (
-                <span className="hidden items-center gap-1 text-[11px] text-amber-700 sm:inline-flex dark:text-amber-400">
+                <span className="hidden items-center gap-1 text-xs text-amber-700 sm:inline-flex dark:text-amber-400">
                   <LockKeyhole className="size-3" aria-hidden="true" />
                   {activeFile.readable_by.map((a) => actorName(a, kb.actor_names)).join(", ")}
                 </span>
@@ -184,15 +135,15 @@ export function KBExplorer({
                 onValueChange={(v) => v && setMode(v as ViewMode)}
                 aria-label="File display mode"
               >
-                <ToggleGroupItem value="read" className="h-6 px-2 text-[11px]">
+                <ToggleGroupItem value="read" className="h-6 px-2 text-xs">
                   Read
                 </ToggleGroupItem>
                 {kb.parent_ep && (
-                  <ToggleGroupItem value="diff" disabled={!hasDiff} className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="diff" disabled={!hasDiff} className="h-6 px-2 text-xs">
                     Diff vs parent
                   </ToggleGroupItem>
                 )}
-                <ToggleGroupItem value="raw" className="h-6 px-2 text-[11px]">
+                <ToggleGroupItem value="raw" className="h-6 px-2 text-xs">
                   Raw
                 </ToggleGroupItem>
               </ToggleGroup>
@@ -219,7 +170,7 @@ export function KBExplorer({
             ) : effectiveMode === "diff" ? (
               <DiffView lines={activeFile.diff ?? []} />
             ) : (
-              <pre className="font-mono text-xs leading-5 whitespace-pre-wrap wrap-break-word text-foreground/90">
+              <pre className="font-mono text-sm leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/90">
                 {activeFile.text || "(empty)"}
               </pre>
             )}

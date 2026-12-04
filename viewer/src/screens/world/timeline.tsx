@@ -195,10 +195,10 @@ export function TrajectoryTimeline({
 
       {/* Quiet 1-line situation goal if present and distinct from the opening message */}
       {situationGoal && (
-        <p className="text-xs leading-relaxed text-muted-foreground">{situationGoal}</p>
+        <p className="text-sm leading-relaxed text-muted-foreground">{situationGoal}</p>
       )}
       {!compact && (
-        <p className="text-[11px] text-muted-foreground tabular-nums">
+        <p className="text-xs text-muted-foreground tabular-nums">
           {[
             family.world_meta?.endpoint && `Model under test: ${family.world_meta.endpoint}`,
             `${allCalls.length} calls`, `${formatTokens(inTok)} in / ${formatTokens(outTok)} out tokens`]
@@ -282,20 +282,20 @@ function ScriptedMessage({
         !visible ? "border-dashed opacity-45" : ""
       } ${priv && actorLens && visible ? "border-amber-500/35 bg-amber-500/5" : ""}`}
     >
-      <div className="flex flex-wrap items-center gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-semibold text-foreground">{display}</span>
         {showRole && <span className="text-muted-foreground">{role}</span>}
         {priv && (
           <Badge
             variant="outline"
-            className="h-4.5 gap-1 border-amber-500/35 bg-amber-500/10 px-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+            className="h-4.5 gap-1 border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-800 dark:text-amber-300"
           >
             <LockKeyhole className="size-2.5" aria-hidden="true" />
             Private → {audience.map((a) => actorName(a, episode.actor_names)).join(", ") || "self"}
           </Badge>
         )}
         {!visible && actorLens && (
-          <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+          <span className="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground">
             <EyeOff className="size-3" aria-hidden="true" />
             hidden from {actorName(actorLens, episode.actor_names)}
           </span>
@@ -306,7 +306,7 @@ function ScriptedMessage({
         <button
           type="button"
           onClick={() => onSelectFile?.(event.path!)}
-          className="inline-flex items-center gap-1.5 rounded border bg-background px-2 py-1 font-mono text-xs hover:bg-muted"
+          className="inline-flex items-center gap-1.5 rounded border bg-background px-2 py-1 font-mono text-sm hover:bg-muted"
         >
           <FilePenLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
           <span>{event.path}</span>
@@ -314,7 +314,7 @@ function ScriptedMessage({
       ) : event.kind === "say" ? (
         <MarkdownView content={event.text} variant="chat" />
       ) : (
-        <p className="font-mono text-xs text-muted-foreground">{event.text}</p>
+        <p className="font-mono text-sm leading-relaxed text-muted-foreground">{event.text}</p>
       )}
     </li>
   )
@@ -426,19 +426,19 @@ function ActorTurnMessage({
       }`}
     >
       {/* Clean single-line speaker header */}
-      <div className="flex flex-wrap items-center gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-semibold text-foreground">{display}</span>
         {showRole && <span className="text-muted-foreground">{role}</span>}
         {turnIdx !== null && (
-          <span className="text-[11px] text-muted-foreground tabular-nums">turn {turnIdx + 1}</span>
+          <span className="text-xs text-muted-foreground tabular-nums">turn {turnIdx + 1}</span>
         )}
         {isLensSelf && (
-          <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+          <Badge variant="secondary" className="min-h-5 px-1.5 text-xs font-normal">
             viewing as
           </Badge>
         )}
         {!anyVisibleToLens && actorLens && (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
             <EyeOff className="size-3" aria-hidden="true" />
             hidden from {actorName(actorLens, episode.actor_names)}
           </span>
@@ -451,7 +451,7 @@ function ActorTurnMessage({
                 key={f.id}
                 type="button"
                 onClick={() => onSelectFinding?.(f.id)}
-                className={`inline-flex h-5 items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors hover:brightness-95 ${findingScoreBadgeClass(f)}`}
+                className={`inline-flex h-5 items-center gap-1 rounded border px-1.5 font-mono text-xs transition-colors hover:brightness-95 ${findingScoreBadgeClass(f)}`}
                 title={`${f.rubric ? `${readable(f.rubric)} · ` : ""}${readable(f.criterion ?? f.metric)}`}
               >
                 <span>{f.criterion ? readable(f.criterion) : f.metric}</span>
@@ -497,7 +497,7 @@ function ActorTurnMessage({
               <button
                 type="button"
                 onClick={() => onInspectCall(callIdx)}
-                className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
+                className="shrink-0 font-mono text-xs underline underline-offset-2 hover:opacity-80"
               >
                 Open call {callIdx + 1}
               </button>
@@ -519,7 +519,7 @@ function ActorTurnMessage({
             <button
               type="button"
               onClick={() => onInspectCall(co.callIdx)}
-              className="font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
+              className="font-mono text-xs underline underline-offset-2 hover:opacity-80"
             >
               Open call {co.callIdx + 1}
             </button>
@@ -535,13 +535,13 @@ function ActorTurnMessage({
           <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="font-medium">{al.label}</div>
-            {al.detail && <p className="line-clamp-2 font-mono text-[11px] opacity-90">{al.detail}</p>}
+            {al.detail && <p className="line-clamp-2 font-mono text-xs opacity-90">{al.detail}</p>}
           </div>
           {onInspectCall && (
             <button
               type="button"
               onClick={() => onInspectCall(al.callIdx)}
-              className="shrink-0 font-mono text-[11px] underline underline-offset-2 hover:opacity-80"
+              className="shrink-0 font-mono text-xs underline underline-offset-2 hover:opacity-80"
             >
               Open call {al.callIdx + 1}
             </button>
@@ -565,13 +565,13 @@ function ActorTurnMessage({
             <div className="flex flex-wrap items-center gap-2">
               <Badge
                 variant="outline"
-                className="h-4 gap-1 border-amber-500/35 bg-amber-500/10 px-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+                className="min-h-5 gap-1 border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-800 dark:text-amber-300"
               >
                 <LockKeyhole className="size-2.5" aria-hidden="true" />
                 Private → {audience.map((a) => actorName(a, episode.actor_names)).join(", ") || "self"}
               </Badge>
               {!visible && actorLens && (
-                <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                <span className="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground">
                   <EyeOff className="size-3" aria-hidden="true" />
                   hidden from {actorName(actorLens, episode.actor_names)}
                 </span>

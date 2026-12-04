@@ -16,9 +16,9 @@ export function SummaryDashboard() {
 
 function Metric({ label, value, hot }: { label: string; value: ReactNode; hot?: boolean }) {
   return (
-    <div className={cn("min-w-0 px-3 py-2.5 sm:px-4", hot && "bg-destructive/8")}>
+    <div className={cn("min-w-0 px-3 py-1.5 sm:px-4 sm:py-2.5", hot && "bg-destructive/8")}>
       <dt className={cn("text-sm text-muted-foreground", hot && "text-red-700 dark:text-red-300")}>{label}</dt>
-      <dd className="mt-1 font-mono text-sm font-medium tabular-nums sm:text-base">{value}</dd>
+      <dd className="font-mono text-base font-medium tabular-nums sm:mt-1 sm:text-lg">{value}</dd>
     </div>
   )
 }
@@ -26,11 +26,11 @@ function Metric({ label, value, hot }: { label: string; value: ReactNode; hot?: 
 function Panel({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="min-w-0 rounded-lg border bg-card">
-      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b px-3 py-2 sm:px-4">
-        <h2 className="text-sm font-semibold">{title}</h2>
+      <div className="flex min-h-9 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b px-3 py-1.5 sm:min-h-11 sm:px-4 sm:py-2">
+        <h2 className="text-[15px] font-semibold">{title}</h2>
         {action}
       </div>
-      <div className="space-y-2 px-3 py-2 sm:px-4">{children}</div>
+      <div className="space-y-1.5 px-3 py-1 sm:space-y-2 sm:px-4 sm:py-2">{children}</div>
     </section>
   )
 }
@@ -54,11 +54,11 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
         <Metric label={latest ? `Training · step ${latest.step}` : "Training"} value={latest ?
           <span className="text-xs sm:text-sm">loss {fmt(latest.loss)} · reward {fmt(latest.reward)}</span> : run ? "No steps" : "Idle"} />
       </dl>
-      <div className="grid gap-4 md:grid-cols-2">
-        <Panel title="Current Training & Rollout" action={
+      <div className="grid gap-2.5 sm:gap-4 md:grid-cols-2">
+        <Panel title="Training & Rollout" action={
           <div className="flex items-center gap-3">
             {data.wandb_url && <WandbLink url={data.wandb_url} />}
-            {run && <Button size="xs" variant="outline" asChild><Link to="/training">Full curves</Link></Button>}
+            {run && <Button size="sm" variant="outline" asChild><Link to="/training">Full curves</Link></Button>}
           </div>
         }>
           {run ? (
@@ -70,7 +70,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
               </div>
               {latest && run.total_steps &&
                 <progress className="block h-1.5 w-full accent-foreground" aria-label="Training step progress" value={latest.step} max={run.total_steps} />}
-              <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2">
+              <div className="hidden grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 sm:grid">
                 <SparklineChart compact metric="loss" steps={run.steps} />
                 <SparklineChart compact metric="reward" steps={run.steps} />
                 <Badge variant="secondary" className="font-mono">KL {fmt(latest?.kl)}</Badge>
@@ -83,13 +83,13 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
             </>
           ) : <p className="py-2 text-sm text-muted-foreground">No training log attached. Start with <code className="font-mono">--train PATH</code> to see live metrics.</p>}
         </Panel>
-        <Panel title="Recent Errors (last 3)" action={counts.errors_total > 0 &&
+        <Panel title="Recent Errors" action={counts.errors_total > 0 &&
           <Link to="/errors" className={actionClass}>View all {counts.errors_total} →</Link>
         }>
           {data.recent_errors.length ? (
             <ul className="divide-y">
               {data.recent_errors.slice(0, 3).map((error) => (
-                <li key={error.id}>
+                <li key={error.id} className="max-sm:[&:not(:first-child)]:hidden">
                   <ErrorTarget error={error} className={rowClass}>
                     <span className="min-w-0 flex-1 truncate" title={error.summary}>
                       <span className="font-medium">{error.world ?? error.run ?? error.source}</span>
@@ -117,7 +117,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
           {recentWorlds.length ? (
             <ul className="divide-y">
               {recentWorlds.map((world) => (
-                <li key={world.name}>
+                <li key={world.name} className="max-sm:[&:not(:first-child)]:hidden">
                   <Link to="/worlds/$world" params={{ world: world.name }} className={rowClass}>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-medium">{world.name}</span>
@@ -134,7 +134,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
         </Panel>
         <Panel title="Latest Rollouts & Exports">
           {data.latest_rollouts.length ? (
-            <ul className="divide-y">
+            <ul aria-label="Latest rollouts" className="divide-y max-sm:max-h-9 max-sm:overflow-y-auto">
               {data.latest_rollouts.map((rollout) => (
                 <li key={rollout.ep_id}>
                   <RolloutLink rollout={rollout} className={rowClass}>

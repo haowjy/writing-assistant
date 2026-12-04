@@ -232,7 +232,7 @@ export function ThinkingTrace({
             onClick={toggle}
             aria-expanded={open}
             aria-controls={panelId}
-            className="group inline-flex min-h-6 max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            className="group inline-flex min-h-6 max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
           >
             <ChevronRight
               className={cn(
@@ -243,7 +243,7 @@ export function ThinkingTrace({
             />
             <span className="min-w-0 truncate font-medium">{digest.label}</span>
             {digest.failedCount > 0 && (
-              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-destructive">
+              <span className="inline-flex shrink-0 items-center gap-1 text-xs text-destructive">
                 <span className="size-1.5 rounded-full bg-destructive" aria-hidden="true" />
                 {digest.failedCount} failed
               </span>
@@ -253,13 +253,13 @@ export function ThinkingTrace({
 
         {editedPaths.length > 0 && (
           <span className="inline-flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] text-muted-foreground">Changed</span>
+            <span className="text-xs text-muted-foreground">Changed</span>
             {editedPaths.map((p) => (
               <button
                 key={p}
                 type="button"
                 onClick={() => onSelectFile?.(p)}
-                className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
+                className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-xs text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
                 title={`Open ${p} in Final KB`}
               >
                 <FilePenLine className="size-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
@@ -389,7 +389,7 @@ export function InlineToolRow({
           onClick={toggle}
           aria-expanded={open}
           aria-controls={panelId}
-          className="group -mx-1 flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-xs transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          className="group -mx-1 flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
         >
           <ChevronRight
             className={cn(
@@ -403,7 +403,7 @@ export function InlineToolRow({
           </span>
           {target && (
             <span
-              className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+              className="min-w-0 truncate font-mono text-xs text-muted-foreground"
               title={path ?? target}
             >
               {target}
@@ -428,8 +428,8 @@ export function InlineToolRow({
         >
           <div className="min-w-0 overflow-hidden">
             {hasOpened && (
-              <div className="mt-1.5 space-y-2 rounded-md border bg-muted/25 p-2.5 text-xs">
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+              <div className="mt-1.5 space-y-2 rounded-md border bg-muted/25 p-2.5 text-sm">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <code className="font-mono text-foreground/85">{tool.name}</code>
                   {tool.result?.ok === false && <span className="text-destructive">Failed</span>}
                   {tool.result?.ok === true && <span>OK</span>}
@@ -438,7 +438,7 @@ export function InlineToolRow({
                       <button
                         type="button"
                         onClick={() => onSelectFile(path)}
-                        className="font-mono text-[11px] text-foreground/80 underline underline-offset-2 hover:text-foreground"
+                        className="font-mono text-xs text-foreground/80 underline underline-offset-2 hover:text-foreground"
                       >
                         Open file
                       </button>
@@ -447,7 +447,7 @@ export function InlineToolRow({
                       <button
                         type="button"
                         onClick={() => onInspectCall(callIdx)}
-                        className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                        className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
                       >
                         <Terminal className="size-2.5" aria-hidden="true" />
                         Call #{callIdx + 1}
@@ -469,30 +469,30 @@ export function InlineToolRow({
                   </dl>
                 ) : (
                   <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-muted-foreground">Arguments</div>
-                    <pre className="max-h-48 overflow-auto rounded border bg-background/70 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground/90">
+                    <div className="text-xs font-medium text-muted-foreground">Arguments</div>
+                    <pre className="max-h-48 overflow-auto rounded border bg-background/70 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground/90">
                       {formatJson(tool.arguments) || "{}"}
                     </pre>
                   </div>
                 )}
 
                 <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-muted-foreground">Result</div>
+                  <div className="text-xs font-medium text-muted-foreground">Result</div>
                   {tool.result?.error && (
-                    <p className="font-mono text-[11px] text-destructive wrap-anywhere">{tool.result.error}</p>
+                    <p className="font-mono text-xs text-destructive wrap-anywhere">{tool.result.error}</p>
                   )}
                   {tool.result?.summary && (
-                    <pre className="max-h-48 overflow-auto rounded border bg-background/70 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                    <pre className="max-h-48 overflow-auto rounded border bg-background/70 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
                       {tool.result.summary}
                     </pre>
                   )}
                   {tool.result?.text && (
-                    <pre className="max-h-56 overflow-auto rounded border bg-background/70 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground/85">
+                    <pre className="max-h-56 overflow-auto rounded border bg-background/70 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground/85">
                       {tool.result.text}
                     </pre>
                   )}
                   {!tool.result && (
-                    <p className="text-[11px] text-muted-foreground">No result recorded.</p>
+                    <p className="text-xs text-muted-foreground">No result recorded.</p>
                   )}
                 </div>
               </div>
