@@ -535,7 +535,7 @@ export function WorldWorkbench({
                   <TabsList
                     variant="line"
                     aria-label="Rollout artifacts and judging"
-                    className="h-9 w-full shrink-0 items-center justify-start gap-1 overflow-x-auto overflow-y-hidden rounded-none border-b px-2"
+                    className="h-9 w-full shrink-0 items-center justify-start gap-1 overflow-hidden rounded-none border-b px-2"
                   >
                     <Tooltip>
                       <TooltipTrigger asChild>
