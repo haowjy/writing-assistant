@@ -33,7 +33,7 @@ from writing_assistant.suites.situations import READS, Situations
 
 KINDS = ("roleplay", "advance_scene", "repair_story")
 RUBRICS = ("counts", *READS)
-MAX_TOKENS = 8192
+MAX_TOKENS = 32768
 ATTEMPTS = 3
 READ_TOOLS = ("ls", "read", "grep")
 _WRITES = {"write", "edit"}

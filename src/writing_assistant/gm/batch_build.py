@@ -24,7 +24,7 @@ from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate
 
 _ROUND = "build-worlds-"
-_MAX_TOKENS = 8192
+_MAX_TOKENS = 32768
 
 
 class _Provenance(TypedDict):
