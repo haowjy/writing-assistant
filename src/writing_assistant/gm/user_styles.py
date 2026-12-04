@@ -39,6 +39,14 @@ USER_STYLES = (
     UserStyle("slow start", "medium", "deliberate and unhurried; cares about what should stay unsaid for now"),
     UserStyle("index cards", "messy_notes", "each fragment stands on its own; a last card asks what might connect them", casual_noise=True),
     UserStyle("constraint game", "short", "turns a possibility into a playful what-if"),
+    UserStyle("discord dm", "short", "rapid-fire, unpunctuated chat message, like messaging a friend on Discord", casual_noise=True),
+    UserStyle("comp pitch", "short", "pitches the story as an 'X meets Y' mashup with a quick twist"),
+    UserStyle("wall of text", "medium", "over-caffeinated run-on brainstorm full of mid-sentence pivots like 'wait actually' and 'oh also'", casual_noise=True),
+    UserStyle("map first", "medium", "worldbuilding lore nerd who leads with geography, a trade route, or a weird law, with no cast yet"),
+    UserStyle("gm prep", "messy_notes", "thinks like a tabletop GM: factions, competing motives, rumors, and ticking clocks"),
+    UserStyle("cold open", "short", "opens with a two-sentence visual shot or scene beat and asks to build outward from it"),
+    UserStyle("anti cliche", "short", "admits the idea feels a bit generic right now and asks for help making it weirder or sharper", casual_noise=True),
+    UserStyle("plain esl", "medium", "clear, vivid ideas in straightforward, slightly non-native English cadence without literary polish"),
 )
 
 
