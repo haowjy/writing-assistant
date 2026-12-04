@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Columns2,
   FileText,
   GitBranch,
@@ -21,7 +23,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -40,9 +41,11 @@ import {
   latestErrors,
   worldQuery,
   worldsQuery,
+  type World,
   type WorldGroup,
   type WorldRollout,
   type WorldSituation,
+  type WorldState,
 } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
 import type { WorldSearch, WorldViewTab } from "@/router"
@@ -208,49 +211,6 @@ function summarizeGroupCapability(
   }
 }
 
-function summarizeModelCapability(
-  groups: { sit: WorldSituation; group: WorldGroup }[],
-  capId: string,
-): CapabilityCell | null {
-  let sum = 0
-  let judged = 0
-  let expected = 0
-  let judgeErrors = 0
-  let min = Infinity
-  let max = -Infinity
-  let any = false
-  const unscoredCounts = new Map<string, number>()
-
-  for (const { sit, group } of groups) {
-    const cell = summarizeGroupCapability(group, capId, sit.actor_names)
-    if (!cell) continue
-    any = true
-    if (cell.mean !== null) {
-      sum += cell.mean * cell.judged
-      judged += cell.judged
-      if (cell.min !== null && cell.min < min) min = cell.min
-      if (cell.max !== null && cell.max > max) max = cell.max
-    }
-    expected += cell.expected
-    judgeErrors += cell.judgeErrors
-    for (const u of cell.unscored) {
-      unscoredCounts.set(u.reason, (unscoredCounts.get(u.reason) ?? 0) + u.count)
-    }
-  }
-
-  if (!any) return null
-  return {
-    mean: judged > 0 ? sum / judged : null,
-    min: judged > 0 && Number.isFinite(min) ? min : null,
-    max: judged > 0 && Number.isFinite(max) ? max : null,
-    judged,
-    expected,
-    judgeErrors,
-    breakdown: [],
-    unscored: [...unscoredCounts.entries()].map(([reason, count]) => ({ reason, count })),
-  }
-}
-
 function rolloutTooltipText(r: WorldRollout, idx: number): string {
   const parts = [`${rolloutLabel(r.ep_id, idx)} · ${statusLabel(r.status)}`]
   if (r.failure) parts.push(r.failure)
@@ -366,6 +326,8 @@ export function WorldOverview({
   const worldErrors = latestErrors(errors)
 
   const [railOpen, setRailOpen] = useState(false)
+  // which situations on the timeline show their per-model table
+  const [openSits, setOpenSits] = useState<Set<string>>(() => new Set())
   const [filter, setFilter] = useState<StatusFilter>("all")
   const [rubricOpen, setRubricOpen] = useState<string | null>(null)
 
@@ -392,7 +354,7 @@ export function WorldOverview({
     let all = 0
     let cutoff = 0
     let judgeErr = 0
-    for (const s of activeSituations) {
+    for (const s of data?.situations ?? []) {
       for (const g of s.groups) {
         for (const r of g.rollouts) {
           all += 1
@@ -402,9 +364,7 @@ export function WorldOverview({
       }
     }
     return { all, cutoff, judgeErr }
-  }, [activeSituations])
-
-  const capabilities = useMemo(() => collectCapabilities(activeSituations), [activeSituations])
+  }, [data])
 
   const modelSummaries = useMemo(() => {
     const byModel = new Map<
@@ -440,16 +400,6 @@ export function WorldOverview({
 
   const sharedEndpoint = modelSummaries.length === 1 ? modelSummaries[0].endpoint : null
 
-  // One block per situation: its model groups that match the filter (a situation not run yet
-  // shows only under "All").
-  const situationBlocks = useMemo(() => {
-    const blocks: { sit: WorldSituation; groups: WorldGroup[] }[] = []
-    for (const sit of activeSituations) {
-      const groups = sit.groups.filter((g) => filter === "all" || g.rollouts.some((r) => matchesFilter(r, filter)))
-      if (groups.length || (filter === "all" && sit.groups.length === 0)) blocks.push({ sit, groups })
-    }
-    return blocks
-  }, [activeSituations, filter])
 
   const openCompare = (a: string, b: string) => {
     navigate({
@@ -522,6 +472,21 @@ export function WorldOverview({
       <WorldTopBar
         left={
           <>
+            {activeTab === "situations" && data && data.situations.length > 0 && (() => {
+              const allOpen = data.situations.every((x) => openSits.has(x.name))
+              return (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button variant="ghost" size="icon-xs" className="size-7 shrink-0 text-muted-foreground"
+                      aria-label={allOpen ? "Collapse every situation" : "Expand every situation"}
+                      onClick={() => setOpenSits(allOpen ? new Set() : new Set(data.situations.map((x) => x.name)))}>
+                      {allOpen ? <ChevronsDownUp className="size-4" /> : <ChevronsUpDown className="size-4" />}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{allOpen ? "Collapse every situation" : "Expand every situation"}</TooltipContent>
+                </Tooltip>
+              )
+            })()}
             {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
               <WorldSwitcher worlds={worlds} current={worldName} onSelect={(v) => navigate({ to: FROM, params: { world: v } })} />
             ) : (
@@ -541,7 +506,7 @@ export function WorldOverview({
               </Tooltip>
             )}
 
-            {data && states.length > 0 && activeState && (
+            {activeTab === "kb" && data && states.length > 0 && activeState && (
               <>
                 <span className="text-muted-foreground/50 select-none" aria-hidden="true">
                   /
@@ -673,7 +638,7 @@ export function WorldOverview({
       />
 
       <div className="flex min-h-0 flex-1">
-        {railOpen && data && activeStateId && (
+        {activeTab === "kb" && railOpen && data && activeStateId && (
           <WorldStateRail
             world={data}
             activeStateId={activeStateId}
@@ -785,195 +750,23 @@ export function WorldOverview({
                   </div>
                 )}
                 {activeTab === "situations" ? (
-                  activeSituations.length === 0 ? (
-                    <Empty className="border">
-                      <EmptyHeader>
-                        <EmptyTitle>No situations at this state</EmptyTitle>
-                        <EmptyDescription>
-                          Run <code className="font-mono">wa-bench situate --world {data.name}</code> to place a
-                          situation at this KB state.
-                        </EmptyDescription>
-                      </EmptyHeader>
-                    </Empty>
-                  ) : (
-                    <>
-                      {activeState?.kind === "root" && !data.build_rollout && (
-                        <p className="text-sm text-muted-foreground">
-                          Written by hand · {activeState.files_count} {activeState.files_count === 1 ? "file" : "files"} · {activeSituations.length} {activeSituations.length === 1 ? "situation" : "situations"} placed on it
-                        </p>
-                      )}
-                      {activeState?.kind === "rollout" && (
-                        <p className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground">
-                          {activeState.ep_id === data.build_rollout ? "World built by" : "Continues the story from"}
-                          {activeState.ep_id === data.build_rollout
-                            ? <span className="font-mono text-foreground">{activeState.endpoint ?? "an unknown model"}</span>
-                            : <span className="text-foreground">{stateLabel(activeState, data)}</span>}
-                          <span>·</span>
-                          <button type="button" className="font-medium text-foreground hover:underline" onClick={() => openRollout(activeState.ep_id)}>
-                            {activeState.ep_id === data.build_rollout ? "Read the build" : "Read that rollout"} →
-                          </button>
-                          <span>· {activeState.files_count} {activeState.files_count === 1 ? "file" : "files"} · {activeSituations.length} {activeSituations.length === 1 ? "situation" : "situations"} placed on it</span>
-                        </p>
-                      )}
-                      {/* High-level Model Summary across all situations at this state */}
-                      {modelSummaries.length > 0 && (
-                        <section className="overflow-hidden rounded-lg border bg-card">
-                          <div className="border-b bg-muted/20 px-4 py-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                            Overview across {activeSituations.length}{" "}
-                            {activeSituations.length === 1 ? "situation" : "situations"}
-                          </div>
-                          <Table className="tabular-nums">
-                            <TableHeader>
-                              <TableRow className="hover:bg-transparent">
-                                <TableHead className="pl-4 text-xs">Model</TableHead>
-                                <TableHead className="text-sm">Rollouts</TableHead>
-                                {capabilities.length > 0 ? (
-                                  capabilities.map((cap) => (
-                                    <TableHead key={cap.id} className="w-32 pr-4 text-right text-xs">
-                                      <button
-                                        type="button"
-                                        onClick={
-                                          data.rubric_docs?.[cap.rubric]
-                                            ? () => setRubricOpen(cap.rubric)
-                                            : undefined
-                                        }
-                                        className="cursor-pointer border-b border-dotted border-muted-foreground/40 text-sm font-medium text-foreground hover:text-foreground/80"
-                                      >
-                                        {cap.label}
-                                      </button>
-                                    </TableHead>
-                                  ))
-                                ) : (
-                                  <TableHead className="pr-4 text-right text-xs">Judging</TableHead>
-                                )}
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {modelSummaries.map((m) => (
-                                <TableRow key={m.endpoint} className="hover:bg-transparent">
-                                  <TableCell className="pl-4 font-mono text-sm font-semibold text-foreground">
-                                    {m.endpoint}
-                                  </TableCell>
-                                  <TableCell className="text-xs text-muted-foreground">
-                                    <span className="font-medium text-foreground">
-                                      {m.completed}/{m.total}
-                                    </span>{" "}
-                                    completed
-                                    {m.cutoff > 0 && (
-                                      <span className="ml-1.5 text-amber-700 dark:text-amber-400">
-                                        · {m.cutoff} cut off
-                                      </span>
-                                    )}
-                                    {m.judgeErrors > 0 && (
-                                      <span className="ml-1.5 text-destructive">
-                                        · {m.judgeErrors} judge {m.judgeErrors === 1 ? "failure" : "failures"}
-                                      </span>
-                                    )}
-                                  </TableCell>
-                                  {capabilities.length > 0 ? (
-                                    capabilities.map((cap) => (
-                                      <TableCell key={cap.id} className="pr-4 text-right">
-                                        <CapabilityScoreCell
-                                          cell={summarizeModelCapability(m.groups, cap.id)}
-                                        />
-                                      </TableCell>
-                                    ))
-                                  ) : (
-                                    <TableCell className="pr-4 text-right text-xs text-muted-foreground">
-                                      Not judged yet
-                                    </TableCell>
-                                  )}
-                                </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </section>
-                      )}
-
-                      {/* One bordered block per situation: header with its request, then a row per model
-                          under that situation's own rubric columns */}
-                      {situationBlocks.length === 0 ? (
-                        <p className="rounded-lg border bg-card px-4 py-6 text-center text-xs text-muted-foreground">
-                          No situations match this filter.
-                        </p>
-                      ) : situationBlocks.map(({ sit, groups }) => {
-                        const headline = situationHeadline(sit)
-                        const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
-                        const caps = collectCapabilities([sit])
-                        return (
-                          <section key={sit.name} className="overflow-hidden rounded-lg border bg-card">
-                            <header className="border-b bg-muted/40 px-4 py-2.5">
-                              <div className="flex min-w-0 items-center gap-2">
-                                <TaskTypePill situation={sit} />
-                                <h3 className="truncate text-sm font-semibold text-foreground">{headline.shortTitle}</h3>
-                                {sit.extra_files.length > 0 && (
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <Button variant="ghost" size="xs" className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
-                                        onClick={() => openSituationStartKb(sit.name)}>
-                                        <FileText className="size-3" aria-hidden="true" />+{sit.extra_files.length}
-                                      </Button>
-                                    </TooltipTrigger>
-                                    <TooltipContent>Extra files added on top of this state: {sit.extra_files.join(", ")}</TooltipContent>
-                                  </Tooltip>
-                                )}
-                              </div>
-                              {brief && (
-                                <p className="mt-1 line-clamp-2 max-w-[100ch] text-sm text-muted-foreground" title={brief}>{brief}</p>
-                              )}
-                            </header>
-                            {groups.length === 0 ? (
-                              <p className="px-4 py-2.5 text-xs text-muted-foreground">Not run yet</p>
-                            ) : (
-                              <Table className="tabular-nums">
-                                <TableHeader>
-                                  <TableRow className="hover:bg-transparent">
-                                    <TableHead className="h-8 pl-4 text-xs">Model</TableHead>
-                                    <TableHead className="h-8 text-xs">Rollouts</TableHead>
-                                    {caps.map((cap) => (
-                                      <TableHead key={cap.id} className="h-8 w-32 text-right text-xs">
-                                        <RubricHeader cap={cap} doc={data.rubric_docs?.[cap.rubric]} onOpen={() => setRubricOpen(cap.rubric)} />
-                                      </TableHead>
-                                    ))}
-                                    <TableHead className="h-8 w-24 pr-4"><span className="sr-only">Actions</span></TableHead>
-                                  </TableRow>
-                                </TableHeader>
-                                <TableBody>
-                                  {groups.map((group) => {
-                                    const rollouts = group.rollouts
-                                    const first = rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
-                                    return (
-                                      <TableRow key={`${group.group}:${group.endpoint ?? ""}`}
-                                        onClick={first ? () => openRollout(first.ep_id) : undefined}
-                                        className={first ? "cursor-pointer" : undefined}>
-                                        <TableCell className="pl-4 font-mono text-sm text-muted-foreground">{group.endpoint ?? "Unknown model"}</TableCell>
-                                        <TableCell onClick={(e) => e.stopPropagation()}>
-                                          <RolloutMarks rollouts={rollouts} filter={filter} onOpen={openRollout} />
-                                        </TableCell>
-                                        {caps.map((cap) => (
-                                          <TableCell key={cap.id} className="text-right">
-                                            <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
-                                          </TableCell>
-                                        ))}
-                                        <TableCell className="pr-4 text-right" onClick={(e) => e.stopPropagation()}>
-                                          {rollouts.length >= 2 && (
-                                            <Button variant="outline" size="xs" className="h-6 gap-1 px-2 text-xs"
-                                              onClick={() => openCompare(rollouts[0].ep_id, rollouts[1].ep_id)}>
-                                              <Columns2 className="size-3" aria-hidden="true" />Compare
-                                            </Button>
-                                          )}
-                                        </TableCell>
-                                      </TableRow>
-                                    )
-                                  })}
-                                </TableBody>
-                              </Table>
-                            )}
-                          </section>
-                        )
-                      })}
-                    </>
-                  )
+                  <WorldTimeline
+                    world={data}
+                    gate={summaryWorld?.gate ?? null}
+                    filter={filter}
+                    open={openSits}
+                    onToggle={(name) => setOpenSits((prev) => {
+                      const next = new Set(prev)
+                      if (next.has(name)) next.delete(name)
+                      else next.add(name)
+                      return next
+                    })}
+                    onOpenRollout={openRollout}
+                    onCompare={openCompare}
+                    onOpenStartKb={openSituationStartKb}
+                    onOpenFiles={(stateId) => navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ judges: prev.judges, wtab: "kb", state: stateId }) })}
+                    onOpenRubric={setRubricOpen}
+                  />
                 ) : (
                   <div className="flex min-h-0 flex-1 flex-col gap-3">
                     {viewingStartKbSituation && (
@@ -1080,5 +873,194 @@ function RubricHeader({ cap, doc, onOpen }: {
         </HoverCardContent>
       )}
     </HoverCard>
+  )
+}
+
+/** States in tree order: each state, then the states that continue from it. */
+function statesInOrder(states: WorldState[]): WorldState[] {
+  const kids = new Map<string | null, WorldState[]>()
+  for (const st of states) kids.set(st.parent_state, [...(kids.get(st.parent_state) ?? []), st])
+  const ids = new Set(states.map((st) => st.ep_id))
+  const out: WorldState[] = []
+  const walk = (st: WorldState) => { out.push(st); for (const k of kids.get(st.ep_id) ?? []) walk(k) }
+  for (const st of states) if (!st.parent_state || !ids.has(st.parent_state)) walk(st)
+  return out
+}
+
+/** A group's rubric scores averaged into one 0–1 number, null when nothing was scored. */
+function groupAverage(group: WorldGroup, sit: WorldSituation): number | null {
+  const means = collectCapabilities([sit])
+    .map((cap) => summarizeGroupCapability(group, cap.id, sit.actor_names)?.mean)
+    .filter((m): m is number => m != null)
+  return means.length ? means.reduce((a, b) => a + b, 0) / means.length : null
+}
+
+/** The world as it grew: each state down a line, each situation on it summarized in one row
+ *  that opens to its per-model table. The build is the initial state's situation. */
+function WorldTimeline({ world, gate, filter, open, onToggle, onOpenRollout, onCompare, onOpenStartKb, onOpenFiles, onOpenRubric }: {
+  world: World
+  open: Set<string>
+  onToggle: (situation: string) => void
+  gate: { passed: boolean; failed_checks: string[] } | null
+  filter: StatusFilter
+  onOpenRollout: (epId: string) => void
+  onCompare: (a: string, b: string) => void
+  onOpenStartKb: (situation: string) => void
+  onOpenFiles: (stateId: string) => void
+  onOpenRubric: (rubric: string) => void
+}) {
+  const states = statesInOrder(world.states)
+  const byName = new Map(world.situations.map((sit) => [sit.name, sit]))
+  return (
+    <ol className="relative space-y-6 before:absolute before:top-2 before:bottom-2 before:left-[5px] before:w-px before:bg-border">
+      {states.map((st) => {
+        const sits = st.situations.map((n) => byName.get(n)).filter((x): x is WorldSituation => !!x)
+        const built = world.states.find((c) => c.parent_state === st.ep_id && c.ep_id === world.build_rollout)
+        return (
+          <li key={st.ep_id} className="relative pl-6" style={{ marginLeft: `${st.depth * 1.5}rem` }}>
+            <span aria-hidden="true" className="absolute top-1.5 left-0 size-[11px] rounded-full border-2 border-background bg-foreground/70" />
+            <div className="mb-2 flex flex-wrap items-baseline gap-x-2">
+              <h2 className="text-sm font-semibold text-foreground">
+                {st.kind === "root" ? "Initial state" : st.ep_id === world.build_rollout ? "Built world" : stateLabel(st, world)}
+              </h2>
+              <span className="text-xs text-muted-foreground">
+                {st.kind === "root" && !world.build_rollout ? "written by hand · " : ""}
+                {st.files_count} {st.files_count === 1 ? "file" : "files"}
+              </span>
+              <button type="button" className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline" onClick={() => onOpenFiles(st.ep_id)}>
+                Files →
+              </button>
+            </div>
+            {sits.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No situations placed here yet.</p>
+            ) : (
+              <ul className="divide-y overflow-hidden rounded-lg border bg-card">
+                {sits.map((sit) => (
+                  <SituationRow key={sit.name} sit={sit} world={world} filter={filter} gate={sit.kind === "build_world" ? gate : null}
+                    builtFiles={sit.kind === "build_world" ? built?.files_count ?? null : null}
+                    open={open.has(sit.name)} onToggle={() => onToggle(sit.name)}
+                    onOpenRollout={onOpenRollout} onCompare={onCompare} onOpenStartKb={onOpenStartKb} onOpenRubric={onOpenRubric} />
+                ))}
+              </ul>
+            )}
+          </li>
+        )
+      })}
+    </ol>
+  )
+}
+
+function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, onOpenRollout, onCompare, onOpenStartKb, onOpenRubric }: {
+  sit: WorldSituation
+  world: World
+  filter: StatusFilter
+  gate: { passed: boolean; failed_checks: string[] } | null
+  builtFiles: number | null
+  open: boolean
+  onToggle: () => void
+  onOpenRollout: (epId: string) => void
+  onCompare: (a: string, b: string) => void
+  onOpenStartKb: (situation: string) => void
+  onOpenRubric: (rubric: string) => void
+}) {
+  const headline = situationHeadline(sit)
+  const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
+  const rollouts = sit.groups.flatMap((g) => g.rollouts)
+  const first = rollouts.find((r) => matchesFilter(r, filter)) ?? rollouts[0] ?? null
+  const cutoff = rollouts.filter((r) => r.status !== "completed").length
+  const judgeErrors = rollouts.filter(rolloutHasJudgeError).length
+  const caps = collectCapabilities([sit])
+  return (
+    <li>
+      <div className="flex min-w-0 items-center gap-2 px-3 py-2">
+        <button type="button" onClick={onToggle} aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
+          <span className="truncate text-sm font-medium text-foreground">{headline.shortTitle}</span>
+        </button>
+        <div onClick={(e) => e.stopPropagation()} className="shrink-0"><TaskTypePill situation={sit} /></div>
+        <span className="flex min-w-0 shrink items-center gap-x-2 truncate text-xs text-muted-foreground tabular-nums">
+          {rollouts.length === 0 ? "not run yet" : sit.kind === "build_world" ? (
+            <>
+              <span className="font-mono">{sit.groups[0]?.endpoint}</span>
+              {gate && (gate.passed
+                ? <span className="text-emerald-700 dark:text-emerald-400">gate passed</span>
+                : <span className="text-red-700 dark:text-red-400">gate failed: {gate.failed_checks.join(", ")}</span>)}
+              {builtFiles != null && <span>{builtFiles} files written</span>}
+            </>
+          ) : (
+            <>
+              <span>{rollouts.length} rollouts</span>
+              {sit.groups.map((g) => {
+                const avg = groupAverage(g, sit)
+                return (
+                  <span key={`${g.group}:${g.endpoint}`} className="font-mono">
+                    {g.endpoint} ×{g.rollouts.length}{avg != null && <span className="text-foreground"> {avg.toFixed(2)}</span>}
+                  </span>
+                )
+              })}
+              {cutoff > 0 && <span className="text-amber-700 dark:text-amber-400">{cutoff} cut off</span>}
+              {judgeErrors > 0 && <span className="text-destructive">{judgeErrors} judge {judgeErrors === 1 ? "failure" : "failures"}</span>}
+            </>
+          )}
+        </span>
+        {first && (
+          <Button variant="ghost" size="xs" className="h-6 shrink-0 px-2 text-xs" onClick={() => onOpenRollout(first.ep_id)}>
+            {sit.kind === "build_world" ? "Read the build" : "Open"} →
+          </Button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-2 border-t bg-muted/20 pb-2">
+          {(brief || sit.extra_files.length > 0) && (
+            <div className="flex items-start gap-2 px-4 pt-2.5">
+              {brief && <p className="max-w-[100ch] text-sm text-muted-foreground">{brief}</p>}
+              {sit.extra_files.length > 0 && (
+                <Button variant="ghost" size="xs" className="h-5 shrink-0 gap-1 px-1.5 font-mono text-xs text-muted-foreground"
+                  onClick={() => onOpenStartKb(sit.name)} title={`Extra files on top of this state: ${sit.extra_files.join(", ")}`}>
+                  <FileText className="size-3" aria-hidden="true" />+{sit.extra_files.length}
+                </Button>
+              )}
+            </div>
+          )}
+          {sit.groups.length > 0 && (
+            <Table className="tabular-nums">
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="h-8 pl-4 text-xs">Model</TableHead>
+                  <TableHead className="h-8 text-xs">Rollouts</TableHead>
+                  {caps.map((cap) => (
+                    <TableHead key={cap.id} className="h-8 w-32 text-right text-xs">
+                      <RubricHeader cap={cap} doc={world.rubric_docs?.[cap.rubric]} onOpen={() => onOpenRubric(cap.rubric)} />
+                    </TableHead>
+                  ))}
+                  <TableHead className="h-8 w-24 pr-4"><span className="sr-only">Actions</span></TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {sit.groups.map((group) => (
+                  <TableRow key={`${group.group}:${group.endpoint ?? ""}`} className="hover:bg-transparent">
+                    <TableCell className="pl-4 font-mono text-sm text-muted-foreground">{group.endpoint ?? "Unknown model"}</TableCell>
+                    <TableCell><RolloutMarks rollouts={group.rollouts} filter={filter} onOpen={onOpenRollout} /></TableCell>
+                    {caps.map((cap) => (
+                      <TableCell key={cap.id} className="text-right">
+                        <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
+                      </TableCell>
+                    ))}
+                    <TableCell className="pr-4 text-right">
+                      {group.rollouts.length >= 2 && (
+                        <Button variant="outline" size="xs" className="h-6 gap-1 px-2 text-xs"
+                          onClick={() => onCompare(group.rollouts[0].ep_id, group.rollouts[1].ep_id)}>
+                          <Columns2 className="size-3" aria-hidden="true" />Compare
+                        </Button>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </div>
+      )}
+    </li>
   )
 }
