@@ -2,11 +2,9 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import type { ReactNode } from "react"
 
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { summaryQuery, type SummaryError, type SummaryResponse, type SummaryRollout, type SummaryWorld } from "@/lib/api"
-import { cn } from "@/lib/utils"
+import { summaryQuery, type SummaryError, type SummaryResponse, type SummaryRollout } from "@/lib/api"
 
 export const rowClass = "flex min-w-0 items-center gap-3 px-2 py-2 text-sm hover:bg-muted/60 focus-visible:bg-muted/60"
 export const actionClass = "shrink-0 rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground hover:underline"
@@ -37,19 +35,6 @@ export function SummaryPage({ title, children }: { title: string; children: (dat
     <Page title={title}>
       {data ? children(data, dataUpdatedAt) : <Pending what="the library" error={error} retry={() => void refetch()} />}
     </Page>
-  )
-}
-
-export function GateBadge({ world }: { world: SummaryWorld }) {
-  const passed = world.gate?.passed
-  return (
-    <Badge variant="outline" className={cn(
-      "shrink-0 font-mono font-normal",
-      passed === true && "border-emerald-500/35 text-emerald-700 dark:text-emerald-400",
-      passed === false && "border-destructive/40 text-destructive",
-    )}>
-      {passed === true ? "pass" : passed === false ? "fail" : world.status === "error" ? "build error" : "not checked"}
-    </Badge>
   )
 }
 
