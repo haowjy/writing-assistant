@@ -220,7 +220,8 @@ api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 262144
-params = { provider = { data_collection = "deny" } }
+# Pin primary open-weight host (CoreWeave) for warm KV cache, with ordered failover.
+params = { provider = { only = ["coreweave", "venice", "deepinfra", "fireworks", "friendli"], order = ["coreweave", "venice", "deepinfra", "fireworks", "friendli"], allow_fallbacks = false, data_collection = "deny" } }
 
 [endpoints."or-deepseek-v4.1-flash"]
 kind = "openai"
