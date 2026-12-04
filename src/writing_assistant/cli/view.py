@@ -843,20 +843,16 @@ def episode_call(ep: Episode | None, call_idx: int, *, prepare_with: LLMClient |
 
 
 
-def world_judge_record(world: World, ep_id: str, rubric: str, actor: str | None, turn: int | None,
+def world_judge_record(world: World, ep_id: str, rubric: str, actor: str, turn: int | None,
                        asked: str | None = None) -> dict[str, Any] | None:
-    """The stored judge calls behind one rubric's score, with the evidence the tools returned:
-    the asked actor and turn's trace when it exists, else the first, plus which traces exist."""
+    """The stored calls of one judge run (a rubric judging one actor, for the whole task or one
+    turn), including the evidence the tools returned; no calls when it stored none."""
     if world.rollout(ep_id) is None:
         return None
     with world.lib.open(world.name) as store:
         batch = next(store.judgment_batches(judging(world.profile(asked), rubric), scored=ep_id), None)
-    stored = batch.traces if batch else {}
-    keys = [(a, t) for a, t, use in map(json.loads, stored) if use == rubric]
-    pick = (actor, turn) if (actor, turn) in keys else keys[0] if keys else None
-    return {"ep_id": ep_id, "rubric": rubric, "actor": pick and pick[0], "turn": pick and pick[1],
-            "traces": [{"actor": a, "turn": t} for a, t in keys],
-            "calls": stored[judge_trace_key(*pick, rubric)] if pick else []}
+    calls = batch.traces.get(judge_trace_key(actor, turn, rubric), []) if batch else []
+    return {"ep_id": ep_id, "rubric": rubric, "actor": actor, "turn": turn, "calls": calls}
 
 
 def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
@@ -1102,7 +1098,7 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
                     turn = q.get("turn")
                     if turn and not turn.isdigit():
                         return self._send(400, b"bad turn", "text/plain")
-                    rec = world_judge_record(world, q.get("ep", ""), q.get("rubric", ""), q.get("actor"),
+                    rec = world_judge_record(world, q.get("ep", ""), q.get("rubric", ""), q.get("actor", ""),
                                              int(turn) if turn else None, q.get("judges"))
                     return self._json(rec) if rec else self._send(404, b"no such rollout", "text/plain")
                 return self._send(404, b"not found", "text/plain")

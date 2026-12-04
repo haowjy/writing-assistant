@@ -160,6 +160,9 @@ export function InspectorJudging({
     return [...groups.values()]
   }, [rubricEntries])
 
+  // one judge run open at a time: `${rubric}:${run key}`
+  const [openRun, setOpenRun] = useState<string | null>(null)
+
   const rubricSections = useMemo(() => {
     const order: string[] = []
     const byRubric = new Map<string, { score: RubricScore | null; findings: Judgment[] }>()
@@ -264,12 +267,12 @@ export function InspectorJudging({
               <section
                 key={rubric}
                 id={`rubric-${rubric}`}
-                className={`scroll-mt-3 space-y-2 ${
-                  highlightedRubric === rubric ? "rounded-md ring-1 ring-ring p-1.5 -m-1.5" : ""
+                className={`scroll-mt-3 overflow-hidden rounded-lg border bg-card ${
+                  highlightedRubric === rubric ? "ring-1 ring-ring" : ""
                 }`}
               >
-                <Collapsible className="group/rprompt">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <Collapsible className="group/rprompt border-b bg-muted/40 px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <h3 className="text-sm font-semibold text-foreground">{title}</h3>
                       {judgesText && (
@@ -299,30 +302,46 @@ export function InspectorJudging({
                 </Collapsible>
 
                 {rubricFindings.length > 0 ? (
-                  <ul className="space-y-2">
-                    {rubricFindings.map((finding) => (
-                      <FindingCard
-                        key={finding.id}
-                        worldName={worldName}
-                        epId={epId}
-                        rubricTitle={title}
-                        rubricFilePath={doc ? rubricPath(rubric, doc) : null}
-                        finding={finding}
-                        highlighted={highlightedFindingId === finding.id}
-                        actorNames={episode.actor_names}
-                        workspace={family.workspace}
-                        onJumpToTurn={onJumpToTurn}
-                        onSelectFile={onSelectFile}
-                      />
+                  <div className="divide-y">
+                    {judgeRuns(rubricFindings).map((run) => (
+                      <div key={run.key} className="space-y-2 px-3 py-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-sm font-semibold text-foreground">
+                            {run.actor ? actorName(run.actor, episode.actor_names) : "Findings"}
+                            {run.turn !== null && <span className="font-normal text-muted-foreground"> · turn {run.turn + 1}</span>}
+                          </h4>
+                          {run.actor && score && !score.not_scored && rubric !== "__other__" && (
+                            <JudgeTraceToggle open={openRun === `${rubric}:${run.key}`}
+                              onToggle={() => setOpenRun((k) => (k === `${rubric}:${run.key}` ? null : `${rubric}:${run.key}`))} />
+                          )}
+                        </div>
+                        {openRun === `${rubric}:${run.key}` && run.actor && (
+                          <JudgeTrace worldName={worldName} epId={epId} rubric={rubric} actor={run.actor} turn={run.turn} profile={family.profile} />
+                        )}
+                        <ul className="space-y-2">
+                          {run.findings.map((finding) => (
+                            <FindingCard
+                              key={finding.id}
+                              worldName={worldName}
+                              epId={epId}
+                              rubricTitle={title}
+                              rubricFilePath={doc ? rubricPath(rubric, doc) : null}
+                              finding={finding}
+                              highlighted={highlightedFindingId === finding.id}
+                              actorNames={episode.actor_names}
+                              workspace={family.workspace}
+                              onJumpToTurn={onJumpToTurn}
+                              onSelectFile={onSelectFile}
+                            />
+                          ))}
+                        </ul>
+                      </div>
                     ))}
-                  </ul>
+                  </div>
                 ) : (
-                  <p className="rounded-md border border-dashed px-2.5 py-2 text-xs text-muted-foreground">
+                  <p className="px-3 py-2.5 text-xs text-muted-foreground">
                     {score?.not_scored || "No findings recorded for this rubric."}
                   </p>
-                )}
-                {score && !score.not_scored && rubric !== "__other__" && (
-                  <JudgeTrace worldName={worldName} epId={epId} rubric={rubric} profile={family.profile} actorNames={episode.actor_names} />
                 )}
               </section>
             )
@@ -381,13 +400,8 @@ function FindingCard({
       window.setTimeout(() => setCopiedFinding(false), 1500)
     })
   }
-  const scope =
-    finding.covers && typeof finding.covers === "object" && "turn" in finding.covers
-      ? `Turn ${finding.covers.turn + 1}`
-      : "Whole task"
   const turnCites = finding.turn_cites ?? []
   const fileRefs = finding.evidence_refs ?? []
-  const actor = finding.actor
   const activeFileRef = fileRefs.find((r, idx) => `${r.path}#${r.revision}#${idx}` === openFileKey) ?? null
   const activeFileText = activeFileRef
     ? resolveFileRevision(workspace, activeFileRef.path, activeFileRef.revision)
@@ -408,19 +422,10 @@ function FindingCard({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="cursor-help">{scope}</span>
-              </TooltipTrigger>
-              <TooltipContent>
-                {scope === "Whole task" ? "Scored once across the rollout." : "Scored on this turn alone."}
-              </TooltipContent>
-            </Tooltip>
-            {actor && <span>· {actorName(actor, actorNames)}</span>}
             {finding.dimension && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="cursor-help">· from the {finding.dimension.replace(/_/g, " ")}</span>
+                  <span className="cursor-help">from the {finding.dimension.replace(/_/g, " ")}</span>
                 </TooltipTrigger>
                 <TooltipContent>
                   {finding.dimension === "thinking"
@@ -655,22 +660,44 @@ function summarizeJudgeInspected(calls: JudgeCallItem[]): string[] {
   return items
 }
 
-/** A rubric's stored judge calls, loaded when opened: the first trace, with buttons for the
- *  other actor and turn traces the judge left. */
-function JudgeTrace({ worldName, epId, rubric, profile, actorNames }: {
+/** Opens one judge run's stored calls under its heading. */
+function JudgeTraceToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" onClick={onToggle} aria-expanded={open}
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
+      Judge&apos;s work
+      <ChevronDown className={`size-3 transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
+    </button>
+  )
+}
+
+/** A rubric's findings split by judge run: the judge reads the rollout once per character
+ *  (and per turn, for turn-scoped rubrics), each run with its own trace. */
+function judgeRuns(findings: Judgment[]) {
+  const runs = new Map<string, { key: string; actor: string | null; turn: number | null; findings: Judgment[] }>()
+  for (const f of findings) {
+    const turn = f.covers && typeof f.covers === "object" ? f.covers.turn : null
+    const key = `${f.actor ?? ""}:${turn ?? ""}`
+    const run = runs.get(key) ?? { key, actor: f.actor ?? null, turn, findings: [] }
+    run.findings.push(f)
+    runs.set(key, run)
+  }
+  return [...runs.values()]
+}
+
+/** The stored calls of one judge run. */
+function JudgeTrace({ worldName, epId, rubric, actor, turn, profile }: {
   worldName: string
   epId: string
   rubric: string
+  actor: string
+  turn: number | null
   profile?: string | null
-  actorNames: Record<string, string>
 }) {
-  const [open, setOpen] = useState(false)
-  const [pick, setPick] = useState<{ actor: string; turn: number | null } | null>(null)
   const [copied, setCopied] = useState(false)
-  const { data, isFetching, error } = useQuery({
-    ...judgeRecordQuery(worldName, epId, rubric, pick?.actor, pick?.turn ?? undefined, profile ?? undefined),
-    enabled: open,
-  })
+  const { data, isFetching, error } = useQuery(
+    judgeRecordQuery(worldName, epId, rubric, actor, turn ?? undefined, profile ?? undefined),
+  )
   const inspected = useMemo(() => (data ? summarizeJudgeInspected(data.calls) : []), [data])
   const copyRecord = () => {
     if (!data) return
@@ -679,30 +706,9 @@ function JudgeTrace({ worldName, epId, rubric, profile, actorNames }: {
       window.setTimeout(() => setCopied(false), 1500)
     })
   }
-  const traceLabel = (t: { actor: string; turn: number | null }) =>
-    `${actorName(t.actor, actorNames)} · ${t.turn === null ? "whole task" : `turn ${t.turn + 1}`}`
 
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="group/jtrace">
-      <CollapsibleTrigger className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
-        <ChevronDown className="size-3 -rotate-90 transition-transform group-data-[state=open]/jtrace:rotate-0" aria-hidden="true" />
-        Judge&apos;s work
-      </CollapsibleTrigger>
-      <CollapsibleContent className="mt-1.5 space-y-2">
-      {data && data.traces.length > 1 && (
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Judge trace">
-          {data.traces.map((t) => {
-            const on = t.actor === data.actor && t.turn === data.turn
-            return (
-              <Button key={`${t.actor}:${t.turn}`} size="xs" variant={on ? "secondary" : "ghost"} aria-pressed={on}
-                className="h-6 px-2 text-xs font-normal" onClick={() => setPick(t)}>
-                {traceLabel(t)}
-              </Button>
-            )
-          })}
-        </div>
-      )}
-
+    <div className="space-y-2 rounded-md bg-muted/30 p-2">
       {error && (
         <p className="rounded border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
           {String(error.message)}
@@ -816,8 +822,7 @@ function JudgeTrace({ worldName, epId, rubric, profile, actorNames }: {
             )
           })}
         </div>
-      ) : <p className="text-xs text-muted-foreground">The judge stored no calls for this rubric.</p>)}
-      </CollapsibleContent>
-    </Collapsible>
+      ) : <p className="text-xs text-muted-foreground">The judge stored no calls for this run.</p>)}
+    </div>
   )
 }
