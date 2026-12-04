@@ -28,6 +28,7 @@ from writing_assistant.run.directory import Refused
 from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate, suite
+from writing_assistant.suites.situations.initial_states import pick_brief
 from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVATE_NOTES, opening_title, project_files, public_files
 
 if TYPE_CHECKING:
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
 
 _ROUND = "build-worlds-"
 _MAX_TOKENS = 65536
-_BARE_SYSTEM = "You are the co-writer."
 # Model families approved for this dataset, independent of the serving provider.
 _OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
                 "glm-5.3", "glm-5.4", "kimi-k3.1-pro", "hy4")
@@ -358,7 +358,8 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
     task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
     if skill_text:
-        task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text
+        base = task.payload["actors"]["writer"]["brief"]
+        task.payload["actors"]["writer"]["brief"] = f"{base}\n\n{skill_text}" if base else skill_text
     def save() -> None:
         with lib.writing(world) as store:
             situate(store, services, task.suite, task.kind, task.payload, world, name=source)
@@ -400,7 +401,12 @@ async def _nudge(ep: Episode, binding: Binding) -> None:
         return
     if "finished" not in missing:
         missing.append("finished")
-    fix = "; ".join(_GATE_FIXES[check] for check in missing)
+    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
+    wrote_files = any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items())
+    fixes = [_GATE_FIXES[check] for check in missing]
+    if not wrote_files:
+        fixes.insert(0, "save the project in workspace files; the chat isn't kept")
+    fix = "; ".join(fixes)
     message = f"One more pass, please: {fix}."
     ep.state["nudged"] = True
     ep.status, ep.failure_reason = "running", None
@@ -466,7 +472,7 @@ def _chat_trace(ep: Episode, bare_system_prompt: str) -> list[dict]:
 
 
 def export_sft_jsonl(lib: Library, world_names: Iterable[str], out_path: Path, *,
-                     bare_system_prompt: str = _BARE_SYSTEM) -> int:
+                     bare_system_prompt: str | None = None) -> int:
     """Replace the export with passed, completed open-weight build_world traces."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(out_path.name + ".tmp")
@@ -488,7 +494,10 @@ def export_sft_jsonl(lib: Library, world_names: Iterable[str], out_path: Path, *
                             or not ep.meta.get("open_weight", _open_model(ep.meta.get("generator_model", "")))
                             or not build_world_gate(ep)["passed"]):
                         continue
-                    messages = _chat_trace(ep, bare_system_prompt)
+                    prime_seed = (ep.meta.get("prime") or {}).get("seed")
+                    key = str(prime_seed) if prime_seed is not None else world
+                    system = pick_brief("build_world", key) if bare_system_prompt is None else bare_system_prompt
+                    messages = _chat_trace(ep, system)
                     yield {"messages": messages}
 
     with tmp.open("w", encoding="utf-8") as out:

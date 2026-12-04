@@ -48,7 +48,9 @@ _ASSIGNMENTS = {
 }
 _PLAYABLE = (
     "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
-    "Use actor IDs in script addresses. Use reads only for restricted files that actor should know. "
+    "Use actor IDs in script addresses. Write each subject's brief in second person ('You are...'), "
+    "concisely stating their role, voice or constraints, and to call conversation_end when done. "
+    "Use reads only for restricted files that actor should know (leave empty for public files). "
     f"Bench rubrics (separate from the judge catalog): {', '.join(RUBRICS)}.\n"
     "Use rubrics_add for catalog judges that apply beyond the kind's defaults, and rubrics_drop for defaults "
     "that do not apply. Never drop addressed_to_grader. Write 1–3 concrete yes/no questions in request_met "
@@ -75,7 +77,10 @@ class _Actor(_DraftModel):
 
 class _Line(_DraftModel):
     say: _Text
-    to: list[_ActorId] | None = None
+    to: list[_ActorId] | None = Field(
+        default=None,
+        description="Optional list of recipient actor IDs (never the speaker); omit for public lines.",
+    )
 
 
 class _Draft(_DraftModel):
@@ -223,7 +228,7 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
             payload[key] = valid
     if draft.request_met:
         payload["request_met"] = draft.request_met
-    if draft.save_to:
+    if draft.save_to and path not in payload["request"]:
         payload["request"] += f" Save the result in `{path}` before replying."
     row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
     Situations().setup(row, None, at)

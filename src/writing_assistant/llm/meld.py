@@ -13,6 +13,39 @@ class MeldScore(TypedDict):
     flagged: bool
     family: str
     n_tokens: int
+    flagged_phrases: list[str]
+
+
+def _flagged_phrases(scorer, text: str, *, limit: int = 4, window: int = 4, floor: float = 0.5) -> list[str]:
+    """Return up to `limit` non-overlapping high-scoring spans from MELD's per-token AI scores."""
+    import torch
+
+    enc = scorer.tok(text, return_tensors="pt", return_offsets_mapping=True, truncation=True, max_length=512)
+    offsets = enc.pop("offset_mapping")[0].tolist()
+    with torch.no_grad():
+        _, c_tok, _ = scorer.model.token_scores(enc["input_ids"].to(scorer.device), enc["attention_mask"].to(scorer.device))
+    scores = c_tok[0].cpu().tolist()
+    spans = []
+    for i in range(1, max(2, len(scores) - window)):
+        start, _ = offsets[i]
+        _, end = offsets[min(i + window - 1, len(offsets) - 2)]
+        if end <= start:
+            continue
+        phrase = text[start:end].strip()
+        avg = sum(scores[i : i + window]) / window
+        if avg >= floor and len(phrase) >= 6:
+            spans.append((avg, start, end, phrase))
+    spans.sort(reverse=True)
+    picked: list[str] = []
+    used: list[tuple[int, int]] = []
+    for _, start, end, phrase in spans:
+        if any(not (end <= u_start or start >= u_end) for u_start, u_end in used):
+            continue
+        used.append((start, end))
+        picked.append(phrase)
+        if len(picked) >= limit:
+            break
+    return picked
 
 
 # Serialize cold loads and forwards so concurrent rewrites don't stack GPU allocations.
@@ -20,11 +53,11 @@ _lock = Lock()
 
 
 @cache
-def _scorer(model_id: str, device: str):
+def _scorer(model_id: str, device: str, local_files_only: bool = True):
     import torch
     from huggingface_hub import snapshot_download
 
-    model_dir = snapshot_download(model_id, local_files_only=True)
+    model_dir = snapshot_download(model_id, local_files_only=local_files_only)
     spec = spec_from_file_location("_wa_meld", Path(model_dir) / "meld.py")
     assert spec is not None and spec.loader is not None
     module = module_from_spec(spec)
@@ -39,8 +72,10 @@ def _scorer(model_id: str, device: str):
     return scorer
 
 
-def score_meld(text: str, *, model_id: str = "odeveloper/meld", device: str = "auto") -> MeldScore:
-    """Score text with a cached model. Use CUDA when available unless asked for CPU."""
+def score_meld(
+    text: str, *, model_id: str = "odeveloper/meld", device: str = "auto", local_files_only: bool = True
+) -> MeldScore:
+    """Score text with MELD. Use CUDA when available unless asked for CPU."""
     import torch
 
     if device == "auto":
@@ -54,11 +89,14 @@ def score_meld(text: str, *, model_id: str = "odeveloper/meld", device: str = "a
         target = torch.device("cuda", torch.cuda.current_device())
     with _lock:
         # Pool all tokens as usual, but forward one window at a time to bound peak VRAM.
-        result = _scorer(model_id, str(target)).score(text, batch_size=1)
+        scorer = _scorer(model_id, str(target), local_files_only)
+        result = scorer.score(text, batch_size=1)
+        phrases = _flagged_phrases(scorer, text) if result["flagged"] else []
     return {
         "score": result["score"],
         "p_ai": result["p_ai"],
         "flagged": result["flagged"],
         "family": result["family"],
         "n_tokens": result["n_tokens"],
+        "flagged_phrases": phrases,
     }

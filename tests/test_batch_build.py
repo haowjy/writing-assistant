@@ -10,6 +10,7 @@ from writing_assistant.gm import plausibility, propose
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import directory
 from writing_assistant.suites.situations import suite
+from writing_assistant.suites.situations.initial_states import pick_brief
 from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES
 
 
@@ -110,7 +111,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     traces = read_jsonl(sft)
     assert len(traces) == 4
     system, user, call, result, *_ = traces[1]["messages"]
-    assert system == {"role": "system", "content": "You are the co-writer."}
+    assert system == {"role": "system", "content": pick_brief("build_world", "8")}
     assert user == {"role": "user", "content": opening.removeprefix("author: ")}
     assert call["reasoning_content"] == "Build the project notes first."
     tool = call["tool_calls"][0]

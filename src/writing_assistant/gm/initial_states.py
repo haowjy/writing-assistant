@@ -6,7 +6,7 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.store import Task
 from writing_assistant.gm.prompt_rewrite import fallback_request
 from writing_assistant.gm.taxonomy import Work, world_prime
-from writing_assistant.suites.situations.initial_states import initial_state
+from writing_assistant.suites.situations.initial_states import initial_state, pick_brief
 
 
 def idea_start(
@@ -21,6 +21,7 @@ def idea_start(
         mounted = any(path.startswith("manuscript/") for path in (initial_files or {}))
         request = fallback_request(prime, depth, manuscript_mounted=mounted)
     root, task = initial_state(name, "idea", "generated", split, "build_world", request,
-                               files=dict(initial_files or {}), source_group=name)
+                               files=dict(initial_files or {}), source_group=name,
+                               brief=pick_brief("build_world", str(seed)))
     root.meta.update(prime=prime, init_depth=depth)
     return root, task
