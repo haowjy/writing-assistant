@@ -71,3 +71,4 @@ def test_nebius_reasoning_effort_reaches_chat_completions(monkeypatch):
     asyncio.run(check())
     assert len(requests) == 8
     assert [body.get("reasoning_effort") for body in requests] == ["medium"] * 8
+    assert [body.get("stream", False) for body in requests] == [False, True] * 4

@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
+import httpx
+import httpx2
+from anthropic import APIConnectionError as AnthropicConnectionError
+from openai import APIConnectionError as OpenAIConnectionError
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
+from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, ThinkingPart, repair_messages
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ThinkingPart, repair_messages
 from pydantic_ai.usage import UsageLimits
+from tenacity import AsyncRetrying, AttemptManager, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from writing_assistant.episode import CallRecord, Episode
 from writing_assistant.episode.replay import replay
@@ -23,6 +30,34 @@ _SCENE_SUMMARY = (
     "Summarize the scene state, who is present, unresolved secrets and promises, and useful KB file paths. "
     "Canon stays in files."
 )
+log = logging.getLogger(__name__)
+
+
+def _stream_retries(session: Session) -> AsyncRetrying:
+    def warn(state):
+        log.warning("%s/%s: %s; retry %d in %.0fs", session.ep.ep_id, session.actor,
+                    type(state.outcome.exception()).__name__, state.attempt_number, state.next_action.sleep)
+
+    return AsyncRetrying(
+        retry=retry_if_exception_type((
+            ModelConnectionError, httpx.TransportError, httpx2.TransportError,
+            OpenAIConnectionError, AnthropicConnectionError,
+        )),
+        stop=stop_after_attempt(4),
+        wait=wait_exponential(multiplier=2),
+        before_sleep=warn,
+        reraise=True,
+    )
+
+
+async def _stream_completed(node, ctx, attempt: AttemptManager) -> bool:
+    # Retry model I/O only; the graph runs tools outside this boundary.
+    with attempt:
+        async with node.stream(ctx) as request_stream:
+            async for _ in request_stream:
+                pass
+        return True
+    return False
 
 
 class _SilentReply(Exception):
@@ -46,16 +81,21 @@ class Session:
         async def ask(message: str) -> str:
             nonlocal history
             # Keep the tool schemas for caching, but stop before the agent executes
-            # any tools or retries. None of this history belongs to the rollout.
+            # any tools or model-requested retries. None of this history belongs to the rollout.
             with self.agent.override(capabilities=[]):
-                async with self.agent.iter(message, message_history=history) as run:
-                    async for node in run:
-                        if Agent.is_call_tools_node(node):
-                            history = repair_messages([
-                                replace(m, parts=[p for p in m.parts if not isinstance(p, ThinkingPart)])
-                                if isinstance(m, ModelResponse) else m for m in run.all_messages()
-                            ])
-                            return node.model_response.text or ""
+                async for attempt in _stream_retries(self):
+                    async with self.agent.iter(message, message_history=history) as run:
+                        async for node in run:
+                            if Agent.is_model_request_node(node) and not await _stream_completed(node, run.ctx, attempt):
+                                break
+                            if Agent.is_call_tools_node(node):
+                                history = repair_messages([
+                                    replace(m, parts=[p for p in m.parts if not isinstance(p, ThinkingPart)])
+                                    if isinstance(m, ModelResponse) else m for m in run.all_messages()
+                                ])
+                                return node.model_response.text or ""
+                        else:
+                            break
             raise RuntimeError("follow-up made no model request")
 
         return ask
@@ -103,10 +143,37 @@ class Harness:
         return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted))
 
     async def turn(self, session: Session, message: str) -> None:
+        calls = session.ep.calls
+        first_call = len(calls)
+        pending: ModelRequest | None = None
         try:
-            history = ModelMessagesTypeAdapter.validate_python(replay(session.ep.calls, session.actor))
             with session.agent.parallel_tool_call_execution_mode("sequential"):
-                await session.agent.run(message, message_history=history, usage_limits=UsageLimits(request_limit=None))
+                async for attempt in _stream_retries(session):
+                    last = next((
+                        i for i in range(len(calls) - 1, first_call - 1, -1)
+                        if calls[i].actor == session.actor and calls[i].ext.get("purpose") != "compaction"
+                    ), None)
+                    if last is None:
+                        prompt = message
+                        history = ModelMessagesTypeAdapter.validate_python(replay(calls, session.actor))
+                    else:
+                        prompt = None
+                        # A call record saves the request and response, not the results of tools it
+                        # requested. The failed node already has those results in its next request.
+                        history = ModelMessagesTypeAdapter.validate_python([
+                            *replay(calls, session.actor, at_call=last), calls[last].model_response,
+                        ])
+                        assert pending is not None
+                        history.append(pending)
+                    async with session.agent.iter(
+                        prompt, message_history=history, usage_limits=UsageLimits(request_limit=None),
+                    ) as run:
+                        async for node in run:
+                            if Agent.is_model_request_node(node) and not await _stream_completed(node, run.ctx, attempt):
+                                pending = node.request
+                                break
+                        else:
+                            return
         except _SilentReply:
             pass
         except DeliveryCutoff as exc:

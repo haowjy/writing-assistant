@@ -68,8 +68,12 @@ def test_a_hosted_judge_leaves_a_local_dev_item_unscored_and_the_rest_scored(loc
             message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": "Sharpened paragraph two."}, "stop"
-        return httpx2.Response(200, json={"id": "local", "model": "local", "created": 0, "object": "chat.completion",
-                                         "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
+        for index, call in enumerate(message.get("tool_calls", [])):
+            call["index"] = index
+        chunk = {"id": "local", "model": "local", "created": 0, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": message, "finish_reason": finish}]}
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
     models = local_dev_row / "models.toml"  # the eval profile's edit_pair judge on a hosted endpoint
     models.write_text(MODELS_TOML.read_text().replace('edit_pair = "qwen3-32b-mini"', 'edit_pair = "hy4"', 1))

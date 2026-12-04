@@ -15,6 +15,7 @@ import hashlib
 import json
 import tomllib
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -27,6 +28,7 @@ from datetime import UTC, datetime
 import numpy as np
 import pytest
 from pydantic_ai.messages import ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -45,6 +47,13 @@ MODELS_TOML = Path(__file__).resolve().parents[1] / "models.toml"
 # "finish": ...}, or a callable (messages, tools, endpoint) -> one of those. Text goes through the
 # real client's reasoning split, so "<think>...</think>" lands in `reasoning`.
 Reply = str | dict[str, Any] | Callable[[list[dict], list[dict] | None, str], Any]
+
+
+class _ScriptedModel(FunctionModel):
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
 
 
 class FakeLLM:
@@ -124,7 +133,7 @@ class FakeLLM:
                 usage=RequestUsage(input_tokens=rec.usage["input_tokens"], output_tokens=rec.usage["output_tokens"]),
                 timestamp=datetime(2026, 1, 1, tzinfo=UTC),
             )
-        return FunctionModel(complete, profile={"context_window": self.endpoints[endpoint].get("context_window", 131072)})
+        return _ScriptedModel(complete, profile={"context_window": self.endpoints[endpoint].get("context_window", 131072)})
 
     async def embed(self, texts: list[str], *, endpoint: str) -> np.ndarray:
         """`vectors[text]` when given, else a unit vector seeded by (endpoint, text): same text, same vector."""

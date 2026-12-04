@@ -6,6 +6,7 @@ The local_only guard refuses to send local_dev text to hosted endpoints.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import tomllib
@@ -27,9 +28,10 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_VERSION = "2023-06-01"
 EMBED_BATCH = 64
 TIMEOUT = 600.0  # seconds; local models on small GPUs are slow; per endpoint: `timeout = ...`
+STREAM_TIMEOUT = {"connect": 30.0, "read": 180.0, "write": 60.0, "pool": 60.0}
 CONCURRENCY = 16  # requests in flight per endpoint; per endpoint: `concurrency = ...`
-# Attempts on 429, 5xx and connection errors, backing off 2, 4, 8, ... s (or Retry-After). A
-# timeout is not retried: the call already held its task for `timeout` seconds.
+# Attempts on 429, 5xx and connection errors, backing off 2, 4, 8, ... s (or Retry-After).
+# Streaming chat also retries stalled bodies; a non-streaming read timeout is terminal.
 RETRIES = 6
 ACCOUNT_STATUSES = (401, 402, 403)  # the key or the account, not this request: no call can succeed
 # Each adapter's stop words mapped to one vocabulary; anything else is kept as the host said it.
@@ -41,6 +43,7 @@ _FINISH = {
 }
 
 def _retry_agent_request(error: BaseException) -> bool:
+    # The transport cannot retry body reads. Let the harness handle timeouts at either phase.
     return isinstance(error, (httpx2.NetworkError, httpx2.RemoteProtocolError)) or (
         isinstance(error, httpx2.HTTPStatusError) and error.response.status_code in (429, 503)
     )
@@ -119,7 +122,7 @@ class LLMClient:
 
     def agent_http(self) -> httpx2.AsyncClient:
         if self._agent_http is None:
-            self._agent_http = httpx2.AsyncClient(transport=AsyncHTTPX2TenacityTransport(
+            transport = AsyncHTTPX2TenacityTransport(
                 {
                     "retry": retry_if_exception(_retry_agent_request),
                     "wait": wait_retry_after(wait_exponential(multiplier=2, max=60)),
@@ -128,7 +131,8 @@ class LLMClient:
                     "retry_error_callback": _agent_retry_exhausted,
                 },
                 validate_response=_check_retry_status,
-            ))
+            )
+            self._agent_http = httpx2.AsyncClient(timeout=httpx2.Timeout(**STREAM_TIMEOUT), transport=transport)
         return self._agent_http
 
     def _guard(self, name: str) -> dict[str, Any]:
@@ -165,34 +169,70 @@ class LLMClient:
         return {"Authorization": f"Bearer {key}"}
 
 
-async def _post(http: httpx.AsyncClient, url: str, headers: dict, body: dict, timeout: float) -> dict[str, Any]:
-    """POST with a slow retry on 429, 5xx and connection errors; a timeout, an account status
-    (`AccountError`) or any other status raises at once. Errors name the URL and status only,
-    never the headers (they carry the key)."""
+async def _post(
+    http: httpx.AsyncClient, url: str, headers: dict, body: dict, timeout: float | httpx.Timeout,
+    *, stream: bool = False,
+) -> dict[str, Any]:
     for attempt in range(1, RETRIES + 1):
         wait = 2.0**attempt
         try:
-            resp = await http.post(url, json=body, headers=headers, timeout=timeout)
+            async with http.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
+                status = resp.status_code
+                if status == 429 or status >= 500:
+                    if attempt == RETRIES:
+                        resp.raise_for_status()
+                    after = resp.headers.get("retry-after", "")
+                    wait = float(after) if after.replace(".", "", 1).isdigit() else wait
+                    failure = f"HTTP {status}"
+                elif status in ACCOUNT_STATUSES:
+                    raise AccountError(f"HTTP {status} from {url}")
+                elif resp.is_error:
+                    resp.raise_for_status()
+                elif stream and resp.headers.get("content-type", "").partition(";")[0].strip() != "application/json":
+                    return await _chat_stream(resp)
+                else:
+                    await resp.aread()
+                    return resp.json()
         except httpx.TransportError as e:
-            if attempt == RETRIES or isinstance(e, httpx.TimeoutException):
+            if attempt == RETRIES or (not stream and isinstance(e, httpx.TimeoutException)):
                 raise
-            log.warning("%s: %s; retry %d in %.0fs", url, type(e).__name__, attempt, wait)
-            await asyncio.sleep(wait)
-            continue
-        if resp.status_code == 429 or resp.status_code >= 500:
-            if attempt == RETRIES:
-                resp.raise_for_status()
-            after = resp.headers.get("retry-after", "")
-            wait = float(after) if after.replace(".", "", 1).isdigit() else wait
-            log.warning("%s: HTTP %d; retry %d in %.0fs", url, resp.status_code, attempt, wait)
-            await asyncio.sleep(wait)
-            continue
-        if resp.status_code in ACCOUNT_STATUSES:
-            raise AccountError(f"HTTP {resp.status_code} from {url}: {resp.text[:300]}")
-        if resp.is_error:
-            raise httpx.HTTPStatusError(f"HTTP {resp.status_code} from {url}: {resp.text[:300]}", request=resp.request, response=resp)
-        return resp.json()
+            failure = type(e).__name__
+        log.warning("%s: %s; retry %d in %.0fs", url, failure, attempt, wait)
+        await asyncio.sleep(wait)
     raise AssertionError("unreachable")
+
+
+async def _chat_stream(resp: httpx.Response) -> dict[str, Any]:
+    # Reassemble the JSON response shape so both formats share reasoning and usage extraction.
+    content, reasoning = [], []
+    finish = ""
+    done = False
+    data: dict[str, Any] = {}
+    async for line in resp.aiter_lines():
+        if not line.startswith("data:") or not (payload := line[5:].strip()):
+            continue
+        if payload == "[DONE]":
+            done = True
+            break
+        chunk = json.loads(payload)
+        if error := chunk.get("error"):
+            raise ValueError(f"Streaming chat error: {str(error)[:300]}")
+        for key in ("model", "system_fingerprint", "usage"):
+            if chunk.get(key):
+                data[key] = chunk[key]
+        if choices := chunk.get("choices"):
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+            content.append(delta.get("content") or "")
+            reasoning.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
+            finish = choice.get("finish_reason") or finish
+    if not (done or finish):
+        raise httpx.RemoteProtocolError("chat stream ended without a finish reason or [DONE]", request=resp.request)
+    data["choices"] = [{
+        "message": {"content": "".join(content), "reasoning_content": "".join(reasoning)},
+        "finish_reason": finish,
+    }]
+    return data
 
 
 def split_reasoning(content: str, reasoning: str = "") -> tuple[str, str]:
@@ -223,7 +263,11 @@ async def _openai_compat(http, ep, headers, messages, temperature, max_tokens) -
         "max_tokens": max_tokens,
     }
     body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
-    data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, ep.get("timeout", TIMEOUT))
+    body["stream"] = True
+    if body.setdefault("stream_options", {"include_usage": True}) is None:
+        del body["stream_options"]
+    timeout = ep.get("timeout", httpx.Timeout(**STREAM_TIMEOUT))
+    data = await _post(http, ep["base_url"].rstrip("/") + "/chat/completions", headers, body, timeout, stream=True)
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0].get("message"), dict):
         raise ValueError(f"{ep['model']}: response has no message: {str(data)[:300]}")
