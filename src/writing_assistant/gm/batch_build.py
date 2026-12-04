@@ -357,9 +357,8 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
 
     task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
-    if skill_text:
-        base = task.payload["actors"]["writer"]["brief"]
-        task.payload["actors"]["writer"]["brief"] = f"{base}\n\n{skill_text}" if base else skill_text
+    # Offline generator GM runs on "" (or pure --skills); Inkling's perturbed brief is stamped on export.
+    task.payload["actors"]["writer"]["brief"] = skill_text
     def save() -> None:
         with lib.writing(world) as store:
             situate(store, services, task.suite, task.kind, task.payload, world, name=source)
@@ -424,6 +423,17 @@ def _proposal_slots(world: str) -> list[str]:
     return [f"{world}/proposed-{i + 1}" for i in range(len(KINDS))]
 
 
+def _export_row(row: dict, world: str) -> dict:
+    """Stamp Inkling's per-world perturbed brief on exported build_world rows (never generator --skills)."""
+    if row.get("kind") != "build_world":
+        return row
+    out = json.loads(json.dumps(row))
+    prime_seed = (out.get("payload", {}).get("prime") or {}).get("seed")
+    key = str(prime_seed) if prime_seed is not None else world
+    out["payload"]["actors"]["writer"]["brief"] = pick_brief("build_world", key)
+    return out
+
+
 def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Path) -> None:
     """Rebuild the export from the library so a rerun never duplicates a row."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -434,7 +444,7 @@ def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Pa
         if world not in completed:
             continue
         with lib.open(world) as store, store.reading():
-            append_jsonl(tmp, (store.load(name).state["task"] for name in
+            append_jsonl(tmp, (_export_row(store.load(name).state["task"], world) for name in
                                [f"{world}/build_world", *_proposal_slots(world)] if store.is_closed(name)))
     tmp.replace(path)
 
