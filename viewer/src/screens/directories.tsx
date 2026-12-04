@@ -5,7 +5,7 @@ import { useDeferredValue, useState } from "react"
 import { ErrorTarget, GateBadge, Page, Pending, SummaryPage } from "@/components/summary-ui"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { errorsQuery, type ErrorIssue, type SummaryError } from "@/lib/api"
@@ -141,9 +141,9 @@ function IssueRow({ issue, now }: { issue: ErrorIssue; now: number }) {
   const latest = issue.places[0].error
   return (
     <li>
-      <Sheet>
-        <SheetTrigger asChild>
-          <button type="button" className="grid w-full min-w-0 cursor-pointer grid-cols-[3.25rem_minmax(0,1fr)_auto] items-baseline gap-x-3 px-3 py-2.5 text-left text-sm hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none">
+      <Popover>
+        <PopoverTrigger asChild>
+          <button type="button" className="grid w-full min-w-0 cursor-pointer grid-cols-[3.25rem_minmax(0,1fr)_auto] items-baseline gap-x-3 px-3 py-2.5 text-left text-sm hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none data-[state=open]:bg-muted/60">
             <span className="text-right font-mono font-semibold tabular-nums">{issue.count > 1 && `×${issue.count}`}</span>
             <span className="min-w-0">
               <span className="block truncate" title={latest.summary}>{latest.summary}</span>
@@ -151,35 +151,30 @@ function IssueRow({ issue, now }: { issue: ErrorIssue; now: number }) {
             </span>
             <time dateTime={latest.at ?? undefined} title={latest.at ?? undefined} className="text-xs whitespace-nowrap text-muted-foreground">{relativeTime(latest.at, now)}</time>
           </button>
-        </SheetTrigger>
-        <SheetContent className="overflow-y-auto sm:max-w-xl">
-          <SheetHeader>
-            <SheetTitle className="wrap-anywhere">{latest.summary}</SheetTitle>
-            <SheetDescription>
-              {latest.phase} · {issue.count === 1 ? "once" : `${issue.count} times`}
-              {issue.places.length > 1 && ` in ${issue.places.length} places`} · last {relativeTime(latest.at, now)}
-              {issue.count > 1 && issue.first_at !== latest.at && `, first ${relativeTime(issue.first_at, now)}`}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="space-y-5 px-4 pb-6">
-            <ul className="divide-y rounded-md border">
-              {issue.places.map(({ error, count }) => (
-                <li key={error.id}>
-                  <ErrorTarget error={error} className="flex items-baseline gap-3 px-3 py-2 text-sm hover:bg-muted/60">
-                    <span className="min-w-0 flex-1 truncate font-medium">{placeName(error)}</span>
-                    {count > 1 && <span className="font-mono text-xs tabular-nums text-muted-foreground">×{count}</span>}
-                    <span className="text-xs whitespace-nowrap text-muted-foreground">{relativeTime(error.at, now)}</span>
-                  </ErrorTarget>
-                </li>
-              ))}
-            </ul>
-            <section className="space-y-1.5">
-              <h3 className="text-xs text-muted-foreground">Latest, in {placeName(latest)}</h3>
-              <pre className="rounded-md bg-muted/60 p-3 text-xs whitespace-pre-wrap wrap-anywhere">{latest.detail}</pre>
-            </section>
-          </div>
-        </SheetContent>
-      </Sheet>
+        </PopoverTrigger>
+        <PopoverContent align="start" sideOffset={2} collisionPadding={16}
+          className="max-h-[min(30rem,var(--radix-popover-content-available-height))] w-[min(var(--radix-popover-trigger-width),40rem)] space-y-3 overflow-y-auto p-3">
+          <p className="text-xs text-muted-foreground">
+            {latest.phase} · {issue.count === 1 ? "once" : `${issue.count} times`}
+            {issue.places.length > 1 && ` in ${issue.places.length} places`} · last {relativeTime(latest.at, now)}
+            {issue.count > 1 && issue.first_at !== latest.at && `, first ${relativeTime(issue.first_at, now)}`}
+          </p>
+          <ul className="divide-y rounded-md border">
+            {issue.places.map(({ error, count }) => (
+              <li key={error.id}>
+                <ErrorTarget error={error} className="flex items-baseline gap-3 px-3 py-1.5 text-sm hover:bg-muted/60">
+                  <span className="min-w-0 flex-1 truncate font-medium">{placeName(error)}</span>
+                  {count > 1 && <span className="font-mono text-xs tabular-nums text-muted-foreground">×{count}</span>}
+                  <span className="text-xs whitespace-nowrap text-muted-foreground">{relativeTime(error.at, now)}</span>
+                </ErrorTarget>
+              </li>
+            ))}
+          </ul>
+          {latest.detail.trim() !== latest.summary.trim() && (
+            <pre className="rounded-md bg-muted/60 p-2.5 text-xs whitespace-pre-wrap wrap-anywhere">{latest.detail}</pre>
+          )}
+        </PopoverContent>
+      </Popover>
     </li>
   )
 }
