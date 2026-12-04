@@ -103,6 +103,9 @@
 # [workspace.docs]
 # path = "./docs"
 
+[workspace.repos]
+path="../.."
+
 # -- Environment variables passed to spawned harnesses -----------------------
 # Flat key-value string map. Applied to every spawn from this project.
 # Keys from meridian.local.toml override meridian.toml; project overrides user.
