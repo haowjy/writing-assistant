@@ -2,13 +2,13 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { useDeferredValue, useState } from "react"
 
-import { ErrorTarget, GateBadge, Page, Pending, SummaryPage, actionClass } from "@/components/summary-ui"
+import { ErrorTarget, GateBadge, Page, Pending, RepeatBadge, SummaryPage, actionClass } from "@/components/summary-ui"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { errorsQuery, type SummaryError } from "@/lib/api"
-import { relativeTime } from "@/lib/view"
+import { collapseRepeats, relativeTime } from "@/lib/view"
 import { worldsRoute } from "@/router"
 
 const selectClass = "h-9 max-w-full rounded-md border bg-background px-2 text-sm"
@@ -103,7 +103,7 @@ export function ErrorsScreen() {
       {!data ? <Pending what="the errors" error={error} retry={() => void refetch()} /> : data.errors.length ? (
         <>
           <ul className="divide-y rounded-lg border bg-card">
-            {data.errors.map((error) => <ErrorRow error={error} key={error.id} now={dataUpdatedAt} />)}
+            {collapseRepeats(data.errors).map(({ error, count }) => <ErrorRow error={error} count={count} key={error.id} now={dataUpdatedAt} />)}
           </ul>
           {data.errors.length < data.total && (
             <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + PAGE)}>
@@ -120,13 +120,16 @@ export function ErrorsScreen() {
   )
 }
 
-function ErrorRow({ error, now }: { error: SummaryError; now: number }) {
+function ErrorRow({ error, count, now }: { error: SummaryError; count: number; now: number }) {
   return (
     <li className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 p-3 text-sm">
       <ErrorTarget error={error} className="min-w-0 wrap-anywhere rounded-sm font-medium hover:underline">
         {error.world ?? error.run ?? error.source} <span className="font-normal text-muted-foreground">· {error.phase}</span>
       </ErrorTarget>
-      <time dateTime={error.at ?? undefined} title={error.at ?? undefined} className="text-xs text-muted-foreground">{relativeTime(error.at, now)}</time>
+      <span className="flex items-center gap-2">
+        {count > 1 && <RepeatBadge count={count} />}
+        <time dateTime={error.at ?? undefined} title={error.at ?? undefined} className="text-xs text-muted-foreground">{relativeTime(error.at, now)}</time>
+      </span>
       <p className="min-w-0 wrap-anywhere text-muted-foreground">{error.summary}</p>
       <Sheet>
         <SheetTrigger asChild><Button variant="ghost" size="xs">Details</Button></SheetTrigger>
@@ -137,7 +140,9 @@ function ErrorRow({ error, now }: { error: SummaryError; now: number }) {
           </SheetHeader>
           <div className="space-y-4 p-4">
             <pre className="whitespace-pre-wrap wrap-anywhere text-sm">{error.detail}</pre>
-            <ErrorTarget error={error} className={actionClass}>Inspect {error.world ? "world" : "training run"} →</ErrorTarget>
+            {(error.world || error.run) && (
+              <ErrorTarget error={error} className={actionClass}>{error.world ? `Open ${error.world} →` : `Open run ${error.run} →`}</ErrorTarget>
+            )}
           </div>
         </SheetContent>
       </Sheet>

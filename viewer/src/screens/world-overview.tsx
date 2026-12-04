@@ -33,7 +33,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
@@ -62,6 +61,7 @@ import {
   statusLabel,
   unscoredLabel,
   unscoredProblems,
+  worldStateView,
 } from "@/screens/world/utils"
 import { WorldStateRail } from "@/screens/world/world-graph"
 import { WorldTopBar } from "@/screens/world/world-topbar"
@@ -339,6 +339,13 @@ function CapabilityScoreCell({ cell }: { cell: CapabilityCell | null }) {
   )
 }
 
+const SPLIT_INFO: Record<string, string> = {
+  train: "Training split: rollouts here are training data.",
+  dev: "Dev split: used to iterate and choose between ideas.",
+  test: "Held-out test split: never used to choose anything.",
+  local_dev: "Personal text: never synced, exported or sent to a non-local endpoint.",
+}
+
 export function WorldOverview({
   worldName,
   search,
@@ -360,29 +367,17 @@ export function WorldOverview({
   const [filter, setFilter] = useState<StatusFilter>("all")
   const [rubricOpen, setRubricOpen] = useState<string | null>(null)
 
-  const states = useMemo(() => data?.states ?? [], [data])
-
-  const activeState = useMemo(() => {
-    if (!states.length) return null
-    if (search.state) {
-      const exact = states.find((s) => s.ep_id === search.state)
-      if (exact) return exact
-    }
-    return states[0]
-  }, [states, search.state])
-
-  const activeStateId = activeState?.ep_id ?? data?.root?.ep_id ?? undefined
+  const {
+    states,
+    active: activeState,
+    activeId: activeStateId,
+    situations: activeSituations,
+  } = useMemo(() => worldStateView(data, search.state), [data, search.state])
 
   const lineage = useMemo(
     () => stateLineage(activeStateId, states),
     [activeStateId, states],
   )
-
-  const activeSituations = useMemo(() => {
-    if (!data) return []
-    if (!activeStateId || states.length <= 1) return data.situations
-    return data.situations.filter((s) => s.parent_ep === activeStateId)
-  }, [data, activeStateId, states.length])
 
   const viewingStartKbSituation = useMemo(
     () => (search.kb ? data?.situations.find((s) => s.name === search.kb) ?? null : null),
@@ -514,8 +509,6 @@ export function WorldOverview({
     })
   }
 
-  const stateFileCount = activeState?.files_count ?? data?.root?.files.length ?? 0
-
   const lineageText = useMemo(() => {
     if (!data || lineage.length === 0) return "Initial state"
     return lineage
@@ -523,8 +516,13 @@ export function WorldOverview({
       .join(" › ")
   }, [data, lineage])
 
+  const failed = Boolean(error) || Boolean(data && !data.root && data.situations.length === 0 &&
+    (data.status === "error" || summaryWorld?.status === "error"))
+  // The file tree and the file reader scroll on their own; everything else scrolls `main`.
+  const filesView = activeTab === "kb" && !failed && Boolean(data)
+
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       <WorldTopBar
         left={
           <>
@@ -561,11 +559,7 @@ export function WorldOverview({
                     {data.split}
                   </Badge>
                 </TooltipTrigger>
-                <TooltipContent>
-                  {data.split === "dev"
-                    ? "Development split used for iteration, not held-out evaluation."
-                    : "Evaluation split for this world."}
-                </TooltipContent>
+                <TooltipContent>{SPLIT_INFO[data.split] ?? `Split ${data.split}.`}</TooltipContent>
               </Tooltip>
             )}
 
@@ -642,6 +636,27 @@ export function WorldOverview({
         }
         right={
           <>
+            {activeTab === "situations" && filterCounts.all > 0 && (
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                spacing={0}
+                value={filter}
+                onValueChange={(v) => v && setFilter(v as StatusFilter)}
+                aria-label="Filter situations"
+              >
+                <ToggleGroupItem value="all" className="h-7 px-2 text-xs tabular-nums">
+                  All {filterCounts.all}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="cutoff" className="h-7 px-2 text-xs tabular-nums">
+                  Cut off {filterCounts.cutoff}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="judge_err" className="h-7 px-2 text-xs tabular-nums">
+                  Judge failures {filterCounts.judgeErr}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            )}
             {sharedEndpoint && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -689,9 +704,9 @@ export function WorldOverview({
           />
         )}
 
-        <main className="min-w-0 flex-1">
-          <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-5 px-4 py-4">
-            {error || (data && !data.root && data.situations.length === 0 && (data.status === "error" || summaryWorld?.status === "error")) ? (
+        <main className={filesView ? "flex min-h-0 min-w-0 flex-1 flex-col" : "min-h-0 min-w-0 flex-1 overflow-y-auto"}>
+          <div className={`mx-auto flex w-full max-w-[1380px] flex-col px-4 py-4 ${filesView ? "h-full min-h-0 gap-3" : "gap-5"}`}>
+            {failed ? (
               <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5">
@@ -791,44 +806,6 @@ export function WorldOverview({
                     )}
                   </div>
                 )}
-                {/* State-level tabs + compact right-aligned filter */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b">
-                  <Tabs value={activeTab} onValueChange={(v) => selectTab(v as WorldViewTab)}>
-                    <TabsList variant="line" aria-label="World state sections" className="h-9">
-                      <TabsTrigger value="situations" className="px-3 text-sm">
-                        Situations ({activeSituations.length})
-                      </TabsTrigger>
-                      <TabsTrigger value="kb" className="px-3 text-sm">
-                        KB at this state ({stateFileCount} {stateFileCount === 1 ? "file" : "files"})
-                      </TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-
-                  {activeTab === "situations" && filterCounts.all > 0 && (
-                    <div className="pb-1.5">
-                      <ToggleGroup
-                        type="single"
-                        variant="outline"
-                        size="sm"
-                        spacing={0}
-                        value={filter}
-                        onValueChange={(v) => v && setFilter(v as StatusFilter)}
-                        aria-label="Filter situations"
-                      >
-                        <ToggleGroupItem value="all" className="h-6 px-2 text-xs tabular-nums">
-                          All {filterCounts.all}
-                        </ToggleGroupItem>
-                        <ToggleGroupItem value="cutoff" className="h-6 px-2 text-xs tabular-nums">
-                          Cut off {filterCounts.cutoff}
-                        </ToggleGroupItem>
-                        <ToggleGroupItem value="judge_err" className="h-6 px-2 text-xs tabular-nums">
-                          Judge failures {filterCounts.judgeErr}
-                        </ToggleGroupItem>
-                      </ToggleGroup>
-                    </div>
-                  )}
-                </div>
-
                 {activeTab === "situations" ? (
                   activeSituations.length === 0 ? (
                     <Empty className="border">
@@ -1112,7 +1089,7 @@ export function WorldOverview({
                     </>
                   )
                 ) : (
-                  <div className="space-y-3">
+                  <div className="flex min-h-0 flex-1 flex-col gap-3">
                     {viewingStartKbSituation && (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
                         <span>

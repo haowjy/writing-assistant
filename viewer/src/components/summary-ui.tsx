@@ -60,6 +60,15 @@ export function ErrorTarget({ error, children, className }: { error: SummaryErro
   return <span className={className}>{children}</span>
 }
 
+/** How many times in a row the same error was logged. */
+export function RepeatBadge({ count }: { count: number }) {
+  return (
+    <Badge variant="secondary" className="shrink-0 font-mono tabular-nums" title={`Logged ${count} times in a row`}>
+      ×{count}
+    </Badge>
+  )
+}
+
 export function WandbLink({ url }: { url: string }) {
   return <a className={actionClass} href={url} target="_blank" rel="noreferrer">W&amp;B ↗</a>
 }

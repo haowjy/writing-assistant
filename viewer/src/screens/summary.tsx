@@ -1,14 +1,14 @@
 import { Link } from "@tanstack/react-router"
 import { useState, type ReactNode } from "react"
 
-import { ErrorTarget, GateBadge, RolloutLink, SummaryPage, WandbLink, actionClass, rowClass } from "@/components/summary-ui"
+import { ErrorTarget, GateBadge, RepeatBadge, RolloutLink, SummaryPage, WandbLink, actionClass, rowClass } from "@/components/summary-ui"
 import { SparklineChart } from "@/components/training-chart"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { SummaryResponse } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { fmt, relativeTime, rolloutTitle } from "@/lib/view"
+import { collapseRepeats, fmt, relativeTime, rolloutTitle } from "@/lib/view"
 
 export function SummaryDashboard() {
   return <SummaryPage title="Dashboard">{(data, updatedAt) => <Dashboard data={data} now={updatedAt} />}</SummaryPage>
@@ -55,10 +55,10 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
           <span className="text-xs sm:text-sm">loss {fmt(latest.loss)} · reward {fmt(latest.reward)}</span> : run ? "No steps" : "Idle"} />
       </dl>
       <div className="grid gap-2.5 sm:gap-4 md:grid-cols-2">
-        <Panel title="Training & Rollout" action={
+        <Panel title="Training" action={
           <div className="flex items-center gap-3">
             {data.wandb_url && <WandbLink url={data.wandb_url} />}
-            {run && <Button size="sm" variant="outline" asChild><Link to="/training">Full curves</Link></Button>}
+            {run && <Button size="sm" variant="outline" asChild><Link to="/training">Training curves →</Link></Button>}
           </div>
         }>
           {run ? (
@@ -83,18 +83,19 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
             </>
           ) : <p className="py-2 text-sm text-muted-foreground">No training log attached. Start with <code className="font-mono">--train PATH</code> to see live metrics.</p>}
         </Panel>
-        <Panel title="Recent Errors" action={counts.errors_total > 0 &&
-          <Link to="/errors" className={actionClass}>View all {counts.errors_total} →</Link>
+        <Panel title="Recent errors" action={counts.errors_total > 0 &&
+          <Link to="/errors" className={actionClass}>All {counts.errors_total} errors →</Link>
         }>
           {data.recent_errors.length ? (
             <ul className="divide-y">
-              {data.recent_errors.slice(0, 3).map((error) => (
+              {collapseRepeats(data.recent_errors).slice(0, 3).map(({ error, count }) => (
                 <li key={error.id} className="max-sm:[&:not(:first-child)]:hidden">
                   <ErrorTarget error={error} className={rowClass}>
                     <span className="min-w-0 flex-1 truncate" title={error.summary}>
                       <span className="font-medium">{error.world ?? error.run ?? error.source}</span>
                       <span className="text-muted-foreground"> · {error.phase} · {error.summary}</span>
                     </span>
+                    {count > 1 && <RepeatBadge count={count} />}
                     <span className="shrink-0 text-xs text-muted-foreground">{relativeTime(error.at, now)}</span>
                   </ErrorTarget>
                 </li>
@@ -102,7 +103,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
             </ul>
           ) : <p className="py-2 text-sm text-muted-foreground">All clear</p>}
         </Panel>
-        <Panel title="Worlds Summary" action={<Link to="/worlds" className={actionClass}>All {counts.worlds_total} worlds →</Link>}>
+        <Panel title="Worlds" action={<Link to="/worlds" className={actionClass}>All {counts.worlds_total} worlds →</Link>}>
           {data.batches.length > 0 && (
             <div className="overflow-x-auto pb-1">
               <ToggleGroup type="single" variant="outline" size="sm" value={batch} onValueChange={setBatch} aria-label="Filter recent worlds by batch">
@@ -132,7 +133,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
             </ul>
           ) : <p className="py-2 text-sm text-muted-foreground">No worlds in this library yet.</p>}
         </Panel>
-        <Panel title="Latest Rollouts & Exports">
+        <Panel title="Latest rollouts">
           {data.latest_rollouts.length ? (
             <ul aria-label="Latest rollouts" className="divide-y max-sm:max-h-9 max-sm:overflow-y-auto">
               {data.latest_rollouts.map((rollout) => (

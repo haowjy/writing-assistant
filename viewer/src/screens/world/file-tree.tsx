@@ -1,4 +1,4 @@
-import { ChevronRight, FileText, Folder, FolderOpen, LockKeyhole } from "lucide-react"
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, LockKeyhole } from "lucide-react"
 import { memo, useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -124,6 +124,7 @@ export function WorkspaceFilePicker<T extends FileEntry>({
         <Button variant="outline" size="sm" className="shrink-0 text-sm">
           <FolderOpen aria-hidden="true" />
           {label}
+          <ChevronDown className="text-muted-foreground" aria-hidden="true" />
         </Button>
       </PopoverTrigger>
       <PopoverContent

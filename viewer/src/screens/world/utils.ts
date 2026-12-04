@@ -11,6 +11,13 @@ import type {
 } from "@/lib/api"
 import { readable } from "@/lib/view"
 
+/** A key typed into a field is text, not a shortcut. */
+export function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable
+}
+
 export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
 }
@@ -87,6 +94,17 @@ export function stateLabel(state: WorldState, world?: World): string {
     }
   }
   return state.ep_id.split("/").at(-1) ?? state.ep_id
+}
+
+/** The KB state a view shows (the requested one, else the built world's, else the first),
+ * with its situations and file count. */
+export function worldStateView(world: World | undefined, stateId?: string) {
+  const states = world?.states ?? []
+  const active = states.find((s) => s.ep_id === (stateId ?? world?.build_rollout)) ?? states[0] ?? null
+  const activeId = active?.ep_id ?? world?.root?.ep_id ?? undefined
+  const situations = !world ? [] : !activeId || states.length <= 1 ? world.situations
+    : world.situations.filter((s) => s.parent_ep === activeId)
+  return { states, active, activeId, situations, fileCount: active?.files_count ?? world?.root?.files.length ?? 0 }
 }
 
 /** Ancestor chain from root down to `activeStateId` (inclusive). */

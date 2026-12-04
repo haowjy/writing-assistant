@@ -169,7 +169,7 @@ export function TrajectoryTimeline({
   const situationGoal = family.description && !compact ? family.description : null
 
   return (
-    <div className={compact ? "space-y-3 p-3" : "space-y-3.5 px-5 py-4"}>
+    <div className={`mx-auto w-full max-w-[72ch] ${compact ? "space-y-3 p-3" : "space-y-3.5 px-5 py-4"}`}>
       {/* Single 32px alert strip ONLY when a rollout failed or was cut off */}
       {episode.status !== "completed" && (
         <div

@@ -1,5 +1,6 @@
 // Zero-dependency, XSS-safe React Markdown renderer (no dangerouslySetInnerHTML).
 // Uses Source Serif 4 automatically for manuscript/ files and clean sans for KB/outline/chat.
+// File text is capped and centred here; chat text fills its turn card, whose list caps the width.
 import { Fragment, type ReactNode } from "react"
 
 type Block =
@@ -281,12 +282,12 @@ export function MarkdownView({
 
   const proseClass =
     resolvedVariant === "manuscript"
-      ? "max-w-[66ch] space-y-3.5 font-serif text-[15px] leading-[1.75] text-foreground/95"
+      ? "mx-auto max-w-[66ch] space-y-3.5 font-serif text-[15px] leading-[1.75] text-foreground/95"
       : resolvedVariant === "chat"
-        ? "max-w-[70ch] space-y-2.5 text-sm leading-[1.65] text-foreground/95"
+        ? "space-y-2.5 text-sm leading-[1.65] text-foreground/95"
         : resolvedVariant === "compact"
           ? "max-w-[70ch] space-y-1.5 text-sm leading-relaxed text-muted-foreground"
-          : "max-w-[70ch] space-y-3 text-sm leading-[1.65] text-foreground/90"
+          : "mx-auto max-w-[70ch] space-y-3 text-sm leading-[1.65] text-foreground/90"
   const listSpacing = resolvedVariant === "compact" ? "space-y-0.5 pl-4" : "space-y-1.5 pl-5"
 
   return (

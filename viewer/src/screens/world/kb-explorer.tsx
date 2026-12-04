@@ -74,7 +74,7 @@ export function KBExplorer({
   }
 
   return (
-    <div className="flex min-h-[calc(100vh-11rem)] flex-col overflow-hidden rounded-lg border bg-card md:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-card md:flex-row">
       {/* Left folder tree */}
       <aside
         aria-label="KB files"

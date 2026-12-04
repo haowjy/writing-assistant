@@ -11,6 +11,7 @@ import {
   Scale,
 } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { useDefaultLayout } from "react-resizable-panels"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -42,22 +43,24 @@ import {
   situationHeadline,
   statusDotClass,
   statusLabel,
+  isTypingTarget,
   taskTitle,
 } from "@/screens/world/utils"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 const narrow = window.matchMedia("(max-width: 767px)")
+// Wide enough to dock Details beside the rollout without squeezing the files pane.
+const wide = window.matchMedia("(min-width: 1800px)")
 
-function watchWidth(onChange: () => void) {
-  narrow.addEventListener("change", onChange)
-  return () => narrow.removeEventListener("change", onChange)
-}
-
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable
+function useMedia(query: MediaQueryList): boolean {
+  return useSyncExternalStore(
+    useCallback((onChange) => {
+      query.addEventListener("change", onChange)
+      return () => query.removeEventListener("change", onChange)
+    }, [query]),
+    () => query.matches,
+  )
 }
 
 export function WorldWorkbench({
@@ -74,7 +77,8 @@ export function WorldWorkbench({
   judges?: string
 }) {
   const navigate = useNavigate({ from: FROM })
-  const stacked = useSyncExternalStore(watchWidth, () => narrow.matches)
+  const stacked = useMedia(narrow)
+  const dockable = useMedia(wide) && !stacked
   const { data: family, isPending, error } = useQuery(rolloutQuery(worldName, ep, judges))
 
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
@@ -82,6 +86,12 @@ export function WorldWorkbench({
   const [showThinking, setShowThinking] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("run")
+  const docked = dockable && detailsOpen
+  const split = useDefaultLayout({
+    id: stacked ? "rollout-split-stacked" : "rollout-split",
+    storage: localStorage,
+    panelIds: docked ? ["rollout-conversation", "rollout-right", "rollout-details"] : ["rollout-conversation", "rollout-right"],
+  })
 
   const episode = family?.episodes[0]
   const actorLens = search.actor
@@ -167,14 +177,15 @@ export function WorldWorkbench({
     })
   }
 
-  // Keyboard shortcuts: j/k or ]/[ step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
+  // Keyboard shortcuts: j/k step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
+  // ([ belongs to World Detail: it hides the section nav.)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return
-      if ((e.key === "j" || e.key === "]") && currentIdx >= 0 && currentIdx < siblings.length - 1) {
+      if (e.key === "j" && currentIdx >= 0 && currentIdx < siblings.length - 1) {
         e.preventDefault()
         goRollout(siblings[currentIdx + 1].ep_id)
-      } else if ((e.key === "k" || e.key === "[") && currentIdx > 0) {
+      } else if (e.key === "k" && currentIdx > 0) {
         e.preventDefault()
         goRollout(siblings[currentIdx - 1].ep_id)
       } else if (e.key === "t") {
@@ -236,6 +247,24 @@ export function WorldWorkbench({
     el.classList.add("ring-2", "ring-ring")
     window.setTimeout(() => el.classList.remove("ring-2", "ring-ring"), 1500)
   }
+
+  const details = (dock: boolean) => family && episode && (
+    <DetailsSidebar
+      key={`details-${ep}`}
+      docked={dock}
+      open={detailsOpen}
+      onOpenChange={setDetailsOpen}
+      worldName={worldName}
+      epId={ep}
+      gate={ep === world?.build_rollout ? world.gate : undefined}
+      family={family}
+      episode={episode}
+      activeTab={detailsTab}
+      onTabChange={setDetailsTab}
+      selectedCallIdx={selectedCallIdx}
+      onSelectCallIdx={setSelectedCallIdx}
+    />
+  )
 
   const pillSituation = situation ?? (family ? {
     kind: family.kind,
@@ -447,9 +476,19 @@ export function WorldWorkbench({
           </div>
         ) : (
           <>
-            <ResizablePanelGroup orientation={stacked ? "vertical" : "horizontal"} className="min-w-0 flex-1">
-              {/* Left pane: Normal Conversation */}
-              <ResizablePanel id="rollout-conversation" defaultSize="52%" minSize="30%">
+            <ResizablePanelGroup
+              orientation={stacked ? "vertical" : "horizontal"}
+              className="min-w-0 flex-1"
+              defaultLayout={split.defaultLayout}
+              onLayoutChanged={split.onLayoutChanged}
+            >
+              {/* Left pane: the conversation, sized to its text column; the files pane takes the rest */}
+              <ResizablePanel
+                id="rollout-conversation"
+                defaultSize="50%"
+                minSize={stacked ? "20%" : "24rem"}
+                maxSize={stacked ? undefined : "52rem"}
+              >
                 <section aria-labelledby="conversation-heading" className="flex h-full min-h-0 flex-col">
                   <h2 id="conversation-heading" className="flex h-9 shrink-0 items-center border-b px-4 text-xs font-semibold">Conversation</h2>
                   <div className="min-h-0 flex-1 overflow-y-auto">
@@ -471,7 +510,7 @@ export function WorldWorkbench({
               <ResizableHandle withHandle />
 
               {/* Right pane: Final KB | Judging */}
-              <ResizablePanel id="rollout-right" defaultSize="48%" minSize="26%">
+              <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "26rem"}>
                 <Tabs
                   value={activeTab}
                   onValueChange={(v) =>
@@ -542,22 +581,18 @@ export function WorldWorkbench({
                   </TabsContent>
                 </Tabs>
               </ResizablePanel>
+
+              {docked && (
+                <>
+                  <ResizableHandle withHandle />
+                  <ResizablePanel id="rollout-details" defaultSize="28rem" minSize="22rem" maxSize="40rem">
+                    {details(true)}
+                  </ResizablePanel>
+                </>
+              )}
             </ResizablePanelGroup>
 
-            <DetailsSidebar
-              key={`details-${ep}`}
-              open={detailsOpen}
-              onOpenChange={setDetailsOpen}
-              worldName={worldName}
-              epId={ep}
-              gate={ep === world?.build_rollout ? world.gate : undefined}
-              family={family}
-              episode={episode}
-              activeTab={detailsTab}
-              onTabChange={setDetailsTab}
-              selectedCallIdx={selectedCallIdx}
-              onSelectCallIdx={setSelectedCallIdx}
-            />
+            {!dockable && details(false)}
           </>
         )}
       </div>

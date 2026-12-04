@@ -1,4 +1,4 @@
-import type { SummaryRollout } from "@/lib/api"
+import type { SummaryError, SummaryRollout } from "@/lib/api"
 
 // Labels and number formatting every screen shares.
 export function readable(value: string) {
@@ -39,4 +39,16 @@ export function relativeTime(at: string | null, now: number): string {
 
 export function rolloutTitle(rollout: SummaryRollout) {
   return rollout.situation === "build_world" ? "Build" : rollout.situation
+}
+
+/** Back-to-back errors with the same world, phase and summary, as one row (the latest) and a count. */
+export function collapseRepeats(errors: SummaryError[]): { error: SummaryError; count: number }[] {
+  const rows: { error: SummaryError; count: number }[] = []
+  for (const error of errors) {
+    const last = rows.at(-1)?.error
+    if (last && last.world === error.world && last.run === error.run && last.phase === error.phase && last.summary === error.summary) {
+      rows[rows.length - 1].count += 1
+    } else rows.push({ error, count: 1 })
+  }
+  return rows
 }

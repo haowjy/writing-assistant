@@ -101,25 +101,42 @@ export function FinalKbPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Selected file header + Read / Diff / Raw switch */}
+      {/* One row: file picker, the open file's path and status, Read / Diff / Raw, copy */}
       {activeFile && (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs">
-            <div className="flex min-w-0 items-center gap-2">
+          <div className="flex items-center gap-2 border-b px-2 py-1.5 text-xs">
+            <WorkspaceFilePicker
+              label={`${files.length} ${files.length === 1 ? "file" : "files"}`}
+              files={files}
+              activePath={activeFile.path}
+              onSelect={onSelectPath}
+              metadata={(file) => {
+                const allowed = workspace.readable_by[file.path]
+                return {
+                  locked: Boolean(actorLens && allowed && !allowed.includes(actorLens)),
+                  status: file.status === "created" ? "new" : file.status === "modified" ? "edited"
+                    : file.status === "deleted" ? "deleted" : undefined,
+                  text: file.content,
+                }
+              }}
+            />
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
               {activeFile.status === "created" ? (
-                <FilePlus2 className="size-4 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                <FilePlus2 className="size-4 shrink-0 max-sm:hidden text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
               ) : activeFile.status === "modified" ? (
-                <FilePenLine className="size-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                <FilePenLine className="size-4 shrink-0 max-sm:hidden text-amber-700 dark:text-amber-400" aria-hidden="true" />
               ) : activeFile.status === "deleted" ? (
-                <FileMinus2 className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+                <FileMinus2 className="size-4 shrink-0 max-sm:hidden text-destructive" aria-hidden="true" />
               ) : (
-                <FileCode2 className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <FileCode2 className="size-4 shrink-0 max-sm:hidden text-muted-foreground" aria-hidden="true" />
               )}
-              <span className="min-w-0 wrap-anywhere font-mono text-sm font-medium">{activeFile.path}</span>
+              <span className="min-w-0 truncate font-mono text-sm font-medium" title={activeFile.path} dir="rtl">
+                <bdi>{activeFile.path}</bdi>
+              </span>
               {activeFile.status === "created" && (
                 <Badge
                   variant="outline"
-                  className="min-h-5 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-xs text-emerald-700 dark:text-emerald-400"
+                  className="min-h-5 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-xs text-emerald-700 dark:text-emerald-400"
                 >
                   new
                 </Badge>
@@ -127,16 +144,16 @@ export function FinalKbPane({
               {activeFile.status === "modified" && (
                 <Badge
                   variant="outline"
-                  className="min-h-5 border-amber-500/30 bg-amber-500/10 px-1.5 text-xs text-amber-700 dark:text-amber-400"
+                  className="min-h-5 shrink-0 border-amber-500/30 bg-amber-500/10 px-1.5 text-xs text-amber-700 dark:text-amber-400"
                 >
                   edited{activeFile.rev ? ` · ${activeFile.rev} ${activeFile.rev === 1 ? "save" : "saves"}` : ""}
                 </Badge>
               )}
-              {activeFile.status === "deleted" && <Badge variant="destructive" className="min-h-5 px-1.5 text-xs">Deleted</Badge>}
+              {activeFile.status === "deleted" && <Badge variant="destructive" className="min-h-5 shrink-0 px-1.5 text-xs">Deleted</Badge>}
               {activeFile.readCount > 0 && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <span className="inline-flex cursor-help items-center gap-0.5 text-xs text-muted-foreground tabular-nums">
+                    <span className="inline-flex shrink-0 cursor-help items-center gap-0.5 text-xs text-muted-foreground tabular-nums">
                       <Eye className="size-3" aria-hidden="true" />
                       {activeFile.readCount}
                     </span>
@@ -147,69 +164,58 @@ export function FinalKbPane({
                 </Tooltip>
               )}
               {activeLocked && actorLens && (
-                <Badge variant="destructive" className="min-h-5 gap-1 px-1.5 text-xs">
-                  <LockKeyhole className="size-2.5" aria-hidden="true" />
-                  Hidden from {actorName(actorLens, actorNames)}
-                </Badge>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Badge variant="destructive" className="min-h-5 shrink-0 gap-1 px-1.5 text-xs">
+                      <LockKeyhole className="size-2.5" aria-hidden="true" />
+                      Hidden
+                    </Badge>
+                  </TooltipTrigger>
+                  <TooltipContent>Hidden from {actorName(actorLens, actorNames)}</TooltipContent>
+                </Tooltip>
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              <WorkspaceFilePicker
-                label={`All files (${files.length})`}
-                files={files}
-                activePath={activeFile.path}
-                onSelect={onSelectPath}
-                metadata={(file) => {
-                  const allowed = workspace.readable_by[file.path]
-                  return {
-                    locked: Boolean(actorLens && allowed && !allowed.includes(actorLens)),
-                    status: file.status === "created" ? "new" : file.status === "modified" ? "edited"
-                      : file.status === "deleted" ? "deleted" : undefined,
-                    text: file.content,
-                  }
-                }}
-              />
-              <ToggleGroup
-                type="single"
-                variant="outline"
-                size="sm"
-                spacing={0}
-                value={effectiveMode}
-                onValueChange={(v) => v && setViewMode(v as ViewMode)}
-                aria-label="File display mode"
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              size="sm"
+              spacing={0}
+              value={effectiveMode}
+              onValueChange={(v) => v && setViewMode(v as ViewMode)}
+              aria-label="File display mode"
+              className="shrink-0"
+            >
+              <ToggleGroupItem value="read" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-xs">
+                Read
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="diff"
+                disabled={activeFile.status === "unchanged"}
+                className="h-6 px-2 text-xs"
               >
-                <ToggleGroupItem value="read" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-xs">
-                  Read
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="diff"
-                  disabled={activeFile.status === "unchanged"}
-                  className="h-6 px-2 text-xs"
-                >
-                  Diff
-                </ToggleGroupItem>
-                <ToggleGroupItem value="raw" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-xs">
-                  Raw
-                </ToggleGroupItem>
-              </ToggleGroup>
+                Diff
+              </ToggleGroupItem>
+              <ToggleGroupItem value="raw" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-xs">
+                Raw
+              </ToggleGroupItem>
+            </ToggleGroup>
 
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    className="size-6"
-                    onClick={copyActive}
-                    disabled={activeFile.status === "deleted"}
-                    aria-label="Copy file content"
-                  >
-                    {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{copied ? "Copied" : "Copy"}</TooltipContent>
-              </Tooltip>
-            </div>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="size-6 shrink-0"
+                  onClick={copyActive}
+                  disabled={activeFile.status === "deleted"}
+                  aria-label="Copy file content"
+                >
+                  {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{copied ? "Copied" : "Copy"}</TooltipContent>
+            </Tooltip>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
