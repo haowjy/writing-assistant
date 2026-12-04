@@ -268,7 +268,7 @@ export function MarkdownView({
 }: {
   content: string
   path?: string
-  variant?: "manuscript" | "note" | "chat"
+  variant?: "manuscript" | "note" | "chat" | "compact"
   className?: string
 }) {
   const resolvedVariant =
@@ -284,7 +284,10 @@ export function MarkdownView({
       ? "max-w-[66ch] space-y-3.5 font-serif text-[15.5px] leading-[1.75] text-foreground/95"
       : resolvedVariant === "chat"
         ? "max-w-[70ch] space-y-2.5 text-[14px] leading-[1.65] text-foreground/95"
-        : "max-w-[70ch] space-y-3 text-[13.5px] leading-[1.65] text-foreground/90"
+        : resolvedVariant === "compact"
+          ? "max-w-[70ch] space-y-1.5 text-[12.5px] leading-[1.45] text-muted-foreground"
+          : "max-w-[70ch] space-y-3 text-[13.5px] leading-[1.65] text-foreground/90"
+  const listSpacing = resolvedVariant === "compact" ? "space-y-0.5 pl-4" : "space-y-1.5 pl-5"
 
   return (
     <div className={`${proseClass} wrap-break-word ${className}`}>
@@ -352,7 +355,7 @@ export function MarkdownView({
             )
           case "ul":
             return (
-              <ul key={i} className="list-disc space-y-1.5 pl-5 marker:text-muted-foreground">
+              <ul key={i} className={`list-disc ${listSpacing} marker:text-muted-foreground`}>
                 {block.items.map((item, idx) => (
                   <li key={idx}>{renderInline(item)}</li>
                 ))}
@@ -360,7 +363,7 @@ export function MarkdownView({
             )
           case "ol":
             return (
-              <ol key={i} className="list-decimal space-y-1.5 pl-5 marker:text-muted-foreground">
+              <ol key={i} className={`list-decimal ${listSpacing} marker:text-muted-foreground`}>
                 {block.items.map((item, idx) => (
                   <li key={idx}>{renderInline(item)}</li>
                 ))}

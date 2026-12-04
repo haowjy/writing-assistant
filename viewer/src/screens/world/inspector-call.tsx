@@ -4,8 +4,10 @@ import { useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Toggle } from "@/components/ui/toggle"
 import { callQuery, type Episode, type RawCallPart } from "@/lib/api"
 import {
   actorName,
@@ -49,6 +51,7 @@ export function InspectorCall({
   onSelectCallIdx: (idx: number) => void
 }) {
   const [copiedJson, setCopiedJson] = useState(false)
+  const [fullContext, setFullContext] = useState(false)
 
   const allCalls = useMemo(() => {
     const out: { call_idx: number; actor: string; turn_idx: number | null; finish_reason: string | null }[] = []
@@ -68,7 +71,7 @@ export function InspectorCall({
   const activeIdx = selectedCallIdx ?? allCalls[0]?.call_idx ?? null
 
   const { data, isPending, error } = useQuery({
-    ...callQuery(worldName, epId, activeIdx ?? 0),
+    ...callQuery(worldName, epId, activeIdx ?? 0, fullContext),
     enabled: activeIdx !== null,
   })
 
@@ -101,13 +104,25 @@ export function InspectorCall({
           <SelectContent>
             {allCalls.map((c) => (
               <SelectItem key={c.call_idx} value={String(c.call_idx)} className="font-mono text-xs">
-                Call #{c.call_idx} ({actorName(c.actor, episode.actor_names)}
-                {c.turn_idx !== null ? `, t${c.turn_idx + 1}` : ""})
+                Call {c.call_idx + 1} · {actorName(c.actor, episode.actor_names)}
+                {c.turn_idx !== null ? ` (Turn ${c.turn_idx + 1})` : ""}
                 {c.finish_reason ? ` · ${c.finish_reason}` : ""}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
+
+        <Toggle
+          variant="outline"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          pressed={fullContext}
+          disabled={activeIdx === null}
+          onPressedChange={setFullContext}
+          title="Load the full replayed message history sent to the model on this call"
+        >
+          Full context
+        </Toggle>
 
         <Button
           variant="outline"
@@ -186,30 +201,44 @@ export function InspectorCall({
             )}
 
             {/* Exact messages sent */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                  Request parts
-                </h3>
-                <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                  {data.request.flatMap((message) => message.parts).length}
-                </span>
-              </div>
-              <ol className="space-y-2">
-                {data.request.flatMap((message) => message.parts).map((part, i) => (
-                  <RawPartCard key={i} part={part} />
-                ))}
-              </ol>
-            </div>
+            {(() => {
+              const messages = fullContext && data.context ? data.context : data.request
+              const parts = messages.flatMap((message) => message.parts)
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                      {fullContext && data.context ? "Full context" : "Added in this call"}
+                    </h3>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {parts.length}
+                    </span>
+                  </div>
+                  <ol className="space-y-2">
+                    {parts.map((part, i) => (
+                      <RawPartCard key={i} part={part} />
+                    ))}
+                  </ol>
+                </div>
+              )
+            })()}
             {data.history !== null && (
-              <details>
-                <summary className="cursor-pointer text-xs font-medium">Compacted history</summary>
-                <ol className="mt-2 space-y-2">
-                  {data.history.flatMap((message) => message.parts).map((part, i) => (
-                    <RawPartCard key={i} part={part} />
-                  ))}
-                </ol>
-              </details>
+              <Collapsible className="group/hist">
+                <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                  <ChevronDown
+                    className="size-3.5 -rotate-90 transition-transform group-data-[state=open]/hist:rotate-0"
+                    aria-hidden="true"
+                  />
+                  <span>Compacted history</span>
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <ol className="mt-2 space-y-2">
+                    {data.history.flatMap((message) => message.parts).map((part, i) => (
+                      <RawPartCard key={i} part={part} />
+                    ))}
+                  </ol>
+                </CollapsibleContent>
+              </Collapsible>
             )}
           </>
         )}
@@ -284,24 +313,24 @@ function ModelOutputSection({
       )}
 
       {reasoning?.trim() && (
-        <div className="rounded-md border bg-card text-xs">
-          <button
-            type="button"
-            onClick={() => setShowReasoning((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
-          >
+        <Collapsible
+          open={showReasoning}
+          onOpenChange={setShowReasoning}
+          className="rounded-md border bg-card text-xs"
+        >
+          <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground">
             <span>Reasoning ({formatCharsCompact(reasoning.length)} chars)</span>
             <ChevronDown
               className={`size-3.5 transition-transform ${showReasoning ? "rotate-180" : ""}`}
               aria-hidden="true"
             />
-          </button>
-          {showReasoning && (
+          </CollapsibleTrigger>
+          <CollapsibleContent>
             <pre className="max-h-72 overflow-auto border-t p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground">
               {reasoning}
             </pre>
-          )}
-        </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
     </div>
   )

@@ -1,19 +1,29 @@
-import { FileText, LockKeyhole, Scale, Terminal, X } from "lucide-react"
+import { ChevronDown, FileText, LockKeyhole, Terminal, X } from "lucide-react"
 import { useMemo } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import {
+  Sheet,
+  SheetClose,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
-import { JudgeInputInspector } from "@/screens/world/inspector-judging"
-import { actorName, actorWithRole, formatTokens, humanEndedBy, statusBadgeClass } from "@/screens/world/utils"
+import { actorName, actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
-export type DetailsTab = "run" | "calls" | "judge-input"
+export type DetailsTab = "run" | "calls"
 
-/** Docked, non-modal right sidebar for deep technical inspection (GGUF, max_tokens, briefs,
- * ACLs, raw HTTP calls, exact chat-template messages, and judge input records). */
+/** Non-modal right drawer for deep technical inspection (GGUF, max_tokens, briefs,
+ * ACLs, raw HTTP calls, and exact chat-template messages). */
 export function DetailsSidebar({
+  open,
+  onOpenChange,
   worldName,
   epId,
   family,
@@ -22,8 +32,9 @@ export function DetailsSidebar({
   onTabChange,
   selectedCallIdx,
   onSelectCallIdx,
-  onClose,
 }: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
   worldName: string
   epId: string
   family: WorldFamily
@@ -32,7 +43,6 @@ export function DetailsSidebar({
   onTabChange: (tab: DetailsTab) => void
   selectedCallIdx: number | null
   onSelectCallIdx: (idx: number) => void
-  onClose: () => void
 }) {
   const callCount = useMemo(
     () => episode.turns.reduce((sum, t) => sum + t.calls.length, 0),
@@ -40,78 +50,86 @@ export function DetailsSidebar({
   )
 
   return (
-    <aside
-      aria-label="Details and raw call inspector"
-      className="flex h-full w-[420px] max-w-[44vw] shrink-0 flex-col border-l bg-background"
-    >
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-3">
-        <span className="text-xs font-semibold tracking-tight text-foreground">Details &amp; Raw</span>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          className="size-6 text-muted-foreground hover:text-foreground"
-          onClick={onClose}
-          aria-label="Close details sidebar"
-        >
-          <X className="size-3.5" />
-        </Button>
-      </div>
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => onTabChange(v as DetailsTab)}
-        className="flex min-h-0 flex-1 flex-col gap-0"
+    <Sheet open={open} onOpenChange={onOpenChange} modal={false}>
+      <SheetContent
+        side="right"
+        showCloseButton={false}
+        onInteractOutside={(e) => e.preventDefault()}
+        className="gap-0 bg-background p-0 data-[side=right]:w-[440px] data-[side=right]:max-w-[90vw] data-[side=right]:sm:max-w-[90vw]"
       >
-        <TabsList
-          variant="line"
-          className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2"
+        <SheetHeader className="flex h-10 shrink-0 flex-row items-center justify-between gap-2 border-b bg-muted/20 px-3 py-0">
+          <SheetTitle className="font-sans text-xs font-semibold tracking-tight text-foreground">
+            Details &amp; Raw
+          </SheetTitle>
+          <SheetDescription className="sr-only">
+            Run metadata, actor briefs, and raw model calls.
+          </SheetDescription>
+          <SheetClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="size-6 text-muted-foreground hover:text-foreground"
+              aria-label="Close details drawer"
+            >
+              <X className="size-3.5" />
+            </Button>
+          </SheetClose>
+        </SheetHeader>
+
+        <Tabs
+          value={activeTab}
+          onValueChange={(v) => onTabChange(v as DetailsTab)}
+          className="flex min-h-0 flex-1 flex-col gap-0"
         >
-          <TabsTrigger value="run" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <FileText className="size-3.5" aria-hidden="true" />
-            Run &amp; Briefs
-          </TabsTrigger>
-          <TabsTrigger value="calls" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <Terminal className="size-3.5" aria-hidden="true" />
-            Raw Calls
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
-          </TabsTrigger>
-          <TabsTrigger value="judge-input" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
-            <Scale className="size-3.5" aria-hidden="true" />
-            Judge input
-          </TabsTrigger>
-        </TabsList>
+          <TabsList
+            variant="line"
+            className="h-9 w-full shrink-0 justify-start gap-1 rounded-none border-b px-2"
+          >
+            <TabsTrigger value="run" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+              <FileText className="size-3.5" aria-hidden="true" />
+              Run &amp; Briefs
+            </TabsTrigger>
+            <TabsTrigger value="calls" className="h-9 flex-none gap-1.5 px-2.5 text-xs">
+              <Terminal className="size-3.5" aria-hidden="true" />
+              Raw Calls
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{callCount}</span>
+            </TabsTrigger>
+          </TabsList>
 
-        <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
-          <RunAndBriefsPanel family={family} episode={episode} />
-        </TabsContent>
+          <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
+            <RunAndBriefsPanel family={family} episode={episode} />
+          </TabsContent>
 
-        <TabsContent value="calls" className="mt-0 min-h-0 flex-1 overflow-hidden">
-          <InspectorCall
-            worldName={worldName}
-            epId={epId}
-            episode={episode}
-            selectedCallIdx={selectedCallIdx}
-            onSelectCallIdx={onSelectCallIdx}
-          />
-        </TabsContent>
-
-        <TabsContent value="judge-input" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
-          <JudgeInputInspector worldName={worldName} epId={epId} family={family} episode={episode} />
-        </TabsContent>
-      </Tabs>
-    </aside>
+          <TabsContent value="calls" className="mt-0 min-h-0 flex-1 overflow-hidden">
+            <InspectorCall
+              worldName={worldName}
+              epId={epId}
+              episode={episode}
+              selectedCallIdx={selectedCallIdx}
+              onSelectCallIdx={onSelectCallIdx}
+            />
+          </TabsContent>
+        </Tabs>
+      </SheetContent>
+    </Sheet>
   )
 }
 
 function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
   const wm = family.world_meta
-  const allCalls = episode.turns.flatMap((t) => t.calls)
-  const inTok = allCalls.reduce((s, c) => s + (c.usage?.input_tokens ?? 0), 0)
-  const outTok = allCalls.reduce((s, c) => s + (c.usage?.output_tokens ?? 0), 0)
-
   const briefs = Object.entries(episode.system ?? {})
   const aclEntries = Object.entries(wm?.file_acl ?? {})
-  const castEntries = Object.entries(wm?.cast ?? {})
+  const extraCastEntries = Object.entries(wm?.cast ?? {}).filter(([role, entry]) => {
+    if (role === "scripted" && entry === "scripted") return false
+    if (role === "subject" && (wm?.endpoint || wm?.model)) {
+      if (typeof entry === "object" && entry !== null) {
+        const sameEndpoint = !entry.endpoint || entry.endpoint === wm?.endpoint
+        const sameModel = !entry.model || entry.model === wm?.model
+        if (sameEndpoint && sameModel) return false
+      }
+    }
+    return true
+  })
 
   return (
     <div className="space-y-4 text-xs">
@@ -119,12 +137,10 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Rollout</span>
           <Badge variant="outline" className={`h-5 text-[11px] ${statusBadgeClass(episode.status)}`}>
-            {episode.status}
+            {statusLabel(episode.status)}
           </Badge>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
-          <dt className="text-muted-foreground">Rollout ID</dt>
-          <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
           {wm?.endpoint && (
             <>
               <dt className="text-muted-foreground">Model server</dt>
@@ -137,13 +153,10 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <dd className="break-all font-mono text-[11px] text-foreground">{wm.model}</dd>
             </>
           )}
-          {wm?.group && (
+          {wm?.round !== null && wm?.round !== undefined && wm?.round !== "" && (
             <>
-              <dt className="text-muted-foreground">Rollout group</dt>
-              <dd className="font-mono text-foreground">
-                {wm.group}
-                {wm.round !== null && wm.round !== undefined && wm.round !== "" ? ` · Round ${wm.round}` : ""}
-              </dd>
+              <dt className="text-muted-foreground">Round</dt>
+              <dd className="font-mono text-foreground">{String(wm.round)}</dd>
             </>
           )}
           {wm?.ended_by && (
@@ -152,26 +165,26 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <dd className="text-foreground">{humanEndedBy(wm.ended_by)}</dd>
             </>
           )}
-          <dt className="text-muted-foreground">Calls / Tokens</dt>
-          <dd className="font-mono text-foreground">
-            {allCalls.length} calls · {formatTokens(inTok)} in / {formatTokens(outTok)} out
-          </dd>
-          {episode.meta?.code !== undefined && episode.meta?.code !== null && (
+          {wm?.max_tokens !== null && wm?.max_tokens !== undefined && (
             <>
-              <dt className="text-muted-foreground">Benchmark commit</dt>
-              <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
+              <dt className="text-muted-foreground">Output limit</dt>
+              <dd className="font-mono text-foreground">{wm.max_tokens.toLocaleString()} tokens</dd>
+            </>
+          )}
+          {wm?.temperature !== null && wm?.temperature !== undefined && (
+            <>
+              <dt className="text-muted-foreground">Temperature</dt>
+              <dd className="font-mono text-foreground">{wm.temperature}</dd>
             </>
           )}
         </dl>
       </section>
 
-
-
-      {castEntries.length > 0 && (
+      {extraCastEntries.length > 0 && (
         <section className="space-y-1.5">
-          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Cast</h3>
+          <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Other cast</h3>
           <div className="space-y-1 rounded-md border bg-card p-2.5 font-mono text-[11px]">
-            {castEntries.map(([role, entry]) => {
+            {extraCastEntries.map(([role, entry]) => {
               const label =
                 typeof entry === "string"
                   ? entry
@@ -184,7 +197,7 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
                   <span className="shrink-0 text-foreground">
                     {role === "subject" ? "Model under test" : role === "scripted" ? "Scripted" : role}
                   </span>
-                  <span className="truncate text-right text-muted-foreground" title={label}>
+                  <span className="break-all text-right text-muted-foreground">
                     {label}
                   </span>
                 </div>
@@ -239,6 +252,34 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
           </div>
         </section>
       )}
+
+      <Collapsible className="group/ids rounded-md border bg-card">
+        <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground">
+          <ChevronDown
+            className="size-3 -rotate-90 transition-transform group-data-[state=open]/ids:rotate-0"
+            aria-hidden="true"
+          />
+          <span>Technical IDs</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t px-3 py-2.5">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 tabular-nums">
+            <dt className="text-muted-foreground">Rollout ID</dt>
+            <dd className="break-all font-mono text-[11px] text-foreground">{episode.ep_id}</dd>
+            {wm?.group && (
+              <>
+                <dt className="text-muted-foreground">Rollout group</dt>
+                <dd className="font-mono text-[11px] text-foreground">{wm.group}</dd>
+              </>
+            )}
+            {episode.meta?.code !== undefined && episode.meta?.code !== null && (
+              <>
+                <dt className="text-muted-foreground">Benchmark commit</dt>
+                <dd className="font-mono text-[11px] text-foreground">{String(episode.meta.code)}</dd>
+              </>
+            )}
+          </dl>
+        </CollapsibleContent>
+      </Collapsible>
     </div>
   )
 }

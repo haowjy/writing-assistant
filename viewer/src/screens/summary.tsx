@@ -156,7 +156,6 @@ export function SummaryDashboard() {
     <div className="flex min-h-screen flex-col bg-background">
       <WorldTopBar
         showSummaryLink={false}
-        showLegacyLink
         left={
           <div className="flex min-w-0 items-center gap-2">
             <span className="text-sm font-semibold tracking-tight text-foreground">wa-bench view</span>
@@ -514,15 +513,15 @@ export function SummaryDashboard() {
                           </TableCell>
 
                           <TableCell className="text-right font-mono text-xs tabular-nums">
-                            {w.words !== undefined ? w.words.toLocaleString("en") : "–"}
+                            {w.words != null ? w.words.toLocaleString("en") : "–"}
                           </TableCell>
 
                           <TableCell className="text-right font-mono text-xs tabular-nums">
-                            {w.situations !== undefined ? w.situations.toLocaleString("en") : "–"}
+                            {w.situations != null ? w.situations.toLocaleString("en") : "–"}
                           </TableCell>
 
                           <TableCell className="text-right font-mono text-xs tabular-nums">
-                            {w.rollouts !== undefined ? w.rollouts.toLocaleString("en") : "–"}
+                            {w.rollouts != null ? w.rollouts.toLocaleString("en") : "–"}
                           </TableCell>
 
                           <TableCell className="max-w-72">
@@ -612,55 +611,29 @@ export function SummaryDashboard() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {data.runs.map((r) => {
-                        const canOpen = Boolean(r.suite && r.split)
-                        return (
-                          <TableRow
-                            key={r.name}
-                            className={canOpen ? "cursor-pointer" : undefined}
-                            onClick={() =>
-                              canOpen &&
-                              navigate({
-                                to: "/$suite/$split",
-                                params: { suite: r.suite!, split: r.split! },
-                              })
-                            }
-                          >
-                            <TableCell className="font-mono text-xs font-medium text-foreground">
-                              {canOpen ? (
-                                <Link
-                                  to="/$suite/$split"
-                                  params={{ suite: r.suite!, split: r.split! }}
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="hover:underline"
-                                >
-                                  {r.name}
-                                </Link>
-                              ) : (
-                                r.name
-                              )}
-                            </TableCell>
-                            <TableCell className="font-mono text-xs text-muted-foreground">
-                              {r.suite && r.split ? `${r.suite} · ${r.split}` : "–"}
-                            </TableCell>
-                            <TableCell className="font-mono text-xs text-muted-foreground">
-                              {r.endpoint || "–"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-xs tabular-nums">
-                              {r.episodes !== undefined ? r.episodes.toLocaleString("en") : "–"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-xs tabular-nums">
-                              {r.errors !== undefined ? (
-                                <span className={r.errors > 0 ? "text-destructive" : "text-muted-foreground"}>
-                                  {r.errors}
-                                </span>
-                              ) : (
-                                "–"
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        )
-                      })}
+                      {data.runs.map((r) => (
+                        <TableRow key={r.name}>
+                          <TableCell className="font-mono text-xs font-medium text-foreground">{r.name}</TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {r.suite && r.split ? `${r.suite} · ${r.split}` : "–"}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {r.endpoint || "–"}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-xs tabular-nums">
+                            {r.episodes != null ? r.episodes.toLocaleString("en") : "–"}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-xs tabular-nums">
+                            {r.errors !== undefined ? (
+                              <span className={r.errors > 0 ? "text-destructive" : "text-muted-foreground"}>
+                                {r.errors}
+                              </span>
+                            ) : (
+                              "–"
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
                     </TableBody>
                   </Table>
                 </div>
@@ -746,15 +719,10 @@ function ErrorListRow({
             </Link>
           )}
 
-          {!err.world && matchedRun?.suite && matchedRun?.split && (
-            <Link
-              to="/$suite/$split"
-              params={{ suite: matchedRun.suite, split: matchedRun.split }}
-              className="inline-flex h-6 items-center gap-1 rounded border bg-muted/40 px-2 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
-            >
-              <span>{matchedRun.name}</span>
-              <ArrowUpRight className="size-3 text-muted-foreground" aria-hidden="true" />
-            </Link>
+          {!err.world && matchedRun && (
+            <span className="inline-flex h-6 items-center rounded border bg-muted/40 px-2 font-mono text-[11px] text-muted-foreground">
+              {matchedRun.name}
+            </span>
           )}
         </div>
       </div>

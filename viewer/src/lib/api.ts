@@ -1,107 +1,29 @@
 // The JSON the server (`src/writing_assistant/cli/view.py`) answers with, and one query per
-// endpoint. The page asks for one thing at a time: a run is never fetched whole.
+// endpoint. The page asks for one thing at a time: call records load on demand.
 import { queryOptions } from "@tanstack/react-query"
 
-export type RunSummary = {
-  name: string
-  suite?: string
-  endpoint?: string
-  model?: string
-  split?: string
-  started?: string
-  profiles?: string[]
-  episodes?: number
-  twins?: number
-  /** episodes a run is still playing, or a killed run left: shown nowhere, counted here */
-  open?: number
-  judged?: string[]
-  guardrails?: string
-}
-
-export type ReportRow = {
-  metric: string
-  mean: number | null
-  n: number
-  unflagged: number | null
-  refused: number | null
-  ungated: boolean
-  notes: string[]
-}
-
-export type ReportGroup = {
-  key: { kind: string; condition: string }
-  counts: Record<string, number>
-  missing: Record<string, Record<string, number>>
-  rows: ReportRow[]
-  left_out: string[]
-  absent: { metric: string; reason: string; n: number }[]
-}
-
-export type Report = {
-  info: Record<string, unknown> & { served?: Record<string, string[]>; spent_usd?: Record<string, number> }
-  header: string[]
-  groups: ReportGroup[]
-  profile: string
-  profiles: string[]
-}
-
-export type EpisodeItem = {
-  ep_id: string
-  task_id: string
-  kind: string
-  condition: string
-  status: string
-  failure: string | null
-  row: Record<string, string | number>
-  metrics: Record<string, number>
-  not_scored: string | null
-  no_output: string[]
-  words: number
-}
-
 export type DiffLine = [op: " " | "-" | "+" | "@", text: string]
-
-export type Shown = {
-  against: string | null
-  lines: DiffLine[]
-  files: { path: string; lines: DiffLine[] }[]
-  removed: string[]
-  added: string[]
-}
-
-export type EvidenceRef = {
-  path?: string
-  revision?: number
-  [k: string]: unknown
-}
 
 export type Judgment = {
   id: string
   metric: string
-  question: string
   /** the judge's answer: yes/no, or a probability for A/B items, or 0/1/2 for criterion; null when unscored */
   model: boolean | number | null
   unscored: string | null
-  judge: { use?: string; endpoint?: string; model?: string; prompt_version?: string; [k: string]: unknown } | null
-  replies: string[] | null
-  about: string
-  evidence?: string | null
-  evidence_is?: string | null
-  context?: string[]
-  a?: string
-  b?: string
-  a_is?: string | null
-  b_is?: string | null
-  /** a finding of a judge that read the whole rollout: the turns and files it cites */
   rubric?: string
   dimension?: string | null
-  evidence_refs?: EvidenceRef[]
-  cites?: string[]
+  evidence_refs?: { path: string; revision: number }[]
   criterion?: string
   covers?: "task" | { turn: number }
   actor?: string | null
-  /** legacy name of `actor`, in records written before the rename */
-  turn_cites?: { turn: number; note: string }[]
+  summary?: string | null
+  turn_cites?: {
+    turn: number
+    quote: string
+    note: string
+    turn_exists: boolean
+    unbacked: { quote: string; in_thinking: boolean }[]
+  }[]
 }
 
 export type ToolCall = {
@@ -149,76 +71,18 @@ export type Score = {
   code?: string
 }
 
-export type Scene = {
-  mode?: string
-  k?: number
-  exemplars?: { text: string; [k: string]: unknown }[]
-  y_star?: { text: string; [k: string]: unknown }
-  beat_sheet?: unknown
-}
-
 export type Episode = {
   ep_id: string
-  condition: string
-  twin_of: string | null
   status: string
   failure: string | null
   actors: Record<string, string>
   actor_names: Record<string, string>
   meta: Record<string, unknown>
   system: Record<string, string>
-  written: { label: string; text: string }[]
   turns: Turn[]
-  files: { path: string; chars: number; final?: string | null; initial?: string | null; writers?: string[]; diff?: DiffLine[] | null }[]
   events: EventView[]
   score: Score
-  judgments: Judgment[] | null
-  shown: Shown
-  scene?: Scene
-  edit?: { path: string; objection: string | null; diff: DiffLine[] }
-}
-
-export type Family = {
-  title?: string | null
-  description?: string | null
-  request?: string | null
-  run: RunSummary
-  profile: string
-  profiles: string[]
-  task_id: string
-  kind: string
-  row: Record<string, string | number>
-  split: string
-  episodes: Episode[]
-  elsewhere: string[]
-}
-
-export type TaskItem = { task_id: string; kind: string; split: string; row: Record<string, string | number> }
-
-export type TaskEpisode = {
-  ep_id: string
-  condition: string
-  twin_of: string | null
-  parent: string | null
-  actors: Record<string, string>
-  tools: Record<string, string[]>
-  system: Record<string, string>
-  shown: Shown
-  files: { path: string; chars: number; text: string; readable: string[] }[]
-  events: EventView[]
-}
-
-export type TaskRow = {
-  task_id: string
-  suite: string
-  kind: string
-  split: string
-  row: Record<string, unknown>
-  error?: string
-  episodes?: TaskEpisode[]
-  fields?: { field: string; value: unknown; reaches: Record<string, number> }[]
-  judged_by?: Record<string, string>
-  diagram?: string
+  judgments: Judgment[]
 }
 
 async function get<T>(path: string, params: Record<string, string | undefined>): Promise<T> {
@@ -227,79 +91,6 @@ async function get<T>(path: string, params: Record<string, string | undefined>):
   if (!res.ok) throw new Error((await res.text()) || `${res.status} from /api/${path}`)
   return res.json() as Promise<T>
 }
-
-export const runsQuery = queryOptions({ queryKey: ["runs"], queryFn: () => get<RunSummary[]>("runs", {}) })
-
-export const reportQuery = (run: string, judges?: string) =>
-  queryOptions({ queryKey: ["report", run, judges], queryFn: () => get<Report>("report", { run, judges }) })
-
-export const episodesQuery = (run: string, judges?: string) =>
-  queryOptions({
-    queryKey: ["episodes", run, judges],
-    queryFn: () => get<{ profile: string; episodes: EpisodeItem[] }>("episodes", { run, judges }),
-  })
-
-export const familyQuery = (run: string, ep: string, judges?: string) =>
-  queryOptions({ queryKey: ["family", run, ep, judges], queryFn: () => get<Family>("episode", { run, ep, judges }) })
-
-export const tasksQuery = (suite: string, heldOut: boolean) =>
-  queryOptions({
-    queryKey: ["tasks", suite, heldOut],
-    queryFn: () => get<{ suites: string[]; tasks: TaskItem[] }>("tasks", { suite, test: heldOut ? "held-out" : undefined }),
-  })
-
-export const taskQuery = (suite: string, id: string, heldOut: boolean) =>
-  queryOptions({
-    queryKey: ["task", suite, id, heldOut],
-    queryFn: () => get<TaskRow>("task", { suite, id, test: heldOut ? "held-out" : undefined }),
-  })
-
-export const suitesQuery = queryOptions({ queryKey: ["suites"], queryFn: () => get<string[]>("suites", {}) })
-
-export type KindInfo = {
-  kind: string
-  title: string
-  tests: string
-  given: string
-  kept: string | null
-  arms: Record<string, string>
-  twin: string | null
-  rows: Record<string, number>
-  example: string | null
-  diagram: string | null
-}
-
-export type Kinds = {
-  suite: string
-  kinds: KindInfo[]
-  metrics: Record<string, string>
-  prose: Record<string, string>
-  judged_by: Record<string, string>
-}
-
-export const kindsQuery = (suite: string) =>
-  queryOptions({ queryKey: ["kinds", suite], queryFn: () => get<Kinds>("kinds", { suite }), staleTime: Infinity })
-
-export type CompareRun = {
-  run: string
-  endpoint: string
-  model: string
-  profile: string
-  episodes: {
-    ep_id: string
-    condition: string
-    twin_of: string | null
-    status: string
-    failure: string | null
-    written: { label: string; text: string }[]
-    metrics: Record<string, number>
-    not_scored: string | null
-    judged: { id: string; metric: string; question: string; model: boolean | number | null; unscored: string | null; about: string }[]
-  }[]
-}
-
-export const compareQuery = (task: string) =>
-  queryOptions({ queryKey: ["compare", task], queryFn: () => get<CompareRun[]>("compare", { task }) })
 
 // -- a library world: its situations, their groups of rollouts, and one rollout ------------------
 
@@ -324,6 +115,8 @@ export type WorldRolloutScore = {
   not_scored: string | null
   judged: boolean
   error: boolean
+  /** metric -> {why the judge gave no score: how many items} */
+  unscored: Record<string, Record<string, number>>
 }
 
 export type WorldRollout = {
@@ -362,7 +155,6 @@ export type WorldGroupStats = {
   input_tokens: number
   output_tokens: number
   tool_errors: number
-  judge_errors: number
 }
 
 export type WorldGroup = {
@@ -384,14 +176,13 @@ export type SituationActor = {
   cast: string
   reads: string[]
   heard_by: string[] | null
-  brief_preview: string | null
+  brief: string | null
 }
 
 export type WorldSituation = {
   name: string
   suite: string
   kind: string
-  task_type?: string | null
   title?: string | null
   description?: string | null
   request: string | null
@@ -425,6 +216,14 @@ export type WorldState = {
 }
 
 export type World = Omit<WorldSummary, "situations"> & {
+  title?: string
+  status?: "ok" | "gate_fail" | "error"
+  endpoint?: string | null
+  mode?: string | null
+  words?: number | null
+  gate?: { passed: boolean; checks: Record<string, boolean>; failed_checks: string[] } | null
+  error?: string | null
+  errors?: SummaryError[]
   profile: string
   rubrics: string[]
   rubric_docs?: Record<string, RubricDoc>
@@ -465,6 +264,8 @@ export type RubricJudgeMeta = {
 
 export type RubricScore = {
   metrics?: Record<string, number>
+  /** metric -> raw points, keyed like `metrics` */
+  points?: Record<string, MetricPoints>
   prose?: Record<string, number>
   counts?: Record<string, number>
   not_scored?: string
@@ -522,7 +323,15 @@ export type WorldEpisodeMeta = {
   temperature: number | null
 }
 
-export type WorldFamily = Family & {
+export type WorldFamily = {
+  task_id: string
+  kind: string
+  title: string | null
+  description: string | null
+  request: string | null
+  profile: string
+  profiles: string[]
+  episodes: Episode[]
   rubrics: string[]
   rubric_docs?: Record<string, RubricDoc>
   rubric_scores: Record<string, RubricScore>
@@ -563,7 +372,7 @@ export type RawCallRecord = {
   ext: Record<string, unknown>
 }
 
-export type JudgeInputRecord = {
+export type JudgeRecord = {
   ep_id: string
   actor?: string
   turn: number | null
@@ -575,15 +384,15 @@ export type JudgeInputRecord = {
 
 export type SummaryWorld = {
   name: string
-  title?: string
-  split?: string
+  title?: string | null
+  split?: string | null
   status: "ok" | "gate_fail" | "error"
-  endpoint?: string
-  mode?: string
-  words?: number
-  situations?: number
-  rollouts?: number
-  gate?: { passed: boolean; checks: Record<string, boolean>; failed_checks: string[] }
+  endpoint?: string | null
+  mode?: string | null
+  words?: number | null
+  situations?: number | null
+  rollouts?: number | null
+  gate?: { passed: boolean; checks: Record<string, boolean>; failed_checks: string[] } | null
   error?: string | null
 }
 
@@ -649,11 +458,7 @@ async function fetchSummary(): Promise<SummaryResponse> {
   if (res.status !== 404) {
     throw new Error((await res.text()) || `${res.status} from /api/summary`)
   }
-  // Graceful fallback when running against an older server without /api/summary.
-  const [worlds, runs] = await Promise.all([
-    get<WorldSummary[]>("worlds", {}).catch(() => [] as WorldSummary[]),
-    get<RunSummary[]>("runs", {}).catch(() => [] as RunSummary[]),
-  ])
+  const worlds = await get<WorldSummary[]>("worlds", {}).catch(() => [] as WorldSummary[])
   const summaryWorlds: SummaryWorld[] = worlds.map((w) => ({
     name: w.name,
     split: w.split ?? undefined,
@@ -661,16 +466,9 @@ async function fetchSummary(): Promise<SummaryResponse> {
     situations: w.situations,
     rollouts: w.rollouts,
   }))
-  const summaryRuns: SummaryRun[] = runs.map((r) => ({
-    name: r.name,
-    suite: r.suite,
-    split: r.split,
-    endpoint: r.endpoint,
-    episodes: r.episodes,
-  }))
   return {
     worlds: summaryWorlds,
-    runs: summaryRuns,
+    runs: [],
     training: [],
     errors: [],
     counts: {
@@ -678,7 +476,7 @@ async function fetchSummary(): Promise<SummaryResponse> {
       worlds_ok: summaryWorlds.length,
       worlds_gate_fail: 0,
       worlds_error: 0,
-      runs_total: summaryRuns.length,
+      runs_total: 0,
       training_total: 0,
       errors_total: 0,
     },
@@ -715,7 +513,7 @@ export const judgeRecordQuery = (world: string, ep: string, actor: string, turn?
   queryOptions({
     queryKey: ["judge-record", world, ep, actor, turn ?? null, rubric ?? null, judges ?? null],
     queryFn: () =>
-      get<JudgeInputRecord>("judge-record", {
+      get<JudgeRecord>("judge-record", {
         world,
         ep,
         actor,

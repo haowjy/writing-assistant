@@ -19,44 +19,31 @@ export function taskTitle(name: string, title?: string | null): string {
   return title || readable(name.split("/").at(-1) ?? name)
 }
 
-function firstSentence(text: string): { head: string; rest: string } {
+function firstSentence(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim()
-  if (!flat) return { head: "", rest: "" }
   // Match sentence boundary (. ! ?) followed by space+uppercase/quote or end of string (avoiding .md / 08:45).
   const m = flat.match(/^(.+?[.!?])(?:\s+(?=[A-Z“"']|$)|$)/)
-  if (m && m[1].length >= 16) {
-    const head = m[1].replace(/\.$/, "").trim()
-    const rest = flat.slice(m[0].length).trim()
-    return { head, rest }
-  }
-  return { head: flat, rest: "" }
+  return m && m[1].length >= 16 ? m[1].replace(/\.$/, "").trim() : flat
 }
 
-/** Distinct situation headline & labeled prompt/opening line (never duplicates Task Type or chops mid-sentence). */
+/** A situation's headline and its prompt or opening line, each shown once: the headline is the
+ * situation's own title, or none when it has only a prompt. `shortTitle` names it in tight places. */
 export function situationHeadline(
-  situation: Pick<WorldSituation, "name" | "kind" | "task_type" | "title" | "description" | "request">,
+  situation: Pick<WorldSituation, "name" | "kind" | "title" | "description" | "request">,
   maxLen = 96,
 ): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
-  const typeInfo = taskTypeInfo(situation)
-  const typeLabel = typeInfo.label.toLowerCase()
-  const bodyLabel = isRoleplay(situation) ? "Opening line" : "Prompt"
+  const kindLabel = TASK_KIND_INFO[situation.kind]?.label ?? readable(situation.kind)
+  const bodyLabel = situation.kind === "roleplay" ? "Opening line" : "Prompt"
   const explicit = situation.title?.trim() ?? ""
   const brief = (situation.description || situation.request || "").trim()
 
-  if (explicit && explicit.toLowerCase() !== typeLabel) {
+  if (explicit && explicit.toLowerCase() !== kindLabel.toLowerCase()) {
     return { title: explicit, shortTitle: explicit, body: brief, bodyLabel }
   }
-
   if (brief) {
-    const { head, rest } = firstSentence(brief)
-    if (head && head.length <= maxLen) {
-      return { title: head, shortTitle: head, body: rest, bodyLabel }
-    }
-    // First sentence is long: don't chop it awkwardly and repeat it underneath on overview cards;
-    // show the full prompt below the Task Type pill, and use a clean short title only in tight breadcrumbs.
-    return { title: null, shortTitle: typeInfo.label, body: brief, bodyLabel }
+    const head = firstSentence(brief)
+    return { title: null, shortTitle: head && head.length <= maxLen ? head : kindLabel, body: brief, bodyLabel }
   }
-
   const fallback = taskTitle(situation.name, situation.title)
   return { title: fallback, shortTitle: fallback, body: "", bodyLabel }
 }
@@ -74,11 +61,6 @@ export function basename(path: string): string {
 export function actorName(actor: string, actorNames?: Record<string, string> | null): string {
   const alias = actorNames?.[actor]
   return alias ? alias : readable(actor)
-}
-
-export function actorShortName(actor: string, actorNames?: Record<string, string> | null): string {
-  const full = actorName(actor, actorNames)
-  return full.split(/\s+/)[0] || full
 }
 
 export function actorWithRole(actor: string, actorNames?: Record<string, string> | null): string {
@@ -126,78 +108,26 @@ export function stateLineage(activeStateId: string | undefined, states: WorldSta
   return chain.reverse()
 }
 
-/** Multi-actor roleplay: its output is the conversation, not saved files. */
-export function isRoleplay(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): boolean {
-  const { slug } = taskTypeInfo(situation)
-  return slug.includes("play-several-seats") || slug === "converse"
-}
-
-export type TaskTypeInfo = {
-  slug: string
-  label: string
-  summary: string
-}
-
-const KNOWN_TASK_TYPES: Record<string, { label: string; summary: string }> = {
-  "play-several-seats": {
+export const TASK_KIND_INFO: Record<string, { label: string; summary: string }> = {
+  roleplay: {
     label: "Multi-actor roleplay",
     summary:
       "Plays multiple characters in a live scene with separate knowledge and file access, testing voice, continuity, and private-information boundaries.",
   },
-  "advance-scene": {
+  advance_scene: {
     label: "Advance scene",
     summary:
       "Continues a manuscript scene from the current world state while honoring established canon, character knowledge, and author direction.",
   },
-  "repair-sprawling-story": {
+  repair_story: {
     label: "Repair sprawling story",
     summary:
       "Refocuses a drifting outline, open threads, and scene draft around a tighter dramatic question without breaking canon.",
   },
 }
 
-/** Derive a human-readable benchmark Task Type + explanation from a situation. */
-export function taskTypeInfo(situation: Pick<WorldSituation, "name" | "kind" | "task_type">): TaskTypeInfo {
-  const candidates = [
-    situation.task_type ?? "",
-    situation.name.split("/").at(-1) ?? "",
-    situation.kind,
-  ]
-    .map((s) => s.trim().toLowerCase().replace(/_/g, "-"))
-    .filter(Boolean)
-
-  for (const slug of candidates) {
-    if (slug in KNOWN_TASK_TYPES) {
-      return { slug, ...KNOWN_TASK_TYPES[slug] }
-    }
-    if (slug.includes("play-several-seats") || slug === "converse") {
-      return { slug, ...KNOWN_TASK_TYPES["play-several-seats"] }
-    }
-    if (slug.includes("advance-scene")) {
-      return { slug, ...KNOWN_TASK_TYPES["advance-scene"] }
-    }
-    if (slug.includes("repair-sprawling-story") || slug === "repair") {
-      return { slug, ...KNOWN_TASK_TYPES["repair-sprawling-story"] }
-    }
-  }
-
-  const fallbackSlug = candidates[0] || situation.kind || "task"
-  return {
-    slug: fallbackSlug,
-    label: readable(fallbackSlug),
-    summary: "Evaluates the actor's performance on this benchmark task against the listed rubrics.",
-  }
-}
-
 export function formatTokens(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(n)) return "–"
-  return n.toLocaleString("en")
-}
-
-export function formatTokensCompact(n: number | null | undefined): string {
-  if (n === null || n === undefined || Number.isNaN(n)) return "–"
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`
   return n.toLocaleString("en")
 }
 
@@ -304,13 +234,25 @@ export function findingScoreBadgeClass(finding: Judgment): string {
   return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
 }
 
-/** The actor a finding judged; */
-export function findingActor(finding: Judgment): string | null {
-  return finding.actor ?? null
+const UNSCORED_LABELS: Record<string, string> = {
+  unverified_citation: "Unverified quote",
+  truncated: "Judge cut off",
+  no_thinking: "No thinking",
+  not_applicable: "Not applicable",
+}
+
+/** Reasons no judge was asked, as opposed to a judge that failed to give a score. */
+const EXPECTED_UNSCORED = new Set(["no_thinking", "not_applicable"])
+
+export const unscoredLabel = (reason: string) => UNSCORED_LABELS[reason] ?? readable(reason)
+
+/** The reasons a judge failed to score this metric (expected gaps left out). */
+export function unscoredProblems(reasons: Record<string, number> | undefined): string[] {
+  return Object.keys(reasons ?? {}).filter((r) => !EXPECTED_UNSCORED.has(r))
 }
 
 export function findingResultText(finding: Judgment): string {
-  if (finding.model === null) return finding.unscored ? readable(finding.unscored) : "Unscored"
+  if (finding.model === null) return finding.unscored ? unscoredLabel(finding.unscored) : "Unscored"
   if (typeof finding.model === "boolean") return finding.model ? "Yes" : "No"
   return finding.criterion ? `${finding.model}/2` : finding.model.toFixed(2)
 }
@@ -353,7 +295,7 @@ const KNOWN_CRITERIA: Record<string, { short: string; full: string; description:
 }
 
 /** A metric key `dimension.criterion[.actor]` split into its parts; a bare key is the criterion. */
-export function parseMetricKey(metric: string): { dimension: string | null; criterion: string; actor: string | null } {
+function parseMetricKey(metric: string): { dimension: string | null; criterion: string; actor: string | null } {
   const parts = metric.split(".")
   if (parts.length < 2) return { dimension: null, criterion: metric, actor: null }
   return { dimension: parts[0], criterion: parts[1], actor: parts.length >= 3 ? parts.slice(2).join(".") : null }
@@ -414,7 +356,7 @@ export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
       allRubrics.add(rubric)
       if (sc.judged || sc.error || sc.not_scored) judgedRubrics.add(rubric)
       const set = metricsByRubric.get(rubric) ?? new Set<string>()
-      for (const m of Object.keys(sc.metrics)) set.add(m)
+      for (const m of [...Object.keys(sc.metrics), ...Object.keys(sc.unscored)]) set.add(m)
       metricsByRubric.set(rubric, set)
     }
   }
@@ -488,18 +430,14 @@ export function formatMetricColHeader(
   const known = col.criterion ? KNOWN_CRITERIA[col.criterion] : undefined
   const rubricTitle = readable(col.rubric)
   const actorDisplay = col.actor ? actorName(col.actor, actorNames) : null
-  const dimDisplay = col.dimension ? readable(col.dimension) : null
-
   const scopeParts = [rubricTitle]
   if (actorDisplay) scopeParts.push(actorDisplay)
-  if (dimDisplay && dimDisplay.toLowerCase() !== rubricTitle.toLowerCase()) {
-    scopeParts.push(dimDisplay)
-  }
+  if (col.dimension) scopeParts.push(`from the ${col.dimension}`)
 
   if (known) {
     return {
       top: known.short,
-      sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+      sub: groupedByActor ? null : actorDisplay,
       fullTitle: known.full,
       scope: scopeParts.join(" · "),
       description: known.description,
@@ -519,7 +457,7 @@ export function formatMetricColHeader(
   const top = col.criterion ? readable(col.criterion) : readable(col.metric)
   return {
     top,
-    sub: groupedByActor ? null : actorDisplay ?? dimDisplay,
+    sub: groupedByActor ? null : actorDisplay,
     fullTitle: top,
     scope: scopeParts.join(" · "),
     description: `Normalized [0, 1] judge score for ${top} (${rubricTitle}).`,
@@ -546,7 +484,7 @@ export function situationHealth(s: WorldSituation): {
     completed += g.stats.completed
     truncated += g.stats.truncated
     failed += g.stats.failed
-    judgeErrors += g.stats.judge_errors
+    judgeErrors += g.rollouts.filter(rolloutHasJudgeError).length
     toolErrors += g.stats.tool_errors
   }
   const dotClass =
@@ -560,8 +498,11 @@ export function situationHealth(s: WorldSituation): {
   return { completed, total, truncated, failed, judgeErrors, toolErrors, dotClass }
 }
 
+/** A rubric errored, or a judge was asked and gave no score. */
 export function rolloutHasJudgeError(r: WorldRollout): boolean {
-  return Object.values(r.scores).some((sc) => sc.error)
+  return Object.values(r.scores).some(
+    (sc) => sc.error || Object.values(sc.unscored).some((reasons) => unscoredProblems(reasons).length > 0),
+  )
 }
 
 export function normalizeRecipients(to?: string[] | string): string[] {

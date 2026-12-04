@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
   Brain,
+  ChevronDown,
   ChevronRight,
   Columns2,
   Eye,
@@ -25,6 +26,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Toggle } from "@/components/ui/toggle"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { rolloutQuery, type World, type WorldRollout, type WorldSituation } from "@/lib/api"
 import type { WorldRolloutTab, WorldSearch } from "@/router"
@@ -158,14 +160,14 @@ export function WorldWorkbench({
     })
   }
 
-  // Keyboard shortcuts: j/k step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
+  // Keyboard shortcuts: j/k or ]/[ step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return
-      if (e.key === "j" && currentIdx >= 0 && currentIdx < siblings.length - 1) {
+      if ((e.key === "j" || e.key === "]") && currentIdx >= 0 && currentIdx < siblings.length - 1) {
         e.preventDefault()
         goRollout(siblings[currentIdx + 1].ep_id)
-      } else if (e.key === "k" && currentIdx > 0) {
+      } else if ((e.key === "k" || e.key === "[") && currentIdx > 0) {
         e.preventDefault()
         goRollout(siblings[currentIdx - 1].ep_id)
       } else if (e.key === "t") {
@@ -221,13 +223,15 @@ export function WorldWorkbench({
 
   const handleJumpToTurn = (turnIdx: number) => {
     const el = document.getElementById(`turn-${turnIdx}`)
-    el?.scrollIntoView({ behavior: "smooth", block: "center" })
+    if (!el) return
+    el.scrollIntoView({ behavior: "smooth", block: "center" })
+    // a brief ring so the jump shows even when the turn was already on screen
+    el.classList.add("ring-2", "ring-ring")
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-ring"), 1500)
   }
 
   const pillSituation = situation ?? (family ? {
-    name: family.task_id,
     kind: family.kind,
-    task_type: null,
     rubrics: family.rubrics ?? [],
   } : null)
 
@@ -247,19 +251,23 @@ export function WorldWorkbench({
             </Link>
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
 
-            {pillSituation && <TaskTypePill situation={pillSituation} />}
+            {pillSituation && (
+              <div className="shrink-0">
+                <TaskTypePill situation={pillSituation} />
+              </div>
+            )}
 
             {world && world.situations.length > 1 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex h-7 min-w-0 max-w-60 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
-                    title={title}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 min-w-0 gap-1 px-1.5 text-xs font-medium text-foreground"
                   >
                     <span className="truncate">{title}</span>
-                    <span className="text-[10px] text-muted-foreground">▾</span>
-                  </button>
+                    <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-72">
                   <DropdownMenuLabel className="text-xs">Switch situation</DropdownMenuLabel>
@@ -286,26 +294,31 @@ export function WorldWorkbench({
             {siblings.length > 1 && (
               <nav
                 aria-label="Sibling rollouts"
-                className="ml-1 flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
+                className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
               >
                 {siblings.map((r, i) => {
                   const active = r.ep_id === ep
                   return (
-                    <button
-                      key={r.ep_id}
-                      type="button"
-                      onClick={() => goRollout(r.ep_id)}
-                      className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors ${
-                        active
-                          ? "bg-background font-semibold text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                      aria-current={active ? "page" : undefined}
-                      title={`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
-                    >
-                      <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                      <span>{rolloutLabel(r.ep_id, i)}</span>
-                    </button>
+                    <Tooltip key={r.ep_id}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => goRollout(r.ep_id)}
+                          className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors ${
+                            active
+                              ? "bg-background font-semibold text-foreground shadow-2xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                          aria-current={active ? "page" : undefined}
+                        >
+                          <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
+                          <span>{rolloutLabel(r.ep_id, i)}</span>
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
+                      </TooltipContent>
+                    </Tooltip>
                   )
                 })}
               </nav>
@@ -316,7 +329,14 @@ export function WorldWorkbench({
           <>
             {showActorLens && episode && (
               <div className="flex items-center gap-1">
-                <Eye className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex cursor-help items-center p-0.5 text-muted-foreground">
+                      <Eye className="size-3.5" aria-hidden="true" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Filter the transcript and KB to what this actor could perceive.</TooltipContent>
+                </Tooltip>
                 <Select
                   value={actorLens ?? "__all__"}
                   onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
@@ -345,16 +365,17 @@ export function WorldWorkbench({
             {hasAnyThinking && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button
-                    variant={showThinking ? "secondary" : "outline"}
-                    size="xs"
+                  <Toggle
+                    variant="outline"
+                    size="sm"
                     className="h-7 gap-1 px-2 text-xs"
-                    onClick={() => setShowThinking((v) => !v)}
-                    aria-pressed={showThinking}
+                    pressed={showThinking}
+                    onPressedChange={setShowThinking}
+                    aria-label="Show thinking inline"
                   >
                     <Brain className="size-3.5" aria-hidden="true" />
                     <span className="hidden md:inline">Thinking</span>
-                  </Button>
+                  </Toggle>
                 </TooltipTrigger>
                 <TooltipContent>Show thinking inline (t)</TooltipContent>
               </Tooltip>
@@ -397,7 +418,7 @@ export function WorldWorkbench({
                   className="h-7 gap-1 px-2 text-xs"
                   onClick={() => setDetailsOpen((o) => !o)}
                   aria-pressed={detailsOpen}
-                  aria-label="Toggle details and raw call sidebar"
+                  aria-label="Toggle details and raw call drawer"
                 >
                   <PanelRight className="size-3.5" aria-hidden="true" />
                   <span className="hidden sm:inline">Details</span>
@@ -409,7 +430,7 @@ export function WorldWorkbench({
         }
       />
 
-      {/* Full-height main workspace + optional docked Details sidebar */}
+      {/* Full-height main workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {error ? (
           <div className="p-6 text-sm text-destructive">{String(error.message)}</div>
@@ -433,6 +454,7 @@ export function WorldWorkbench({
                     onSelectFile={handleSelectFile}
                     onInspectCall={handleInspectCall}
                     onSelectFinding={handleSelectFinding}
+                    onJumpToTurn={handleJumpToTurn}
                   />
                 </div>
               </ResizablePanel>
@@ -513,21 +535,19 @@ export function WorldWorkbench({
               </ResizablePanel>
             </ResizablePanelGroup>
 
-            {/* Docked non-modal Details & Raw sidebar */}
-            {detailsOpen && (
-              <DetailsSidebar
-                key={`details-${ep}`}
-                worldName={worldName}
-                epId={ep}
-                family={family}
-                episode={episode}
-                activeTab={detailsTab}
-                onTabChange={setDetailsTab}
-                selectedCallIdx={selectedCallIdx}
-                onSelectCallIdx={setSelectedCallIdx}
-                onClose={() => setDetailsOpen(false)}
-              />
-            )}
+            <DetailsSidebar
+              key={`details-${ep}`}
+              open={detailsOpen}
+              onOpenChange={setDetailsOpen}
+              worldName={worldName}
+              epId={ep}
+              family={family}
+              episode={episode}
+              activeTab={detailsTab}
+              onTabChange={setDetailsTab}
+              selectedCallIdx={selectedCallIdx}
+              onSelectCallIdx={setSelectedCallIdx}
+            />
           </>
         )}
       </div>

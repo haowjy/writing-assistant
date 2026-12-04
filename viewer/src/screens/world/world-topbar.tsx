@@ -1,12 +1,10 @@
-import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { Layers, LayoutGrid, Moon, Search, Sun } from "lucide-react"
+import { LayoutGrid, Moon, Search, Sun } from "lucide-react"
 import type { ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { runsQuery } from "@/lib/api"
 import { useTheme } from "@/lib/theme"
 import { openWorldJump } from "@/screens/world/utils"
 
@@ -15,20 +13,16 @@ export function WorldTopBar({
   left,
   right,
   showSummaryLink = true,
-  showLegacyLink = false,
 }: {
   left: ReactNode
   right?: ReactNode
   showSummaryLink?: boolean
-  showLegacyLink?: boolean
 }) {
   const { resolved, set } = useTheme()
-  const { data: runs = [] } = useQuery({ ...runsQuery, enabled: showLegacyLink })
-  const firstRun = showLegacyLink ? runs.find((r) => r.suite && r.split) : undefined
 
   return (
     <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur supports-backdrop-filter:bg-background/80">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
         {showSummaryLink && (
           <>
             <Link
@@ -49,17 +43,6 @@ export function WorldTopBar({
 
       <div className="flex shrink-0 items-center gap-1.5">
         {right}
-
-        {firstRun && (
-          <Link
-            to="/$suite/$split"
-            params={{ suite: firstRun.suite!, split: firstRun.split! }}
-            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <Layers className="size-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Legacy runs</span>
-          </Link>
-        )}
 
         <Tooltip>
           <TooltipTrigger asChild>

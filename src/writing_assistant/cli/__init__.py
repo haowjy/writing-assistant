@@ -453,14 +453,14 @@ def parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="public release: permissive text inline, the rest hashed")
     e.add_argument("--public", required=True)
 
-    v = sub.add_parser("view", help="a local read-only page: task rows, and runs' scores, episodes and judges")
-    v.add_argument("--run", nargs="+", action="extend", default=[], help="run directories (several to compare)")
+    v = sub.add_parser("view", help="a local read-only page for library worlds, rollouts and findings")
     v.add_argument("--world", nargs="+", action="extend", default=[], metavar="NAME",
-                   help="library worlds to show (default: discover all worlds)")
+                   help="library worlds: each one's situations, their rollouts and the judges' findings "
+                        "(default: discover every world in the library)")
     v.add_argument("--train", action="append", default=[], metavar="PATH",
                    help="training metrics JSONL or a directory of logs; may be repeated")
     v.add_argument("--port", type=int, default=8766)
-    v.add_argument("--host", default="127.0.0.1", help="address to bind; not loopback refuses runs with local_dev text")
+    v.add_argument("--host", default="127.0.0.1", help="address to bind; worlds with local_dev text require loopback")
 
     t = sub.add_parser("taxonomy-view", help="a local page: browse the taxonomy and roll world primes")
     t.add_argument("--port", type=int, default=8773)

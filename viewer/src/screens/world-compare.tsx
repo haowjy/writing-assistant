@@ -1,11 +1,11 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowLeftRight,
   Brain,
   ChevronRight,
+  Eye,
   FolderOpen,
   MessageSquare,
   Scale,
@@ -17,7 +17,9 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   rolloutQuery,
   type Episode,
@@ -25,23 +27,18 @@ import {
   type WorldFamily,
   type WorldRollout,
 } from "@/lib/api"
-import { fmt, readable } from "@/lib/view"
+import { fmt } from "@/lib/view"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
+import { InspectorJudging, JudgeProfilePicker } from "@/screens/world/inspector-judging"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
   actorName,
   basename,
   computeUnifiedDiff,
-  findingActor,
-  findingResultText,
-  findingScoreBadgeClass,
-  isRoleplay,
   metricLabel,
-  metricValueClass,
   rolloutLabel,
-  shortErrorBadge,
   situationHeadline,
   statusBadgeClass,
   statusDotClass,
@@ -54,7 +51,9 @@ const FROM = "/world/$world" as const
 
 type FileMode = "read" | "diff"
 
-function compactRolloutChip(ep: Episode, family: WorldFamily) {
+type RolloutStats = { turns: number; changed: number; judgeErr: number }
+
+function compactRolloutChip(ep: Episode, family: WorldFamily): RolloutStats {
   const ws = family.workspace
   const changed = ws
     ? Object.keys(ws.final_files).filter((p) => ws.initial_files[p] !== ws.final_files[p]).length
@@ -62,6 +61,164 @@ function compactRolloutChip(ep: Episode, family: WorldFamily) {
   const judgeErr = Object.values(family.rubric_scores ?? {}).filter((s) => s.error).length
   const turns = ep.turns.filter((t) => t.turn_idx !== null).length
   return { turns, changed, judgeErr }
+}
+
+function CompareScoreDiffBar({
+  famA,
+  famB,
+  actorNames,
+  activeRubric,
+  onSelectRubric,
+}: {
+  famA: WorldFamily
+  famB: WorldFamily
+  actorNames: Record<string, string>
+  activeRubric: string | null
+  onSelectRubric: (rubric: string) => void
+}) {
+  const rows = useMemo(() => {
+    const rubrics = [
+      ...new Set([
+        ...Object.keys(famA.rubric_scores ?? {}),
+        ...Object.keys(famB.rubric_scores ?? {}),
+      ]),
+    ]
+    const out: {
+      key: string
+      rubric: string
+      label: string
+      aVal: number | null
+      bVal: number | null
+      aErr: boolean
+      bErr: boolean
+    }[] = []
+    for (const rubric of rubrics) {
+      const scA = famA.rubric_scores?.[rubric]
+      const scB = famB.rubric_scores?.[rubric]
+      const metrics = [
+        ...new Set([
+          ...Object.keys(scA?.metrics ?? {}),
+          ...Object.keys(scB?.metrics ?? {}),
+        ]),
+      ]
+      if (metrics.length === 0) continue
+      for (const metric of metrics) {
+        out.push({
+          key: `${rubric}:${metric}`,
+          rubric,
+          label: metricLabel(metric, actorNames),
+          aVal: scA?.metrics?.[metric] ?? null,
+          bVal: scB?.metrics?.[metric] ?? null,
+          aErr: Boolean(scA?.error),
+          bErr: Boolean(scB?.error),
+        })
+      }
+    }
+    return out
+  }, [famA.rubric_scores, famB.rubric_scores, actorNames])
+
+  if (rows.length === 0) return null
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
+      <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+        Score diff (A → B)
+      </span>
+      {rows.map((row) => {
+        const aTxt = row.aErr ? "err" : row.aVal !== null ? fmt(row.aVal, 2) : "–"
+        const bTxt = row.bErr ? "err" : row.bVal !== null ? fmt(row.bVal, 2) : "–"
+        const delta = row.aVal !== null && row.bVal !== null ? row.bVal - row.aVal : null
+        const deltaEl =
+          delta === null ? null : Math.abs(delta) < 0.005 ? (
+            <span className="font-mono text-[11px] text-muted-foreground">=</span>
+          ) : delta > 0 ? (
+            <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+              +{fmt(delta, 2)}
+            </span>
+          ) : (
+            <span className="font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+              {fmt(delta, 2)}
+            </span>
+          )
+        return (
+          <button
+            key={row.key}
+            type="button"
+            onClick={() => onSelectRubric(row.rubric)}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 tabular-nums transition-colors hover:bg-muted ${
+              activeRubric === row.rubric ? "border-foreground/50 bg-muted" : "bg-background"
+            }`}
+          >
+            <span className="font-medium text-foreground">{row.label}</span>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {aTxt} → {bTxt}
+            </span>
+            {deltaEl}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function CompareColumnHeader({
+  side,
+  label,
+  status,
+  stats,
+  fileName,
+  fileStatus,
+}: {
+  side: string
+  label: string
+  status: string
+  stats: RolloutStats
+  fileName?: string
+  fileStatus?: "new" | "modified" | "unchanged"
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/15 px-4 py-1.5 text-xs">
+      <div className="flex min-w-0 items-center gap-1.5 font-mono font-semibold">
+        <span className="truncate">
+          {side} · {label}
+          {fileName ? ` · ${fileName}` : ""}
+        </span>
+        {fileStatus && (
+          <span
+            className={`font-sans text-[11px] font-normal ${
+              fileStatus === "new"
+                ? "text-emerald-700 dark:text-emerald-400"
+                : fileStatus === "modified"
+                  ? "text-amber-700 dark:text-amber-400"
+                  : "text-muted-foreground"
+            }`}
+          >
+            {fileStatus}
+          </span>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+        <Badge variant="outline" className={`h-4.5 px-1.5 font-sans text-[10px] font-normal ${statusBadgeClass(status)}`}>
+          {statusLabel(status)}
+        </Badge>
+        <span>
+          {stats.turns} {stats.turns === 1 ? "turn" : "turns"}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span>
+          {stats.changed} {stats.changed === 1 ? "file" : "files"}
+        </span>
+        {stats.judgeErr > 0 && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="text-destructive">
+              {stats.judgeErr} {stats.judgeErr === 1 ? "judge failure" : "judge failures"}
+            </span>
+          </>
+        )}
+      </div>
+    </div>
+  )
 }
 
 export function WorldCompare({
@@ -89,13 +246,16 @@ export function WorldCompare({
     return { situation: sit, siblings: list }
   }, [world, epA, epB])
 
+  const roleplaySituation = (situation?.kind ?? qA.data?.kind) === "roleplay"
   const defaultTab: "kb" | "conversation" | "judging" =
-    situation && isRoleplay(situation) ? "conversation" : "kb"
+    roleplaySituation ? "conversation" : "kb"
   const [userTab, setUserTab] = useState<"kb" | "conversation" | "judging" | null>(null)
   const tab = userTab ?? defaultTab
   const [userFileMode, setUserFileMode] = useState<FileMode | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [showThinking, setShowThinking] = useState(false)
+  const [actorLens, setActorLens] = useState<string | undefined>(undefined)
+  const [highlightedRubric, setHighlightedRubric] = useState<string | null>(null)
 
   const idxA = siblings.findIndex((r) => r.ep_id === epA)
   const idxB = siblings.findIndex((r) => r.ep_id === epB)
@@ -142,6 +302,23 @@ export function WorldCompare({
 
   const statsA = episodeA && famA ? compactRolloutChip(episodeA, famA) : null
   const statsB = episodeB && famB ? compactRolloutChip(episodeB, famB) : null
+
+  const allActors = useMemo(() => {
+    const seen = new Set<string>()
+    for (const ep of [episodeA, episodeB]) {
+      if (!ep) continue
+      for (const a of Object.keys(ep.actors)) seen.add(a)
+    }
+    return [...seen]
+  }, [episodeA, episodeB])
+
+  const mergedActorNames = useMemo(
+    () => ({ ...(episodeB?.actor_names ?? {}), ...(episodeA?.actor_names ?? {}) }),
+    [episodeA?.actor_names, episodeB?.actor_names],
+  )
+
+  const showActorLens = roleplaySituation && allActors.length > 1
+  const activeActorLens = actorLens && allActors.includes(actorLens) ? actorLens : undefined
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background">
@@ -238,7 +415,7 @@ export function WorldCompare({
           onValueChange={(v) => setUserTab(v as "kb" | "conversation" | "judging")}
           className="flex min-h-0 flex-1 flex-col gap-0"
         >
-          {/* Compact 1-line summary + mode bar */}
+          {/* Compact 1-line mode bar */}
           <div className="flex flex-wrap items-center gap-3 border-b bg-muted/20 px-4 py-1.5">
             <TabsList variant="line" className="h-7 gap-1 border-0 p-0">
               <TabsTrigger value="kb" className="h-7 gap-1.5 px-2.5 text-xs">
@@ -254,22 +431,6 @@ export function WorldCompare({
                 Judging
               </TabsTrigger>
             </TabsList>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-              <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeA.status)}`}>
-                A {labelA}: {statusLabel(episodeA.status)} · {statsA?.turns} {statsA?.turns === 1 ? "turn" : "turns"} · {statsA?.changed} edited
-                {statsA && statsA.judgeErr > 0
-                  ? ` · ${statsA.judgeErr} ${statsA.judgeErr === 1 ? "judge error" : "judge errors"}`
-                  : ""}
-              </Badge>
-              <span className="text-muted-foreground">vs</span>
-              <Badge variant="outline" className={`h-5 font-mono text-[11px] ${statusBadgeClass(episodeB.status)}`}>
-                B {labelB}: {statusLabel(episodeB.status)} · {statsB?.turns} {statsB?.turns === 1 ? "turn" : "turns"} · {statsB?.changed} edited
-                {statsB && statsB.judgeErr > 0
-                  ? ` · ${statsB.judgeErr} ${statsB.judgeErr === 1 ? "judge error" : "judge errors"}`
-                  : ""}
-              </Badge>
-            </div>
 
             <div className="ml-auto flex items-center gap-2">
               {tab === "kb" && allPaths.length > 0 && (
@@ -305,15 +466,55 @@ export function WorldCompare({
                 </>
               )}
               {tab === "conversation" && (
-                <Button
-                  variant={showThinking ? "secondary" : "outline"}
-                  size="xs"
-                  className="h-7 gap-1 px-2 text-xs"
-                  onClick={() => setShowThinking((v) => !v)}
-                >
-                  <Brain className="size-3.5" aria-hidden="true" />
-                  Thinking
-                </Button>
+                <>
+                  {showActorLens && (
+                    <div className="flex items-center gap-1">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex cursor-help items-center p-0.5 text-muted-foreground">
+                            <Eye className="size-3.5" aria-hidden="true" />
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">
+                          Filter both transcripts to what this actor could perceive.
+                        </TooltipContent>
+                      </Tooltip>
+                      <Select
+                        value={activeActorLens ?? "__all__"}
+                        onValueChange={(v) => setActorLens(v === "__all__" ? undefined : v)}
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-36 text-xs"
+                          aria-label="View conversation as actor"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          <SelectItem value="__all__" className="text-xs">
+                            All actors
+                          </SelectItem>
+                          {allActors.map((a) => (
+                            <SelectItem key={a} value={a} className="text-xs">
+                              {actorName(a, mergedActorNames)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <Toggle
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs"
+                    pressed={showThinking}
+                    onPressedChange={setShowThinking}
+                    aria-label="Show thinking inline"
+                  >
+                    <Brain className="size-3.5" aria-hidden="true" />
+                    Thinking
+                  </Toggle>
+                </>
               )}
             </div>
           </div>
@@ -325,22 +526,24 @@ export function WorldCompare({
             ) : (
               <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
                 {[
-                  { side: "A", label: labelA, ws: famA.workspace },
-                  { side: "B", label: labelB, ws: famB.workspace },
-                ].map(({ side, label, ws }) => {
+                  { side: "A", label: labelA, ws: famA.workspace, ep: episodeA, stats: statsA! },
+                  { side: "B", label: labelB, ws: famB.workspace, ep: episodeB, stats: statsB! },
+                ].map(({ side, label, ws, ep, stats }) => {
+                  const isNew = !(activePath in ws.initial_files)
                   const init = ws.initial_files[activePath] ?? ""
                   const final = ws.final_files[activePath] ?? ""
-                  const changed = init !== final
+                  const changed = isNew || init !== final
+                  const fileStatus = isNew ? "new" : changed ? "modified" : "unchanged"
                   return (
                     <div key={side} className="flex min-h-0 flex-col overflow-hidden">
-                      <div className="flex items-center justify-between border-b bg-muted/15 px-4 py-1.5 text-xs">
-                        <span className="font-mono font-semibold">
-                          {side} · {label} · {basename(activePath)}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {changed ? "modified" : "unchanged"}
-                        </span>
-                      </div>
+                      <CompareColumnHeader
+                        side={side}
+                        label={label}
+                        status={ep.status}
+                        stats={stats}
+                        fileName={basename(activePath)}
+                        fileStatus={fileStatus}
+                      />
                       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
                         {fileMode === "diff" && changed ? (
                           <DiffView lines={computeUnifiedDiff(init, final, 3)} />
@@ -355,100 +558,68 @@ export function WorldCompare({
             )}
           </TabsContent>
 
-          <TabsContent value="conversation" className="mt-0 min-h-0 flex-1 overflow-hidden">
-            <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-              <div className="flex min-h-0 flex-col overflow-hidden">
-                <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                  A · {labelA}
+          {(["conversation", "judging"] as const).map((pane) => {
+            const compareProfiles = famA.profiles ?? world?.profiles ?? []
+            return (
+            <TabsContent key={pane} value={pane} className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+              {pane === "judging" && compareProfiles.length > 1 && (
+                <div className="border-b px-4 py-1.5">
+                  <JudgeProfilePicker
+                    profile={famA.profile}
+                    profiles={compareProfiles}
+                    onSelect={(p) =>
+                      void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
+                    }
+                  />
                 </div>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <TrajectoryTimeline family={famA} episode={episodeA} showThinking={showThinking} compact />
-                </div>
-              </div>
-              <div className="flex min-h-0 flex-col overflow-hidden">
-                <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                  B · {labelB}
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <TrajectoryTimeline family={famB} episode={episodeB} showThinking={showThinking} compact />
-                </div>
-              </div>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-hidden">
-            <div className="grid h-full grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-              {[
-                { side: "A", label: labelA, fam: famA, ep: episodeA },
-                { side: "B", label: labelB, fam: famB, ep: episodeB },
-              ].map(({ side, label, fam, ep }) => (
-                <div key={side} className="flex min-h-0 flex-col overflow-hidden">
-                  <div className="border-b bg-muted/15 px-4 py-1.5 font-mono text-xs font-semibold">
-                    {side} · {label}
+              )}
+              {pane === "judging" && (
+                <CompareScoreDiffBar
+                  famA={famA}
+                  famB={famB}
+                  actorNames={{ ...episodeA.actor_names, ...episodeB.actor_names }}
+                  activeRubric={highlightedRubric}
+                  onSelectRubric={(r) => setHighlightedRubric(r)}
+                />
+              )}
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+                {[
+                  { side: "A", label: labelA, id: epA, fam: famA, ep: episodeA, stats: statsA! },
+                  { side: "B", label: labelB, id: epB, fam: famB, ep: episodeB, stats: statsB! },
+                ].map(({ side, label, id, fam, ep, stats }) => (
+                  <div key={side} className="flex min-h-0 flex-col overflow-hidden">
+                    <CompareColumnHeader side={side} label={label} status={ep.status} stats={stats} />
+                    <div className="min-h-0 flex-1 overflow-y-auto">
+                      {pane === "conversation" ? (
+                        <TrajectoryTimeline
+                          family={fam}
+                          episode={ep}
+                          actorLens={activeActorLens}
+                          showThinking={showThinking}
+                          compact
+                        />
+                      ) : (
+                        <InspectorJudging
+                          worldName={worldName}
+                          epId={id}
+                          family={fam}
+                          episode={ep}
+                          highlightedFindingId={null}
+                          highlightedRubric={highlightedRubric}
+                          onJumpToTurn={() => setUserTab("conversation")}
+                          onSelectFile={(path) => {
+                            setSelectedPath(path)
+                            setUserTab("kb")
+                          }}
+                        />
+                      )}
+                    </div>
                   </div>
-                  <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-                    {Object.entries(fam.rubric_scores ?? {}).map(([rubric, sc]) => (
-                      <div
-                        key={rubric}
-                        className={`rounded-md border p-2.5 ${
-                          sc.error ? "border-destructive/35 bg-destructive/5" : "bg-card"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono font-semibold">{readable(rubric)}</span>
-                          {sc.error && (
-                            <Badge variant="destructive" className="h-4 px-1.5 font-mono text-[10px]">
-                              {shortErrorBadge(sc.not_scored)}
-                            </Badge>
-                          )}
-                        </div>
-                        {sc.error ? (
-                          <div className="mt-1.5 flex items-start gap-1.5 text-destructive">
-                            <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                            <span className="line-clamp-3 font-mono text-[11px]">{sc.not_scored}</span>
-                          </div>
-                        ) : (
-                          <dl className="mt-1.5 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs tabular-nums">
-                            {Object.entries(sc.metrics ?? {}).map(([m, v]) => (
-                              <div key={m} className="contents">
-                                <dt className="truncate text-muted-foreground" title={m}>
-                                  {metricLabel(m, ep.actor_names)}
-                                </dt>
-                                <dd className={`font-mono ${metricValueClass(v)}`}>{fmt(v, 2)}</dd>
-                              </div>
-                            ))}
-                          </dl>
-                        )}
-                      </div>
-                    ))}
-
-                    {(ep.judgments ?? []).map((f) => (
-                      <div key={f.id} className="space-y-1 rounded-md border bg-card p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground">
-                            {readable(f.criterion ?? f.metric)}
-                            {findingActor(f) ? ` · ${actorName(findingActor(f)!, ep.actor_names)}` : ""}
-                          </span>
-                          <Badge
-                            variant="outline"
-                            className={`h-5 font-mono text-[11px] tabular-nums ${findingScoreBadgeClass(f)}`}
-                          >
-                            {findingResultText(f)}
-                          </Badge>
-                        </div>
-                        {(f.turn_cites ?? []).map((c, i) => (
-                          <p key={i} className="leading-relaxed text-muted-foreground">
-                            <span className="mr-1 font-mono text-[10px] text-foreground">T{c.turn + 1}:</span>
-                            {c.note}
-                          </p>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </TabsContent>
+                ))}
+              </div>
+            </TabsContent>
+            )
+          })}
         </Tabs>
       )}
     </div>

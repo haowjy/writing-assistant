@@ -138,7 +138,7 @@ uv run wa-bench score --run runs/<id> --judges eval|train [--all|--pending]   # 
 uv run wa-bench report --run runs/<id> [--group-by kind,condition] [--baseline runs/<base>]
 uv run wa-bench status --run runs/<id> | --world NAME   # what ran, how far it got, what failed, what is next
 uv run wa-bench guardrails --endpoint gemma-4-26b [--run runs/<id>]  # IFEval, HumanEval+, BFCL; docker; hours locally (scripts/guardrails/.context)
-uv run wa-bench view [--run runs/<id> runs/<id2> ...] [--world NAME ...] [--train PATH] [--port 8766]  # read-only page: worlds, runs, training and errors
+uv run wa-bench view [--world NAME ...] [--train PATH] [--port 8766]  # read-only page: worlds, training, errors, situations, rollouts and findings
 ```
 
 `run --suite` on task rows and `run --from` on a run directory are the older flow, and
@@ -155,16 +155,12 @@ cd viewer && bun run dev                    # live reload on :5173; API from `wa
 
 The Python tests do not need the page built; `view` refuses to start without it.
 
-`view` serves a read-only page on loopback (`--host` binds another address, refused while a
-run holds `local_dev` episodes) with a JSON API under `/api/`. A task row is shown by running
-the suite's own `setup` and `suites.play()` with a turn that answers nothing, so what the
-page shows is what a run would make; `test` rows appear only behind the page's switch,
-`local_dev` rows never. The words that say what a kind tests and a metric measures live in
-the suite (`ABOUT`). The overview discovers library worlds unless `--world` selects them,
-and lists errors and gate results from the logs without loading episode histories. Training
-metrics come from JSONL under `runs/` and `<library>/training/`, or paths named with `--train`.
-The detail page for a world loads its rollouts on demand; an individual call opens only
-its episode. Adding a shadcn component with `bunx shadcn add`
+The Rollout Viewer reads every library world by default (`--world NAME` limits the list),
+lists errors and gate results from the logs without loading episode histories, and reads
+training metrics from JSONL under `runs/` and `<library>/training/` (or paths named with
+`--train`). Opening a world loads its rollouts on demand; an individual call opens only its
+episode. It binds to loopback by default; `--host` can bind another address only if no
+selected world holds `local_dev` text. Adding a shadcn component with `bunx shadcn add`
 imports `cn` from an npm package named `cn`; point it back at `@/lib/utils` and `bun remove cn`.
 
 `--judges none` names no judge: with no judge served, `run` plays, saves and scores only what
@@ -251,7 +247,8 @@ the reasons).
   `/data/jimyao/research/writing-assistant/baseline-stores/` (format 1, rows in JSONL) with
   the one-off converter; this build reads copies brought up to date by
   `reports/buildout-phase1-import-base-rows.py` in the work item, which reproduce
-  `report`, the page's API and calibration sampling exactly. No run directory is committed.
+  `report` and calibration sampling on the older build. The current viewer reads library worlds,
+  not run directories. No run directory is committed.
 
 ## The library
 
@@ -407,8 +404,8 @@ splits that name; every command takes `--judges PROFILE [--rubric NAME]`. With n
 `--rubric`, `score` covers each episode's listed rubrics, `score --pending` every rubric
 the profile has rows for, and `report` every such rubric as a block. `Suite.score(ep,
 services, tallies)` is handed one `Tally` per rubric wanted, so two rubrics may share one
-judge call. A gate stays per judge use (`<profile>.<use>`). The page's front end shows the
-profile's first rubric only.
+judge call. A gate stays per judge use (`<profile>.<use>`). The viewer shows every rubric
+under the selected judge profile.
 
 **A rubric a judge scores by reading the rollout** (`judges/findings.py`): one judge use
 per prompt file in `judges/rubrics/`. The prompt version includes the prompt text and

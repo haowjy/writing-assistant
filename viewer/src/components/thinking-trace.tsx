@@ -19,6 +19,7 @@ import { useId, useMemo, useState, type ReactNode } from "react"
 import type { Call, ToolCall } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { toolLabel } from "@/lib/view"
+import { MarkdownView } from "@/screens/world/markdown-view"
 import { basename, formatCharsCompact } from "@/screens/world/utils"
 
 type TraceStep =
@@ -286,9 +287,9 @@ export function ThinkingTrace({
                   if (step.kind === "reasoning") {
                     return (
                       <RailRow key={step.key} quietIcon isLast={isLast}>
-                        <p className="py-0.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground italic">
-                          {step.text}
-                        </p>
+                        <div className="py-0.5 text-xs italic text-muted-foreground">
+                          <MarkdownView content={step.text} variant="compact" />
+                        </div>
                       </RailRow>
                     )
                   }
@@ -449,7 +450,7 @@ export function InlineToolRow({
                         className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
                       >
                         <Terminal className="size-2.5" aria-hidden="true" />
-                        Call #{callIdx}
+                        Call #{callIdx + 1}
                       </button>
                     )}
                   </div>
