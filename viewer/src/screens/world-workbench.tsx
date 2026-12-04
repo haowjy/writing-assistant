@@ -486,8 +486,7 @@ export function WorldWorkbench({
               <ResizablePanel
                 id="rollout-conversation"
                 defaultSize="50%"
-                minSize={stacked ? "20%" : "24rem"}
-                maxSize={stacked ? undefined : "52rem"}
+                minSize={stacked ? "20%" : "18rem"}
               >
                 <section aria-labelledby="conversation-heading" className="flex h-full min-h-0 flex-col">
                   <h2 id="conversation-heading" className="flex h-9 shrink-0 items-center border-b px-4 text-xs font-semibold">Conversation</h2>
@@ -510,7 +509,7 @@ export function WorldWorkbench({
               <ResizableHandle withHandle />
 
               {/* Right pane: Final KB | Judging */}
-              <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "26rem"}>
+              <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
                 <Tabs
                   value={activeTab}
                   onValueChange={(v) =>

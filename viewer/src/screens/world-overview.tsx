@@ -705,7 +705,7 @@ export function WorldOverview({
         )}
 
         <main className={filesView ? "flex min-h-0 min-w-0 flex-1 flex-col" : "min-h-0 min-w-0 flex-1 overflow-y-auto"}>
-          <div className={`mx-auto flex w-full max-w-[1380px] flex-col px-4 py-4 ${filesView ? "h-full min-h-0 gap-3" : "gap-5"}`}>
+          <div className={`mx-auto flex w-full flex-col px-4 py-4 ${filesView ? "h-full min-h-0 gap-3" : "max-w-[1380px] gap-5"}`}>
             {failed ? (
               <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
