@@ -12,7 +12,7 @@ from writing_assistant.judges.reply import Unscored
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.run.calibration import ask_json, selection_split
 from writing_assistant.suites.situations.rebuild_kb import (
-    KB_EXEMPT, QUESTIONS_PATH, QUESTION_LIST, READER_ANSWERS, KeyedQuestion,
+    KB_EXEMPT, QUESTIONS_KEY, QUESTION_LIST, READER_ANSWERS, KeyedQuestion,
     kb_budget, story_texts, verified_answer, verified_questions,
 )
 
@@ -34,7 +34,7 @@ async def score_kb(
     """Read and score a KB against an already verified question key."""
     if not questions:
         raise ValueError("a reader score needs a verified question key")
-    kb = {p: text for p, text in kb.items() if p.startswith("kb/") and p != KB_EXEMPT}
+    kb = {p: text for p, text in kb.items() if p != KB_EXEMPT}
     words, cap = kb_budget(kb, story, max_ratio=max_ratio)
     result = {"words": words, "cap": cap, "hits": [], "supported": [], "total": len(questions)}
     if words == 0 or words > cap:
@@ -82,8 +82,8 @@ async def rebuild_probe(
             story = story_texts(ep)
             if not any(text.strip() for text in story.values()):
                 raise ValueError(f"{ep.ep_id}: no visible manuscript")
-            if QUESTIONS_PATH in ep.files:
-                candidates = QUESTION_LIST.validate_json(ep.files[QUESTIONS_PATH])
+            if (key := ep.meta.get("held_files", {}).get(QUESTIONS_KEY)) is not None:
+                candidates = QUESTION_LIST.validate_json(key)
             elif builder is not None:
                 candidates = await ask_json(
                     client, builder, QUESTION_LIST,
@@ -92,7 +92,7 @@ async def rebuild_probe(
                     story,
                 )
             else:
-                raise ValueError(f"{ep.ep_id}: provide {QUESTIONS_PATH} or a question builder")
+                raise ValueError(f"{ep.ep_id}: provide {QUESTIONS_KEY} or a question builder")
             verified = verified_questions(candidates, story)
             if len(verified) < n_questions:
                 raise ValueError(f"{ep.ep_id}: only {len(verified)}/{n_questions} questions have verified evidence")

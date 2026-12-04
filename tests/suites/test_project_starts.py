@@ -68,16 +68,17 @@ async def test_rebuild_kb_plays_from_licensed_story_with_scorer_only_next_chapte
     assert (root.meta["initial_state"], root.meta["origin"], task.split, task.work_ids) == (
         "story", "public-domain", "train", [work.work_id],
     )
-    assert root.files["held/next.md"] == "Held next page."
-    assert root.state["file_acl"] == {"held/": []}
+    assert root.files == {"manuscript/chapter-001.md": "The book opens here."}
+    assert root.meta["held_files"] == {"next.md": "Held next page."}
+    assert "file_acl" not in root.state
     suite = Situations()
     ep, = suite.setup(task, None, root)
     tools = Tools(ep, "writer", suite.tools)
     assert not tools.call("read", {"path": "held/next.md"})["ok"]
-    turn = fake_turn([{"tool_calls": [_write("kb/notes.md", _SECTION), _end()]}, "Done."], suite.tools)
+    turn = fake_turn([{"tool_calls": [_write("notes.md", _SECTION), _end()]}, "Done."], suite.tools)
     await play(suite, [ep], turn)
     assert rebuild_kb_delivered(ep)
-    assert ep.files == root.files | {"kb/notes.md": _SECTION}
+    assert ep.files == root.files | {"notes.md": _SECTION}
     assert tools.call("move", {"src": "manuscript/chapter-001.md", "dst": "kb/chapter.md"})["ok"]
     assert not rebuild_kb_delivered(ep)
 
@@ -104,10 +105,22 @@ def test_world_gate_rejects_damaged_worlds_and_reference_copies():
     ]
     for check, change in cases:
         damaged = replace(ep, files=ep.files | change)
-        result = world_gate(damaged, start_texts=[], finished=True)
+        result = world_gate(damaged, start_texts=[], finished=True, require_private=True)
         assert not result["passed"] and not result["checks"][check]
     leaked = replace(ep, state={"file_acl": {PRIVATE_NOTES: ["Lena"]}})
-    assert not world_gate(leaked, start_texts=[], finished=True)["checks"]["private_notes"]
+    assert not world_gate(leaked, start_texts=[], finished=True, require_private=True)["checks"]["private_notes"]
+    rich = world_gate(leaked, start_texts=[], finished=True)
+    assert rich["passed"] and "private_notes" not in rich["checks"]
+    sketch = replace(ep, files={"sketch.md": _SECTION})
+    assert world_gate(sketch, start_texts=[], finished=True, depth="minimal")["passed"]
+    assert not world_gate(sketch, start_texts=[_SECTION], finished=True, depth="minimal")["checks"]["context_copy"]
+    seeds = {"research/reference.md": "Ships waited at low tide. " * 60}
+    novel = {"notes.md": _SECTION * 2, "cast.md": "A clerk forges the harbor papers while the city sleeps. " * 11}
+    research = replace(ep, files=seeds | novel)
+    gate = world_gate(research, start_texts=[], finished=True, depth="research", initial_files=seeds)
+    assert gate["passed"] and gate["words"] == sum(len(text.split()) for text in novel.values())
+    assert not world_gate(replace(research, files=seeds), start_texts=[], finished=True,
+                          depth="research", initial_files=seeds)["passed"]
     result = world_gate(ep, start_texts=[_SCENE], finished=True, source_names=["Lena"])
     assert not result["checks"]["context_copy"] and not result["checks"]["source_names"]
     result = world_gate(ep, start_texts=[], finished=True, source_shingles=shingles(_SCENE))
@@ -116,7 +129,7 @@ def test_world_gate_rejects_damaged_worlds_and_reference_copies():
 
 
 def test_opening_packs_hide_private_files_and_match_scene_lengths():
-    ep = Episode("port", "port", "situations", "dev", files=_FILES | {"held/key.md": "HIDDEN KEY"},
+    ep = Episode("port", "port", "situations", "dev", files=_FILES, meta={"held_files": {"key.md": "HIDDEN KEY"}},
                  state={"file_acl": {PRIVATE_NOTES: []}})
     prompt = opening_pack_prompt(ep)
     assert _SECRET not in prompt and "HIDDEN KEY" not in prompt and "Lena" in prompt

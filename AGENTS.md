@@ -96,12 +96,13 @@ by every suite package and imports none, except `suites/registry.py` (`SUITES`),
 imports them all.
 
 `suites/situations/` runs roleplay, writing, and project tasks on the shared conversation step.
-The `idea` start has no files and leads to `build_world`; the `story` start mounts licensed corpus
-chapters and leads to `rebuild_kb`. Both tasks finish by saving files and calling
-`conversation_end`. Public files have no prescribed names. The builder can write under `private/` during play;
-the directory closes at the end.
-`situate` sets up tasks on a world's files. `held/` never opens to actors. The GM can inspect
-cast-restricted files but not `held/` or other files closed to everyone. GM proposals and
+An `idea` start leads to `build_world` and can include research notes. A `story` start mounts
+licensed corpus chapters and leads to `rebuild_kb`. Both tasks finish by saving files and
+calling `conversation_end`. Project files have no required names. The builder can write
+under `private/` during play; the directory closes at the end.
+Keep scorer-only references in root `meta["held_files"]`, outside the workspace.
+`situate` sets up tasks on a world's files. The GM can inspect cast-restricted files but not
+files closed to everyone. GM proposals and
 growth do not use `test` or `local_dev` worlds.
 
 **Packaging.** The core dependencies are `pydantic` and `regex` only, so a trainer (Halo
@@ -275,7 +276,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--export-jsonl rows.jsonl]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -317,17 +318,24 @@ uv run wa-bench view --world alder-quay                                        #
   after each pass over the endpoints. `--inspire-file` uses the same JSONL as `seed-world`.
   Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
   order with each directory's Markdown files sorted by relative path (including subdirectories).
-  Reuse the library, prefix, seed, endpoint order, mode, references and skills to resume;
-  increase `--count` to extend the batch. A world's meta records the selected prime and skill
-  names. Its batch log (`build-worlds/<prefix>/log.jsonl` under the library) records loaded
-  skills, gate, word count and time.
-  A failed gate does not discard a completed rollout. After closing and pushing the rollout
+  `--depth` defaults to `mixed`, cycling `rich`, `minimal`, and `research`. Research
+  starts can mount cached excerpts up front if search is enabled; the gate counts new
+  material, not the seed notes. `--rewrite-endpoints` rotates author prompt rewrites across
+  chat endpoints. `--embed-endpoint` checks new author requests against others in the batch.
+  Reuse the library, prefix, seed, endpoint order, mode, depth, references and skills to
+  resume; increase `--count` to extend the batch. Saved starts keep their original request.
+  If the build is unfinished or fails its gate, the batch asks for a fix once in the same
+  session before sealing the rollout. The batch log records the final gate and whether it
+  nudged. A failed gate does not discard a completed rollout. After closing and pushing the rollout
   and logging the gate, `--propose` asks the same builder conversation for one situation of
   each kind. It saves accepted drafts at the closing checkpoint and asks once for repairs
   to rejected drafts. Proposal turns do not become part of the rollout. On rerun it uses
   standalone `propose` only for missing slots.
   `--export-jsonl` replaces the file with the completed start rows and saved proposals;
   study or replay proposed rows with the library, which holds their starting files.
+  `--export-sft` replaces its JSONL file with completed open-weight builds that passed the
+  gate, keeping author messages, reasoning and tool exchanges under a bare co-writer prompt.
+  It never exports `test` or `local_dev` worlds.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It
   logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
   It prints JSONL unless `--out` names a file and saves rows to the world only with

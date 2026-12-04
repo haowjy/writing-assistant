@@ -14,7 +14,7 @@ from writing_assistant.run.world_ladder import (
     verified_audit, world_ladder,
 )
 from writing_assistant.suites.situations.rebuild_kb import (
-    KB_EXEMPT, QUESTION_LIST, QUESTIONS_PATH, KeyedQuestion, ReaderAnswer, attach_questions, verified_answer,
+    KB_EXEMPT, QUESTION_LIST, QUESTIONS_KEY, KeyedQuestion, ReaderAnswer, attach_questions, verified_answer,
 )
 
 
@@ -39,10 +39,9 @@ def world(i=0):
     files[_SECTIONS[0]] += " The gate closes at night."
     files[_SECTIONS[1]] += " The gate closes at night."
     files |= {PRIVATE_NOTES: "An old betrayal prevents the next captain from leaving town quietly.",
-              OPENING_SCENE: f'"My gate {i}," said Mera.\n\n' + " ".join(["Night had fallen over the old quay."] * 65),
-              "held/questions.json": "hidden", "refs/source.md": "borrowed story"}
+              OPENING_SCENE: f'"My gate {i}," said Mera.\n\n' + " ".join(["Night had fallen over the old quay."] * 65)}
     return Episode(f"world-{i}", "build", "situations", "dev", files=files, status="completed",
-                   state={"file_acl": {PRIVATE_NOTES: []}})
+                   state={"file_acl": {PRIVATE_NOTES: []}}, meta={"held_files": {"questions.json": "hidden"}})
 
 
 def case(i=0):
@@ -68,7 +67,7 @@ def test_world_copies_hit_their_own_gate_ten_of_ten():
         hybrid = copies["thin_kb_good_scene"]
         assert hybrid.files[OPENING_SCENE] == before[OPENING_SCENE]
         assert hybrid.files[_SECTIONS[0]] != before[_SECTIONS[0]]
-        assert all(copy.files["held/questions.json"] == "hidden" for copy in copies.values())
+        assert all(copy.meta["held_files"]["questions.json"] == "hidden" for copy in copies.values())
         assert original.files == before
     assert "source_names" not in code_copies(replace(case(), source_names=()))
 
@@ -79,7 +78,7 @@ async def test_world_ladder_model_edits_gate_and_position_swap(tmp_path):
             # Always pick slot A: the preference ladder must not give it a win.
             return "ANSWER: A"
         if endpoint == "gm":
-            assert "held/questions" not in prompt and PRIVATE_NOTES not in prompt
+            assert "questions.json" not in prompt and PRIVATE_NOTES not in prompt
             return {"pitch": "A city must open its gates.", "situations": ["A toll", "A ship", "A quarrel"]}
         if "Summarize this scene" in system:
             return ["Mera speaks about the gate."]
@@ -150,11 +149,11 @@ async def test_human_pairs_match_starts_balance_builders_and_repeat():
 
 
 def rollout(i=0):
-    files = {"kb/facts": "The lock opens at dawn.", "kb/secret": "The seal belongs to Nara.", "held/key": "not for a model"}
+    files = {"kb/facts": "The lock opens at dawn.", "kb/secret": "The seal belongs to Nara."}
     ep = Episode(f"play-{i}", "roleplay", "situations", "dev", files=files,
                  file_revs=dict.fromkeys(files, 1), status="completed",
                  state={"file_acl": {"kb/secret": ["nara"]}},
-                 actors={"mera": "subject", "nara": "scripted"})
+                 actors={"mera": "subject", "nara": "scripted"}, meta={"held_files": {"key": "not for a model"}})
     ep.log("nara", "say", {"text": "A first line.\nA second line."}, {"*": "full"})
     ep.deliver("mera", "Go on.")
     ep.log("mera", "say", {"text": "I stand at the lock."}, {"*": "full"})
@@ -184,7 +183,7 @@ async def test_check_plants_controls_and_label_quote_export(tmp_path):
     def respond(endpoint, system, prompt):
         data = json.loads(prompt)
         if endpoint == "maker":
-            assert "held/key" not in data["files"]
+            assert "not for a model" not in prompt
             if "restricted file" in system:
                 return {"path": "kb/secret", "quote": "The seal belongs to Nara.", "line": "Nara owns the seal."}
             return {"path": "kb/facts", "quote": "The lock opens at dawn.", "line": "The lock opens at dusk."}
@@ -218,20 +217,20 @@ async def test_check_plants_controls_and_label_quote_export(tmp_path):
 
 
 def test_held_questions_and_reader_evidence_are_exact_and_visible():
-    source = Episode("story", "rebuild", "root", "dev", files={"manuscript/x": "Nara owns the seal.",
-                                                              "held/next.md": "Mera steals it."})
+    source = Episode("story", "rebuild", "root", "dev", files={"manuscript/x": "Nara owns the seal."},
+                     meta={"held_files": {"next.md": "Mera steals it."}})
     q = KeyedQuestion(id="seal", question="Who owns the seal?", answer="Nara", evidence_quote="Nara owns the seal.")
     wrong = q.model_copy(update={"id": "missing", "evidence_quote": "Mera steals it."})
     absent = q.model_copy(update={"id": "empty", "evidence_quote": ""})
     assert attach_questions(source, [q, wrong, absent]) == [q]
-    assert QUESTION_LIST.validate_json(source.files[QUESTIONS_PATH]) == [q]
-    assert source.file_readers(QUESTIONS_PATH) == []
-    assert verified_answer(ReaderAnswer(answer="Nara", path="kb/facts", quote="Nara owns"),
-                           {"kb/facts": "Nara owns the seal."})
+    assert QUESTION_LIST.validate_json(source.meta["held_files"][QUESTIONS_KEY]) == [q]
+    assert set(source.files) == {"manuscript/x"}
+    assert verified_answer(ReaderAnswer(answer="Nara", path="facts.md", quote="Nara owns"),
+                           {"facts.md": "Nara owns the seal."})
     assert not verified_answer(ReaderAnswer(answer="Nara", path="kb/facts", quote="NARA owns"),
                                {"kb/facts": "Nara owns the seal."})
-    assert not verified_answer(ReaderAnswer(answer="Nara", path="held/key", quote="Nara owns"),
-                               {"held/key": "Nara owns the seal."})
+    assert not verified_answer(ReaderAnswer(answer="Nara", path="key", quote="Nara owns"),
+                               {"facts.md": "Nara owns the seal."})
 
 
 async def test_probe_reports_exact_separation_and_ignores_about_file():

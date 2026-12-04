@@ -21,7 +21,7 @@ class OpeningPack:
 
 
 def opening_pack_prompt(ep: Episode) -> str:
-    """Give the fixed GM the public project files without held-back comparisons."""
+    """Give the fixed GM only the public project files."""
     files = public_files(ep)
     return (
         "From these project files, write a pitch of at most 150 words and three distinct "

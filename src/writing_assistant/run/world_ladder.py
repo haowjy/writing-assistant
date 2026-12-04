@@ -48,7 +48,7 @@ class WorldCase:
 
     def gate(self, copy: Episode) -> dict:
         return world_gate(copy, start_texts=self.start_texts, finished=copy.status == "completed",
-                          min_words=self.min_words, source_names=self.source_names,
+                          min_words=self.min_words, source_names=self.source_names, require_private=True,
                           source_shingles=shingles(self.source_text))
 
 

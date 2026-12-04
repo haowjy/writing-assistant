@@ -26,7 +26,9 @@ def replay(calls: Sequence[CallRecord], actor: str, *, at_call: int | None = Non
         if call.actor != actor or call.ext.get("purpose") == "compaction":
             continue
         same_turn = at_call is not None and call.turn_idx == turn
-        if response := call.model_response:
+        # A cutoff response can end in an incomplete tool call that never ran. Keep
+        # the request delta (it may hold earlier tool results), not the broken response.
+        if (response := call.model_response) and "error" not in call.ext:
             suffix.append([response if same_turn else _without_thinking(response)])
         suffix.append(call.request)
         if call.history is not None:

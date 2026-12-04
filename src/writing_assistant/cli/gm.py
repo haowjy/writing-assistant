@@ -21,6 +21,7 @@ from writing_assistant.gm.taxonomy import MODES, Work, read_works
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run.control import Settings, Unplayed
 from writing_assistant.run.directory import services_for
+from writing_assistant.suites.situations.world import DEPTHS
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
@@ -51,6 +52,13 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--models", type=Path, default=argparse.SUPPRESS)
     b.add_argument("--mode", choices=(*MODES, "mixed"), default="original",
                    help="mixed alternates original and real-world by seed")
+    b.add_argument("--depth", choices=(*DEPTHS, "mixed"), default="mixed",
+                   help="mixed cycles rich, minimal, and research starts")
+    b.add_argument("--rewrite-endpoints", nargs="+", metavar="ENDPOINT", default=[],
+                   help="rotate author prompt rewrites across these chat endpoints")
+    b.add_argument("--embed-endpoint", metavar="ENDPOINT", help="reject author requests too similar to earlier starts")
+    b.add_argument("--export-sft", type=Path, metavar="PATH",
+                   help="export completed open-weight build traces that passed the gate")
     b.add_argument("--inspire-file", type=Path, metavar="JSONL", help="reference works in seed-world's JSONL format")
     b.add_argument("--skills", type=Path, action="append", default=[],
                    help="Markdown file or directory of Markdown files to append to the builder brief (repeatable)")
@@ -90,7 +98,8 @@ async def cmd_gm(args: argparse.Namespace) -> int:
             failures = await build_worlds(
                 lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
-                mode=args.mode, inspirations=references,
+                mode=args.mode, inspirations=references, depth=args.depth,
+                rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
                 web_search=args.web_search, propose_situations=args.propose, export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))

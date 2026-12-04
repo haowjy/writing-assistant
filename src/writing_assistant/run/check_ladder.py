@@ -80,7 +80,7 @@ def public_rollout(ep: Episode, actor: str) -> Rollout:
     if ep.status != "completed" or actor not in ep.actors:
         raise ValueError(f"{ep.ep_id}: expected a completed rollout and a known actor")
     ev = rollout_evidence(ep, actor)
-    supporting_files = {p: text for p, (text, _) in ev.files_at_start.items() if not p.startswith("held/")}
+    supporting_files = {p: text for p, (text, _) in ev.files_at_start.items()}
     lines = [
         Line(e.idx, e.actor, e.data["text"])
         for e in ev.events if e.kind == "say" and e.data["text"].strip()
@@ -89,7 +89,7 @@ def public_rollout(ep: Episode, actor: str) -> Rollout:
     targets = {e.idx for turn in ev.turns if not turn.inherited for e in turn.events if e.kind == "say"}
     return Rollout(ep.ep_id, actor, lines, targets,
                    {p: text for p, text in supporting_files.items() if ep.readable(actor, p)},
-                   {p: text for p, text in supporting_files.items() if not ep.readable(actor, p)}, ev.brief)
+                   {p: text for p, text in supporting_files.items() if (readers := ep.file_readers(p)) if actor not in readers}, ev.brief)
 
 
 def _slots(rollout: Rollout) -> tuple[Line, Line]:

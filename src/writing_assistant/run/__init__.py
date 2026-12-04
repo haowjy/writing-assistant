@@ -177,7 +177,7 @@ class Binding:
             del self.sessions[key]
 
 
-AfterClose = Callable[[Episode, Binding], Awaitable[None]]
+EpisodeHook = Callable[[Episode, Binding], Awaitable[None]]
 
 
 # -- the runner ----------------------------------------------------------------------------
@@ -333,14 +333,14 @@ class Runner:
         return out
 
     async def play(self, name: str, begin: Callable[[], list[Episode]], *,
-                   after_close: AfterClose | None = None) -> list[Episode] | None:
+                   before_close: EpisodeHook | None = None, after_close: EpisodeHook | None = None) -> list[Episode] | None:
         """Play episodes to the end together, close them together and return them. `begin` gives them once a slot is free: a task's episodes set up there
         and then (`fresh`), or ones already made or stored, to go on with.
 
         If `begin` or the play raises, that is recorded under `name` in the errors file and
         counted, and None is returned: the episodes stay open for a later run to continue.
-        An `AccountError` is recorded the same way and then raised. `after_close` runs
-        after the checkpoint is sealed but before the actor sessions are released."""
+        An `AccountError` is recorded the same way and then raised. `before_close` can
+        use the live sessions for a final delivery; `after_close` sees the sealed checkpoint."""
         async with self.sem:
             eps: list[Episode] = []
             phase, private = "setup", False
@@ -353,6 +353,9 @@ class Runner:
                     self.store.append(*eps)
                     phase = "play"
                     await play(self.suite, eps, self._turn)
+                    if before_close is not None:
+                        for ep in eps:
+                            await before_close(ep, self.binding)
             except Exception as e:  # one play failing must not stop the run; a resume takes it up again
                 self.counts["task_errors"] += 1
                 append_jsonl(self.run_dir / ERRORS_FILE, [{"task_id": name, "phase": phase, "at": now(),

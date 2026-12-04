@@ -187,7 +187,7 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
     if draft.save_to:
         path = norm_path(draft.save_to)
         if not inspectable(at, path):
-            raise ValueError("save_to must not name a held or closed path")
+            raise ValueError("save_to must not name a path closed to all actors")
         if path_blocked(path, at.files):
             raise ValueError(f"save_to {path!r}: a file or directory is in the way")
         restricted = at.file_readers(path) is not None

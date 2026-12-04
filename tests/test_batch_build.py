@@ -23,7 +23,7 @@ def build_reply(premise):
         OPENING_SCENE: "“It's freezing,” said Ren, lifting the trapdoor with a hand that would not close. " * 24,
         PRIVATE_NOTES: "Tam secretly pawned her father's violin.",
     }
-    return {"tool_calls": [
+    return {"text": "<think>Build the project notes first.</think>", "tool_calls": [
         {"name": "write", "arguments": {"path": path, "text": text}} for path, text in files.items()
     ] + [{"name": "conversation_end", "arguments": {"reason": "Project saved."}}]}
 
@@ -51,10 +51,12 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     refs.write_text(json.dumps({"title": "The Tide Table", "synopsis": "A map of lost harbors."}) + "\n")
     skill_names = ["voice.md", "stakes.md", "tension/SKILL.md"]
     export = tmp_path / "rows.jsonl"
+    sft = tmp_path / "traces.jsonl"
     log = lib.root / "build-worlds" / "pilot" / "log.jsonl"
     args = ["build-worlds", "--count", "3", "--endpoints", a, b, "--prefix", "pilot",
             "--library", str(lib.root), "--skills", str(skills), "--export-jsonl", str(export),
             "--concurrency", "1", "--models", "models.toml", "--mode", "mixed", "--seed", "7",
+            "--no-web-search", "--export-sft", str(sft),
             "--inspire-file", str(refs), "--skills", str(pack)]
     assert main(args) == 1
     assert [row["task_id"] for row in read_jsonl(export)] == ["pilot-000/build_world", "pilot-002/build_world"]
@@ -72,10 +74,10 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     system, = [m["content"] for m in messages if m["role"] == "system"]
     assert system.endswith("\n\n".join(p.read_text() for p in [skills, pack / "stakes.md", pack / "tension/SKILL.md"]))
     opening, = [m["content"] for m in messages if m["role"] == "user"]
-    assert "The Tide Table (A map of lost harbors.)" in opening
-    assert "do not reuse their characters, names or plots" in opening
+    assert "rough sketch" in opening
+    assert "conversation_end" not in opening and "at least 300 words" not in opening
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
-        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "search_web", "fetch_page",
+        "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end",
     }
 
     new_opening = llm.requests[2]["messages"]
@@ -95,14 +97,23 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             assert ep.meta["prime"] == root.meta["prime"]
             mode = "original" if i < 2 else "real-world"
             assert ep.meta["prime"]["mode"] == mode
-            assert ("genre" in ep.meta["prime"]["facets"]) == (mode == "original")
-            assert ep.meta["prime"]["inspirations"][0]["title"] == "The Tide Table"
+            assert ep.meta["prime"]["names"] == []
             start = store.load(f"{world}/build_world")
-            assert ("historically grounded" in start.state["task"]["payload"]["request"]) == (mode == "real-world")
+            assert ("feel like it could really have happened" in start.state["task"]["payload"]["request"]) == (mode == "real-world")
             assert ep.file_readers(PRIVATE_NOTES) == []
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
     assert all(e["skills"] == skill_names for e in gates)
     assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
+    assert {e["depth"] for e in gates} == {"rich", "minimal", "research"}
+    traces = read_jsonl(sft)
+    assert len(traces) == 4
+    system, user, call, result, *_ = traces[1]["messages"]
+    assert system == {"role": "system", "content": "You are the co-writer."}
+    assert user == {"role": "user", "content": opening.removeprefix("author: ")}
+    assert call["reasoning_content"] == "Build the project notes first."
+    tool = call["tool_calls"][0]
+    assert tool["function"]["name"] == "write"
+    assert result["role"] == "tool" and result["tool_call_id"] == tool["id"]
     assert [row["task_id"] for row in read_jsonl(export)] == [f"pilot-{i:03d}/build_world" for i in range(4)]
 
 
@@ -136,16 +147,21 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
         assert read_jsonl(log)[-1]["event"] == "world_gate"
         return json.dumps(first)
 
-    llm = fake_llm([build, "Saved.", draft_after_checkpoint, *checks, *repair])
+    def nudge_in_session(messages, tools, endpoint):
+        assert messages[-2] == {"role": "assistant", "content": "Saved."}
+        assert "develop more distinct project notes" in messages[-1]["content"]
+        return {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
+
+    llm = fake_llm([build, "Saved.", nudge_in_session, "Still saved.", draft_after_checkpoint, *checks, *repair])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
     for module in (propose, plausibility):
         monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
     export = tmp_path / "rows.jsonl"
     args = ["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "pilot", "--library", str(tmp_path),
-            "--propose", "--export-jsonl", str(export)]
+            "--propose", "--export-jsonl", str(export), "--export-sft", str(tmp_path / "sft.jsonl")]
     assert main(args) == (1 if failure == "rerun" else 0)
-    first_turn, last_build_request, second_turn, *later = llm.requests
-    prefix = [*last_build_request["messages"], {"role": "assistant", "content": "Saved."}]
+    first_turn, _, _, last_build_request, second_turn, *later = llm.requests
+    prefix = [*last_build_request["messages"], {"role": "assistant", "content": "Still saved."}]
     assert second_turn["messages"][:-1] == prefix
     assert second_turn["messages"][-1]["role"] == "user"
     assert all(k in second_turn["messages"][-1]["content"] for k in propose.KINDS)
@@ -174,11 +190,12 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     assert start["payload"]["prime"]["mode"] == "original"
     gate, = [e for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
              if e["event"] == "world_gate" and not e["skipped"]]
-    assert not gate["passed"] and not gate["checks"]["sections"]
+    assert gate["nudged"] and not gate["passed"] and not gate["checks"]["sections"]
+    assert read_jsonl(tmp_path / "sft.jsonl") == []
     with Library(tmp_path).open("pilot-000") as store:
         rollout, = store.rollouts("pilot-000/build_world")
         ep = store.load(rollout)
-        assert len(ep.calls) == 2 and sum(e.kind == "deliver" for e in ep.events) == 1
+        assert len(ep.calls) == 4 and sum(e.kind == "deliver" for e in ep.events) == 2
         for row in read_jsonl(export)[1:]:
             assert store.chain(row["task_id"])[-2] == ep.seg
             saved = store.load(row["task_id"])
@@ -187,6 +204,8 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     llm.requests.clear()
     assert main(args) == 0
     assert not llm.requests and len(read_jsonl(export)) == 4
+    assert all(e["nudged"] for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
+               if e["event"] == "world_gate")
 
 
 def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake_llm, monkeypatch, search_server):

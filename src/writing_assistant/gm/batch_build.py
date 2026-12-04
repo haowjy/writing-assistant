@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+
+from pydantic_ai.messages import ModelMessagesTypeAdapter, RetryPromptPart, ToolReturnPart, UserPromptPart
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
@@ -20,17 +23,36 @@ from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
 from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
-from writing_assistant.suites.situations import build_world_gate
-from writing_assistant.suites.situations.world import opening_title, public_files
+from writing_assistant.suites.situations import build_world_gate, suite
+from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVATE_NOTES, opening_title, public_files
+
+if TYPE_CHECKING:
+    from numpy import ndarray
 
 _ROUND = "build-worlds-"
 _MAX_TOKENS = 65536
+_BARE_SYSTEM = "You are the co-writer."
+# Model families approved for this dataset, independent of the serving provider.
+_OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
+                "glm-5.3", "glm-5.4", "kimi-k3.1-pro", "hy4")
+_GATE_FIXES = {
+    "finished": "use conversation_end when you're done",
+    "word_budget": "add enough substantive material for this start",
+    "sections": "develop more distinct project notes",
+    "opening_scene": "save an opening scene in prose with dialogue",
+    "private_notes": "fill in the private notes",
+    "no_private_overlap": "remove private notes from the public files",
+    "context_copy": "replace copied prompt or research wording with your own",
+    "source_names": "replace names borrowed from the reference",
+    "memorization": "replace passages lifted from the reference",
+}
 
 
 class _Provenance(TypedDict):
     generator_endpoint: str
     generator_model: str
     skills: list[str]
+    open_weight: bool
 
 
 async def build_worlds(
@@ -38,6 +60,8 @@ async def build_worlds(
     prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
     skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
     web_search: bool = True, propose_situations: bool = False, export_jsonl: Path | None = None,
+    depth: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
+    export_sft: Path | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -46,12 +70,16 @@ async def build_worlds(
         raise Refused("build-worlds only generates train or dev worlds")
     if mode not in (*MODES, "mixed"):
         raise Refused(f"unknown build mode {mode!r}")
+    if depth not in (*DEPTHS, "mixed"):
+        raise Refused(f"unknown build depth {depth!r}")
     configured = services.llm.endpoints
     endpoint_slots = {}
-    for endpoint in endpoints:
+    for endpoint in (*endpoints, *rewrite_endpoints):
         if endpoint not in configured or configured[endpoint]["kind"] not in {"openai", "anthropic"}:
             raise Refused(f"{endpoint!r}: no chat endpoint with that name in {models}")
         endpoint_slots[endpoint] = asyncio.Semaphore(configured[endpoint].get("concurrency", 16))
+    if embed_endpoint and configured.get(embed_endpoint, {}).get("kind") != "openai-embeddings":
+        raise Refused(f"{embed_endpoint!r}: no embedding endpoint with that name in {models}")
     lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
     skill_names, skill_text = _load_skills(skills)
     batch_dir = lib.root / "build-worlds" / prefix
@@ -66,6 +94,7 @@ async def build_worlds(
         log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
             endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
             skills=ep.meta["skills"], mode=(ep.meta.get("prime") or {}).get("mode"),
+            depth=ep.meta.get("init_depth", "rich"), nudged=ep.state.get("nudged", False),
             title=opening_title(public_files(ep)), seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
@@ -83,13 +112,18 @@ async def build_worlds(
         except BlockingIOError:
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
-            mode=mode, skills=skill_names, web_search=web_search)
+            mode=mode, depth=depth, skills=skill_names, web_search=web_search,
+            rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint)
 
+        saved_requests = []
+        check_saved_requests = embed_endpoint and any(not lib.path(world).exists() for world in worlds)
         for i, world in enumerate(worlds):
             began = time.monotonic()
             source = f"{world}/build_world"
             try:
                 attempt, ep = _progress(lib, world, source, split)
+                if check_saved_requests and (request := _saved_request(lib, world)):
+                    saved_requests.append(request)
                 if ep is not None:
                     record(world, ep, began, skipped=True)
                 if ep is None or propose_situations:
@@ -98,13 +132,43 @@ async def build_worlds(
                 log("failed", world=world, phase="resume", error=f"{type(exc).__name__}: {exc}")
                 failures += 1
 
+        vectors: list[ndarray] = []
+        if embed_endpoint and saved_requests:
+            vectors.extend(await services.llm.embed(saved_requests, endpoint=embed_endpoint))
+        diversity_lock = asyncio.Lock()
+
+        async def rewrite(i: int, prime: dict, world_depth: str, files: dict[str, str], request: str) -> tuple[str, dict]:
+            if not rewrite_endpoints and not embed_endpoint:
+                return request, {}
+            from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
+
+            for attempt in range(3 if rewrite_endpoints else 1):
+                stamp = {}
+                if rewrite_endpoints:
+                    writer = rewrite_endpoints[(i + attempt) % len(rewrite_endpoints)]
+                    async with endpoint_slots[writer]:
+                        request, stamp = await rewrite_author_prompt(
+                            services.llm, writer, prime, depth=world_depth, seed=seed + i + attempt * count,
+                            research_files=tuple(files),
+                        )
+                if not embed_endpoint:
+                    return request, stamp
+                async with diversity_lock:
+                    diverse, vector = await prompt_is_diverse(services.llm, embed_endpoint, request, vectors)
+                    if diverse:
+                        vectors.append(vector)
+                        return request, stamp
+            raise Refused("author request is too similar to another start in this batch")
+
         async def one(i: int, world: str, source: str, attempt: int) -> bool:
             endpoint = endpoints[i % len(endpoints)]
             model = configured[endpoint]["model"]
             world_seed = seed + i
             world_mode = MODES[(i // len(endpoints)) % len(MODES)] if mode == "mixed" else mode
-            provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names)
-            async with endpoint_slots[endpoint], slots:
+            world_depth = DEPTHS[i % len(DEPTHS)] if depth == "mixed" else depth
+            provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names,
+                                     open_weight=configured[endpoint].get("open_weight", _open_model(model)))
+            async with slots:
                 began = time.monotonic()
                 phase = "build"
                 situation_count = None
@@ -124,15 +188,19 @@ async def build_worlds(
                 try:
                     if world not in completed:
                         legacy_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else None
-                        actual_mode = _start(lib, services, world, source, split, world_seed, world_mode, inspirations,
-                                             provenance, skill_text, legacy_mode=legacy_mode)
+                        actual_mode, actual_depth = await _start(
+                            lib, services, world, source, split, world_seed, world_mode, world_depth, inspirations,
+                            provenance, skill_text, legacy_mode=legacy_mode, search=search if web_search else None,
+                            rewrite=lambda prime, depth, files, request: rewrite(i, prime, depth, files, request),
+                        )
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
-                            mode=actual_mode, skills=skill_names)
+                            mode=actual_mode, depth=actual_depth, skills=skill_names)
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
-                        groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None,
-                                                   after_push=after_push if propose_situations else None)
+                        async with endpoint_slots[endpoint]:
+                            groups = await play_groups(lib, [work], settings, grant_tools=research if web_search else None,
+                                                       before_close=_nudge, after_push=after_push if propose_situations else None)
                         if world not in completed:
                             with lib.open(world) as store:
                                 name, = store.rollouts(source, 0, groups[work])
@@ -143,8 +211,9 @@ async def build_worlds(
                     if propose_situations:
                         phase = "propose"
                         if situation_count is None:
-                            rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
-                                                 seed=world_seed, save=True, slots=_proposal_slots(world))
+                            async with endpoint_slots[endpoint]:
+                                rows = await propose(lib, world, completed[world], services, endpoint, len(KINDS),
+                                                     seed=world_seed, save=True, slots=_proposal_slots(world))
                             situation_count = len(rows)
                         if situation_count != len(KINDS):
                             raise ValueError(f"saved {situation_count} of {len(KINDS)} situations")
@@ -157,6 +226,8 @@ async def build_worlds(
         failures += (await asyncio.gather(*(one(*work) for work in pending))).count(False)
         if export_jsonl is not None:
             _export(lib, worlds, completed, export_jsonl)
+        if export_sft is not None:
+            log("exported_sft", rows=export_sft_jsonl(lib, worlds, export_sft), path=str(export_sft))
         log.finished(completed=len(completed), failed=failures)
     print(f"{len(completed)}/{count} worlds completed; {failures} with failed work ({batch_dir / LOG_FILE})")
     return failures
@@ -196,36 +267,99 @@ def _load_skills(paths: Sequence[Path]) -> tuple[list[str], str]:
     return names, "\n\n".join(text for text in texts if text)
 
 
-def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
-           inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, *,
-           legacy_mode: str | None) -> str:
+def _open_model(model: str) -> bool:
+    return model.casefold().rsplit("/", 1)[-1].startswith(_OPEN_MODELS)
+
+
+def _saved_request(lib: Library, world: str) -> str | None:
+    if lib.path(world).exists():
+        with lib.open(world) as store, store.reading():
+            if store.is_closed(f"{world}/build_world"):
+                return store.load(f"{world}/build_world").state["converse"]["opening"]["text"]
+            return store.load(world).meta.get("build_request")
+    return None
+
+
+def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
+    facets = prime["facets"]
+    term = next((item["term"] for key, item in facets.items() if key not in {"genre", "trope", "conflict"}), "")
+    if not term:
+        return {}
+    files = {}
+    for hit in search.search_web(f"{term} history and culture", num_results=2)["results"]:
+        page = search.fetch_page(hit["url"], max_chars=1_200)
+        if page["ok"]:
+            path = f"research/reference-{len(files) + 1}.md"
+            files[path] = f"# {hit['title']}\n\nSource: {page['url']}\n\n{page['text'].strip()}\n"
+    return files
+
+
+async def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
+                 depth: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, *,
+                 legacy_mode: str | None, search: SearchCache | None,
+                 rewrite: Callable[[dict, str, dict[str, str], str], Awaitable[tuple[str, dict]]]) -> tuple[str, str]:
     saved = None
-    closed = False
     if lib.path(world).exists():
         with lib.open(world) as store:
             saved = store.load(world)
             closed = store.is_closed(source)
-        # A pre-fix mixed batch already minted this world's start under seed parity.
-        if legacy_mode and not saved.meta.get("batch_schedule") and saved.meta["prime"]["mode"] == legacy_mode:
+        prime = saved.meta["prime"]
+        # A pre-fix mixed batch minted starts under seed parity.
+        if legacy_mode and not saved.meta.get("batch_schedule") and prime["mode"] == legacy_mode:
             mode = legacy_mode
-
-    root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations)
-    prime = root.meta["prime"]
-    if saved is not None:
-        if (any(saved.meta.get(key) != val for key, val in provenance.items())
-                or any(saved.meta["prime"][key] != prime[key] for key in ("seed", "mode", "inspirations"))):
-            raise Refused(f"{world}: resume with its original endpoint, model, skills, seed, mode and inspirations")
+        if (any(saved.meta.get(key) != provenance[key] for key in ("generator_endpoint", "generator_model", "skills"))
+                or (prime["seed"], prime["mode"]) != (seed, mode)):
+            raise Refused(f"{world}: resume with its original endpoint, model, skills, seed and mode")
+        depth = saved.meta.get("init_depth", "rich")
         if closed:
-            return mode
-    else:
-        root.meta.update(provenance, batch_schedule="endpoint_pass")
+            return mode, depth
+
+    root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations, depth=depth)
+    if saved is None:
+        prime = root.meta["prime"]
+        request = task.payload["request"]
+        if depth == "research" and search is not None:
+            root.files = await asyncio.to_thread(_research_notes, search, prime)
+            root.file_revs = dict.fromkeys(root.files, 1)
+            if root.files:
+                request += " I've saved a few research notes in the project already."
+        request, rewrite_stamp = await rewrite(prime, depth, root.files, request)
+        root.meta.update(provenance, batch_schedule="endpoint_pass", build_request=request)
+        if rewrite_stamp:
+            root.meta["prompt_rewrite"] = rewrite_stamp
         lib.create(root)
-    task.payload.update(provenance, prime=prime)
+    else:
+        root = saved
+
+    task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
+                        request=root.meta.get("build_request", task.payload["request"]))
     if skill_text:
         task.payload["actors"]["writer"]["brief"] += "\n\n" + skill_text
     with lib.writing(world) as store:
         situate(store, services, task.suite, task.kind, task.payload, world, name=source)
-    return mode
+    return mode, depth
+
+
+async def _nudge(ep: Episode, binding: Binding) -> None:
+    ep.complete()
+    gate = build_world_gate(ep)
+    missing = [check for check, ok in gate["checks"].items() if not ok]
+    if ep.status == "completed" and not missing:
+        return
+    if "finished" not in missing:
+        missing.append("finished")
+    fix = "; ".join(_GATE_FIXES[check] for check in missing)
+    message = f"One more pass, please: {fix}."
+    ep.state["nudged"] = True
+    ep.status, ep.failure_reason = "running", None
+    conv = ep.state["converse"]
+    conv["ended"], conv["max_turns"] = None, conv["turns"] + 2
+    for path in (PRIVATE_DIR, PRIVATE_NOTES):
+        ep.state["file_acl"][path] = ["writer"]
+    ep.log("author", "say", {"text": message}, {"author": "full", "writer": "full"})
+    conv["turns"] += 1
+    await binding(ep, "writer", f"author: {message}")
+    await suite.next_delivery(ep, ep.last_reply())
 
 
 def _proposal_slots(world: str) -> list[str]:
@@ -245,3 +379,69 @@ def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Pa
             append_jsonl(tmp, (store.load(name).state["task"] for name in
                                [f"{world}/build_world", *_proposal_slots(world)] if store.is_closed(name)))
     tmp.replace(path)
+
+
+def _chat_trace(ep: Episode, bare_system_prompt: str) -> list[dict]:
+    messages = [{"role": "system", "content": bare_system_prompt}]
+    for call in ep.calls:
+        if call.actor != "writer" or call.ext.get("purpose") == "compaction":
+            continue
+        for request in ModelMessagesTypeAdapter.validate_python(call.request):
+            for part in request.parts:
+                if isinstance(part, UserPromptPart):
+                    messages.append({"role": "user", "content": part.content.removeprefix("author: ")})
+                elif isinstance(part, ToolReturnPart):
+                    messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "name": part.tool_name,
+                                     "content": part.model_response_str()})
+                elif isinstance(part, RetryPromptPart) and part.tool_name:
+                    messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "name": part.tool_name,
+                                     "content": part.model_response()})
+        if call.model_response is not None and "error" not in call.ext:
+            reply = {"role": "assistant", "content": call.response}
+            if call.reasoning:
+                reply["reasoning_content"] = call.reasoning
+            if call.tool_calls:
+                reply["tool_calls"] = [
+                    {"id": tool["id"], "type": "function",
+                     "function": {"name": tool["name"], "arguments": (
+                         tool["arguments"] if isinstance(tool["arguments"], str) else
+                         json.dumps(tool["arguments"], ensure_ascii=False)
+                     )}}
+                    for tool in call.tool_calls
+                ]
+            messages.append(reply)
+    return messages
+
+
+def export_sft_jsonl(lib: Library, world_names: Iterable[str], out_path: Path, *,
+                     bare_system_prompt: str = _BARE_SYSTEM) -> int:
+    """Replace the export with passed, completed open-weight build_world traces."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    rows = 0
+
+    def traces():
+        for world in dict.fromkeys(world_names):
+            if not lib.path(world).exists():
+                continue
+            with lib.open(world) as store, store.reading():
+                if store.load(world).split not in {"train", "dev"}:
+                    continue
+                for name in store.rollouts(f"{world}/build_world", 0):
+                    if not store.is_closed(name):
+                        continue
+                    ep = store.load(name)
+                    if (ep.meta.get("task_kind") != "build_world" or ep.status != "completed"
+                            or not ep.meta.get("round", "").startswith(_ROUND)
+                            or not ep.meta.get("open_weight", _open_model(ep.meta.get("generator_model", "")))
+                            or not build_world_gate(ep)["passed"]):
+                        continue
+                    messages = _chat_trace(ep, bare_system_prompt)
+                    yield {"messages": messages}
+
+    with tmp.open("w", encoding="utf-8") as out:
+        for row in traces():
+            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+            rows += 1
+    tmp.replace(out_path)
+    return rows

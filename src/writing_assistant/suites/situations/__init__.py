@@ -148,10 +148,11 @@ class Situations:
         restricted = ep.state.get("file_acl", {})
         for actor, s in actors.items():
             for path in restricted.keys() & set(s.get("reads", [])):  # any other path is open to every actor already
-                if not path.startswith("held/"):
-                    restricted[path].append(actor)
+                restricted[path].append(actor)
         if task.kind == "build_world":
-            for key in ("generator_endpoint", "generator_model", "skills", "prime"):
+            if at and "init_depth" in at.meta:
+                ep.meta["init_depth"] = at.meta["init_depth"]
+            for key in ("generator_endpoint", "generator_model", "skills", "prime", "init_depth", "open_weight"):
                 if key in p:
                     ep.meta[key] = p[key]
             ep.state["file_acl"] = restricted
@@ -237,12 +238,11 @@ def _counts(ep: Episode) -> dict[str, float]:
 
 def build_world_gate(ep: Episode) -> WorldGate:
     """Check a built world against the start its writer saw."""
-    start = [text for path, (text, _) in files_at(ep, 0).items()
-             if any(ep.readable(actor, path) for actor, cast in ep.actors.items()
-                                              if cast == SUBJECT)]
-    start.extend(ep.state["system_prompts"].values())
-    start.append(ep.state["converse"]["opening"]["text"])
-    return world_gate(ep, start_texts=start, finished=_finished(ep))
+    depth = ep.meta.get("init_depth", "rich")
+    initial = {path: text for path, (text, _) in files_at(ep, 0).items()
+               if any(ep.readable(actor, path) for actor, cast in ep.actors.items() if cast == SUBJECT)}
+    start = [*ep.state["system_prompts"].values(), ep.state["converse"]["opening"]["text"]]
+    return world_gate(ep, start_texts=start, finished=_finished(ep), depth=depth, initial_files=initial)
 
 
 def _world_gate(ep: Episode) -> dict[str, float]:
@@ -261,7 +261,7 @@ def rebuild_kb_delivered(ep: Episode) -> bool:
     before = files_at(ep, 0)
     changed = {p for p in before.keys() | ep.files.keys()
                if (before[p][0] if p in before else None) != ep.files.get(p)}
-    return (all(p.startswith("kb/") for p in changed)
+    return (not any(p.startswith("manuscript/") for p in changed)
             and any(len(ep.files.get(p, "").split()) >= 25 for p in changed))
 
 

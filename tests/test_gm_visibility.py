@@ -9,12 +9,11 @@ async def test_gm_inspection_and_plausibility_never_receive_held_files(fake_llm,
     files = {
         "public.md": "The tide turned.",
         "cast.md": "Tomas wants to leave.",
-        "held/key.md": "SCORER'S ANSWER",
         "closed/notes.md": "PRIVATE ANSWER",
     }
     ep = Episode("port", "port", "root", "dev", files=files.copy(), file_revs=dict.fromkeys(files, 1),
                  state={"file_acl": {"closed/": [], "cast.md": ["tomas"]}})
-    ep.write_file("tomas", "held/key.md", "CHANGED ANSWER")
+    ep.meta["held_files"] = {"key.md": "SCORER'S ANSWER"}
     llm = fake_llm([
         {"tool_calls": [{"name": "checkpoint_summary"}, {"name": "ls"},
                         {"name": "read", "arguments": {"path": "public.md"}}]},
@@ -30,6 +29,6 @@ async def test_gm_inspection_and_plausibility_never_receive_held_files(fake_llm,
     assert await plausibility.rejection(llm, endpoint, ep, row, context, {}, {}, seed=7) is None
 
     seen = json.dumps(llm.requests)
-    for hidden in ("held/key.md", "closed/notes.md", "SCORER'S ANSWER", "CHANGED ANSWER", "PRIVATE ANSWER"):
+    for hidden in ("key.md", "closed/notes.md", "SCORER'S ANSWER", "PRIVATE ANSWER"):
         assert hidden not in seen
     assert "cast.md" in seen and files["public.md"] in seen

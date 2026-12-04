@@ -33,7 +33,7 @@ from writing_assistant.episode.segments import STORE_FILE, Store
 from writing_assistant.episode.tools import ToolFactory
 from writing_assistant.llm.agent import DEFAULT_MAX_TOKENS
 from writing_assistant.llm.client import AccountError
-from writing_assistant.run import LOG_FILE, AfterClose, Binding, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
+from writing_assistant.run import LOG_FILE, Binding, EpisodeHook, Log, Runner, cast_from, code_version, group_id, now, run_info, situated
 from writing_assistant.run.directory import Refused, identity, open_run, record_usage, services_for
 from writing_assistant.suites import Services
 from writing_assistant.suites.registry import SUITES
@@ -76,7 +76,8 @@ class Unplayed(RuntimeError):
 
 
 async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
-                      grant_tools: ToolFactory | None = None, after_push: AfterClose | None = None) -> dict[Work, str]:
+                      grant_tools: ToolFactory | None = None, before_close: EpisodeHook | None = None,
+                      after_push: EpisodeHook | None = None) -> dict[Work, str]:
     """Play every group of `work` into the library and return each one's group id. Members
     the library's run directory already holds closed are not played again; open ones are
     continued. A group still short after a second pass over what is missing raises
@@ -84,7 +85,8 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
     code. A world of the `test` split is refused unless `settings.held_out_test`, and
     logged with it. An account the host refuses stops everything (`AccountError`).
     `grant_tools` adds run-local tools without granting them to later rollouts of the episode.
-    `after_push` runs only for newly closed episodes, with their sessions still available."""
+    `before_close` runs after play while the episode is still writable. `after_push` runs
+    only for newly closed episodes, with their sessions still available."""
     services = services_for(settings.models, "none")
     try:
         cast = cast_from(services.llm.config, settings.cast) if settings.cast else {}
@@ -105,7 +107,7 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
             raise Refused(str(e)) from None
         for (world, suite), sources in by_run.items():
             split = next(iter(sources.values())).split  # the world's: every segment in it has its root's
-            groups |= await _play(lib, world, suite, split, sources, cast, services, settings, grant_tools, after_push)
+            groups |= await _play(lib, world, suite, split, sources, cast, services, settings, grant_tools, before_close, after_push)
         return groups
     finally:
         await services.llm.aclose()
@@ -113,7 +115,7 @@ async def play_groups(lib: Library, work: list[Work], settings: Settings, *,
 
 async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[Work, Episode], cast: dict[str, str],
                 services: Services, settings: Settings, grant_tools: ToolFactory | None,
-                after_push: AfterClose | None) -> dict[Work, str]:
+                before_close: EpisodeHook | None, after_push: EpisodeHook | None) -> dict[Work, str]:
     """One world's work of one suite, through its run directory."""
     ident = identity(services, suite=suite, endpoint=settings.endpoint, split=split,
                      max_tokens=settings.max_tokens, cast=cast, world=world)
@@ -161,7 +163,7 @@ async def _play(lib: Library, world: str, suite: str, split: str, sources: dict[
 
             async def member(runner: Runner, ep: Episode) -> None:
                 async with slots:
-                    await runner.play(ep.ep_id, lambda: [ep], after_close=closed)
+                    await runner.play(ep.ep_id, lambda: [ep], before_close=before_close, after_close=closed)
 
             try:
                 async with asyncio.TaskGroup() as tg:  # an AccountError in one cancels the rest
