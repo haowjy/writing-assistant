@@ -1,0 +1,64 @@
+import numpy as np
+import pytest
+
+from writing_assistant.gm.initial_states import idea_start
+from writing_assistant.gm.prompt_rewrite import prompt_is_diverse, rewrite_author_prompt
+from writing_assistant.gm.taxonomy import Work, world_prime
+from writing_assistant.gm.user_styles import pick_user_style
+
+
+async def test_rewrite_uses_author_style_and_shared_research(fake_llm):
+    seed = 37
+    files = {"ferry interviews.md": "Research notes on a night ferry."}
+    message = "Can you read ferry interviews.md and help me figure out whose story this is?"
+    client = fake_llm([message])
+    prime = world_prime(seed, draw_names=False)
+    revised, meta = await rewrite_author_prompt(client, "rewrite", prime, depth="research", research_files=list(files))
+
+    request = client.requests[0]
+    assert request["endpoint"] == "rewrite"
+    notes = request["messages"][-1]["content"]
+    assert "ferry interviews.md" in notes and "look through the research" in notes
+    style = pick_user_style(seed)
+    assert style.voice in notes
+    assert meta == {"style": style.name, "length": style.length, "endpoint": "rewrite"}
+
+    root, task = idea_start("ferry", seed=seed, depth="research", prompt_override=revised, initial_files=files)
+    assert task.payload["request"] == message
+    assert root.files == files and root.meta["init_depth"] == "research"
+    assert root.meta["prime"] == prime
+
+
+async def test_rewrite_rejects_harness_instructions(fake_llm):
+    client = fake_llm(["Write at least 300 words. Call conversation_end."])
+    with pytest.raises(ValueError, match="usable author prompt"):
+        await rewrite_author_prompt(client, "rewrite", world_prime(43, draw_names=False))
+
+
+async def test_embedding_diversity_uses_cosine_and_returns_unit_vector(fake_llm):
+    client = fake_llm([], vectors={"first": [3.0, 4.0], "same direction": [6.0, 8.0], "another": [-4.0, 3.0]})
+    accepted, first = await prompt_is_diverse(client, "local-embedding", "first", [])
+    assert accepted
+    np.testing.assert_allclose(first, [0.6, 0.8])
+    accepted, duplicate = await prompt_is_diverse(client, "local-embedding", "same direction", [first * 5])
+    assert not accepted
+    np.testing.assert_allclose(duplicate, first)
+    accepted, _ = await prompt_is_diverse(client, "local-embedding", "another", [first])
+    assert accepted
+
+
+def test_idea_primes_allow_open_starts_and_mixed_inspirations():
+    primes = [world_prime(seed, inspirations=[Work(title="Middlemarch")], draw_names=False) for seed in range(300)]
+    assert any(not (p["facets"] or p["tone"]) for p in primes)
+    assert {bool(p["inspirations"]) for p in primes} == {False, True}
+    world_facets = [set(p["facets"]) - {"genre", "trope", "conflict"} for p in primes]
+    assert max(map(len, world_facets)) == 3
+    assert sum(len(f) >= 2 for f in world_facets) > len(world_facets) / 2
+    assert any({"culture", "myth or folklore", "fictional tradition"} <= f for f in world_facets)
+    assert any(f == {"social friction"} for f in world_facets)
+    assert all(not p["names"] for p in primes)
+
+    root, task = idea_start("light", seed=37, depth="minimal")
+    assert root.meta["init_depth"] == "minimal"
+    assert "rough sketch" in task.payload["request"]
+    assert not any(s in task.payload["request"] for s in ("Names (", "conversation_end", "kb/", "scenes/"))

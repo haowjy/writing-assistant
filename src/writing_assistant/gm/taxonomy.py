@@ -1,4 +1,4 @@
-"""Creative prompts drawn from the tag, genre, trope, real-world and name vocabularies.
+"""Creative prompts drawn from the story, world and name vocabularies.
 
 The vocabularies live under `DATA / "taxonomy"` and are read at run time: they are not in git
 (their licences differ; see that directory's README). Each source is read as paths
@@ -9,9 +9,9 @@ that is absent (tests, another machine) falls back to a few built-in paths.
 `world_prime` primes a new world (`seed.py`); `draws` gives `propose` situation hints without
 replacement. Both depend only on the seed and the files on disk.
 
-Names are indexed apart from the term paths, keeping culture, gender and meaning: the cast is
-drawn from one culture, and `list_name_cultures` and `search_names` are the seeder's lookup
-tools. No name in `ai-slop-names.csv` is ever indexed.
+Names are indexed apart from the term paths, keeping culture, gender and meaning.
+The standalone seeder can draw names from one culture or look them up with
+`list_name_cultures` and `search_names`; idea starts leave naming to the builder. No name in `ai-slop-names.csv` is ever indexed.
 """
 
 from __future__ import annotations
@@ -121,6 +121,53 @@ SOURCES = {s.key: s for s in (
     Source("nonfiction/sep/sep_entries.csv", lambda r: _nest(r["parent"], r["term"]), (("trust",), ("promises",))),
     Source("nonfiction/openalex/openalex_topics.csv", lambda r: _nest(r["field"], r["subfield"], r["term"]),
            (("Agricultural and Biological Sciences", "Ecology", "Bird migration"),)),
+    Source("world/cultures.csv", fallback=(
+        ("Baltic", "Hanseatic merchant towns"), ("Pacific", "Polynesian wayfinding traditions"),
+        ("Northeast Asia", "Joseon-era Korean court life"), ("Andes", "Inca road and relay networks"),
+        ("West Africa", "the book trade in medieval Timbuktu"),
+        ("Mediterranean", "the multilingual port neighborhoods of Ottoman Salonica"),
+    )),
+    Source("world/myth_and_folklore.csv", fallback=(
+        ("Greek", "Greek gods bound by a vow on the Styx"), ("Norse", "blood feuds in the Icelandic sagas"),
+        ("Yoruba", "Yoruba oral traditions about the orisha"), ("Welsh", "the bargains of the Mabinogion"),
+        ("Japanese", "yōkai stories about objects that come to life"),
+        ("Irish", "Otherworld journeys in the immrama"),
+    )),
+    Source("world/fictional_traditions.csv", fallback=(
+        ("invented", "a guild that adopts its apprentices as kin"),
+        ("invented", "a city that retires its street names when the people they honor are forgotten"),
+        ("invented", "a diaspora that sends the same set of wedding clothes from household to household"),
+        ("fictional", "workaday civic institutions in Discworld"),
+        ("fictional", "competing loyalties across public institutions in The Wire"),
+        ("fictional", "a school and its hidden subculture, as in Harry Potter"),
+    )),
+    # Turn survey variables into tensions, not stock characters or claims about real populations.
+    Source("world/social_friction.csv", fallback=(
+        ("objective class", "an advanced degree that brings status but not a living"),
+        ("objective class", "a trade that pays better than the professions that look down on it"),
+        ("subjective class", "new money and an old working-class allegiance"),
+        ("subjective class", "middle-class pride on an income that no longer covers rent"),
+        ("property", "renters and homeowners sharing the cost of a flood"),
+        ("property", "an inherited house nobody can afford to keep"),
+        ("labor relation", "the same job done for a union wage and for a subcontractor"),
+        ("labor relation", "a family firm that depends on relatives working unpaid"),
+        ("race and origin", "neighbors who disagree about when a newcomer becomes a local"),
+        ("race and origin", "a census category that splits a family across official identities"),
+        ("language", "a child interpreting for a parent at a public hearing"),
+        ("language", "a trade conducted in one language and licensed in another"),
+        ("religion", "regular attendance without belief"),
+        ("religion", "one congregation split over what counts as keeping the faith"),
+        ("politics", "a lifelong party voter at odds with the local party"),
+        ("politics", "neighbors who agree on the work but not on whose plan it was"),
+        ("place", "a commuter town that needs a train the city wants to cut"),
+        ("place", "a college town divided between term-time and year-round residents"),
+        ("household", "three generations negotiating who gets the one spare room"),
+        ("household", "a household built on care with no legal tie between its members"),
+        ("trust", "neighbors who trust each other but won't call a public official"),
+        ("trust", "a bank with a better reputation than the town council"),
+        ("moral culture", "duty to family pulling against the right to leave"),
+        ("moral culture", "the gap between what is fair and what keeps everyone fed"),
+    )),
     Source("names/normalized/ssa-baby-names.csv", lambda r: _name(r["gender_usage"], r["name"]),
            (("F", "Opal"), ("M", "Rufus"), ("F", "Winifred"), ("M", "Desmond")), top=5000),
     Source("names/normalized/ons-babynames-1996-2025.csv", lambda r: _name(r["gender_usage"], r["name"]),
@@ -150,15 +197,22 @@ GENRE: _Pool = (("loc/lcgft_fiction_subtrees", None), ("goodreads/goodreads_genr
 TROPE: _Pool = (("tvtropes/tvtropes_index_edges", None), ("romance/mozaika_romance_tropes", None),
                 ("novelupdates/novelupdates_tags_genres", ("tag",)))
 CONFLICT: _Pool = (("plots/polti_propp_wikipedia", ("dramatic_situation",)), ("plots/big_list_of_rpg_plots_titles", None))
-TEXTURE: dict[str, _Pool] = {
-    "era": (("nonfiction/wikidata/wikidata_historical_eras", None),),
-    "landscape": (("nonfiction/wikidata/wikidata_biomes_ecology", None),),
-    "craft or material": (("nonfiction/wikidata/wikidata_crafts_materials", None),),
-    "institution": (("nonfiction/wikidata/wikidata_governance_systems", None),),
-    "occupation": (("nonfiction/wikidata/wikidata_occupations", None),),
-    "concept": (("nonfiction/wikipedia/wikipedia_vital4", None), ("nonfiction/sep/sep_entries", None)),
+# Pick different families when a prime juxtaposes several world inspirations.
+WORLD_POOLS: dict[str, _Pool] = {
+    "culture": (("world/cultures", None), ("nonfiction/wikidata/wikidata_historical_eras", None)),
+    "myth or folklore": (("world/myth_and_folklore", None),),
+    "fictional tradition": (("world/fictional_traditions", None),),
+    "social friction": (("world/social_friction", None),),
+    "world detail": (
+        ("nonfiction/wikidata/wikidata_biomes_ecology", None),
+        ("nonfiction/wikidata/wikidata_crafts_materials", None),
+        ("nonfiction/wikidata/wikidata_governance_systems", None),
+        ("nonfiction/wikidata/wikidata_occupations", None),
+        ("nonfiction/wikipedia/wikipedia_vital4", None),
+        ("nonfiction/sep/sep_entries", None),
+        ("nonfiction/openalex/openalex_topics", None),
+    ),
 }
-TOPIC: _Pool = (*TEXTURE["concept"], ("nonfiction/openalex/openalex_topics", None))
 # Name tables with a culture per name; the counted lists (US, England and Wales) add the common
 # modern names. A cast is drawn from the cultured tables unless `culture` names another.
 CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
@@ -396,42 +450,34 @@ class Work(BaseModel):
 
 
 def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] = (),
-                pre_existing: Work | None = None, culture: str | None = None) -> dict:
-    """The creative prime of a new world.
+                pre_existing: Work | None = None, culture: str | None = None, *,
+                draw_names: bool = True) -> dict:
+    """Draw optional story hints and up to three world inspirations from the same pool.
 
-    `original` mixes a fiction genre, trope and conflict with two real-world facets; `real-world`
-    draws only real-world facets. Inspirations blend with those facets: more than two are a pool
-    the seed draws one or two from. A pre-existing world replaces genre and setting: it gets a
-    conflict and one real-world twist. Names are drawn for every mode, from `culture` or one
-    culture the seed picks.
+    Modes keep their labels for callers. They draw from the same pools; even a grounded story
+    can borrow from folklore or fiction. The standalone seeder still expects name suggestions.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
     if pre_existing and (inspirations or mode != "original"):
         raise ValueError("a pre-existing world sets its own setting: give it without inspirations or a mode")
     rng = random.Random(seed)
-    if pre_existing:
-        twist = rng.choice(sorted(TEXTURE))
-        facets = {"conflict": sample(rng, CONFLICT), f"twist ({twist})": sample(rng, TEXTURE[twist])}
-    elif mode == "real-world":
-        facets = {name: sample(rng, pool) for name, pool in (
-            ("era", TEXTURE["era"]), ("occupation", TEXTURE["occupation"]),
-            ("craft or material", TEXTURE["craft or material"]), ("institution", TEXTURE["institution"]),
-            ("topic", TOPIC), ("conflict", CONFLICT))}
-    else:
-        facets = {"genre": sample(rng, GENRE), "trope": sample(rng, TROPE), "conflict": sample(rng, CONFLICT)}
-        facets |= {name: sample(rng, TEXTURE[name]) for name in rng.sample(sorted(TEXTURE), 2)}
-    # Names and inspirations draw from streams of their own: changing the mode keeps the cast.
-    cast = names(seed, culture=culture)
-    prime = {"seed": seed, "mode": mode, "facets": facets, "tone": rng.choice(TONES),
-             "culture": cast[0]["culture"], "names": cast}
-    works = list(inspirations)
-    if len(works) > 2:
-        pick = random.Random(f"{seed}:inspirations")
-        works = pick.sample(works, pick.choice((1, 2)))
-    prime["inspirations"] = [w.model_dump() for w in works]
-    prime["premise"] = pre_existing.model_dump() if pre_existing else None
-    return prime
+    story_pools = {"genre": GENRE, "trope": TROPE, "conflict": CONFLICT}
+    chosen = [f for f in story_pools if rng.random() < 0.5 and (f == "conflict" or not pre_existing)]
+    tone = rng.choice(TONES) if rng.random() < 0.5 else None
+    count, = rng.choices(range(4), weights=(2, 2, 5, 3))
+    chosen += rng.sample(list(WORLD_POOLS), count)
+    pools = story_pools | WORLD_POOLS
+    facets = {facet: sample(rng, pools[facet]) for facet in chosen}
+
+    reference_rng = random.Random(f"{seed}:inspirations")
+    reference_count, = reference_rng.choices(range(3), weights=(1, 4, 3))
+    works = reference_rng.sample(list(inspirations), min(reference_count, len(inspirations)))
+    cast = names(seed, culture=culture) if draw_names else []
+    return {"seed": seed, "mode": mode, "facets": facets, "tone": tone,
+            "culture": cast[0]["culture"] if cast else culture, "names": cast,
+            "inspirations": [w.model_dump() for w in works],
+            "premise": pre_existing.model_dump() if pre_existing else None}
 
 
 def inspiration_brief(prime: dict) -> str:
