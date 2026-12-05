@@ -18,7 +18,7 @@ class UserStyle:
 USER_STYLES = (
     UserStyle(
         "messy brain-dump", "messy_notes",
-        "rambling, half-finished thoughts typed fast; lowercase or casual punctuation, quick pivots like 'wait actually', maybe a short tangent",
+        "rambling, half-finished thoughts typed fast; lowercase or casual punctuation, natural self-corrections or a short tangent",
         casual_noise=True, weight=35,
     ),
     UserStyle(
@@ -37,8 +37,8 @@ USER_STYLES = (
         casual_noise=False, weight=10,
     ),
     UserStyle(
-        "gm prep", "messy_notes",
-        "rough tabletop-GM scratchpad notes: setting hooks, factions, tensions, or a weird rule to build outward from",
+        "campaign prep", "messy_notes",
+        "rough tabletop-RPG scratchpad notes: setting hooks, factions, tensions, or a weird rule to build outward from",
         casual_noise=True, weight=10,
     ),
     UserStyle(

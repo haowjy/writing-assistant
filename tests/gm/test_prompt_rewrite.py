@@ -46,11 +46,12 @@ async def test_embedding_diversity_uses_cosine_and_returns_unit_vector(fake_llm)
     assert prompt_is_diverse(await embed_prompt(client, "local-embedding", "another"), [first])
 
 
-def test_idea_primes_allow_open_starts_and_mixed_inspirations():
+def test_idea_primes_always_seed_at_least_one_facet_and_mixed_inspirations():
     primes = [world_prime(seed, inspirations=[Work(title="Middlemarch")], draw_names=False) for seed in range(300)]
     assert {bool(p["inspirations"]) for p in primes} == {False, True}
     draws = [p["facets"] for p in primes]
-    assert min(map(len, draws)) == 0 and max(map(len, draws)) == 6
+    assert min(map(len, draws)) == 1 and max(map(len, draws)) == 6
+    assert any(p["culture"] for p in primes) and any(not p["culture"] for p in primes)
     assert all(len({f["term"].casefold() for f in draw}) == len(draw) for draw in draws)
     assert any(len({f["facet"] for f in draw}) < len(draw) for draw in draws)
     assert any({"culture", "myth or folklore", "fictional tradition"} <= {f["facet"] for f in draw} for draw in draws)

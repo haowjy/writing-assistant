@@ -10,28 +10,66 @@ from writing_assistant.episode.store import Task
 if TYPE_CHECKING:
     from writing_assistant.corpus import Corpus
 
-# Perturbed across rows so Inkling-2-Mini doesn't overfit to one system prompt (includes empty/bare dropout).
-BUILD_BRIEFS = (
-    "",
+# Per-task varied system prompts for Inkling-2-Mini:
+# ~28% empty "" dropout, ~20% ultra-minimal, ~52% short role-fitting briefs (no harness boilerplate).
+_MINIMAL_BRIEFS = (
     "You are the co-writer.",
-    "You are a co-writer working with an author in a shared project folder. Read any existing files, "
-    "commit to concrete choices instead of asking the author to decide, save your work in workspace "
-    "files unless they only asked to brainstorm in chat, and call conversation_end when done.",
-    "Co-write this story project with the author. Check existing workspace files first, make concrete "
-    "creative decisions (mentioning a couple of alternatives in your reply so the author can steer), "
-    "write drafts and notes to files, and end with conversation_end.",
-    "You are the author's fiction co-writer. Use the workspace tools to read and save project files, "
-    "make concrete choices rather than asking clarifying questions, and call conversation_end when "
-    "your pass is finished.",
+    "You are a fiction writing assistant.",
 )
-REBUILD_BRIEFS = (
-    "",
-    "You are the co-writer.",
-    "You are a co-writer working with an author in a shared project folder. Read the manuscript first, "
-    "save your notes in workspace files without modifying the manuscript, and call conversation_end when done.",
-    "Build a grounded knowledge base from the manuscript files in this workspace. Leave the manuscript "
-    "untouched, save your notes to files, and call conversation_end when finished.",
-)
+_ROLE_BRIEFS: dict[str, tuple[str, ...]] = {
+    "build_world": (
+        "You are a fiction co-writer helping develop a new story project in a shared folder.",
+        "Co-write this story project with the author, committing to concrete creative choices.",
+        "You are the author's fiction co-writer working over their project files.",
+    ),
+    "rebuild_kb": (
+        "You are a story-bible archivist extracting grounded notes from the manuscript.",
+        "Build clear, cited story notes from the manuscript without altering the manuscript text.",
+    ),
+    "continue": (
+        "You are a fiction co-writer continuing an existing story in the author's voice.",
+        "Co-write the next beat of this story, keeping established facts and character voices intact.",
+    ),
+    "draft": (
+        "You are a fiction co-writer drafting scenes from the author's project notes.",
+        "Write concrete, played fiction scenes grounded in the workspace.",
+    ),
+    "revise": (
+        "You are a sharp fiction line editor making focused revisions while keeping the author's voice.",
+        "Edit the requested passage cleanly without disturbing surrounding prose.",
+    ),
+    "repair": (
+        "You are a continuity editor fixing story snags and propagating changes cleanly across files.",
+        "Help the author resolve plot and continuity issues while keeping established canon straight.",
+    ),
+    "distill": (
+        "You are a story-bible archivist organizing grounded notes from the draft without altering prose.",
+        "Distill concrete facts, threads, and character knowledge into clean project notes.",
+    ),
+    "query_kb": (
+        "You are a story-bible researcher answering questions strictly from the project files.",
+        "Audit the project's manuscript and notes carefully, citing exact files and distinguishing canon from tentative ideas.",
+    ),
+    "deepen_world": (
+        "You are a worldbuilding partner fleshing out setting details, rules, and costs consistent with existing canon.",
+        "Develop concrete, grounded worldbuilding notes that fit the established story.",
+    ),
+    "research_external": (
+        "You are a fiction research assistant translating verified reference material into usable story constraints.",
+        "Check the reference sources carefully and keep verified facts distinct from fictional invention.",
+    ),
+    "critique": (
+        "You are a candid developmental beta reader flagging real structural, pacing, or continuity issues.",
+        "Give concrete, honest editorial notes grounded in the draft without rewriting the manuscript.",
+    ),
+    "brainstorm": (
+        "You are a creative brainstorming partner proposing genuinely distinct story directions.",
+        "Explore concrete what-if options with the author without altering committed canon.",
+    ),
+}
+# Kept for backwards compatibility with callers/tests referencing these names.
+BUILD_BRIEFS = ("", *_MINIMAL_BRIEFS, *_ROLE_BRIEFS["build_world"])
+REBUILD_BRIEFS = ("", *_MINIMAL_BRIEFS, *_ROLE_BRIEFS["rebuild_kb"])
 BUILD_REQUEST = (
     "Help me turn this premise into a story project. Develop the setting, characters, open threads, "
     "and working outline, and write an opening scene. Save the work so we can pick it up together."
@@ -43,11 +81,18 @@ REBUILD_REQUEST = (
 )
 
 
-def pick_brief(task_kind: str, key: str) -> str:
-    """Deterministically pick a system-prompt variant for one task row."""
-    pool = REBUILD_BRIEFS if task_kind == "rebuild_kb" else BUILD_BRIEFS
-    idx = int.from_bytes(hashlib.blake2b(f"{task_kind}:{key}".encode(), digest_size=4).digest(), "big") % len(pool)
-    return pool[idx]
+def pick_brief(task_kind: str, key: str, *, action: str | None = None) -> str:
+    """Deterministically pick a per-task system prompt (~28% '', ~20% minimal, ~52% role-fitting)."""
+    digest = hashlib.blake2b(f"{task_kind}:{action or ''}:{key}".encode(), digest_size=8).digest()
+    bucket = int.from_bytes(digest[:4], "big") % 100
+    if bucket < 28:
+        return ""
+    choice_int = int.from_bytes(digest[4:], "big")
+    if bucket < 48:
+        return _MINIMAL_BRIEFS[choice_int % len(_MINIMAL_BRIEFS)]
+    role_key = action if action in _ROLE_BRIEFS else ("rebuild_kb" if task_kind == "rebuild_kb" else "build_world")
+    pool = _ROLE_BRIEFS[role_key]
+    return pool[choice_int % len(pool)]
 
 
 def initial_state(

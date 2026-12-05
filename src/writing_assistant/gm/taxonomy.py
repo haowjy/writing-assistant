@@ -524,7 +524,7 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     if pre_existing:
         story = {facet: pool for facet, pool in story.items() if facet not in {"genre", "trope"}}
     pools = WORLD_POOLS | story
-    count, = rng.choices(range(7), weights=(2, 5, 6, 3, 3, 2, 2))
+    count, = rng.choices(range(1, 7), weights=(5, 6, 4, 3, 2, 2))
     facets = []
     buckets = tuple(pools)
     seen: set[str] = set()
@@ -541,8 +541,13 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     reference_count, = reference_rng.choices(range(3), weights=(1, 4, 3))
     works = reference_rng.sample(list(inspirations), min(reference_count, len(inspirations)))
     cast = names(seed, culture=culture) if draw_names else []
+    chosen_culture = cast[0]["culture"] if cast else culture
+    if chosen_culture is None and not draw_names and rng.random() < 0.45:
+        cultures = [c["culture"] for c in list_name_cultures(limit=40) if c.get("culture")]
+        if cultures:
+            chosen_culture = rng.choice(cultures)
     return {"seed": seed, "mode": mode, "facets": facets,
-            "culture": cast[0]["culture"] if cast else culture, "names": cast,
+            "culture": chosen_culture, "names": cast,
             "inspirations": [w.model_dump() for w in works],
             "premise": pre_existing.model_dump() if pre_existing else None}
 

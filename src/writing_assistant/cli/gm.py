@@ -83,6 +83,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
                    help="roll orthogonal 5-axis Seed Cards instead of fixed KINDS rotation")
     p.add_argument("--target-bucket", choices=("short", "long"), default=None,
                    help="with --seed-cards, bias rolled actions toward short (<=14k) or long (14k-28k) context")
+    p.add_argument("--skills", type=Path, action="append", default=[],
+                   help="Markdown file or directory of Markdown files for the task maker (repeatable; optional resources/<action>.md)")
     p.add_argument("--out", type=Path, help="append task rows to this JSONL file instead of stdout")
     p.add_argument("--situate", action="store_true", help="also save each task to the world")
     g.add_argument("--gm-endpoint", metavar="EP", help="default: use the same endpoint for the GM and cast")
@@ -129,7 +131,8 @@ async def cmd_gm(args: argparse.Namespace) -> int:
         else:
             rows = await propose(lib, args.world, args.at, services, args.endpoint, args.count,
                                  kinds=args.kinds, seed=args.seed, save=args.situate,
-                                 use_seed_cards=args.seed_cards, target_bucket=args.target_bucket)
+                                 use_seed_cards=args.seed_cards, target_bucket=args.target_bucket,
+                                 skills=args.skills)
             if args.out is not None:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 append_jsonl(args.out, map(asdict, rows))
