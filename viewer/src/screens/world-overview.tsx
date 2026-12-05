@@ -40,8 +40,7 @@ import {
   type WorldState,
 } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
-import type { WorldSearch, WorldViewTab } from "@/router"
-import { KBExplorer } from "@/screens/world/kb-explorer"
+import type { WorldSearch } from "@/router"
 import { RubricDialog } from "@/screens/world/rubric-dialog"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import {
@@ -52,15 +51,13 @@ import {
   rubricExcerpt,
   situationHeadline,
   stateLabel,
-  stateLineage,
   statusDotClass,
   statusLabel,
   unscoredLabel,
   unscoredProblems,
-  worldStateView,
 } from "@/screens/world/utils"
-import { WorldStateRail } from "@/screens/world/world-graph"
-import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
+import { WorkspacePanel } from "@/screens/world/workspace-panel"
+import { WorldTopBar } from "@/screens/world/world-topbar"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
 
 const FROM = "/worlds/$world" as const
@@ -322,23 +319,6 @@ export function WorldOverview({
   const [filter, setFilter] = useState<StatusFilter>("all")
   const [rubricOpen, setRubricOpen] = useState<string | null>(null)
 
-  const {
-    states,
-    activeId: activeStateId,
-    situations: activeSituations,
-  } = useMemo(() => worldStateView(data, search.state), [data, search.state])
-
-  const lineage = useMemo(
-    () => stateLineage(activeStateId, states),
-    [activeStateId, states],
-  )
-
-  const viewingStartKbSituation = useMemo(
-    () => (search.kb ? data?.situations.find((s) => s.name === search.kb) ?? null : null),
-    [data, search.kb],
-  )
-
-  const activeTab: WorldViewTab = search.kb ? "kb" : search.wtab ?? "situations"
 
   const filterCounts = useMemo(() => {
     let all = 0
@@ -368,7 +348,8 @@ export function WorldOverview({
         judgeErrors: number
       }
     >()
-    for (const sit of activeSituations) {
+    for (const sit of data?.situations ?? []) {
+      if (sit.kind === "build_world") continue
       for (const group of sit.groups) {
         const key = group.endpoint || "Unknown model"
         let entry = byModel.get(key)
@@ -386,7 +367,7 @@ export function WorldOverview({
       }
     }
     return [...byModel.values()]
-  }, [activeSituations])
+  }, [data])
 
   const sharedEndpoint = modelSummaries.length === 1 ? modelSummaries[0].endpoint : null
 
@@ -399,41 +380,12 @@ export function WorldOverview({
     })
   }
 
-  const selectState = (epId: string) => {
+  // the workspace panel shows one state's files; opening the one already open closes it
+  const toggleWorkspace = (at: string | undefined) => {
     navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({
-        judges: prev.judges,
-        state: epId,
-        wtab: prev.wtab,
-      }),
-    })
-  }
-
-  const selectTab = (tab: WorldViewTab) => {
-    navigate({
-      to: FROM,
-      params: { world: worldName },
-      search: (prev) => ({
-        judges: prev.judges,
-        state: prev.state,
-        wtab: tab === "situations" ? undefined : tab,
-        kb: undefined,
-      }),
-    })
-  }
-
-  const openSituationStartKb = (sitName: string) => {
-    navigate({
-      to: FROM,
-      params: { world: worldName },
-      search: (prev) => ({
-        judges: prev.judges,
-        state: prev.state,
-        wtab: "kb",
-        kb: sitName,
-      }),
+      search: (prev) => ({ judges: prev.judges, ws: at === prev.ws ? undefined : at }),
     })
   }
 
@@ -445,25 +397,16 @@ export function WorldOverview({
     })
   }
 
-  const lineageText = useMemo(() => {
-    if (!data || lineage.length === 0) return "Initial state"
-    return lineage
-      .map((st) => stateLabel(st, data))
-      .join(" › ")
-  }, [data, lineage])
 
   const failed = Boolean(error) || Boolean(data && !data.root && data.situations.length === 0 &&
     (data.status === "error" || summaryWorld?.status === "error"))
-  // The file tree and the file reader scroll on their own; everything else scrolls `main`.
-  const filesView = activeTab === "kb" && !failed && Boolean(data)
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <WorldTopBar
         left={
           <>
-            {activeTab === "kb" && <BackToWorld world={worldName} />}
-            {activeTab === "situations" && data && data.situations.length > 0 && (() => {
+            {data && data.situations.length > 0 && (() => {
               const allOpen = data.situations.every((x) => openSits.has(x.name))
               return (
                 <Tooltip>
@@ -478,7 +421,7 @@ export function WorldOverview({
                 </Tooltip>
               )
             })()}
-            {activeTab === "kb" ? null : worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
+            {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
               <WorldSwitcher worlds={worlds} current={worldName} onSelect={(v) => navigate({ to: FROM, params: { world: v } })} />
             ) : (
               <span className="truncate px-1 text-sm font-semibold tracking-tight text-foreground">
@@ -497,12 +440,11 @@ export function WorldOverview({
               </Tooltip>
             )}
 
-            {activeTab === "kb" && <span className="truncate text-sm text-muted-foreground">Workspace at <span className="font-medium text-foreground">{lineageText}</span></span>}
           </>
         }
         right={
           <>
-            {activeTab === "situations" && filterCounts.all > 0 && (
+            {filterCounts.all > 0 && (
               <ToggleGroup
                 type="single"
                 variant="outline"
@@ -530,7 +472,7 @@ export function WorldOverview({
                     Model under test: <span className="font-mono text-foreground">{sharedEndpoint}</span>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent>Played the subject actor(s) in every rollout at this state.</TooltipContent>
+                <TooltipContent>Played the subject actor(s) in every rollout.</TooltipContent>
               </Tooltip>
             )}
             {data && data.profiles.length > 1 && (
@@ -561,16 +503,9 @@ export function WorldOverview({
       />
 
       <div className="flex min-h-0 flex-1">
-        {activeTab === "kb" && states.length > 1 && data && activeStateId && (
-          <WorldStateRail
-            world={data}
-            activeStateId={activeStateId}
-            onSelectState={selectState}
-          />
-        )}
 
-        <main className={filesView ? "flex min-h-0 min-w-0 flex-1 flex-col" : "min-h-0 min-w-0 flex-1 overflow-y-auto"}>
-          <div className={`mx-auto flex w-full flex-col px-4 py-4 ${filesView ? "h-full min-h-0 gap-3" : "max-w-[1380px] gap-5"}`}>
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-5 px-4 py-4">
             {failed ? (
               <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -671,8 +606,7 @@ export function WorldOverview({
                     )}
                   </div>
                 )}
-                {activeTab === "situations" ? (
-                  <WorldTimeline
+                <WorldTimeline
                     world={data}
                     gate={summaryWorld?.gate ?? null}
                     filter={filter}
@@ -691,43 +625,18 @@ export function WorldOverview({
                     })}
                     onOpenRollout={openRollout}
                     onCompare={openCompare}
-                    onOpenStartKb={openSituationStartKb}
-                    onOpenFiles={(stateId) => navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ judges: prev.judges, wtab: "kb", state: stateId }) })}
+                    openWorkspace={search.ws}
+                    onOpenWorkspace={toggleWorkspace}
                     onOpenRubric={setRubricOpen}
                   />
-                ) : (
-                  <div className="flex min-h-0 flex-1 flex-col gap-3">
-                    {viewingStartKbSituation && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
-                        <span>
-                          The starting workspace for{" "}
-                          <span className="font-medium text-foreground">
-                            {situationHeadline(viewingStartKbSituation).shortTitle}
-                          </span>{" "}
-                          ({viewingStartKbSituation.extra_files.length} extra{" "}
-                          {viewingStartKbSituation.extra_files.length === 1 ? "file" : "files"}).
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          className="h-6 gap-1 text-xs"
-                          onClick={() => selectTab("kb")}
-                        >
-                          <ArrowLeft className="size-3" aria-hidden="true" />
-                          The state's workspace
-                        </Button>
-                      </div>
-                    )}
-                    <KBExplorer
-                      worldName={worldName}
-                      at={viewingStartKbSituation?.name ?? activeStateId}
-                    />
-                  </div>
-                )}
+
               </>
             )}
           </div>
         </main>
+        {data && search.ws && (
+          <WorkspacePanel world={data} at={search.ws} onClose={() => toggleWorkspace(undefined)} onOpenRollout={openRollout} />
+        )}
       </div>
 
       <RubricDialog
@@ -825,7 +734,7 @@ function groupAverage(group: WorldGroup, sit: WorldSituation): number | null {
 
 /** The world as it grew: each state down a line, each situation on it summarized in one row
  *  that opens to its per-model table. The build is the initial state's situation. */
-function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onOpenRollout, onCompare, onOpenStartKb, onOpenFiles, onOpenRubric }: {
+function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onOpenRollout, onCompare, openWorkspace, onOpenWorkspace, onOpenRubric }: {
   world: World
   open: Set<string>
   onToggle: (situation: string) => void
@@ -835,8 +744,9 @@ function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onO
   filter: StatusFilter
   onOpenRollout: (epId: string) => void
   onCompare: (a: string, b: string) => void
-  onOpenStartKb: (situation: string) => void
-  onOpenFiles: (stateId: string) => void
+  /** the state or situation whose workspace panel is open */
+  openWorkspace?: string
+  onOpenWorkspace: (at: string) => void
   onOpenRubric: (rubric: string) => void
 }) {
   const states = statesInOrder(world.states)
@@ -854,8 +764,9 @@ function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onO
               onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggleState(sits.map((x) => x.name)) } }}
               className={`mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-2 py-1.5 ${sits.length ? "cursor-pointer hover:bg-muted/60" : ""}`}>
               <h2 className="text-base font-semibold text-foreground">{stateLabel(st, world)}</h2>
-              <Button variant="outline" size="sm" className="h-8 gap-1.5 px-3 tabular-nums" disabled={st.files_count === 0}
-                onClick={(e) => { e.stopPropagation(); onOpenFiles(st.ep_id) }}>
+              <Button variant={openWorkspace === st.ep_id ? "secondary" : "outline"} size="sm" className="h-8 gap-1.5 px-3 tabular-nums"
+                disabled={st.files_count === 0} aria-pressed={openWorkspace === st.ep_id}
+                onClick={(e) => { e.stopPropagation(); onOpenWorkspace(st.ep_id) }}>
                 <FolderOpen className="size-4" aria-hidden="true" />
                 {st.files_count === 0 ? "Workspace empty" : <>Workspace <span className="text-muted-foreground">{st.files_count} {st.files_count === 1 ? "file" : "files"}</span></>}
               </Button>
@@ -872,7 +783,7 @@ function WorldTimeline({ world, gate, filter, open, onToggle, onToggleState, onO
                   <SituationRow key={sit.name} sit={sit} world={world} filter={filter} gate={sit.kind === "build_world" ? gate : null}
                     builtFiles={sit.kind === "build_world" ? built?.files_count ?? null : null}
                     open={open.has(sit.name)} onToggle={() => onToggle(sit.name)}
-                    onOpenRollout={onOpenRollout} onCompare={onCompare} onOpenStartKb={onOpenStartKb} onOpenRubric={onOpenRubric} />
+                    onOpenRollout={onOpenRollout} onCompare={onCompare} onOpenStartKb={onOpenWorkspace} onOpenRubric={onOpenRubric} />
                 ))}
               </ul>
             )}
@@ -906,13 +817,13 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
     <li>
       <div role="button" tabIndex={0} aria-expanded={open} onClick={onToggle}
         onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggle() } }}
-        className="flex min-w-0 cursor-pointer items-center gap-2 px-3 py-3 hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
-        <span className="flex min-w-0 flex-1 items-center gap-2">
+        className="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-3 hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+        <span className="flex min-w-48 flex-1 items-center gap-2">
           <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
           <span className="truncate text-sm font-medium text-foreground">{headline.shortTitle}</span>
         </span>
         <div onClick={(e) => e.stopPropagation()} className="shrink-0"><TaskTypePill situation={sit} /></div>
-        <span className="flex min-w-0 shrink items-center gap-x-2 truncate text-xs text-muted-foreground tabular-nums">
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground tabular-nums">
           {rollouts.length === 0 ? "not run yet" : sit.kind === "build_world" ? (
             <>
               <span className="font-mono">{sit.groups[0]?.endpoint}</span>

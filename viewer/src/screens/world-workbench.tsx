@@ -36,7 +36,7 @@ import { rolloutQuery, type World, type WorldRollout, type WorldSituation } from
 import type { WorldRolloutTab, WorldSearch } from "@/router"
 import { DetailsSidebar, type DetailsTab } from "@/screens/world/details-sidebar"
 import { InspectorJudging } from "@/screens/world/inspector-judging"
-import { FinalKbPane } from "@/screens/world/kb-pane"
+import { rolloutWorkspaceFiles, WorkspaceView } from "@/screens/world/workspace-view"
 import { TaskTypePill } from "@/screens/world/task-type-pill"
 import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
@@ -153,7 +153,6 @@ export function WorldWorkbench({
         params: { world: worldName },
         search: (prev) => ({
           judges: prev.judges,
-          state: prev.state,
           ep: nextEp,
           actor: prev.actor,
           tab: prev.tab,
@@ -172,7 +171,7 @@ export function WorldWorkbench({
         void navigate({
           to: FROM,
           params: { world: worldName },
-          search: (prev) => ({ judges: prev.judges, state: sit.parent_ep ?? prev.state }),
+          search: (prev) => ({ judges: prev.judges }),
         })
       }
     },
@@ -183,7 +182,7 @@ export function WorldWorkbench({
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, state: prev.state, ep, compare: otherEp }),
+      search: (prev) => ({ judges: prev.judges, ep, compare: otherEp }),
     })
   }
 
@@ -230,6 +229,10 @@ export function WorldWorkbench({
   )
 
   const totalFileCount = Object.keys(family?.workspace?.final_files ?? {}).length
+  const workspaceFiles = useMemo(
+    () => (family?.workspace ? rolloutWorkspaceFiles(family.workspace, actorLens, episode?.actor_names) : []),
+    [family?.workspace, actorLens, episode?.actor_names],
+  )
   const findingCount = episode?.judgments?.length ?? 0
   const judgeErrorCount = Object.values(family?.rubric_scores ?? {}).filter((sc) => sc.error).length
   const otherSiblings = siblings.filter((r) => r.ep_id !== ep)
@@ -571,18 +574,13 @@ export function WorldWorkbench({
                   </TabsList>
 
                   <TabsContent value="kb" className="mt-0 min-h-0 flex-1 overflow-hidden rounded-t-lg border border-b-0 bg-background">
-                    {family.workspace ? (
-                      <FinalKbPane
-                        key={ep}
-                        workspace={family.workspace}
-                        selectedPath={selectedFile}
-                        onSelectPath={setSelectedFile}
-                        actorLens={actorLens}
-                        actorNames={episode.actor_names}
-                      />
-                    ) : (
-                      <div className="p-4 text-xs text-muted-foreground">No workspace files recorded.</div>
-                    )}
+                    <WorkspaceView
+                      key={ep}
+                      files={workspaceFiles}
+                      selectedPath={selectedFile}
+                      onSelectPath={setSelectedFile}
+                      empty="No workspace files recorded."
+                    />
                   </TabsContent>
 
                   <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">

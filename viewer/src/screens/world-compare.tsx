@@ -270,7 +270,7 @@ export function WorldCompare({
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, state: prev.state, ep: nextA, compare: nextB }),
+      search: (prev) => ({ judges: prev.judges, ep: nextA, compare: nextB }),
     })
   }
 
@@ -385,7 +385,7 @@ export function WorldCompare({
             <Link
               to={FROM}
               params={{ world: worldName }}
-              search={(prev) => ({ judges: prev.judges, state: prev.state, ep: epA })}
+              search={(prev) => ({ judges: prev.judges, ep: epA })}
             >
               <ArrowLeft className="size-3" />
               Back to {labelA}

@@ -11,61 +11,68 @@ import { WorkspaceFilePicker } from "@/screens/world/file-tree"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import { actorName, computeUnifiedDiff } from "@/screens/world/utils"
 
+// The one file reader for a workspace: a rollout's files at its end (rollout pane) and a state's
+// files (the overview's workspace panel). Each caller turns its data into WorkspaceFile rows.
 type ViewMode = "read" | "diff" | "raw"
 
-type FinalFile = {
+export type WorkspaceFile = {
   path: string
   content: string
+  /** against the start of the rollout, or the state this one came from */
   status: "created" | "deleted" | "modified" | "unchanged"
-  rev: number | null
-  readCount: number
   diff: DiffLine[] | null
+  rev?: number | null
+  readCount?: number
+  /** set when the file is private: the badge and its tooltip */
+  lock?: { badge: string; detail: string }
 }
 
-export function FinalKbPane({
-  workspace,
+/** A rollout's files at its end, marked against its start; `actorLens` marks what that actor can't read. */
+export function rolloutWorkspaceFiles(workspace: WorkspaceHistory, actorLens?: string, actorNames?: Record<string, string> | null): WorkspaceFile[] {
+  const paths = [...new Set([...Object.keys(workspace.initial_files), ...Object.keys(workspace.final_files)])].sort()
+  return paths.map((path) => {
+    const content = workspace.final_files[path] ?? ""
+    const initialContent = path in workspace.initial_files ? workspace.initial_files[path] : null
+    const writes = workspace.writes.filter((w) => w.path === path)
+    const readCount = workspace.reads.filter((r) => r.path === path).length
+    const lastWrite = writes.at(-1)
+    const status: WorkspaceFile["status"] =
+      !(path in workspace.final_files) ? "deleted"
+        : initialContent === null ? "created"
+        : content !== initialContent ? "modified" : "unchanged"
+    const diff =
+      status === "unchanged"
+        ? null
+        : writes.length === 1 && writes[0].diff
+          ? writes[0].diff
+          : computeUnifiedDiff(initialContent ?? "", content, 3)
+    const allowed = workspace.readable_by[path]
+    const hidden = Boolean(actorLens && allowed && !allowed.includes(actorLens))
+    return {
+      path,
+      content,
+      status,
+      rev: lastWrite?.rev ?? null,
+      readCount,
+      diff,
+      lock: hidden && actorLens ? { badge: "Hidden", detail: `Hidden from ${actorName(actorLens, actorNames)}` } : undefined,
+    }
+  })
+}
+
+export function WorkspaceView({
+  files,
   selectedPath,
   onSelectPath,
-  actorLens,
-  actorNames,
+  empty,
 }: {
-  workspace: WorkspaceHistory
+  files: WorkspaceFile[]
   selectedPath: string | null
   onSelectPath: (path: string) => void
-  actorLens?: string
-  actorNames?: Record<string, string> | null
+  empty: string
 }) {
   const [viewMode, setViewMode] = useState<ViewMode>("read")
   const [copied, setCopied] = useState(false)
-
-  const files = useMemo<FinalFile[]>(() => {
-    const paths = [...new Set([...Object.keys(workspace.initial_files), ...Object.keys(workspace.final_files)])].sort()
-    return paths.map((path) => {
-      const content = workspace.final_files[path] ?? ""
-      const initialContent = path in workspace.initial_files ? workspace.initial_files[path] : null
-      const writes = workspace.writes.filter((w) => w.path === path)
-      const readCount = workspace.reads.filter((r) => r.path === path).length
-      const lastWrite = writes.at(-1)
-      const status: FinalFile["status"] =
-        !(path in workspace.final_files) ? "deleted"
-          : initialContent === null ? "created"
-          : content !== initialContent ? "modified" : "unchanged"
-      const diff =
-        status === "unchanged"
-          ? null
-          : writes.length === 1 && writes[0].diff
-            ? writes[0].diff
-            : computeUnifiedDiff(initialContent ?? "", content, 3)
-      return {
-        path,
-        content,
-        status,
-        rev: lastWrite?.rev ?? null,
-        readCount,
-        diff,
-      }
-    })
-  }, [workspace])
 
   const changedFiles = useMemo(() => files.filter((f) => f.status !== "unchanged"), [files])
 
@@ -74,18 +81,12 @@ export function FinalKbPane({
       const hit = files.find((f) => f.path === selectedPath)
       if (hit) return hit
     }
-    return changedFiles[0] ?? files.find((f) => f.readCount > 0) ?? files[0] ?? null
+    return changedFiles[0] ?? files.find((f) => f.readCount) ?? files[0] ?? null
   }, [files, changedFiles, selectedPath])
 
   const effectiveMode: ViewMode =
     activeFile?.status === "deleted" ? "diff"
       : viewMode === "diff" && activeFile?.status === "unchanged" ? "read" : viewMode
-
-  const activeLocked = useMemo(() => {
-    if (!activeFile || !actorLens) return false
-    const allowed = workspace.readable_by[activeFile.path]
-    return allowed !== undefined && !allowed.includes(actorLens)
-  }, [activeFile, actorLens, workspace.readable_by])
 
   const copyActive = () => {
     if (!activeFile) return
@@ -96,7 +97,7 @@ export function FinalKbPane({
   }
 
   if (files.length === 0) {
-    return <div className="p-4 text-sm text-muted-foreground">No workspace files in this rollout.</div>
+    return <div className="p-4 text-sm text-muted-foreground">{empty}</div>
   }
 
   return (
@@ -110,15 +111,12 @@ export function FinalKbPane({
               files={files}
               activePath={activeFile.path}
               onSelect={onSelectPath}
-              metadata={(file) => {
-                const allowed = workspace.readable_by[file.path]
-                return {
-                  locked: Boolean(actorLens && allowed && !allowed.includes(actorLens)),
-                  status: file.status === "created" ? "new" : file.status === "modified" ? "edited"
-                    : file.status === "deleted" ? "deleted" : undefined,
-                  text: file.content,
-                }
-              }}
+              metadata={(file) => ({
+                locked: Boolean(file.lock),
+                status: file.status === "created" ? "new" : file.status === "modified" ? "edited"
+                  : file.status === "deleted" ? "deleted" : undefined,
+                text: file.content,
+              })}
             />
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               {activeFile.status === "created" ? (
@@ -150,7 +148,7 @@ export function FinalKbPane({
                 </Badge>
               )}
               {activeFile.status === "deleted" && <Badge variant="destructive" className="min-h-5 shrink-0 px-1.5 text-xs">Deleted</Badge>}
-              {activeFile.readCount > 0 && (
+              {Boolean(activeFile.readCount) && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span className="inline-flex shrink-0 cursor-help items-center gap-0.5 text-xs text-muted-foreground tabular-nums">
@@ -163,15 +161,15 @@ export function FinalKbPane({
                   </TooltipContent>
                 </Tooltip>
               )}
-              {activeLocked && actorLens && (
+              {activeFile.lock && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Badge variant="destructive" className="min-h-5 shrink-0 gap-1 px-1.5 text-xs">
+                    <Badge variant="outline" className="min-h-5 shrink-0 cursor-help gap-1 border-amber-500/30 bg-amber-500/10 px-1.5 text-xs text-amber-700 dark:text-amber-400">
                       <LockKeyhole className="size-2.5" aria-hidden="true" />
-                      Hidden
+                      {activeFile.lock.badge}
                     </Badge>
                   </TooltipTrigger>
-                  <TooltipContent>Hidden from {actorName(actorLens, actorNames)}</TooltipContent>
+                  <TooltipContent>{activeFile.lock.detail}</TooltipContent>
                 </Tooltip>
               )}
             </div>

@@ -99,32 +99,6 @@ export function stateLabel(state: WorldState, world?: World): string {
   return state.ep_id.split("/").at(-1) ?? state.ep_id
 }
 
-/** The KB state a view shows (the requested one, else the built world's, else the first),
- * with its situations and file count. */
-export function worldStateView(world: World | undefined, stateId?: string) {
-  const states = world?.states ?? []
-  const active = states.find((s) => s.ep_id === (stateId ?? world?.build_rollout)) ?? states[0] ?? null
-  const activeId = active?.ep_id ?? world?.root?.ep_id ?? undefined
-  const situations = !world ? [] : !activeId || states.length <= 1 ? world.situations
-    : world.situations.filter((s) => s.parent_ep === activeId)
-  return { states, active, activeId, situations, fileCount: active?.files_count ?? world?.root?.files.length ?? 0 }
-}
-
-/** Ancestor chain from root down to `activeStateId` (inclusive). */
-export function stateLineage(activeStateId: string | undefined, states: WorldState[]): WorldState[] {
-  if (!activeStateId || states.length === 0) return []
-  const byId = new Map(states.map((s) => [s.ep_id, s]))
-  const chain: WorldState[] = []
-  const seen = new Set<string>()
-  let cur = byId.get(activeStateId)
-  while (cur && !seen.has(cur.ep_id)) {
-    seen.add(cur.ep_id)
-    chain.push(cur)
-    cur = cur.parent_state ? byId.get(cur.parent_state) : undefined
-  }
-  return chain.reverse()
-}
-
 export const TASK_KIND_INFO: Record<string, { label: string; summary: string }> = {
   roleplay: {
     label: "Multi-actor roleplay",

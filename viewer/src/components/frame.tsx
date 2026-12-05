@@ -1,7 +1,7 @@
 // The frame every screen shares: full width, no sidebar, and the Ctrl+K jump palette.
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, Outlet, useNavigate, useParams, useRouterState, useSearch } from "@tanstack/react-router"
-import { AlertCircle, GitBranch, Globe, LayoutGrid, Moon, RefreshCw, Search, Sun } from "lucide-react"
+import { AlertCircle, FolderOpen, Globe, LayoutGrid, Moon, RefreshCw, Search, Sun } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import {
@@ -234,7 +234,7 @@ function WorldJump({
           </CommandGroup>
 
           {world && world.states.length > 1 && (
-            <CommandGroup heading="World states">
+            <CommandGroup heading="Workspaces">
               {world.states.map((st) => {
                 const label = stateLabel(st, world)
                 return (
@@ -246,12 +246,12 @@ function WorldJump({
                         navigate({
                           to: "/worlds/$world",
                           params: { world: worldName },
-                          search: { judges: search.judges, state: st.ep_id },
+                          search: { judges: search.judges, ws: st.ep_id },
                         }),
                       )
                     }
                   >
-                    <GitBranch className="size-3.5 text-muted-foreground" />
+                    <FolderOpen className="size-3.5 text-muted-foreground" />
                     <span className="truncate">{label}</span>
                     <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
                       {st.kind === "root" ? "Initial state" : `Step ${st.depth}`} · {st.files_count}{" "}
@@ -280,7 +280,7 @@ function WorldJump({
                           params: { world: worldName },
                           search: firstEp
                             ? { judges: search.judges, ep: firstEp }
-                            : { judges: search.judges, state: s.parent_ep ?? undefined },
+                            : { judges: search.judges },
                         }),
                       )
                     }

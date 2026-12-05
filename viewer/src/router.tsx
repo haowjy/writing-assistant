@@ -69,31 +69,27 @@ const errors = createRoute({
 
 function worldSearch(s: Record<string, unknown>): WorldSearch {
   return {
-    state: str(s.state),
-    kb: str(s.kb),
+    ws: str(s.ws),
     ep: str(s.ep),
     compare: str(s.compare),
     actor: str(s.actor),
     tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
-    wtab: s.wtab === "situations" || s.wtab === "kb" ? s.wtab : undefined,
     verdict: str(s.verdict),
     rubric: str(s.rubric),
   }
 }
 
-// A library world: world-state overview & KB explorer (/worlds/$world), rollout workbench (?ep=),
-// and side-by-side compare (?ep=&compare=).
+// A library world: its overview (/worlds/$world, ?ws= opens a state's workspace beside it),
+// a rollout (?ep=), and two rollouts side by side (?ep=&compare=).
 export type WorldRolloutTab = "kb" | "judging"
-export type WorldViewTab = "situations" | "kb"
 
 export type WorldSearch = {
-  state?: string
-  kb?: string
+  /** the state (or situation start) whose workspace is open on the overview */
+  ws?: string
   ep?: string
   compare?: string
   actor?: string
   tab?: WorldRolloutTab
-  wtab?: WorldViewTab
   verdict?: string
   /** a rubric to scroll to on the Judging tab */
   rubric?: string
