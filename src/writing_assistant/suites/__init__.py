@@ -35,7 +35,7 @@ them all, so importing one suite loads no other suite's dependencies.
   metric ungated until that use's human-label gate has passed. Metrics not listed are
   deterministic.
 - Scoring never reads `Episode.status` (plan/benchmark-code.md §3.1). Each task kind names
-  the one artefact its outcome metrics read, through `reply_output` or `file_output` here,
+  the one artifact its outcome metrics read, through `reply_output` or `file_output` here,
   and a kind that asks for a length passes that length to `reply_output` (a floor below it);
   with none, those functions raise `NoOutput` and the scorer writes no outcome metric, only
   `n_no_output.<reason>`. Bookkeeping metrics (tool calls, rejections) read the log and are
@@ -318,10 +318,10 @@ def prose_metrics(out: dict[str, float], text: str, ep: Episode, services: Servi
     out["overlap_flagged"] = float(services.corpus.flag(overlap))
 
 
-# -- the artefact an outcome metric reads ------------------------------------------------------
+# -- the artifact an outcome metric reads ------------------------------------------------------
 
 class NoOutput(Exception):
-    """The episode did not produce the artefact a metric reads. `reason`: "truncated" (the
+    """The episode did not produce the artifact a metric reads. `reason`: "truncated" (the
     script did not run to its end, or the last call was cut off at max_tokens or the step
     limit), "refusal" (the host's stop reason), "too_short" (a reply under `FLOOR` of the
     length the task asked for), "empty_output" (nothing written, or only whitespace)."""

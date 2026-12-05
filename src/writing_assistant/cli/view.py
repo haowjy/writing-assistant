@@ -70,7 +70,7 @@ def model_actors(ep: Episode) -> set[str]:
 
 def written(ep: Episode) -> list[dict[str, str]]:
     """What the model wrote: the files a model actor wrote, else its reply to each delivery
-    (the last call of each turn). Display only: scoring reads its own artefact per task kind."""
+    (the last call of each turn). Display only: scoring reads its own artifact per task kind."""
     models = model_actors(ep)
     paths = list(dict.fromkeys(e.data["path"] for e in ep.events if e.kind == "file_write" and e.actor in models))
     if paths:

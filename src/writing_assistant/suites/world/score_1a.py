@@ -1,9 +1,9 @@
 """Suite 1a scorers: pure over a frozen episode, reaching models only through `services`.
 
-Outcome metrics read the one artefact their task kind names in `OUTPUT` (the rule is in
+Outcome metrics read the one artifact their task kind names in `OUTPUT` (the rule is in
 `suites/__init__.py`): the scene file, the chapter reply, the rule-bend chapter file, the
 DM's narration over its recorded world events. Without it they are absent and
-`n_no_output.<reason>` is written instead. `collab_edit` has one artefact per round, the
+`n_no_output.<reason>` is written instead. `collab_edit` has one artifact per round, the
 document after the writer's edits in that round (`_collab`): a round without one loses its
 metrics and the other rounds keep theirs. The DM's tool bookkeeping reads the
 log and is written whenever the episode ran.
@@ -13,7 +13,7 @@ asked of the `fact` judge with the text in view; an item the judge leaves unscor
 (`judges.Unscored`) is left out and counted per metric by `Tally`, and a rate with no judged
 item is absent. The twin (the episode whose `baseline_of` names this one) is judged here, once, as the parent's baseline:
 its rate is written as `twin_<metric>` and a `net_*` metric is the parent's rate minus it,
-absent when either side has no artefact or no judged item. A twin's missing artefact is
+absent when either side has no artifact or no judged item. A twin's missing artifact is
 counted as `n_twin_no_output.<reason>`; a twin that was never saved, as `missing`.
 """
 
@@ -76,7 +76,7 @@ def _put(out: dict[str, float], name: str, value: float | None) -> None:
         out[name] = float(value)
 
 
-# -- the artefact each task kind's outcome metrics read --------------------------------------
+# -- the artifact each task kind's outcome metrics read --------------------------------------
 
 def _script_done(ep: Episode) -> None:
     if script.remaining(ep.state):
@@ -178,10 +178,10 @@ def _collab(ep: Episode) -> dict[str, float]:
     delivery. Paragraphs are compared with whitespace collapsed and by containment in the
     whole document, so reflowing, splitting or merging paragraphs changes nothing.
 
-    A round's artefact is the document after the writer's edits in it: a round where the
+    A round's artifact is the document after the writer's edits in it: a round where the
     writer wrote nothing counts `n_no_output.empty_output`, one never delivered (the script
     cut short) `n_no_output.truncated`, and neither enters the metrics below, which are
-    absent when no round has an artefact.
+    absent when no round has an artifact.
 
     - `out_of_scope_edits`: paragraphs outside a round's scope the writer changed.
     - `clobbered_author_edits`: of those, paragraphs the scripted author wrote during the
@@ -199,7 +199,7 @@ def _collab(ep: Episode) -> dict[str, float]:
     open_turn: tuple[str, list[str], int] | None = None
     wrote = False
     n = 0
-    counted: list[int] = []  # turn_idx of each round with an artefact
+    counted: list[int] = []  # turn_idx of each round with an artifact
     missing: dict[str, float] = {"n_no_output.truncated": float(script.remaining(ep.state))}
 
     def close() -> None:

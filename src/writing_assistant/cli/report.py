@@ -112,7 +112,7 @@ def guardrails_line(path: Path) -> str:
 def build_report(run_dir: Path, judges: str, keys: list[str], where: str | None, baseline: Path | None,
                  passed: set[str], rubric: str = "") -> dict[str, Any]:
     """A run's report under one judging (the judge profile `judges` and `rubric`) as data: `header` lines, then one entry per group with its counts, the
-    episodes missing an artefact, the metric rows (numbers unformatted, `refused` None when no
+    episodes missing an artifact, the metric rows (numbers unformatted, `refused` None when no
     item was judged), the ungated metrics left out of a baseline comparison and the metrics
     every item of which went unscored. `groups` are the run's task episodes and its headline
     numbers; `rollouts` holds the same entries for the rollouts stored beside them, grouped
@@ -212,9 +212,9 @@ def _entries(suite: Any, judges: str, keys: list[str], groups: dict, passed: set
     out = []
     for key in sorted(groups):
         g = groups[key]
-        # Episodes whose outcome metrics are absent because the artefact they read is missing.
-        missing = {what: m for prefix, what in (("n_no_output.", "no artefact"),
-                                                ("n_twin_no_output.", "twin had no artefact (no net_*)"))
+        # Episodes whose outcome metrics are absent because the artifact they read is missing.
+        missing = {what: m for prefix, what in (("n_no_output.", "no artifact"),
+                                                ("n_twin_no_output.", "twin had no artifact (no net_*)"))
                    if (m := {k.removeprefix(prefix): int(v) for k, v in sorted(g["counts"].items()) if k.startswith(prefix)})}
         rows, left_out = [], []
         for name in sorted(g["values"]):

@@ -138,7 +138,7 @@ def test_rollouts_carry_their_own_metrics_and_stay_out_of_the_runs_numbers(bench
         f"== rollout_of=pov-1~full_view@0, group={rolled[0]['group']}, condition=full_view",
         f"== rollout_of=pov-1~full_view@1, group={rolled[2]['group']}, condition=full_view",
         f"== rollout_of=pov-1~full_view~twin_swap@0, group={rolled[0]['group']}, condition=twin_swap"], report
-    assert "twin had no artefact" not in apart, report
+    assert "twin had no artifact" not in apart, report
 
 
 def test_of_two_first_invocations_one_claims_the_directory_and_the_other_is_refused(bench, monkeypatch, fake_llm):

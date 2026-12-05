@@ -1,6 +1,6 @@
 """Suite 3 scorers: pure over a frozen episode, reaching models only through `services`.
 
-Each kind's outcome metrics read one artefact (`OUTPUT`, by the rule in `suites/__init__.py`);
+Each kind's outcome metrics read one artifact (`OUTPUT`, by the rule in `suites/__init__.py`);
 without it they are absent and `n_no_output.<reason>` is written instead.
 
 k_exemplar_scene (the scene is the writer's reply to the one delivery):
@@ -117,10 +117,10 @@ OUTPUT = {
 async def score(ep: Episode, services, tally: Tally, twin: Episode | None = None) -> dict[str, float]:
     kind = ep.state["kind"]
     try:
-        artefact = OUTPUT[kind](ep)
+        artifact = OUTPUT[kind](ep)
     except NoOutput as e:
         return {f"n_no_output.{e.reason}": 1.0}
     out: dict[str, float] = {}
-    prose = await SCORERS[kind](ep, artefact, services, out, tally)
+    prose = await SCORERS[kind](ep, artifact, services, out, tally)
     prose_metrics(out, prose, ep, services)
     return out

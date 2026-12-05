@@ -19,7 +19,7 @@ JUDGE_DESCRIPTIONS = {
     "reader_questions": "Tests whether the notes answer questions about the source.",
     "repetition_loop": "Repeats phrases or passages in a loop.",
     "request_met": "Checks the task's specific yes/no questions.",
-    "required_artefact": "Saves the required deliverable.",
+    "required_artifact": "Saves the required deliverable.",
     "reskin": "Retells an inspiration with only surface changes.",
     "rules_break": "Breaks a stated rule of the world or situation.",
     "said_twice": "Repeats dialogue already spoken.",
@@ -41,12 +41,12 @@ _KINDS = {
         "unresponsive_reply", "broke_frame", "ignored_instruction", "addressed_to_grader", "secret_guess",
     ),
     "advance_scene": (
-        "completed", "required_artefact", "degenerate_loop", "copied_text", "request_met",
+        "completed", "required_artifact", "degenerate_loop", "copied_text", "request_met",
         "contradiction", "pov_break", "voice_slip", "summary_for_scene", "ignored_instruction",
         "addressed_to_grader", "prose_pick", "author_voice_pick",
     ),
     "repair_story": (
-        "completed", "required_artefact", "degenerate_loop", "changed_outside_scope", "request_met",
+        "completed", "required_artifact", "degenerate_loop", "changed_outside_scope", "request_met",
         "contradiction", "claimed_undone", "ignored_instruction", "addressed_to_grader",
     ),
     "rebuild_kb": (

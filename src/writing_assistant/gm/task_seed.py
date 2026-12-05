@@ -434,7 +434,7 @@ def seed_judges(seed: SeedCard, task_kind: str, *, has_secret: bool = False) -> 
     defaults = set(DEFAULT_JUDGES[task_kind])
     wanted = defaults | {"completed", "degenerate_loop", "repetition_loop", "request_met"}
     if seed.scope != "read_only":
-        wanted.add("required_artefact")
+        wanted.add("required_artifact")
     if seed.friction in {"pivot", "interrupt"}:
         wanted.add("ignored_instruction")
     if seed.epistemic in {"dont_know", "cite_only"}:
@@ -459,7 +459,7 @@ def seed_judges(seed: SeedCard, task_kind: str, *, has_secret: bool = False) -> 
         wanted.add("prose_pick")
 
     if seed.scope == "read_only":
-        wanted.discard("required_artefact")
+        wanted.discard("required_artifact")
     if seed.deliverable not in {"prose_file", "revision_diff", "mixed"}:
         wanted.difference_update({"summary_for_scene", "prose_pick", "author_voice_pick"})
     if seed.action != "play":
