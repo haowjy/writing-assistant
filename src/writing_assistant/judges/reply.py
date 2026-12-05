@@ -22,7 +22,7 @@ MAX_TOKENS = 4096
 @dataclass(frozen=True)
 class Prompt:
     """A judge prompt. Bump `version` on any wording change: a stored judgment is traced to
-    (endpoint, model, prompt version), and calibration holds only for the version labelled."""
+    (endpoint, model, prompt version), and calibration holds only for the version labeled."""
 
     version: str
     system: str

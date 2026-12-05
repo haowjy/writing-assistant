@@ -80,7 +80,7 @@ def _content(words):
 
 
 def _ndd(sent) -> float | None:
-    """Normalised dependency distance (Lei & Jockers 2020): |ln(MDD / sqrt(root * len))|,
+    """Normalized dependency distance (Lei & Jockers 2020): |ln(MDD / sqrt(root * len))|,
     which takes sentence length out of mean dependency distance. None for one-word sentences."""
     words = [t for t in sent if not (t.is_punct or t.is_space)]
     dists = [abs(t.i - t.head.i) for t in words if t.head.i != t.i and not t.head.is_punct]

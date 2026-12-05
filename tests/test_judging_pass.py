@@ -211,8 +211,8 @@ def test_a_pass_beside_a_run_that_is_pushing_scores_what_is_closed_and_the_next_
     assert ": nothing to score" in world.score()
 
 
-def test_a_label_file_holds_the_record_the_judge_read_and_the_labelling_page_shows_it(world, tmp_path, monkeypatch):
-    """The sampler embeds the stored calls so the labelling page needs nothing else."""
+def test_a_label_file_holds_the_record_the_judge_read_and_the_labeling_page_shows_it(world, tmp_path, monkeypatch):
+    """The sampler embeds the stored calls so the labeling page needs nothing else."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import build_calibration
 

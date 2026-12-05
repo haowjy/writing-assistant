@@ -41,7 +41,7 @@ def _grams(words: list[str]) -> Iterator[int]:
 
 
 def shingles(text: str) -> frozenset[int]:
-    """Hashed word 8-grams of normalised text (in-process only: str hashes are salted)."""
+    """Hashed word 8-grams of normalized text (in-process only: str hashes are salted)."""
     return frozenset(_grams(norm_words(text)))
 
 

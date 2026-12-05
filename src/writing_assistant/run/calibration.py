@@ -34,11 +34,11 @@ def save_labels(path: Path, rows: list[dict]) -> None:
         prior = old.get(row["id"], {})
         if "label" in prior:
             if any(prior.get(k) != row.get(k) for k in ("question", "evidence", "a", "b", "context")):
-                raise ValueError(f"{path}: changed evidence for labelled item {row['id']!r}; use a new output directory")
+                raise ValueError(f"{path}: changed evidence for labeled item {row['id']!r}; use a new output directory")
             row.update(label=prior["label"], seq=prior["seq"])
     ids = {r["id"] for r in rows}
     if any(row.get("label") is not None and key not in ids for key, row in old.items()):
-        raise ValueError(f"{path}: cannot remove labelled items; use a new output directory")
+        raise ValueError(f"{path}: cannot remove labeled items; use a new output directory")
     _write(path, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
 
 

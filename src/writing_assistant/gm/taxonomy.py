@@ -1,7 +1,7 @@
 """Creative prompts drawn from the story, world and name vocabularies.
 
 The vocabularies live under `DATA / "taxonomy"` and are read at run time: they are not in git
-(their licences differ; see that directory's README). Each source is read as paths
+(their licenses differ; see that directory's README). Each source is read as paths
 `(branch, ..., term)`. A prime picks a source in its facet's pool, then a branch, then a term
 in that branch, so a branch with thousands of terms does not drown out one with ten. A source
 that is absent (tests, another machine) falls back to a few built-in paths.

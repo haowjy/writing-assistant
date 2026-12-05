@@ -79,7 +79,7 @@ class Judgment:
 @dataclass(frozen=True)
 class Judge:
     """One calibrated use. `fn(*args)` returns (value, the calls behind it) or raises
-    `Unscored`; `item(*args)` gives the labelling fields for a stored judgment."""
+    `Unscored`; `item(*args)` gives the labeling fields for a stored judgment."""
 
     fn: Callable[..., Awaitable[tuple[Any, list[CallRecord]]]]
     stamp: dict[str, str]  # use, endpoint, model, prompt (version)

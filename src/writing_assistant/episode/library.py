@@ -36,7 +36,7 @@ Two file locks per world, both dropped by the kernel when their holder dies:
   second pass under that profile is refused at once. It guards cost (two passes paying one
   judge for the same rollouts), not correctness.
 
-This module knows files, locks and the copy. It knows no suite, licence, model, split rule
+This module knows files, locks and the copy. It knows no suite, license, model, split rule
 or personal text: what may leave the machine is `corpus/release.py`'s to decide.
 """
 

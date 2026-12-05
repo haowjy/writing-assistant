@@ -257,7 +257,7 @@ the reasons).
   takes the folder that holds run directories. It uploads no store file: it writes a new
   one holding the closed episodes that may leave, and holds an episode back when any
   segment in its chain, or in the chain of an episode its judge items quote, is `local_dev`
-  or draws on a work whose licence does not allow release. It may run beside a `run`: each
+  or draws on a work whose license does not allow release. It may run beside a `run`: each
   episode is tested and copied inside one read transaction (`Store.reading()`).
 - A refusal the user should read as a sentence is raised as `segments.Unreadable`, which
   `wa-bench` turns into its exit message. A run directory from before the store

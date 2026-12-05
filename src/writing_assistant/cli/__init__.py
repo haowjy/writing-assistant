@@ -53,7 +53,7 @@ from writing_assistant.run.scoring import refuse, required_judges, score_into
 from writing_assistant.suites import listed_rubrics, rubrics_of
 from writing_assistant.suites.registry import SUITES
 
-# task kind -> payload fields that carry work text (the licence rule in corpus/release.py)
+# task kind -> payload fields that carry work text (the license rule in corpus/release.py)
 TEXT_FIELDS = {name: suite.text_fields for name, suite in SUITES.items()}  # what export and sync may release
 
 

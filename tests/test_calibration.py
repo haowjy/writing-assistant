@@ -141,9 +141,9 @@ async def test_human_pairs_match_starts_balance_builders_and_repeat():
     assert sum(r["same_model"] for r in primary) == 25
     assert all(r["a"] != r["b"] for r in primary)
     assert all(int(a.split("-")[-1]) // 6 == int(b.split("-")[-1]) // 6 for a, b in (r["worlds"] for r in primary))
-    labelled = [r | {"label": "a"} for r in rows]
-    assert human_agreement(labelled)["agreements"] == 0
-    unanimous = [r | {"model": 1.0} for r in labelled]
+    labeled = [r | {"label": "a"} for r in rows]
+    assert human_agreement(labeled)["agreements"] == 0
+    unanimous = [r | {"model": 1.0} for r in labeled]
     result = human_agreement(unanimous)
     assert result["passed"] and result["repeat_agreements"] == 6
 

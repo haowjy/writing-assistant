@@ -153,7 +153,7 @@ def main() -> None:
     human = runner("world-pairs", "score and export 49 human pairs and six repeats")
     for role in ("gm", "preference"):
         human.add_argument("--" + role, required=True, help="models.toml endpoint")
-    agreement = sub.add_parser("world-agreement", help="apply world preference's human gate to labelled pairs")
+    agreement = sub.add_parser("world-agreement", help="apply world preference's human gate to labeled pairs")
     agreement.add_argument("--file", type=Path, required=True)
     checks = runner("checks", "score damaged rollout lines and export quote labels")
     for role in ("maker", "judge"):

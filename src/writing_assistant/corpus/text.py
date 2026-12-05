@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 # Gutenberg plain text: the body sits between these markers. Mirror files published since
-# about 2021 start at the START line; older ones carry the full licence header, and the
+# about 2021 start at the START line; older ones carry the full license header, and the
 # oldest end their header with the "SMALL PRINT" line instead.
 _PG_START = re.compile(
     # A long title wraps the marker onto a second line, so read through to its closing ***.
@@ -45,7 +45,7 @@ def decode(raw: bytes) -> str:
 
 def gutenberg_body(text: str) -> str:
     """The book between Project Gutenberg's START and END markers, without the transcriber
-    credits. ValueError when the START marker is missing: guessing would leave licence text
+    credits. ValueError when the START marker is missing: guessing would leave license text
     in the body, where it would count as memorization of every book."""
     start = _PG_START.search(text)
     if start is None:
@@ -186,6 +186,6 @@ _APOSTROPHES = str.maketrans("", "", "'’ʼ")
 
 
 def norm_words(text: str) -> list[str]:
-    """Case, punctuation and whitespace normalised words: NFKC, casefolded, apostrophes
+    """Case, punctuation and whitespace normalized words: NFKC, casefolded, apostrophes
     dropped inside words (don't -> dont), every other non-letter a separator."""
     return _WORD.findall(unicodedata.normalize("NFKC", text).casefold().translate(_APOSTROPHES))

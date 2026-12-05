@@ -40,7 +40,7 @@ class Reader(Protocol):
     def __call__[T](self, read: Callable[[Store], T], empty: T) -> T: ...
 
 
-def _summarise(read: Reader, scored_under: str, keys: list[str], where: str | None,
+def _summarize(read: Reader, scored_under: str, keys: list[str], where: str | None,
                rollouts: bool = False, suite: str | None = None) -> tuple[dict, Counter]:
     """(groups, scoring codes), reading the rows of the judging `scored_under`: groups maps a key (the episode's values for `keys`)
     to {metric: [values]} plus counts; the codes count the score rows read per scoring code.
@@ -125,7 +125,7 @@ def build_report(run_dir: Path, judges: str, keys: list[str], where: str | None,
     name = judging(judges, rubric)
     read, read_base = partial(read_run, run_dir), partial(read_run, baseline) if baseline else None
     info = json.loads((run_dir / RUN_FILE).read_text())
-    groups, scored_by = _summarise(read, name, keys, where)
+    groups, scored_by = _summarize(read, name, keys, where)
     suite = SUITES[info["suite"]]
     codes = sorted({i["code"] for i in info.get("invocations", [])} or {info.get("code", "unknown")})
     header = [f"run {run_dir.name}: suite {info['suite']}, endpoint {info['endpoint']} ({info['model']}), "
@@ -148,7 +148,7 @@ def build_report(run_dir: Path, judges: str, keys: list[str], where: str | None,
         header.append(f"task errors: {len(errors)} (see {ERRORS_FILE})")
     return {"info": info, "header": header, "rubric": rubric, "rollouts": _rollouts(read, suite, judges, name, keys, where, passed, read_base),
             "groups": _entries(suite, judges, keys, groups, passed,
-                               _summarise(read_base, name, keys, where)[0] if read_base else None)}
+                               _summarize(read_base, name, keys, where)[0] if read_base else None)}
 
 
 def _rollouts(read: Reader, suite: Any, judges: str, name: str, keys: list[str], where: str | None, passed: set[str],
@@ -157,8 +157,8 @@ def _rollouts(read: Reader, suite: Any, judges: str, name: str, keys: list[str],
     `only` keeps to the rollouts of the suite of that name."""
     by = ["rollout_of", "group", *keys]
     # A group is one run's, so the baseline's rollouts of a checkpoint are matched whatever group they are in.
-    rollouts = _entries(suite, judges, by, _summarise(read, name, by, where, rollouts=True, suite=only)[0], passed,
-                        _summarise(read_base, name, ["rollout_of", *keys], where, rollouts=True)[0] if read_base else None,
+    rollouts = _entries(suite, judges, by, _summarize(read, name, by, where, rollouts=True, suite=only)[0], passed,
+                        _summarize(read_base, name, ["rollout_of", *keys], where, rollouts=True)[0] if read_base else None,
                         base_keys=["rollout_of", *keys])
     stored = read(lambda store: store.settled(name), {})
     for entry in rollouts:
@@ -207,7 +207,7 @@ def build_world_report(lib: Library, world: str, judges: str, keys: list[str], w
 
 def _entries(suite: Any, judges: str, keys: list[str], groups: dict, passed: set[str], base: dict | None,
              base_keys: list[str] | None = None) -> list[dict[str, Any]]:
-    """`build_report`'s entry for each of `_summarise`'s groups; `base` is the baseline run's
+    """`build_report`'s entry for each of `_summarize`'s groups; `base` is the baseline run's
     groups, keyed by `base_keys` when those are fewer than `keys`."""
     out = []
     for key in sorted(groups):

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from pydantic_ai import Agent, ModelRetry, PromptedOutput
+from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ModelMessage
@@ -117,7 +117,7 @@ class _DeterministicChecks(_DraftModel):
 
 class _SecretSpec(_DraftModel):
     path: _Text
-    quote: _Text
+    quote: _Text = Field(min_length=12, description="Exact quote from the file (at least 12 characters).")
 
 
 class _Draft(_DraftModel):
@@ -491,7 +491,7 @@ async def _generate(
     view, summary_fn = _readonly_view(ep)
     model = build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31))
     stable_prefix = f"You are the Task Maker for {world} at checkpoint {ep.ep_id}.\n\n{skill_text}"
-    agent = Agent(model, system_prompt=stable_prefix, output_type=PromptedOutput(_Draft), retries=3,
+    agent = Agent(model, system_prompt=stable_prefix, output_type=_Draft, retries=3,
                   toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn,)))],
                   capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
                                                   summary_instructions=_TASK_MAKER_SUMMARY)],

@@ -5,7 +5,7 @@ and task rows (`episode.store.Task`) are two schemas; a task names its works by 
 
 - `rows.py`: `Work`, `Corpus` (index, text cache, `select`, `text`, `chapters`, `overlap`,
   `flag`).
-- `release.py`: the licence rule, the one owner of what text may leave the machine
+- `release.py`: the license rule, the one owner of what text may leave the machine
   (`export_public` behind `wa-bench export --public`, `stage_sync` behind `wa-bench sync`).
 - `text.py`: decoding, Gutenberg header/footer stripping, the chapter splitter, token counts.
 - `overlap.py`: `context_copy` / `tool_copy` / `memorization` over word 8-grams.
