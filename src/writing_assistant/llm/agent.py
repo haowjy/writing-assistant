@@ -32,6 +32,10 @@ def _call_record(
 ) -> CallRecord:
     """Capture the PydanticAI exchange and its reader fields."""
     usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+    if response.usage.cache_read_tokens:
+        usage["cache_read_tokens"] = response.usage.cache_read_tokens
+    if response.usage.cache_write_tokens:
+        usage["cache_write_tokens"] = response.usage.cache_write_tokens
     if (cost := (response.provider_details or {}).get("cost_usd")) is not None:
         usage["cost_usd"] = cost
     return CallRecord(

@@ -73,16 +73,26 @@ class Session:
     actor: str
     agent: Agent
     granted_tools: tuple[str, ...]
+    _make_compaction: Callable[[Callable[[CallRecord], None]], object] | None = None
 
-    def follow_up(self) -> FollowUp:
-        """Continue this conversation without changing its episode or running its tools."""
+    def follow_up(
+        self, *, compact: bool = False, on_call: Callable[[CallRecord], None] | None = None,
+    ) -> FollowUp:
+        """Continue this conversation without changing its episode or running its tools.
+
+        Pass ``compact=True`` for long-running sessions (such as a cross-phase GM) to keep
+        ``traced_compaction`` active without mutating ``self.ep.calls``.
+        """
         history = ModelMessagesTypeAdapter.validate_python(replay(self.ep.calls, self.actor))
+        caps: list[object] = []
+        if compact and self._make_compaction is not None:
+            caps = [self._make_compaction(on_call or (lambda _: None))]
 
         async def ask(message: str) -> str:
             nonlocal history
             # Keep the tool schemas for caching, but stop before the agent executes
             # any tools or model-requested retries. None of this history belongs to the rollout.
-            with self.agent.override(capabilities=[]):
+            with self.agent.override(capabilities=caps):
                 async for attempt in _stream_retries(self):
                     async with self.agent.iter(message, message_history=history) as run:
                         async for node in run:
@@ -129,6 +139,9 @@ class Harness:
         settings = agent_settings(
             self.client, endpoint, max_tokens=self.max_tokens, temperature=ep.meta.get("temperature", 0.7),
         )
+        def make_compaction(sink: Callable[[CallRecord], None]):
+            return traced_compaction(self.client, endpoint, model, self.max_tokens, sink, summary_instructions=_SCENE_SUMMARY)
+
         agent = Agent(
             model,
             system_prompt=ep.state.get("system_prompts", {}).get(actor, ""),
@@ -136,11 +149,11 @@ class Harness:
             retries={"tools": UNBOUNDED_TOOL_RETRIES},
             toolsets=[MCPToolset(tool_server(ep, actor, self.tools, granted=granted))],
             capabilities=[
-                traced_compaction(self.client, endpoint, model, self.max_tokens, save, summary_instructions=_SCENE_SUMMARY),
+                make_compaction(save),
                 Hooks(tool_validate_error=invalid_arguments),
             ],
         )
-        return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted))
+        return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted), _make_compaction=make_compaction)
 
     async def turn(self, session: Session, message: str) -> None:
         calls = session.ep.calls

@@ -14,9 +14,10 @@ MODELS = Path(__file__).resolve().parents[2] / "models.toml"
 
 
 class Stream(httpx2.AsyncByteStream):
-    def __init__(self, *chunks, fail=False):
+    def __init__(self, *chunks, fail=False, usage=None):
         self.chunks = chunks
         self.fail = fail
+        self.usage = usage or {"prompt_tokens": 10, "completion_tokens": 3, "estimated_cost": 0.02}
 
     async def __aiter__(self):
         for choice in self.chunks:
@@ -25,7 +26,7 @@ class Stream(httpx2.AsyncByteStream):
             yield f"data: {json.dumps(data)}\n\n".encode()
         if self.fail:
             raise httpx2.RemoteProtocolError("stream dropped")
-        yield b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"estimated_cost":0.02}}\n\n'
+        yield f"data: {json.dumps({'choices': [], 'usage': self.usage})}\n\n".encode()
         yield b"data: [DONE]\n\n"
 
 
@@ -127,5 +128,36 @@ async def test_turn_does_not_retry_a_rejected_account():
             await runner.turn(session, "Hello.")
         assert len(requests) == 1
         assert ep.calls == []
+    finally:
+        await client.aclose()
+
+
+async def test_follow_up_compact_preserves_compaction_and_records_cache_tokens():
+    streams = [
+        Stream(
+            choice({"content": "Curated."}),
+            choice({"tool_calls": [{"index": 0, "id": "call-1", "type": "function",
+                                    "function": {"name": "write", "arguments": '{"path":"note.md","text":"No."}'}}]},
+                   "tool_calls"),
+            usage={"prompt_tokens": 120, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 96}},
+        ),
+    ]
+
+    def reply(request):
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=streams.pop(0))
+
+    client = LLMClient(MODELS)
+    client._agent_http = httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
+    ep = Episode(ep_id="gm-compact", suite="test", task_id="test", split="dev", actors={"subject": "subject"},
+                 actor_tools={"subject": ["write"]})
+    recorded = []
+    try:
+        session = Harness(client, None).open(ep, "subject", "inkling-2-mini")
+        ask = session.follow_up(compact=True, on_call=recorded.append)
+        assert await ask("Curate next phase.") == "Curated."
+        assert len(recorded) == 1
+        assert recorded[0].usage["input_tokens"] == 120
+        assert recorded[0].usage["cache_read_tokens"] == 96
+        assert not (ep.calls or ep.events or ep.files)
     finally:
         await client.aclose()
