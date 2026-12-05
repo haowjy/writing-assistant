@@ -521,6 +521,25 @@ Run locally first (the 3090, `j-mini48`). Plan every cloud run in the work direc
 before it starts: what runs, expected cost, what stops it. One that costs money needs
 Jimmy's approval; free usage does not.
 
+## Engineering
+
+**Choose the simpler system, not the smaller change.** When a case doesn't fit, change the
+design so it does instead of adding a branch, flag or special case to the old one. Judge a
+choice by the code it leaves: a bigger change, or more deletion, is the right one when less is
+left to understand and the next change gets easier. Fix structural debt in the same PR,
+whatever its size: refactor, delete dead code and simplify without asking.
+
+**Fix the root cause.** Gather the problems a probe, a review or the owner finds, trace each to
+its root cause, and fix the cause, not the symptom: no guard, retry or special case where the
+problem showed up. When the cause is the design, redesign it so the case can't happen, even if
+that means a different system. Several problems often share one cause; fix it once.
+
+**One way to do one thing.** A second way to do the same thing is structural debt: fix it by
+moving every use onto one path and deleting the old one.
+
+**Comments.** Few. Write one only for what the code can't show and a wrong edit would break
+silently, at the line it guards. No file headers, no decision IDs.
+
 ## What the code handles
 
 Do not write code for rare edge cases. Make every run recoverable instead (a killed or
