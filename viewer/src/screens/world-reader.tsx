@@ -4,7 +4,7 @@
 // Rollouts that changed no files (e.g. roleplay) show Conversation on the left and Files/Findings on the right.
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Columns2, Menu } from "lucide-react"
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Columns2, Menu } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
 
@@ -643,6 +643,37 @@ export function WorldReader({
               </span>
             )}
 
+            <div className="flex shrink-0 items-center gap-1">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" onClick={goOverview}>
+                    <Menu className="size-3.5" aria-hidden="true" />
+                    <span>Overview</span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>World overview (Esc)</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon-xs"
+                    className="size-7"
+                    onClick={handleToggleTimeline}
+                    aria-label={timelineHidden ? "Show timeline" : "Hide timeline"}
+                    aria-expanded={!timelineHidden}
+                  >
+                    {timelineHidden ? (
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronUp className="size-3.5" aria-hidden="true" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{timelineHidden ? "Show timeline (T)" : "Hide timeline (T)"}</TooltipContent>
+              </Tooltip>
+            </div>
+
             <div className="flex min-w-0 items-center gap-2 overflow-hidden">
               {timelineHidden && (
                 <div className="flex shrink-0 items-center gap-0.5">
@@ -715,35 +746,6 @@ export function WorldReader({
               </div>
             )}
 
-            {timelineHidden && (
-              <>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" onClick={goOverview}>
-                      <Menu className="size-3.5" aria-hidden="true" />
-                      <span>Overview</span>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>World overview (Esc)</TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      className="h-7 gap-1 px-2 text-xs"
-                      onClick={() => setTimelineHidden(false)}
-                    >
-                      <ChevronDown className="size-3.5" aria-hidden="true" />
-                      <span>Timeline</span>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Show timeline (T)</TooltipContent>
-                </Tooltip>
-              </>
-            )}
-
             {selection.kind === "rollout" && activeRolloutItem && siblings.length > 0 && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -794,8 +796,6 @@ export function WorldReader({
           selection={selection}
           onSelectRollout={goRollout}
           onSelectState={goState}
-          onOverview={goOverview}
-          onHide={() => setTimelineHidden(true)}
         />
       )}
 

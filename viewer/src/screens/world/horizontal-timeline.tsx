@@ -1,10 +1,8 @@
 // One-row horizontal timeline across the top of the reader: states as nodes, situations as
 // labelled groups of rollout dots, "!" on flagged rollouts, folding for earlier states, and
 // right-edge fade when the row continues.
-import { ChevronUp, Menu } from "lucide-react"
 import { Fragment, useCallback, useEffect, useRef, useState } from "react"
 
-import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { World } from "@/lib/api"
 import type { ActiveSelection, WorldTimelineModel } from "@/screens/world/timeline-model"
@@ -16,16 +14,12 @@ export function HorizontalTimeline({
   selection,
   onSelectRollout,
   onSelectState,
-  onOverview,
-  onHide,
 }: {
   world: World
   model: WorldTimelineModel
   selection: ActiveSelection
   onSelectRollout: (epId: string) => void
   onSelectState: (stateId: string) => void
-  onOverview: () => void
-  onHide: () => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const [unfolded, setUnfolded] = useState(false)
@@ -83,31 +77,6 @@ export function HorizontalTimeline({
       aria-label="World timeline"
       className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-muted/35 px-2 text-xs"
     >
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button variant="outline" size="xs" className="h-6 shrink-0 gap-1 px-2 text-xs" onClick={onOverview}>
-            <Menu className="size-3" aria-hidden="true" />
-            <span>Overview</span>
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>World overview (Esc)</TooltipContent>
-      </Tooltip>
-
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="outline"
-            size="icon-xs"
-            className="size-6 shrink-0"
-            onClick={onHide}
-            aria-label="Hide timeline"
-          >
-            <ChevronUp className="size-3.5" aria-hidden="true" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>Hide timeline (T)</TooltipContent>
-      </Tooltip>
-
       <div className="relative flex h-full min-w-0 flex-1 items-center overflow-hidden">
         <div
           ref={scrollRef}
