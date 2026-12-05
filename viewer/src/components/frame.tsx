@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useTheme } from "@/lib/theme"
 import { countsQuery, errorsQuery, latestErrors, summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
-import { situationHeadline, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
+import { situationName, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
   const [jump, setJump] = useState(false)
@@ -266,7 +266,7 @@ function WorldJump({
           {world && world.situations.length > 0 && (
             <CommandGroup heading="Situations">
               {world.situations.map((s) => {
-                const title = situationHeadline(s).shortTitle
+                const title = situationName(s, world)
                 const health = situationHealth(s)
                 const firstEp = s.groups[0]?.rollouts[0]?.ep_id
                 return (
@@ -299,7 +299,7 @@ function WorldJump({
           {world && (
             <CommandGroup heading="Rollouts">
               {world.situations.flatMap((s) => {
-                const title = situationHeadline(s).shortTitle
+                const title = situationName(s, world)
                 return s.groups.flatMap((g) =>
                   g.rollouts.map((r, i) => (
                     <CommandItem

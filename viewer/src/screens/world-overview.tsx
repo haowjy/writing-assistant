@@ -40,7 +40,6 @@ import {
   type WorldGroup,
   type WorldRollout,
   type WorldSituation,
-  type WorldState,
 } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
 import type { WorldSearch } from "@/router"
@@ -52,7 +51,9 @@ import {
   rolloutHasJudgeError,
   rolloutLabel,
   rubricExcerpt,
-  situationHeadline,
+  situationBrief,
+  situationName,
+  statesInOrder,
   stateLabel,
   statusDotClass,
   statusLabel,
@@ -839,17 +840,6 @@ function RubricHeader({ cap, doc, onOpen }: {
   )
 }
 
-/** States in tree order: each state, then the states that continue from it. */
-function statesInOrder(states: WorldState[]): WorldState[] {
-  const kids = new Map<string | null, WorldState[]>()
-  for (const st of states) kids.set(st.parent_state, [...(kids.get(st.parent_state) ?? []), st])
-  const ids = new Set(states.map((st) => st.ep_id))
-  const out: WorldState[] = []
-  const walk = (st: WorldState) => { out.push(st); for (const k of kids.get(st.ep_id) ?? []) walk(k) }
-  for (const st of states) if (!st.parent_state || !ids.has(st.parent_state)) walk(st)
-  return out
-}
-
 /** A group's rubric scores averaged into one 0–1 number, null when nothing was scored. */
 function groupAverage(group: WorldGroup, sit: WorldSituation): number | null {
   const means = collectCapabilities([sit])
@@ -933,8 +923,7 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
   onOpenStartKb: (situation: string) => void
   onOpenRubric: (rubric: string) => void
 }) {
-  const headline = situationHeadline(sit)
-  const brief = headline.body && headline.body !== headline.shortTitle ? headline.body : ""
+  const brief = situationBrief(sit)
   const rollouts = sit.groups.flatMap((g) => g.rollouts)
   const cutoff = rollouts.filter((r) => r.status !== "completed").length
   const judgeErrors = rollouts.filter(rolloutHasJudgeError).length
@@ -946,7 +935,7 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
         className="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-3 hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
         <span className="flex min-w-48 flex-1 items-center gap-2">
           <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "" : "-rotate-90"}`} aria-hidden="true" />
-          <span className="truncate text-sm font-medium text-foreground">{headline.shortTitle}</span>
+          <span className="truncate text-sm font-medium text-foreground">{situationName(sit, world)}</span>
         </span>
         <div onClick={(e) => e.stopPropagation()} className="shrink-0"><TaskTypePill situation={sit} /></div>
         <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground tabular-nums">

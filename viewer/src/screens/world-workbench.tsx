@@ -41,12 +41,11 @@ import {
   actorName,
   normalizeRecipients,
   rolloutLabel,
-  situationHeadline,
+  situationName,
   TASK_KIND_INFO,
   statusDotClass,
   statusLabel,
   isTypingTarget,
-  taskTitle,
 } from "@/screens/world/utils"
 import { narrow, useMedia, wide } from "@/screens/world/split"
 import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
@@ -114,9 +113,7 @@ export function WorldWorkbench({
   }, [world, ep])
 
   const currentIdx = siblings.findIndex((r) => r.ep_id === ep)
-  const title = situation
-    ? situationHeadline(situation).shortTitle
-    : taskTitle(family?.task_id ?? "Rollout", family?.title)
+  const title = situation ? situationName(situation, world) : "Rollout"
 
   const updateSearch = useCallback(
     (patch: Partial<WorldSearch & { judges?: string }>) => {
@@ -297,7 +294,7 @@ export function WorldWorkbench({
                 placeholder="Situation or task type…"
                 current={situation.name}
                 onSelect={(name) => { const s = world.situations.find((x) => x.name === name); if (s) goSituation(s) }}
-                groups={[{ items: world.situations.map(situationItem) }]}
+                groups={[{ items: world.situations.map((s) => situationItem(s, world)) }]}
               />
             ) : (
               <span className="truncate text-sm font-medium text-foreground">{title}</span>
@@ -567,14 +564,14 @@ function scrollToTurn(turnIdx: number) {
 }
 
 /** A situation in the switcher: its task type and how its rollouts ended. */
-function situationItem(s: WorldSituation): PickerItem {
+function situationItem(s: WorldSituation, world: World): PickerItem {
   const rollouts = s.groups.flatMap((g) => g.rollouts)
   const cut = rollouts.filter((r) => r.status !== "completed").length
   const kind = TASK_KIND_INFO[s.kind]?.label ?? s.kind
   const runs = rollouts.length ? `${rollouts.length} ${rollouts.length === 1 ? "rollout" : "rollouts"}` : "not run yet"
   return {
     value: s.name,
-    label: situationHeadline(s).shortTitle,
+    label: situationName(s, world),
     detail: [kind, runs, cut && `${cut} cut off`].filter(Boolean).join(" · "),
     dot: !rollouts.length ? "bg-muted-foreground/40" : cut ? "bg-amber-500" : "bg-emerald-500",
   }

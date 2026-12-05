@@ -18,37 +18,41 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable
 }
 
-export function taskTitle(name: string, title?: string | null): string {
-  return title || readable(name.split("/").at(-1) ?? name)
+/** States in tree order: each state, then the states that continue from it. */
+export function statesInOrder(states: WorldState[]): WorldState[] {
+  const kids = new Map<string | null, WorldState[]>()
+  for (const st of states) kids.set(st.parent_state, [...(kids.get(st.parent_state) ?? []), st])
+  const ids = new Set(states.map((st) => st.ep_id))
+  const out: WorldState[] = []
+  const walk = (st: WorldState) => { out.push(st); for (const k of kids.get(st.ep_id) ?? []) walk(k) }
+  for (const st of states) if (!st.parent_state || !ids.has(st.parent_state)) walk(st)
+  return out
 }
 
-function firstSentence(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim()
-  // Match sentence boundary (. ! ?) followed by space+uppercase/quote or end of string (avoiding .md / 08:45).
-  const m = flat.match(/^(.+?[.!?])(?:\s+(?=[A-Z“"']|$)|$)/)
-  return m && m[1].length >= 16 ? m[1].replace(/\.$/, "").trim() : flat
+const numbering = new WeakMap<World, Map<string, number>>()
+
+/** A situation's name everywhere it shows: "Build" for the build, else "Situation N", numbered
+ *  down the timeline. Model-written titles and request openings read as noise, so none are used. */
+export function situationName(sit: Pick<WorldSituation, "name" | "kind">, world?: World): string {
+  if (sit.kind === "build_world") return "Build"
+  if (!world) return "Situation"
+  let numbers = numbering.get(world)
+  if (!numbers) {
+    numbers = new Map()
+    for (const st of statesInOrder(world.states)) {
+      for (const name of st.situations) {
+        if (world.situations.find((x) => x.name === name)?.kind !== "build_world") numbers.set(name, numbers.size + 1)
+      }
+    }
+    numbering.set(world, numbers)
+  }
+  const n = numbers.get(sit.name)
+  return n ? `Situation ${n}` : "Situation"
 }
 
-/** A situation's headline and its prompt or opening line, each shown once: the headline is the
- * situation's own title, or none when it has only a prompt. `shortTitle` names it in tight places. */
-export function situationHeadline(
-  situation: Pick<WorldSituation, "name" | "kind" | "title" | "description" | "request">,
-  maxLen = 96,
-): { title: string | null; shortTitle: string; body: string; bodyLabel: string } {
-  const kindLabel = TASK_KIND_INFO[situation.kind]?.label ?? readable(situation.kind)
-  const bodyLabel = situation.kind === "roleplay" ? "Opening line" : "Prompt"
-  const explicit = situation.title?.trim() ?? ""
-  const brief = (situation.description || situation.request || "").trim()
-
-  if (explicit && explicit.toLowerCase() !== kindLabel.toLowerCase()) {
-    return { title: explicit, shortTitle: explicit, body: brief, bodyLabel }
-  }
-  if (brief) {
-    const head = firstSentence(brief)
-    return { title: null, shortTitle: head && head.length <= maxLen ? head : kindLabel, body: brief, bodyLabel }
-  }
-  const fallback = taskTitle(situation.name, situation.title)
-  return { title: fallback, shortTitle: fallback, body: "", bodyLabel }
+/** What a situation asks for: its description, else the request the actors were given. */
+export function situationBrief(sit: Pick<WorldSituation, "description" | "request">): string {
+  return (sit.description || sit.request || "").trim()
 }
 
 /** Last dot-separated suffix of an ep_id, or index label `#i`. */
@@ -84,14 +88,12 @@ export function stateLabel(state: WorldState, world?: World): string {
       const flat = s.groups.flatMap((g) => g.rollouts)
       const idx = flat.findIndex((r) => r.ep_id === state.ep_id)
       if (idx >= 0) {
-        const title = situationHeadline(s).shortTitle
-        const short = title.length > 26 ? `${title.slice(0, 25)}…` : title
-        return `${short} #${idx}`
+        return `${situationName(s, world)} #${idx}`
       }
     }
     if (state.rollout_of) {
       const sit = world.situations.find((s) => s.name === state.rollout_of)
-      const base = sit ? situationHeadline(sit).shortTitle : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
+      const base = sit ? situationName(sit, world) : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
       const suffix = state.ep_id.split(".").at(-1) ?? ""
       return suffix ? `${base} ${suffix}` : base
     }

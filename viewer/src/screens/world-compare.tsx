@@ -40,11 +40,10 @@ import {
   computeUnifiedDiff,
   metricLabel,
   rolloutLabel,
-  situationHeadline,
+  situationName,
   statusBadgeClass,
   statusDotClass,
   statusLabel,
-  taskTitle,
 } from "@/screens/world/utils"
 import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
 
@@ -262,9 +261,7 @@ export function WorldCompare({
   const idxB = siblings.findIndex((r) => r.ep_id === epB)
   const labelA = rolloutLabel(epA, idxA >= 0 ? idxA : undefined)
   const labelB = rolloutLabel(epB, idxB >= 0 ? idxB : undefined)
-  const title = situation
-    ? situationHeadline(situation).shortTitle
-    : taskTitle(qA.data?.task_id ?? "Compare", qA.data?.title)
+  const title = situation ? situationName(situation, world) : "Compare"
 
   const setPair = (nextA: string, nextB: string) => {
     void navigate({

@@ -5,7 +5,7 @@ import { useMemo, useState } from "react"
 
 import { Skeleton } from "@/components/ui/skeleton"
 import { worldKbQuery, type World } from "@/lib/api"
-import { actorName, situationHeadline, stateLabel } from "@/screens/world/utils"
+import { actorName, situationName, stateLabel } from "@/screens/world/utils"
 import { WorkspaceView, type WorkspaceFile } from "@/screens/world/workspace-view"
 
 /** `at` is a state's id or a situation's name, as the world-kb API takes it. */
@@ -41,13 +41,13 @@ export function WorkspacePanel({ world, at, onOpenRollout }: {
         <div className="relative z-10 -mb-px flex h-8 min-w-0 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
           <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="truncate">
-            {startOf ? `Starting workspace · ${situationHeadline(startOf).shortTitle}` : `Workspace · ${state ? stateLabel(state, world) : at}`}
+            {startOf ? `Starting workspace · ${situationName(startOf, world)}` : `Workspace · ${state ? stateLabel(state, world) : at}`}
           </span>
         </div>
         <p className="mb-2 flex min-w-0 gap-x-3 truncate text-xs text-muted-foreground">
           {madeBy && (
             <button type="button" onClick={() => onOpenRollout(at)} className="font-medium text-foreground hover:underline">
-              Made by {situationHeadline(madeBy).shortTitle} →
+              Made by {situationName(madeBy, world)} →
             </button>
           )}
           {parent && <span className="truncate">marked against {stateLabel(parent, world)}</span>}
