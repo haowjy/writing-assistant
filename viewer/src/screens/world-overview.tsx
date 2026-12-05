@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router"
 import {
   AlertCircle,
   AlertTriangle,
+  GitCommitVertical,
   ArrowLeft,
   ChevronDown,
   ChevronsDownUp,
@@ -12,11 +13,13 @@ import {
   FolderOpen,
 } from "lucide-react"
 import { Fragment, useMemo, useState } from "react"
+import { useDefaultLayout } from "react-resizable-panels"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -56,6 +59,7 @@ import {
   unscoredLabel,
   unscoredProblems,
 } from "@/screens/world/utils"
+import { narrow, useMedia } from "@/screens/world/split"
 import { WorkspacePanel } from "@/screens/world/workspace-panel"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
@@ -389,14 +393,13 @@ export function WorldOverview({
     })
   }
 
-  // the workspace panel shows one state's files; opening the one already open closes it
-  const toggleWorkspace = (at: string | undefined) => {
-    navigate({
-      to: FROM,
-      params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ws: at === prev.ws ? undefined : at }),
-    })
+  // the right half always shows a workspace: the one asked for, else the built world's, else the first
+  const workspaceAt = search.ws ?? data?.build_rollout ?? data?.states.find((st) => st.kind === "root")?.ep_id
+  const showWorkspace = (at: string) => {
+    navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ judges: prev.judges, ws: at }) })
   }
+  const stacked = useMedia(narrow)
+  const split = useDefaultLayout({ id: stacked ? "rollout-split-stacked" : "rollout-split", storage: localStorage, panelIds: ["rollout-conversation", "rollout-right"] })
 
   const openRollout = (epId: string) => {
     navigate({
@@ -513,6 +516,7 @@ export function WorldOverview({
 
       <div className="flex min-h-0 flex-1">
 
+        {failed || !data ? (
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-5 px-4 py-4">
             {failed ? (
@@ -634,8 +638,8 @@ export function WorldOverview({
                     })}
                     onOpenRollout={openRollout}
                     onCompare={openCompare}
-                    openWorkspace={search.ws}
-                    onOpenWorkspace={toggleWorkspace}
+                    openWorkspace={workspaceAt}
+                    onOpenWorkspace={showWorkspace}
                     onOpenRubric={setRubricOpen}
                   />
 
@@ -643,8 +647,159 @@ export function WorldOverview({
             )}
           </div>
         </main>
-        {data && search.ws && (
-          <WorkspacePanel world={data} at={search.ws} onClose={() => toggleWorkspace(undefined)} onOpenRollout={openRollout} />
+        ) : (
+          <ResizablePanelGroup orientation={stacked ? "vertical" : "horizontal"} className="min-w-0 flex-1 bg-muted px-2 pt-1"
+            defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
+            {/* Left: the world as it grew; the same panel id as a rollout's left half, so the divider stays put */}
+            <ResizablePanel id="rollout-conversation" defaultSize="50%" minSize={stacked ? "20%" : "18rem"}>
+              <section aria-label="Timeline" className="flex h-full min-h-0 flex-col">
+                <div className="flex h-9 shrink-0 items-end pl-1">
+                  <div className="relative z-10 -mb-px flex h-8 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
+                    <GitCommitVertical className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    Timeline
+                    <span className="text-xs font-normal text-muted-foreground tabular-nums">{filterCounts.all} {filterCounts.all === 1 ? "rollout" : "rollouts"}</span>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1">
+        <main className="h-full min-h-0 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
+          <div className="flex w-full flex-col gap-5 px-4 py-4">
+            {failed ? (
+              <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h1 className="text-sm font-semibold text-foreground">{worldName}</h1>
+                        <Badge
+                          variant="outline"
+                          className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-xs text-destructive"
+                        >
+                          {(data?.status ?? summaryWorld?.status) === "error" ? "build error" : "load error"}
+                        </Badge>
+                        {(data?.endpoint ?? summaryWorld?.endpoint) && (
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {data?.endpoint ?? summaryWorld?.endpoint}
+                          </span>
+                        )}
+                        {(data?.mode ?? summaryWorld?.mode) && (
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {data?.mode ?? summaryWorld?.mode}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        This world did not produce a loadable state. The recorded error log is shown below.
+                      </p>
+                    </div>
+                  </div>
+                  <Button variant="outline" size="xs" asChild>
+                    <Link to="/">
+                      <ArrowLeft className="size-3" aria-hidden="true" />
+                      Back to Dashboard
+                    </Link>
+                  </Button>
+                </div>
+
+                {(data?.error || summaryWorld?.error || error?.message) && (
+                  <pre className="max-h-96 overflow-auto rounded-md border bg-muted/35 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-destructive">
+                    {data?.error || summaryWorld?.error || String(error?.message)}
+                  </pre>
+                )}
+
+                {((data?.errors && data.errors.length > 0) || worldErrors.length > 0) && (
+                  <div className="space-y-2 border-t pt-3">
+                    <h2 className="text-xs font-medium text-muted-foreground">
+                      Recorded errors ({(data?.errors?.length ? data.errors : worldErrors).length})
+                    </h2>
+                    <div className="divide-y rounded-md border">
+                      {(data?.errors?.length ? data.errors : worldErrors).map((e) => (
+                        <div key={e.id} className="space-y-1.5 p-3 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-xs">
+                              {e.source}
+                            </Badge>
+                            <span className="font-mono text-xs text-muted-foreground">{e.kind}</span>
+                            <span className="text-foreground">{e.summary}</span>
+                          </div>
+                          {e.detail && (
+                            <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                              {e.detail}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : isPending || !data ? (
+              <div className="space-y-4">
+                <Skeleton className="h-9 w-80" />
+                <Skeleton className="h-28 w-full" />
+                <Skeleton className="h-56 w-full" />
+              </div>
+            ) : (
+              <>
+                {summaryWorld && summaryWorld.status !== "ok" && (
+                  <div
+                    role="status"
+                    className={`flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-xs ${
+                      summaryWorld.status === "error"
+                        ? "border-destructive/35 bg-destructive/8 text-destructive"
+                        : "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                    }`}
+                  >
+                    <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="font-medium">
+                      {summaryWorld.status === "error" ? "World error:" : "Gate failed:"}
+                    </span>
+                    {summaryWorld.gate?.failed_checks?.length ? (
+                      <span className="font-mono text-xs">
+                        {summaryWorld.gate.failed_checks.join(", ")}
+                      </span>
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate">{summaryWorld.error || "Check failed"}</span>
+                    )}
+                  </div>
+                )}
+                <WorldTimeline
+                    world={data}
+                    gate={summaryWorld?.gate ?? null}
+                    filter={filter}
+                    open={openSits}
+                    onToggle={(name) => setOpenSits((prev) => {
+                      const next = new Set(prev)
+                      if (next.has(name)) next.delete(name)
+                      else next.add(name)
+                      return next
+                    })}
+                    onToggleState={(names) => setOpenSits((prev) => {
+                      const next = new Set(prev)
+                      const all = names.every((n) => next.has(n))
+                      for (const n of names) if (all) next.delete(n); else next.add(n)
+                      return next
+                    })}
+                    onOpenRollout={openRollout}
+                    onCompare={openCompare}
+                    openWorkspace={workspaceAt}
+                    onOpenWorkspace={showWorkspace}
+                    onOpenRubric={setRubricOpen}
+                  />
+
+              </>
+            )}
+          </div>
+        </main>
+                </div>
+              </section>
+            </ResizablePanel>
+            <ResizableHandle className="w-2 bg-transparent aria-[orientation=horizontal]:h-2" />
+            <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
+              {workspaceAt ? <WorkspacePanel world={data} at={workspaceAt} onOpenRollout={openRollout} />
+                : <p className="p-4 text-sm text-muted-foreground">This world has no workspace yet.</p>}
+            </ResizablePanel>
+          </ResizablePanelGroup>
         )}
       </div>
 

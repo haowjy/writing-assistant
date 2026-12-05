@@ -73,7 +73,7 @@ function worldSearch(s: Record<string, unknown>): WorldSearch {
     ep: str(s.ep),
     compare: str(s.compare),
     actor: str(s.actor),
-    tab: s.tab === "kb" || s.tab === "judging" ? s.tab : undefined,
+    tab: s.tab === "judging" ? s.tab : undefined,
     verdict: str(s.verdict),
     rubric: str(s.rubric),
   }
@@ -81,7 +81,8 @@ function worldSearch(s: Record<string, unknown>): WorldSearch {
 
 // A library world: its overview (/worlds/$world, ?ws= opens a state's workspace beside it),
 // a rollout (?ep=), and two rollouts side by side (?ep=&compare=).
-export type WorldRolloutTab = "kb" | "judging"
+/** the left half of a rollout: its conversation (default) or its judges' findings */
+export type WorldRolloutTab = "conversation" | "judging"
 
 export type WorldSearch = {
   /** the state (or situation start) whose workspace is open on the overview */

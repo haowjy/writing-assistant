@@ -1,19 +1,17 @@
-// The overview's side panel: the files at one state (or one situation's start), beside the timeline.
+// The overview's right half: the files at one state (or one situation's start).
 import { useQuery } from "@tanstack/react-query"
-import { X } from "lucide-react"
+import { FolderOpen } from "lucide-react"
 import { useMemo, useState } from "react"
 
-import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { worldKbQuery, type World } from "@/lib/api"
 import { actorName, situationHeadline, stateLabel } from "@/screens/world/utils"
 import { WorkspaceView, type WorkspaceFile } from "@/screens/world/workspace-view"
 
 /** `at` is a state's id or a situation's name, as the world-kb API takes it. */
-export function WorkspacePanel({ world, at, onClose, onOpenRollout }: {
+export function WorkspacePanel({ world, at, onOpenRollout }: {
   world: World
   at: string
-  onClose: () => void
   onOpenRollout: (ep: string) => void
 }) {
   const { data: kb, error } = useQuery(worldKbQuery(world.name, at))
@@ -38,26 +36,24 @@ export function WorkspacePanel({ world, at, onClose, onOpenRollout }: {
   })), [kb])
 
   return (
-    <aside aria-label="Workspace" className="flex min-h-0 w-[min(56rem,52%)] shrink-0 flex-col border-l bg-background">
-      <div className="flex items-start gap-3 border-b px-4 py-3">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <h2 className="truncate text-base font-semibold text-foreground">
+    <section aria-label="Workspace" className="flex h-full min-h-0 flex-col">
+      <div className="flex h-9 shrink-0 items-end gap-3 pl-1">
+        <div className="relative z-10 -mb-px flex h-8 min-w-0 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
+          <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="truncate">
             {startOf ? `Starting workspace · ${situationHeadline(startOf).shortTitle}` : `Workspace · ${state ? stateLabel(state, world) : at}`}
-          </h2>
-          <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
-            {madeBy && (
-              <button type="button" onClick={() => onOpenRollout(at)} className="font-medium text-foreground hover:underline">
-                Made by {situationHeadline(madeBy).shortTitle} →
-              </button>
-            )}
-            {parent && <span>New and edited files are marked against {stateLabel(parent, world)}</span>}
-          </p>
+          </span>
         </div>
-        <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="Close workspace">
-          <X />
-        </Button>
+        <p className="mb-2 flex min-w-0 gap-x-3 truncate text-xs text-muted-foreground">
+          {madeBy && (
+            <button type="button" onClick={() => onOpenRollout(at)} className="font-medium text-foreground hover:underline">
+              Made by {situationHeadline(madeBy).shortTitle} →
+            </button>
+          )}
+          {parent && <span className="truncate">marked against {stateLabel(parent, world)}</span>}
+        </p>
       </div>
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 flex-1 overflow-hidden rounded-t-lg border border-b-0 bg-background">
         {error ? (
           <p role="alert" className="p-4 text-sm text-destructive">Could not load the workspace. {error.message}</p>
         ) : !kb ? (
@@ -66,6 +62,6 @@ export function WorkspacePanel({ world, at, onClose, onOpenRollout }: {
           <WorkspaceView key={at} files={files} selectedPath={selected} onSelectPath={setSelected} empty="No files at this state." />
         )}
       </div>
-    </aside>
+    </section>
   )
 }

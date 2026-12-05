@@ -7,12 +7,10 @@ import {
   Eye,
   FolderOpen,
   MessagesSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
   PanelRight,
   Scale,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
 
 import { Badge } from "@/components/ui/badge"
@@ -50,22 +48,10 @@ import {
   isTypingTarget,
   taskTitle,
 } from "@/screens/world/utils"
+import { narrow, useMedia, wide } from "@/screens/world/split"
 import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
-const narrow = window.matchMedia("(max-width: 767px)")
-// Wide enough to dock Details beside the rollout without squeezing the files pane.
-const wide = window.matchMedia("(min-width: 1800px)")
-
-function useMedia(query: MediaQueryList): boolean {
-  return useSyncExternalStore(
-    useCallback((onChange) => {
-      query.addEventListener("change", onChange)
-      return () => query.removeEventListener("change", onChange)
-    }, [query]),
-    () => query.matches,
-  )
-}
 
 export function WorldWorkbench({
   worldName,
@@ -88,12 +74,13 @@ export function WorldWorkbench({
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [selectedCallIdx, setSelectedCallIdx] = useState<number | null>(null)
   const [showThinking, setShowThinking] = useState(false)
-  const [hideConversation, setHideConversation] = useState(false)
+  // a turn to scroll to once the Conversation tab has rendered it
+  const [pendingTurn, setPendingTurn] = useState<number | null>(null)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("run")
   const docked = dockable && detailsOpen
   const panelIds = [
-    ...(!hideConversation ? ["rollout-conversation"] : []),
+    "rollout-conversation",
     "rollout-right",
     ...(docked ? ["rollout-details"] : []),
   ]
@@ -115,9 +102,7 @@ export function WorldWorkbench({
     }).length
   }, [family?.workspace])
 
-  // Open on Final KB when the rollout edited files; otherwise open on Judging (e.g. roleplay or 0-edit rollouts).
-  const defaultTab: WorldRolloutTab = changedFileCount > 0 ? "kb" : "judging"
-  const activeTab: WorldRolloutTab = search.verdict || search.rubric ? "judging" : (search.tab ?? defaultTab)
+  const activeTab: WorldRolloutTab = search.verdict || search.rubric ? "judging" : (search.tab ?? "conversation")
 
   // Locate sibling rollouts of the same situation.
   const { situation, siblings } = useMemo(() => {
@@ -237,10 +222,7 @@ export function WorldWorkbench({
   const judgeErrorCount = Object.values(family?.rubric_scores ?? {}).filter((sc) => sc.error).length
   const otherSiblings = siblings.filter((r) => r.ep_id !== ep)
 
-  const handleSelectFile = (path: string) => {
-    setSelectedFile(path)
-    if (activeTab !== "kb") updateSearch({ tab: "kb", verdict: undefined, rubric: undefined })
-  }
+  const handleSelectFile = setSelectedFile
 
   const handleInspectCall = (callIdx: number) => {
     setSelectedCallIdx(callIdx)
@@ -253,13 +235,22 @@ export function WorldWorkbench({
   }
 
   const handleJumpToTurn = (turnIdx: number) => {
-    const el = document.getElementById(`turn-${turnIdx}`)
-    if (!el) return
-    el.scrollIntoView({ behavior: "smooth", block: "center" })
-    // a brief ring so the jump shows even when the turn was already on screen
-    el.classList.add("ring-2", "ring-ring")
-    window.setTimeout(() => el.classList.remove("ring-2", "ring-ring"), 1500)
+    if (activeTab !== "conversation") {
+      updateSearch({ tab: undefined, verdict: undefined, rubric: undefined })
+      setPendingTurn(turnIdx)
+      return
+    }
+    scrollToTurn(turnIdx)
   }
+
+  useEffect(() => {
+    if (pendingTurn === null || activeTab !== "conversation") return
+    const frame = requestAnimationFrame(() => {
+      scrollToTurn(pendingTurn)
+      setPendingTurn(null)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [pendingTurn, activeTab])
 
   const details = (dock: boolean) => family && episode && (
     <DetailsSidebar
@@ -469,120 +460,46 @@ export function WorldWorkbench({
               defaultLayout={split.defaultLayout}
               onLayoutChanged={split.onLayoutChanged}
             >
-              {!hideConversation && (
-                <>
-                  {/* Left pane: the conversation */}
-                  <ResizablePanel
-                    id="rollout-conversation"
-                    defaultSize="50%"
-                    minSize={stacked ? "20%" : "18rem"}
-                  >
-                    <section aria-label="Conversation" className="flex h-full min-h-0 flex-col">
-                      <div className="flex h-9 shrink-0 items-end pl-1">
-                        <div className="relative z-10 -mb-px flex h-8 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
-                          <MessagesSquare className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                          Conversation
-                          <span className="text-xs font-normal text-muted-foreground tabular-nums">{episode.turns.length === 1 ? "1 turn" : `${episode.turns.length} turns`}</span>
-                        </div>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              className="mb-1 ml-auto size-7 shrink-0 text-muted-foreground"
-                              onClick={() => setHideConversation(true)}
-                              aria-label="Hide conversation"
-                            >
-                              <PanelLeftClose className="size-3.5" />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>Hide conversation</TooltipContent>
-                        </Tooltip>
-                      </div>
-                      <div className="min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
-                        <TrajectoryTimeline
-                          key={ep}
-                          family={family}
-                          episode={episode}
-                          actorLens={actorLens}
-                          showThinking={showThinking}
-                          onSelectFile={handleSelectFile}
-                          onInspectCall={handleInspectCall}
-                          onSelectFinding={handleSelectFinding}
-                          onJumpToTurn={handleJumpToTurn}
-                        />
-                      </div>
-                    </section>
-                  </ResizablePanel>
-
-                  <ResizableHandle className="w-2 bg-transparent aria-[orientation=horizontal]:h-2" />
-                </>
-              )}
-
-              {/* Right pane: Final KB | Judging */}
-              <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
+              {/* Left: the rollout itself, as conversation or findings */}
+              <ResizablePanel id="rollout-conversation" defaultSize="50%" minSize={stacked ? "20%" : "18rem"}>
                 <Tabs
                   value={activeTab}
-                  onValueChange={(v) =>
-                    updateSearch({
-                      tab: v as WorldRolloutTab,
-                      verdict: v === "judging" ? search.verdict : undefined,
-                      rubric: v === "judging" ? search.rubric : undefined,
-                    })
-                  }
+                  onValueChange={(v) => updateSearch({
+                    tab: v === "judging" ? "judging" : undefined,
+                    verdict: v === "judging" ? search.verdict : undefined,
+                    rubric: v === "judging" ? search.rubric : undefined,
+                  })}
                   className="flex h-full min-h-0 flex-col gap-0"
                 >
-                  <TabsList
-                    variant="folder"
-                    aria-label="Rollout artifacts and judging"
-                    className="h-9 w-full shrink-0 justify-start overflow-hidden"
-                  >
-                    {hideConversation && <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="mb-1 mr-0.5 size-7 shrink-0 self-end text-muted-foreground"
-                          onClick={() => setHideConversation(false)}
-                          aria-label="Show conversation"
-                        >
-                          <PanelLeftOpen className="size-3.5" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>Show conversation</TooltipContent>
-                    </Tooltip>}
-                    <TabsTrigger value="kb" className="gap-1.5 text-sm">
-                      <FolderOpen className="size-3.5" aria-hidden="true" />
-                      <span>Workspace</span>
-                      <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
-                        {changedFileCount > 0 ? `${changedFileCount} edited` : totalFileCount}
-                      </Badge>
+                  <TabsList variant="folder" aria-label="Rollout" className="h-9 w-full shrink-0 justify-start overflow-hidden">
+                    <TabsTrigger value="conversation" className="gap-1.5 text-sm">
+                      <MessagesSquare className="size-3.5" aria-hidden="true" />
+                      <span>Conversation</span>
+                      <span className="text-xs font-normal text-muted-foreground tabular-nums">{episode.turns.length === 1 ? "1 turn" : `${episode.turns.length} turns`}</span>
                     </TabsTrigger>
                     <TabsTrigger value="judging" className="gap-1.5 text-sm">
                       <Scale className="size-3.5" aria-hidden="true" />
                       <span>Findings</span>
                       {judgeErrorCount > 0 ? (
-                        <Badge variant="destructive" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
-                          {judgeErrorCount} err
-                        </Badge>
+                        <Badge variant="destructive" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">{judgeErrorCount} err</Badge>
                       ) : (
-                        <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">
-                          {findingCount}
-                        </Badge>
+                        <Badge variant="secondary" className="min-h-5 px-1.5 font-mono text-xs tabular-nums">{findingCount}</Badge>
                       )}
                     </TabsTrigger>
                   </TabsList>
-
-                  <TabsContent value="kb" className="mt-0 min-h-0 flex-1 overflow-hidden rounded-t-lg border border-b-0 bg-background">
-                    <WorkspaceView
+                  <TabsContent value="conversation" className="mt-0 min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
+                    <TrajectoryTimeline
                       key={ep}
-                      files={workspaceFiles}
-                      selectedPath={selectedFile}
-                      onSelectPath={setSelectedFile}
-                      empty="No workspace files recorded."
+                      family={family}
+                      episode={episode}
+                      actorLens={actorLens}
+                      showThinking={showThinking}
+                      onSelectFile={handleSelectFile}
+                      onInspectCall={handleInspectCall}
+                      onSelectFinding={handleSelectFinding}
+                      onJumpToTurn={handleJumpToTurn}
                     />
                   </TabsContent>
-
                   <TabsContent value="judging" className="mt-0 min-h-0 flex-1 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
                     <InspectorJudging
                       key={`${ep}-${family.profile}`}
@@ -601,6 +518,27 @@ export function WorldWorkbench({
                 </Tabs>
               </ResizablePanel>
 
+              <ResizableHandle className="w-2 bg-transparent aria-[orientation=horizontal]:h-2" />
+
+              {/* Right: the workspace as this rollout left it */}
+              <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
+                <section aria-label="Workspace" className="flex h-full min-h-0 flex-col">
+                  <div className="flex h-9 shrink-0 items-end pl-1">
+                    <div className="relative z-10 -mb-px flex h-8 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
+                      <FolderOpen className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      Workspace at the end
+                      <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                        {changedFileCount > 0 ? `${changedFileCount} edited` : `${totalFileCount} ${totalFileCount === 1 ? "file" : "files"}`}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-hidden rounded-t-lg border border-b-0 bg-background">
+                    <WorkspaceView key={ep} files={workspaceFiles} selectedPath={selectedFile} onSelectPath={setSelectedFile}
+                      empty="No workspace files recorded." />
+                  </div>
+                </section>
+              </ResizablePanel>
+
               {docked && (
                 <>
                   <ResizableHandle withHandle />
@@ -617,6 +555,15 @@ export function WorldWorkbench({
       </div>
     </div>
   )
+}
+
+function scrollToTurn(turnIdx: number) {
+  const el = document.getElementById(`turn-${turnIdx}`)
+  if (!el) return
+  el.scrollIntoView({ behavior: "smooth", block: "center" })
+  // a brief ring so the jump shows even when the turn was already on screen
+  el.classList.add("ring-2", "ring-ring")
+  window.setTimeout(() => el.classList.remove("ring-2", "ring-ring"), 1500)
 }
 
 /** A situation in the switcher: its task type and how its rollouts ended. */
