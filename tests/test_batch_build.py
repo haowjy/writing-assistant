@@ -185,6 +185,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
             "actors": [{"id": "author", "cast": "scripted", "name": "Author"},
                        {"id": "writer", "cast": "subject", "name": "Writer"}],
             "max_turns": 4,
+            "request_met": ["Does the draft set up the moment Ren calls for help?"],
         })
 
     llm = fake_llm([build, "Saved.", nudge_in_session, "Still saved.", *([task_maker] * 35)])

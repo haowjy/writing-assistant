@@ -53,7 +53,6 @@ from writing_assistant.suites.converse import SCENE_TOOLS
 from writing_assistant.suites.situations import Situations
 from writing_assistant.suites.situations.catalog import JUDGE_DESCRIPTIONS
 from writing_assistant.suites.situations.initial_states import pick_brief
-from writing_assistant.suites.situations.world import scene_paths
 
 MAX_TOKENS = 65536
 ATTEMPTS = 3
@@ -136,7 +135,7 @@ class _Draft(_DraftModel):
     save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and follow-ups.")
     request_met: list[_Text] = Field(
-        default_factory=list,
+        min_length=1,
         max_length=3,
         description="1-3 sharp, verifiable yes/no questions checking whether the request was met.",
     )
@@ -307,12 +306,7 @@ def _task(
     if secret is not None:
         assert secret_path is not None
         payload["secret"] = {"path": secret_path, "quote": secret.quote}
-        if seed_card.epistemic == "dont_know" or (
-            seed_card.action == "play" and not (
-                secret_path in (target_paths | set(draft.requires) | {path})
-                and scene_paths({secret_path: files[secret_path]})
-            )
-        ):
+        if seed_card.epistemic == "dont_know":
             if secret_path in (target_paths | set(draft.requires) | ({path} if path else set())):
                 raise ValueError("The secret file cannot be a target, required, or deliverable file when the subject must not read it.")
             checks["must_not_read"] = [secret_path]
@@ -504,7 +498,10 @@ async def _generate(
                   toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn, roll_inspiration)))],
                   capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
                                                   summary_instructions=_TASK_MAKER_SUMMARY)],
-                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
+                  model_settings=agent_settings(
+                      client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4,
+                      session_id=f"propose:{world}:{ep.ep_id}:{seed}",
+                  ))
 
     row: Task
 
@@ -532,9 +529,14 @@ async def _generate(
     res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
     mode = (" Name the files the writer needs in requires and set save_to for the story consequence."
             if continuation else "")
+    read_hint = (
+        "Use read to get the full text of the target files before writing the task. "
+        if seed_card.bind.target_paths
+        else "Use read to inspect the relevant workspace files before writing the task. "
+    )
     tail = (
         f"{format_seed_brief(seed_card)}{res_block}\n"
-        "Use read to get the full text of the target files before writing the task. "
+        f"{read_hint}"
         f"Explore other relevant files with ls/read/grep.{mode}{retry_note}"
     )
     result = await agent.run(tail, message_history=message_history or None)

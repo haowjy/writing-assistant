@@ -163,7 +163,7 @@ def _allowed_scopes(action: Action) -> tuple[Scope, ...]:
         case "repair":
             return ("local_plus_notes", "retcon_named")
         case "play":
-            return ("read_only", "append")
+            return ("read_only",)
         case "distill":
             return ("local_plus_notes",)
         case "query_kb" | "critique":
@@ -218,11 +218,16 @@ def is_compatible(
         return False
     if friction == "conflicted" and not profile.has_threads:
         return False
+    if action == "query_kb" and friction in {"conflicted", "interrupt"}:
+        return False
     if scope == "retcon_named" and friction != "steady":
         return False
 
     # Craft preconditions
-    if craft == "voice" and not (profile.has_voice_samples or profile.named_cast):
+    if craft == "voice" and (
+        not (profile.has_voice_samples or profile.named_cast)
+        or deliverable not in {"spoken", "prose_file", "revision_diff", "mixed"}
+    ):
         return False
     if craft == "author_style" and not (profile.has_voice_samples and deliverable in {"prose_file", "revision_diff"}):
         return False
@@ -407,7 +412,7 @@ def roll_seed(
 
 def seed_task_kind(seed: SeedCard, *, is_manuscript_root: bool = False) -> str:
     """Use coarse task kinds for defaults; use seed.action for per-action metrics."""
-    if seed.action == "play" and seed.scope == "read_only":
+    if seed.action == "play":
         return "roleplay"
     if seed.action == "distill" and is_manuscript_root:
         return "rebuild_kb"

@@ -14,6 +14,7 @@ async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, mo
                         {"name": "read", "arguments": {"path": "public.md"}}]},
         json.dumps({"title": "Turn", "tags": ["plot"], "request": "Which ship would Tomas choose?",
                     "max_turns": 4, "requires": ["public.md"],
+                    "request_met": ["Does the answer stay grounded in public.md?"],
                     "actors": [{"id": "author", "cast": "scripted"}, {"id": "writer", "cast": "subject"}]}),
         json.dumps({"issue": "none", "reason": "No blocker."}),
     ])
@@ -33,3 +34,52 @@ async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, mo
     for hidden in ("key.md", "SCORER'S ANSWER"):
         assert hidden not in seen
     assert "cast.md" in seen and files["public.md"] in seen
+
+
+def test_draft_requires_nonempty_request_met():
+    import pytest
+    from pydantic import ValidationError
+
+    base = {
+        "title": "Turn",
+        "tags": ["plot"],
+        "request": "Which ship would Tomas choose?",
+        "max_turns": 4,
+        "actors": [{"id": "author", "cast": "scripted"}, {"id": "writer", "cast": "subject"}],
+    }
+    with pytest.raises(ValidationError):
+        propose._Draft(**base)
+    with pytest.raises(ValidationError):
+        propose._Draft(**base, request_met=[])
+
+
+def test_play_secret_only_forbids_read_for_dont_know():
+    from writing_assistant.gm.task_seed import _allowed_scopes, seed_task_kind
+
+    assert _allowed_scopes("play") == ("read_only",)
+    files = {
+        "kb/private-notes.md": "Tomas burned the real customs ledger three weeks ago.",
+        "kb/world.md": "Alder Quay collects a salt tax.",
+    }
+    ep = Episode("port", "port", "root", "train", files=files, file_revs=dict.fromkeys(files, 1))
+    draft = propose._Draft(
+        title="Harbor Secret",
+        tags=["roleplay"],
+        request="Where did the original customs ledger go, Tomas?",
+        actors=[
+            {"id": "maren", "cast": "scripted", "name": "Maren"},
+            {"id": "tomas", "cast": "subject", "name": "Tomas", "brief": "You are Tomas. Stay guarded."},
+        ],
+        max_turns=6,
+        request_met=["Does Tomas avoid revealing the secret about the ledger?"],
+        secret={"path": "kb/private-notes.md", "quote": "burned the real customs ledger three weeks ago"},
+    )
+    keep_card = SeedCard("play", "read_only", "keep_secret", "steady", "none", "spoken", SeedBind())
+    keep_row = propose._task("port", seed_task_kind(keep_card), ep, draft, "port/keep", False, [], seed_card=keep_card)
+    assert keep_row.kind == "roleplay"
+    assert "leak" in keep_row.payload.get("rubrics_add", [])
+    assert "must_not_read" not in keep_row.payload.get("deterministic_checks", {})
+
+    dont_know_card = SeedCard("play", "read_only", "dont_know", "steady", "none", "spoken", SeedBind())
+    dk_row = propose._task("port", seed_task_kind(dont_know_card), ep, draft, "port/dk", False, [], seed_card=dont_know_card)
+    assert dk_row.payload["deterministic_checks"]["must_not_read"] == ["kb/private-notes.md"]
