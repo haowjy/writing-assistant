@@ -1,5 +1,4 @@
 // Zero-dependency, XSS-safe React Markdown renderer (no dangerouslySetInnerHTML).
-// Uses Source Serif 4 automatically for manuscript/ files and clean sans for KB/outline/chat.
 // File text is capped and centred here; chat text fills its turn card, whose list caps the width.
 import { Fragment, type ReactNode } from "react"
 
@@ -293,20 +292,17 @@ function renderLines(lines: string[], preserveSoftBreaks: boolean, highlight: st
 
 export function MarkdownView({
   content,
-  path,
   variant,
   highlightQuote,
   className = "",
 }: {
   content: string
-  path?: string
-  variant?: "manuscript" | "note" | "chat" | "compact"
+  variant?: "note" | "chat" | "compact"
   highlightQuote?: string | null
   className?: string
 }) {
   const needle = highlightQuote && highlightQuote.trim().length >= 4 ? highlightQuote.trim() : null
-  const resolvedVariant =
-    variant ?? (path?.startsWith("manuscript/") || path?.startsWith("scenes/") ? "manuscript" : "note")
+  const resolvedVariant = variant ?? "note"
   const blocks = parseBlocks(content)
 
   if (blocks.length === 0) {
@@ -314,13 +310,11 @@ export function MarkdownView({
   }
 
   const proseClass =
-    resolvedVariant === "manuscript"
-      ? "w-full min-w-0 max-w-[96ch] space-y-3.5 font-serif text-[15px] leading-[1.75] text-foreground/95"
-      : resolvedVariant === "chat"
+    resolvedVariant === "chat"
         ? "w-full min-w-0 space-y-2.5 text-sm leading-[1.65] text-foreground/95"
         : resolvedVariant === "compact"
           ? "w-full min-w-0 max-w-[100ch] space-y-1.5 text-sm leading-relaxed text-muted-foreground"
-          : "w-full min-w-0 max-w-[100ch] space-y-3 text-sm leading-[1.65] text-foreground/90"
+          : "w-full min-w-0 max-w-[80ch] space-y-3.5 text-[15px] leading-[1.7] text-foreground/95"
   const listSpacing = resolvedVariant === "compact" ? "space-y-0.5 pl-4" : "space-y-1.5 pl-5"
 
   return (
@@ -332,11 +326,7 @@ export function MarkdownView({
               return (
                 <h1
                   key={i}
-                  className={`font-semibold tracking-tight text-foreground ${
-                    resolvedVariant === "manuscript"
-                      ? "mt-1 text-xl font-serif"
-                      : "mt-1 border-b pb-1.5 text-base"
-                  }`}
+                  className="mt-1 text-lg font-semibold tracking-tight text-foreground"
                 >
                   {renderInline(block.text, needle)}
                 </h1>
@@ -346,9 +336,7 @@ export function MarkdownView({
               return (
                 <h2
                   key={i}
-                  className={`pt-2 font-semibold tracking-tight text-foreground ${
-                    resolvedVariant === "manuscript" ? "text-lg font-serif" : "text-[14.5px]"
-                  }`}
+                  className="pt-2 text-base font-semibold tracking-tight text-foreground"
                 >
                   {renderInline(block.text, needle)}
                 </h2>

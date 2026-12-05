@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, LockKeyhole } from "lucide-react"
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen } from "lucide-react"
 import { memo, useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -26,7 +26,6 @@ function buildTree<T extends FileEntry>(files: readonly T[]): FolderNode<T> {
 }
 
 type FileMetadata = {
-  locked?: boolean
   status?: "new" | "edited" | "deleted"
   text?: string
   label?: string
@@ -98,13 +97,6 @@ function TreeBranch<T extends FileEntry>({
             </span>
             {trailing && (
               <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-                {trailing.locked && (
-                  <LockKeyhole
-                    className="size-3 shrink-0 text-amber-700 dark:text-amber-400"
-                    role="img"
-                    aria-label="Private file"
-                  />
-                )}
                 {trailing.status && statusGlyph ? (
                   <span
                     title={statusTitle}

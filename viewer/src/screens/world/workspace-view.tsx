@@ -1,10 +1,9 @@
 // The one shared file reader for both rollouts ("What it wrote") and states ("Files").
 // Has a standard file explorer down the left, Read/Diff toggle, optional turn stepper, and
 // full-screen toggle.
-import { Check, Copy, LockKeyhole, Maximize2, Minimize2 } from "lucide-react"
+import { Check, Copy, Maximize2, Minimize2 } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -12,7 +11,7 @@ import type { DiffLine, WorkspaceHistory } from "@/lib/api"
 import { DiffView } from "@/screens/world/diff-view"
 import { WorkspaceFileTree } from "@/screens/world/file-tree"
 import { MarkdownView } from "@/screens/world/markdown-view"
-import { actorName, computeUnifiedDiff } from "@/screens/world/utils"
+import { computeUnifiedDiff } from "@/screens/world/utils"
 
 export type WorkspaceViewMode = "read" | "diff"
 
@@ -25,7 +24,6 @@ export type WorkspaceFile = {
   rev?: number | null
   readCount?: number
   /** set when the file is private or hidden under actor lens */
-  lock?: { badge: string; detail: string }
 }
 
 /** A rollout's files at the end (or after `upToTurn`, 0-indexed), marked against its start. */
@@ -33,13 +31,9 @@ export function rolloutWorkspaceFiles(
   workspace: WorkspaceHistory,
   opts?: {
     upToTurn?: number | null
-    actorLens?: string
-    actorNames?: Record<string, string> | null
   },
 ): WorkspaceFile[] {
   const upToTurn = opts?.upToTurn ?? null
-  const actorLens = opts?.actorLens
-  const actorNames = opts?.actorNames
 
   let currentFiles: Record<string, string>
   let appliedWrites = workspace.writes
@@ -79,19 +73,6 @@ export function rolloutWorkspaceFiles(
           ? writes[0].diff
           : computeUnifiedDiff(initialContent ?? "", content, 3)
 
-    const allowed = workspace.readable_by[path]
-    const acl = workspace.file_acl[path]
-    const hidden = Boolean(actorLens && allowed && !allowed.includes(actorLens))
-    const lock =
-      hidden && actorLens
-        ? { badge: "Hidden", detail: `Hidden from ${actorName(actorLens, actorNames)}` }
-        : acl
-          ? {
-              badge: "Private",
-              detail: `Readable by ${acl.map((a) => actorName(a, actorNames)).join(", ") || "no one"}`,
-            }
-          : undefined
-
     return {
       path,
       content,
@@ -99,7 +80,6 @@ export function rolloutWorkspaceFiles(
       rev: lastWrite?.rev ?? null,
       readCount,
       diff,
-      lock,
     }
   })
 }
@@ -206,20 +186,6 @@ export function WorkspaceView({
           <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={activeFile.path}>
             {activeFile.path}
           </span>
-        )}
-        {activeFile?.lock && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge
-                variant="outline"
-                className="h-5 shrink-0 cursor-help gap-1 border-amber-500/30 bg-amber-500/10 px-1.5 text-[11px] text-amber-700 dark:text-amber-400"
-              >
-                <LockKeyhole className="size-2.5" aria-hidden="true" />
-                {activeFile.lock.badge}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent>{activeFile.lock.detail}</TooltipContent>
-          </Tooltip>
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -366,7 +332,6 @@ export function WorkspaceView({
               activePath={activeFile?.path ?? null}
               onSelect={onSelectPath}
               metadata={(file) => ({
-                locked: Boolean(file.lock),
                 status:
                   file.status === "created"
                     ? "new"
@@ -394,7 +359,7 @@ export function WorkspaceView({
                     <p className="text-sm text-muted-foreground">No changes in this file.</p>
                   )
                 ) : (
-                  <MarkdownView content={activeFile.content} path={activeFile.path} highlightQuote={highlightQuote} />
+                  <MarkdownView content={activeFile.content} highlightQuote={highlightQuote} />
                 )}
               </div>
             )}

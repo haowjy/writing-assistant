@@ -1,4 +1,4 @@
-import { ChevronDown, FileText, LockKeyhole, Terminal, X } from "lucide-react"
+import { ChevronDown, FileText, Terminal, X } from "lucide-react"
 import { useMemo, type ReactNode } from "react"
 
 import { Badge } from "@/components/ui/badge"
@@ -7,9 +7,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, World, WorldFamily } from "@/lib/api"
-import { WorkspaceFileTree } from "@/screens/world/file-tree"
 import { InspectorCall } from "@/screens/world/inspector-call"
-import { actorName, actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
+import { actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
 export type DetailsTab = "run" | "calls"
 
@@ -143,7 +142,6 @@ function DetailsBody({
 function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
   const wm = family.world_meta
   const briefs = Object.entries(episode.system ?? {})
-  const restrictedFiles = Object.entries(wm?.file_acl ?? {}).map(([path, readers]) => ({ path, readers }))
   const extraCastEntries = Object.entries(wm?.cast ?? {}).filter(([role, entry]) => {
     if (role === "scripted" && entry === "scripted") return false
     if (role === "subject" && (wm?.endpoint || wm?.model)) {
@@ -254,25 +252,6 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
               <p className="text-sm leading-relaxed whitespace-pre-wrap text-muted-foreground">{prompt}</p>
             </div>
           ))}
-        </section>
-      )}
-
-      {restrictedFiles.length > 0 && (
-        <section className="space-y-1.5">
-          <h3 className="flex items-center gap-1 text-sm font-medium">
-            <LockKeyhole className="size-3.5" aria-hidden="true" />
-            File access restrictions
-          </h3>
-          <div className="rounded-md border bg-card p-1.5">
-            <WorkspaceFileTree
-              files={restrictedFiles}
-              metadata={({ readers }) => ({
-                label: readers.length > 0
-                  ? readers.map((r) => actorName(r, episode.actor_names)).join(", ")
-                  : "No actor has access",
-              })}
-            />
-          </div>
         </section>
       )}
 

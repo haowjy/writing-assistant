@@ -263,11 +263,9 @@ export function WorldReader({
       family?.workspace
         ? rolloutWorkspaceFiles(family.workspace, {
             upToTurn: turnStep,
-            actorLens,
-            actorNames: episode?.actor_names,
           })
         : [],
-    [family?.workspace, turnStep, actorLens, episode?.actor_names],
+    [family?.workspace, turnStep],
   )
 
   const showActorLens = useMemo(() => {
@@ -276,9 +274,8 @@ export function WorldReader({
     const hasPrivate = episode.events.some(
       (ev) => ev.kind === "say" && normalizeRecipients(ev.to).length > 0,
     )
-    const hasAcl = Object.keys(family?.world_meta?.file_acl ?? {}).length > 0
-    return modelActors > 1 || hasPrivate || (allActors.length > 2 && hasAcl)
-  }, [episode, family?.world_meta?.file_acl, allActors.length])
+    return modelActors > 1 || hasPrivate
+  }, [episode])
 
   const hasAnyThinking = useMemo(
     () => Boolean(episode?.turns.some((t) => t.calls.some((c) => Boolean(c.reasoning?.trim())))),

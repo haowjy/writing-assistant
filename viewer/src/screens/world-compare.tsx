@@ -536,7 +536,7 @@ export function WorldCompare({
                         {fileMode === "diff" && changed ? (
                           <DiffView lines={computeUnifiedDiff(init, final, 3)} />
                         ) : (
-                          <MarkdownView content={final} path={activePath} />
+                          <MarkdownView content={final} />
                         )}
                       </div>
                     </div>

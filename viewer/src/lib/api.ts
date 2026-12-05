@@ -190,7 +190,6 @@ export type WorldSituation = {
   extra_files: string[]
   actors_info: SituationActor[]
   actor_names: Record<string, string>
-  file_acl: Record<string, string[]>
   max_turns: number | null
   rubrics: string[]
   files: string[]
@@ -240,8 +239,6 @@ export type WorldKBFile = {
   created: boolean
   changed: boolean
   diff: DiffLine[] | null
-  locked: boolean
-  readable_by: string[] | null
 }
 
 export type WorldKB = {
@@ -251,7 +248,6 @@ export type WorldKB = {
   split: string | null
   actors: Record<string, string>
   actor_names: Record<string, string>
-  file_acl: Record<string, string[]>
   files: WorldKBFile[]
 }
 
@@ -301,8 +297,6 @@ export type WorkspaceHistory = {
   final_files: Record<string, string>
   writes: WorkspaceWrite[]
   reads: WorkspaceRead[]
-  file_acl: Record<string, string[]>
-  readable_by: Record<string, string[]>
 }
 
 export type CastEntry = string | { endpoint?: string | null; model?: string | null }
@@ -319,7 +313,6 @@ export type WorldEpisodeMeta = {
   max_turns: number | null
   rollout_of: [string, number] | null
   heard_by: Record<string, string[]>
-  file_acl: Record<string, string[]>
   max_tokens: number | null
   temperature: number | null
 }

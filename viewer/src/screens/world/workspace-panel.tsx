@@ -4,7 +4,6 @@ import { useMemo } from "react"
 
 import { Skeleton } from "@/components/ui/skeleton"
 import { worldKbQuery, type World } from "@/lib/api"
-import { actorName } from "@/screens/world/utils"
 import { WorkspaceView, type WorkspaceFile, type WorkspaceViewMode } from "@/screens/world/workspace-view"
 
 export function WorkspacePanel({
@@ -35,13 +34,6 @@ export function WorkspacePanel({
         content: f.text,
         status: f.created ? "created" : f.changed ? "modified" : "unchanged",
         diff: f.diff,
-        lock:
-          f.locked && f.readable_by
-            ? {
-                badge: "Private",
-                detail: `Readable by ${f.readable_by.map((a) => actorName(a, kb?.actor_names)).join(", ") || "no one"}`,
-              }
-            : undefined,
       })),
     [kb],
   )

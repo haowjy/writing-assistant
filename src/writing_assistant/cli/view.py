@@ -620,7 +620,6 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
                              "brief": (rows.get(actor, {}).get("brief") or "").strip() or None}
                             for actor, cast in sit.actors.items()],
             "actor_names": sit.state.get("actor_names", {}),
-            "file_acl": sit.state.get("file_acl", {}),
             "max_turns": payload.get("max_turns"),
             "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
             "files": sorted(sit.files),
@@ -727,15 +726,11 @@ def _workspace(ep: Episode) -> dict[str, Any]:
                     "path": args["path"],
                     "ok": res.get("ok"),
                 })
-    all_paths = sorted(set(initial) | set(ep.files))
-    readable_by = {p: sorted(a for a in ep.actors if ep.readable(a, p)) for p in all_paths}
     return {
         "initial_files": initial,
         "final_files": dict(ep.files),
         "writes": writes,
         "reads": reads,
-        "file_acl": ep.state.get("file_acl", {}),
-        "readable_by": readable_by,
     }
 
 
@@ -818,7 +813,6 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
             "max_turns": (ep.state.get("converse") or {}).get("max_turns"),
             "rollout_of": list(ep.rollout_of) if ep.rollout_of else None,
             "heard_by": ep.state.get("heard_by") or {},
-            "file_acl": ep.state.get("file_acl") or {},
         },
     }
 
@@ -866,7 +860,6 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
     seg_to_id = {e.seg: e.ep_id for e in starts.values()} | {r.seg: name for name, r in world.rollouts().items()}
     parent = seg_to_id.get(ep.parent[0]) if ep.parent else None
     parent_files = world.files(parent) if parent else {}
-    acl = ep.state.get("file_acl") or {}
     files = []
     for path in sorted(ep.files):
         text = ep.files[path]
@@ -880,8 +873,6 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
             "created": created,
             "changed": changed,
             "diff": diff_lines(prev or "", text, context=3) if (created or changed) else None,
-            "locked": path in acl,
-            "readable_by": sorted(a for a in ep.actors if ep.readable(a, path)) if ep.actors else None,
         })
     return {
         "ep_id": ep.ep_id,
@@ -890,7 +881,6 @@ def world_kb(world: World, at: str | None) -> dict[str, Any] | None:
         "split": ep.split,
         "actors": ep.actors,
         "actor_names": ep.state.get("actor_names", {}),
-        "file_acl": acl,
         "files": files,
     }
 
