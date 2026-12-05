@@ -11,7 +11,7 @@ import {
   FileText,
   FolderOpen,
 } from "lucide-react"
-import { useMemo, useState } from "react"
+import { Fragment, useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -200,23 +200,32 @@ function summarizeGroupCapability(
   }
 }
 
-function rolloutTooltipText(r: WorldRollout, idx: number): string {
-  const parts = [`${rolloutLabel(r.ep_id, idx)} · ${statusLabel(r.status)}`]
-  if (r.failure) parts.push(r.failure)
-  if (r.files_changed.length > 0) {
-    parts.push(`${r.files_changed.length} ${r.files_changed.length === 1 ? "file" : "files"} · ${r.words} words`)
-  } else if (r.turns > 0) {
-    parts.push(`${r.turns} ${r.turns === 1 ? "turn" : "turns"}`)
-  }
-  const unsReasons = new Set<string>()
+/** What a rollout row says after its number: how it ended, how long it ran, what it wrote. */
+function rolloutFacts(r: WorldRollout): string[] {
+  const facts: string[] = []
+  if (r.status !== "completed") facts.push(r.failure ? `${statusLabel(r.status)}: ${r.failure}` : statusLabel(r.status))
+  if (r.turns > 0) facts.push(`${r.turns} ${r.turns === 1 ? "turn" : "turns"}`)
+  if (r.words > 0) facts.push(`${r.words.toLocaleString()} words`)
+  if (r.files_changed.length > 0) facts.push(`${r.files_changed.length} ${r.files_changed.length === 1 ? "file" : "files"} changed`)
+  return facts
+}
+
+/** One rollout's score on a capability: the mean over its actors, or why there is none. */
+function RolloutScore({ r, capId }: { r: WorldRollout; capId: string }) {
+  const values: number[] = []
+  let problem: string | null = null
   for (const sc of Object.values(r.scores ?? {})) {
-    for (const reasons of Object.values(sc.unscored ?? {})) {
-      for (const reason of unscoredProblems(reasons)) unsReasons.add(reason)
+    for (const [metric, v] of Object.entries(sc.metrics ?? {})) if (capabilityId(metric) === capId) values.push(v)
+    for (const [metric, reasons] of Object.entries(sc.unscored ?? {})) {
+      if (capabilityId(metric) === capId) problem ??= unscoredProblems(reasons)[0] ?? null
     }
   }
-  if (unsReasons.size > 0) parts.push([...unsReasons].map((reason) => unscoredLabel(reason)).join(", "))
-  else if (rolloutHasJudgeError(r)) parts.push("Judge error")
-  return parts.join(" · ")
+  if (values.length) {
+    const mean = values.reduce((x, y) => x + y, 0) / values.length
+    return <span className={`font-mono text-xs ${metricValueClass(mean)}`}>{fmt(mean, 2)}</span>
+  }
+  if (problem) return <span className="text-xs text-destructive">{unscoredLabel(problem)}</span>
+  return <span className="font-mono text-xs text-muted-foreground/45">–</span>
 }
 
 function CapabilityScoreCell({ cell }: { cell: CapabilityCell | null }) {
@@ -650,44 +659,6 @@ export function WorldOverview({
 
 /** A group's rollouts as clickable marks coloured by how each ended; past eight, only the
  *  completed count and the outliers. */
-function RolloutMarks({ rollouts, filter, onOpen }: {
-  rollouts: WorldRollout[]
-  filter: StatusFilter
-  onOpen: (epId: string) => void
-}) {
-  const many = rollouts.length > 8
-  const shown = rollouts
-    .map((r, idx) => ({ r, idx }))
-    .filter(({ r }) => !many || r.status !== "completed" || rolloutHasJudgeError(r))
-    .slice(0, many ? 6 : undefined)
-  return (
-    <div className="flex flex-wrap items-center gap-1">
-      {many && (
-        <span className="mr-1 font-mono text-xs text-muted-foreground tabular-nums">
-          {rollouts.filter((r) => r.status === "completed").length}/{rollouts.length} ok
-        </span>
-      )}
-      {shown.map(({ r, idx }) => (
-        <Tooltip key={r.ep_id}>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={() => onOpen(r.ep_id)}
-              className={`inline-flex h-6 items-center gap-1 rounded border bg-background px-1.5 font-mono text-xs transition-colors hover:bg-muted ${
-                filter !== "all" && !matchesFilter(r, filter) ? "opacity-35" : ""
-              } ${rolloutHasJudgeError(r) ? "border-destructive/50" : "border-border"}`}
-            >
-              <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-              <span>{rolloutLabel(r.ep_id, idx)}</span>
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>{rolloutTooltipText(r, idx)}</TooltipContent>
-        </Tooltip>
-      ))}
-    </div>
-  )
-}
-
 /** A rubric column's name: hover shows the rubric's gist, click opens the whole rubric. */
 function RubricHeader({ cap, doc, onOpen }: {
   cap: CapabilityColumn
@@ -866,8 +837,7 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
             <Table className="tabular-nums">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className="h-8 pl-4 text-xs">Model</TableHead>
-                  <TableHead className="h-8 text-xs">Rollouts</TableHead>
+                  <TableHead className="h-8 pl-4 text-xs">Model and its rollouts</TableHead>
                   {caps.map((cap) => (
                     <TableHead key={cap.id} className="h-8 w-32 text-right text-xs">
                       <RubricHeader cap={cap} doc={world.rubric_docs?.[cap.rubric]} onOpen={() => onOpenRubric(cap.rubric)} />
@@ -878,23 +848,44 @@ function SituationRow({ sit, world, filter, gate, builtFiles, open, onToggle, on
               </TableHeader>
               <TableBody>
                 {sit.groups.map((group) => (
-                  <TableRow key={`${group.group}:${group.endpoint ?? ""}`} className="hover:bg-transparent">
-                    <TableCell className="pl-4 font-mono text-sm text-muted-foreground">{group.endpoint ?? "Unknown model"}</TableCell>
-                    <TableCell><RolloutMarks rollouts={group.rollouts} filter={filter} onOpen={onOpenRollout} /></TableCell>
-                    {caps.map((cap) => (
-                      <TableCell key={cap.id} className="text-right">
-                        <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
+                  <Fragment key={`${group.group}:${group.endpoint ?? ""}`}>
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell className="pl-4 font-mono text-sm font-medium text-foreground">
+                        {group.endpoint ?? "Unknown model"}
+                        <span className="ml-2 font-sans text-xs font-normal text-muted-foreground">average of {group.rollouts.length}</span>
                       </TableCell>
+                      {caps.map((cap) => (
+                        <TableCell key={cap.id} className="text-right">
+                          <CapabilityScoreCell cell={summarizeGroupCapability(group, cap.id, sit.actor_names)} />
+                        </TableCell>
+                      ))}
+                      <TableCell className="pr-4 text-right">
+                        {group.rollouts.length >= 2 && (
+                          <Button variant="outline" size="xs" className="h-6 gap-1 px-2 text-xs"
+                            onClick={() => onCompare(group.rollouts[0].ep_id, group.rollouts[1].ep_id)}>
+                            <Columns2 className="size-3" aria-hidden="true" />Compare
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                    {group.rollouts.map((r, idx) => (
+                      <TableRow key={r.ep_id} onClick={() => onOpenRollout(r.ep_id)}
+                        className={`cursor-pointer border-0 ${filter !== "all" && !matchesFilter(r, filter) ? "opacity-40" : ""}`}>
+                        <TableCell className="py-1.5 pl-8">
+                          <button type="button" className="flex min-w-0 items-center gap-2 text-left text-sm hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                            onClick={(e) => { e.stopPropagation(); onOpenRollout(r.ep_id) }}>
+                            <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass(r.status)}`} aria-hidden="true" />
+                            <span className="font-mono font-medium text-foreground">{rolloutLabel(r.ep_id, idx)}</span>
+                            <span className="truncate text-xs text-muted-foreground">{rolloutFacts(r).join(" · ")}</span>
+                          </button>
+                        </TableCell>
+                        {caps.map((cap) => (
+                          <TableCell key={cap.id} className="py-1.5 text-right"><RolloutScore r={r} capId={cap.id} /></TableCell>
+                        ))}
+                        <TableCell className="py-1.5 pr-4 text-right text-xs text-muted-foreground">Open →</TableCell>
+                      </TableRow>
                     ))}
-                    <TableCell className="pr-4 text-right">
-                      {group.rollouts.length >= 2 && (
-                        <Button variant="outline" size="xs" className="h-6 gap-1 px-2 text-xs"
-                          onClick={() => onCompare(group.rollouts[0].ep_id, group.rollouts[1].ep_id)}>
-                          <Columns2 className="size-3" aria-hidden="true" />Compare
-                        </Button>
-                      )}
-                    </TableCell>
-                  </TableRow>
+                  </Fragment>
                 ))}
               </TableBody>
             </Table>
