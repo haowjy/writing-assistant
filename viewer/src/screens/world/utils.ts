@@ -87,13 +87,8 @@ export function stateLabel(state: WorldState, world?: World): string {
   if (state.kind === "root") return "Initial state"
   if (world && state.ep_id === world.build_rollout) return "Built world"
   if (world) {
-    for (const s of world.situations) {
-      const flat = s.groups.flatMap((g) => g.rollouts)
-      const idx = flat.findIndex((r) => r.ep_id === state.ep_id)
-      if (idx >= 0) {
-        return `${situationName(s, world)} #${idx}`
-      }
-    }
+    const made = world.situations.find((s) => s.groups.some((g) => g.rollouts.some((r) => r.ep_id === state.ep_id)))
+    if (made) return `${situationName(made, world)} ${rolloutName(made, state.ep_id)}`
     if (state.rollout_of) {
       const sit = world.situations.find((s) => s.name === state.rollout_of)
       const base = sit ? situationName(sit, world) : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
