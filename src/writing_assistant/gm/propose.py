@@ -306,7 +306,20 @@ def _task(
     if draft.reference_notes:
         payload["reference_notes"] = draft.reference_notes
     if draft.deterministic_checks:
-        checks = {k: v for k, v in draft.deterministic_checks.model_dump().items() if v}
+        target_paths = set(seed_card.bind.target_paths) if seed_card is not None else set()
+        if draft.save_to:
+            target_paths.add(draft.save_to)
+        raw_checks = draft.deterministic_checks.model_dump()
+        checks: dict[str, list[str]] = {}
+        for k, v in raw_checks.items():
+            if not v:
+                continue
+            if k in {"must_leave_unchanged", "must_not_read"}:
+                filtered = [p for p in v if p in at.files and p not in target_paths]
+                if filtered:
+                    checks[k] = filtered
+            else:
+                checks[k] = list(v)
         if checks:
             payload["deterministic_checks"] = checks
     if draft.save_to and path not in payload["request"]:
@@ -617,6 +630,8 @@ async def _generate(
     @agent.output_validator
     def playable(output: _Draft) -> _Draft:
         nonlocal row
+        if seed_card is not None and not message_history and view.files and not view.state.get("file_reads"):
+            raise ModelRetry("Call read() on the target workspace files before drafting the task.")
         try:
             row = _task(
                 world, kind, ep, output, slot or _name(world, output.title, used),
