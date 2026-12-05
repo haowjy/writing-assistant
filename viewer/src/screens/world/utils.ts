@@ -3,6 +3,7 @@ import type {
   Judgment,
   RubricDoc,
   World,
+  WorldGroup,
   WorldRollout,
   WorldSituation,
   WorldState,
@@ -53,15 +54,75 @@ export function situationBrief(sit: Pick<WorldSituation, "description" | "reques
   return (sit.description || sit.request || "").trim()
 }
 
-/** A rollout's name: its number among its own model's rollouts, led by the model when the
- *  situation ran more than one ("gemma-4-26b #0"). Every screen numbers rollouts this way. */
-export function rolloutName(sit: Pick<WorldSituation, "groups"> | undefined, epId: string): string {
-  const groups = sit?.groups ?? []
-  for (const g of groups) {
-    const n = g.rollouts.findIndex((r) => r.ep_id === epId)
-    if (n >= 0) return groups.length > 1 && g.endpoint ? `${g.endpoint} #${n}` : `#${n}`
+export type IndexedRollout = {
+  /** 1-based rollout number within the situation (1..N). */
+  index: number
+  total: number
+  rollout: WorldRollout
+  group: WorldGroup
+  modelLabel: string | null
+}
+
+/** Every rollout of a situation in stable 1..N order, with its model as a label. */
+export function situationRollouts(sit: Pick<WorldSituation, "groups"> | undefined): IndexedRollout[] {
+  if (!sit) return []
+  const flat: { rollout: WorldRollout; group: WorldGroup }[] = []
+  for (const g of sit.groups) {
+    for (const r of g.rollouts) flat.push({ rollout: r, group: g })
   }
-  return epId.split(".").at(-1) ?? epId
+  const total = flat.length
+  return flat.map(({ rollout, group }, i) => ({
+    index: i + 1,
+    total,
+    rollout,
+    group,
+    modelLabel: group.endpoint || group.model || null,
+  }))
+}
+
+export function rolloutIndex(
+  sit: Pick<WorldSituation, "groups"> | undefined,
+  epId: string,
+): IndexedRollout | null {
+  return situationRollouts(sit).find((item) => item.rollout.ep_id === epId) ?? null
+}
+
+/** One canonical rollout name everywhere: "rollout 1", or with model "rollout 1 · gemma-4-26b". */
+export function rolloutName(
+  sit: Pick<WorldSituation, "groups"> | undefined,
+  epId: string,
+  opts?: { withModel?: boolean },
+): string {
+  const hit = rolloutIndex(sit, epId)
+  if (!hit) return epId.split(".").at(-1) ?? epId
+  const base = `rollout ${hit.index}`
+  return opts?.withModel && hit.modelLabel ? `${base} · ${hit.modelLabel}` : base
+}
+
+/** Short situation label for the horizontal timeline ("Build", "S1", "S2", ...). */
+export function situationShortName(sit: Pick<WorldSituation, "name" | "kind">, world?: World): string {
+  if (sit.kind === "build_world") return "Build"
+  const full = situationName(sit, world)
+  const m = full.match(/^Situation\s+(\d+)$/)
+  return m ? `S${m[1]}` : full
+}
+
+/** Short task kind label for overview rows. */
+export function taskKindShort(kind: string): string {
+  if (kind === "roleplay") return "roleplay"
+  if (kind === "advance_scene") return "advance scene"
+  if (kind === "repair_story") return "repair story"
+  if (kind === "build_world") return "build world"
+  return readable(kind).toLowerCase()
+}
+
+/** Ultra-compact task kind label for the horizontal timeline. */
+export function taskKindTiny(kind: string): string {
+  if (kind === "roleplay") return "roleplay"
+  if (kind === "advance_scene") return "advance"
+  if (kind === "repair_story") return "repair"
+  if (kind === "build_world") return ""
+  return readable(kind).toLowerCase()
 }
 
 export function basename(path: string): string {
@@ -88,7 +149,7 @@ export function stateLabel(state: WorldState, world?: World): string {
   if (world && state.ep_id === world.build_rollout) return "Built world"
   if (world) {
     const made = world.situations.find((s) => s.groups.some((g) => g.rollouts.some((r) => r.ep_id === state.ep_id)))
-    if (made) return `${situationName(made, world)} ${rolloutName(made, state.ep_id)}`
+    if (made) return `${situationName(made, world)} · ${rolloutName(made, state.ep_id)}`
     if (state.rollout_of) {
       const sit = world.situations.find((s) => s.name === state.rollout_of)
       const base = sit ? situationName(sit, world) : readable(state.rollout_of.split("/").at(-1) ?? state.rollout_of)
@@ -355,6 +416,35 @@ export function rolloutHasJudgeError(r: WorldRollout): boolean {
   return Object.values(r.scores).some(
     (sc) => sc.error || Object.values(sc.unscored).some((reasons) => unscoredProblems(reasons).length > 0),
   )
+}
+
+/** Human-readable reasons why a rollout dot is marked "!" (empty when clean). */
+export function rolloutProblems(r: WorldRollout, world?: World): string[] {
+  const reasons: string[] = []
+  if (r.status === "truncated" || r.ended_by === "truncated") {
+    reasons.push("cut off")
+  }
+  if (r.status === "failed" || r.failure) {
+    reasons.push(r.failure ? `error: ${r.failure}` : "failed")
+  } else if (
+    world?.errors?.some(
+      (e) => e.ep_id === r.ep_id && e.severity === "error" && (e.phase === "rollout" || e.phase === "build"),
+    )
+  ) {
+    reasons.push("run error")
+  }
+  if (rolloutHasJudgeError(r)) {
+    reasons.push("judge failed")
+  }
+  if (world && r.ep_id === world.build_rollout && world.gate?.passed === false) {
+    const failed = world.gate.failed_checks.length ? ` (${world.gate.failed_checks.join(", ")})` : ""
+    reasons.push(`gate failed${failed}`)
+  }
+  return reasons
+}
+
+export function isRolloutFlagged(r: WorldRollout, world?: World): boolean {
+  return rolloutProblems(r, world).length > 0
 }
 
 export function normalizeRecipients(to?: string[] | string): string[] {

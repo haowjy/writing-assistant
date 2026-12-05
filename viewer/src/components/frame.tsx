@@ -246,7 +246,7 @@ function WorldJump({
                         navigate({
                           to: "/worlds/$world",
                           params: { world: worldName },
-                          search: { judges: search.judges, ws: st.ep_id },
+                          search: { judges: search.judges, state: st.ep_id },
                         }),
                       )
                     }
@@ -304,7 +304,7 @@ function WorldJump({
                   g.rollouts.map((r) => (
                     <CommandItem
                       key={r.ep_id}
-                      value={`${title} ${rolloutName(s, r.ep_id)} ${r.ep_id} ${r.status} ${g.endpoint ?? ""} ${r.failure ?? ""}`}
+                      value={`${title} ${rolloutName(s, r.ep_id, { withModel: true })} ${r.ep_id} ${r.status} ${g.endpoint ?? ""} ${r.failure ?? ""}`}
                       onSelect={() =>
                         go(() =>
                           navigate({
@@ -317,7 +317,7 @@ function WorldJump({
                     >
                       <span className={`size-2 shrink-0 rounded-full ${statusDotClass(r.status)}`} aria-hidden="true" />
                       <span className="truncate">{title}</span>
-                      <span className="truncate font-mono text-xs tabular-nums">{rolloutName(s, r.ep_id)}</span>
+                      <span className="truncate font-mono text-xs tabular-nums">{rolloutName(s, r.ep_id, { withModel: true })}</span>
                       <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
                         {r.status === "completed" ? "completed" : r.status}
                       </span>

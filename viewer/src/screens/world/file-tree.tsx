@@ -45,7 +45,7 @@ type TreeProps<T> = {
   metadata?: (file: T) => FileMetadata
 }
 
-const row = "flex min-h-8 w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-sm"
+const row = "flex min-h-7 w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs"
 const interactive = "hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
 
 export function WorkspaceFileTree<T extends FileEntry>({ files, ...props }: TreeProps<T>) {
@@ -60,17 +60,17 @@ function TreeBranch<T extends FileEntry>({
   metadata,
 }: Omit<TreeProps<T>, "files"> & { node: FolderNode<T> }) {
   return (
-    <ul>
+    <ul className="space-y-0.5">
       {[...node.folders].sort(([a], [b]) => a.localeCompare(b)).map(([name, folder]) => (
         <li key={name}>
           <details open>
-            <summary className={cn(row, interactive, "cursor-pointer font-medium [&::-webkit-details-marker]:hidden")}>
-              <ChevronRight className="size-3 shrink-0 text-muted-foreground [details[open]>summary>&]:rotate-90" aria-hidden="true" />
-              <Folder className="size-4 shrink-0 text-muted-foreground [details[open]>summary>&]:hidden" aria-hidden="true" />
-              <FolderOpen className="hidden size-4 shrink-0 text-muted-foreground [details[open]>summary>&]:block" aria-hidden="true" />
-              <span className="wrap-anywhere">{name}</span>
+            <summary className={cn(row, interactive, "cursor-pointer font-medium text-muted-foreground [&::-webkit-details-marker]:hidden")}>
+              <ChevronRight className="size-3 shrink-0 transition-transform [details[open]>summary>&]:rotate-90" aria-hidden="true" />
+              <Folder className="size-3.5 shrink-0 [details[open]>summary>&]:hidden" aria-hidden="true" />
+              <FolderOpen className="hidden size-3.5 shrink-0 [details[open]>summary>&]:block" aria-hidden="true" />
+              <span className="truncate">{name}</span>
             </summary>
-            <div className="ml-3 border-l pl-1">
+            <div className="ml-2.5 border-l pl-1">
               <TreeBranch node={folder} activePath={activePath} onSelect={onSelect} metadata={metadata} />
             </div>
           </details>
@@ -80,16 +80,22 @@ function TreeBranch<T extends FileEntry>({
         const name = file.path.slice(file.path.lastIndexOf("/") + 1)
         const active = file.path === activePath
         const trailing = metadata?.(file)
+        const statusText =
+          trailing?.status === "new" ? "+ new" : trailing?.status === "edited" ? "● edited" : trailing?.status
         const content = (
           <>
-            <FileText className="ml-3 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="min-w-0 flex-1 wrap-anywhere">{name}</span>
+            <FileText className="ml-1.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate">{name}</span>
             {trailing && (
-              <span className="flex max-w-[50%] shrink-0 items-center gap-1.5 text-right text-xs text-muted-foreground">
-                {trailing.locked && <LockKeyhole className="size-3 shrink-0 text-amber-700 dark:text-amber-400" role="img" aria-label="Restricted file" />}
-                {trailing.status ? <span className={cn("rounded-full bg-muted px-1.5 font-medium", statusClass[trailing.status])}>{trailing.status}</span>
-                  : trailing.label ? <span className="wrap-anywhere">{trailing.label}</span>
-                    : trailing.text !== undefined && <FileWordCount text={trailing.text} />}
+              <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                {trailing.locked && <LockKeyhole className="size-3 shrink-0 text-amber-700 dark:text-amber-400" role="img" aria-label="Private file" />}
+                {trailing.status ? (
+                  <span className={cn("font-medium whitespace-nowrap", statusClass[trailing.status])}>{statusText}</span>
+                ) : trailing.label ? (
+                  <span className="truncate">{trailing.label}</span>
+                ) : trailing.text !== undefined ? (
+                  <FileWordCount text={trailing.text} />
+                ) : null}
               </span>
             )}
           </>
@@ -102,7 +108,7 @@ function TreeBranch<T extends FileEntry>({
                 aria-current={active || undefined}
                 title={file.path}
                 onClick={() => onSelect(file.path)}
-                className={cn(row, interactive, active && "bg-accent font-semibold text-accent-foreground")}
+                className={cn(row, interactive, active ? "bg-accent font-semibold text-accent-foreground" : "text-foreground/90")}
               >
                 {content}
               </button>

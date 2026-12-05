@@ -538,7 +538,10 @@ function FindingCard({
                 <button
                   key={key}
                   type="button"
-                  onClick={() => setOpenFileKey(isOpen ? null : key)}
+                  onClick={() => {
+                    setOpenFileKey(isOpen ? null : key)
+                    if (!isOpen) onSelectFile(ref.path)
+                  }}
                   className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs transition-colors ${
                     isOpen
                       ? "border-foreground/50 bg-foreground text-background"

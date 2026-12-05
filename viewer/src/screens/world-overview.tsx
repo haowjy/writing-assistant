@@ -1,42 +1,38 @@
+// World Overview (frame 0): a vertical timeline of the world's states, their files, and
+// one scannable line per situation with rollout dots and a one-line summary.
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { AlertCircle, ArrowLeft, ChevronsDownUp, ChevronsUpDown, GitCommitVertical } from "lucide-react"
-import { useMemo, useState } from "react"
-import { useDefaultLayout } from "react-resizable-panels"
+import { AlertCircle, ArrowLeft, Columns2, FolderOpen } from "lucide-react"
+import { useMemo } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { errorsQuery, latestErrors, worldQuery, worldsQuery, type WorldGroup, type WorldSituation } from "@/lib/api"
-import type { WorldSearch } from "@/router"
-import { RubricDialog } from "@/screens/world/rubric-dialog"
-import { narrow, useMedia } from "@/screens/world/split"
-import { rolloutHasJudgeError } from "@/screens/world/utils"
-import { WorkspacePanel } from "@/screens/world/workspace-panel"
+import { errorsQuery, latestErrors, worldQuery, worldsQuery } from "@/lib/api"
+import { situationSummaryParts } from "@/screens/world/capability-scores"
+import { KeysDialog } from "@/screens/world/keys-dialog"
+import { buildWorldTimeline } from "@/screens/world/timeline-model"
+import { taskKindShort } from "@/screens/world/utils"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
-import { matchesFilter, type StatusFilter, WorldTimeline } from "@/screens/world/world-timeline"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 
-const SPLIT_INFO: Record<string, string> = {
-  train: "Training split: rollouts here are training data.",
-  dev: "Dev split: used to iterate and choose between ideas.",
-  test: "Held-out test split: never used to choose anything.",
-  local_dev: "Personal text: never synced, exported or sent to a non-local endpoint.",
-}
-
 export function WorldOverview({
   worldName,
-  search,
   judges,
 }: {
   worldName: string
-  search: WorldSearch
   judges?: string
 }) {
   const navigate = useNavigate({ from: FROM })
@@ -47,179 +43,113 @@ export function WorldOverview({
   const { data: errors } = useQuery(errorsQuery({ world: worldName }, !data))
   const worldErrors = latestErrors(errors)
 
-  // which situations on the timeline show their per-model table
-  const [openSits, setOpenSits] = useState<Set<string>>(() => new Set())
-  const [filter, setFilter] = useState<StatusFilter>("all")
-  const [rubricOpen, setRubricOpen] = useState<string | null>(null)
+  const timeline = useMemo(() => (data ? buildWorldTimeline(data) : null), [data])
 
-
-  const filterCounts = useMemo(() => {
-    let all = 0
-    let cutoff = 0
-    let judgeErr = 0
-    for (const s of data?.situations ?? []) {
-      for (const g of s.groups) {
-        for (const r of g.rollouts) {
-          all += 1
-          if (r.status !== "completed") cutoff += 1
-          if (rolloutHasJudgeError(r)) judgeErr += 1
-        }
-      }
-    }
-    return { all, cutoff, judgeErr }
-  }, [data])
-
-  const modelSummaries = useMemo(() => {
-    const byModel = new Map<
-      string,
-      {
-        endpoint: string
-        groups: { sit: WorldSituation; group: WorldGroup }[]
-        completed: number
-        total: number
-        cutoff: number
-        judgeErrors: number
-      }
-    >()
-    for (const sit of data?.situations ?? []) {
-      if (sit.kind === "build_world") continue
-      for (const group of sit.groups) {
-        const key = group.endpoint || "Unknown model"
-        let entry = byModel.get(key)
-        if (!entry) {
-          entry = { endpoint: key, groups: [], completed: 0, total: 0, cutoff: 0, judgeErrors: 0 }
-          byModel.set(key, entry)
-        }
-        entry.groups.push({ sit, group })
-        for (const r of group.rollouts) {
-          entry.total += 1
-          if (r.status === "completed") entry.completed += 1
-          else entry.cutoff += 1
-          if (rolloutHasJudgeError(r)) entry.judgeErrors += 1
-        }
-      }
-    }
-    return [...byModel.values()]
-  }, [data])
-
-  const sharedEndpoint = modelSummaries.length === 1 ? modelSummaries[0].endpoint : null
-
-
-  const openCompare = (a: string, b: string) => {
-    navigate({
-      to: FROM,
-      params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ep: a, compare: b }),
-    })
-  }
-
-  // the right half always shows a workspace: the one asked for, else the built world's, else the first
-  const workspaceAt = search.ws ?? data?.build_rollout ?? data?.states.find((st) => st.kind === "root")?.ep_id
-  const showWorkspace = (at: string) => {
-    navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ judges: prev.judges, ws: at }) })
-  }
-  const stacked = useMedia(narrow)
-  const split = useDefaultLayout({ id: stacked ? "rollout-split-stacked" : "rollout-split", storage: localStorage, panelIds: ["rollout-conversation", "rollout-right"] })
+  const comparableSituations = useMemo(() => {
+    if (!timeline) return []
+    return timeline.sections.flatMap((sec) =>
+      sec.situations.filter((s) => s.rollouts.length >= 2),
+    )
+  }, [timeline])
 
   const openRollout = (epId: string) => {
-    navigate({
+    void navigate({
       to: FROM,
       params: { world: worldName },
       search: (prev) => ({ judges: prev.judges, ep: epId }),
     })
   }
 
+  const openState = (stateId: string) => {
+    void navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({ judges: prev.judges, state: stateId }),
+    })
+  }
 
-  const failed = Boolean(error) || Boolean(data && !data.root && data.situations.length === 0 &&
-    (data.status === "error" || summaryWorld?.status === "error"))
+  const openCompare = (a: string, b: string) => {
+    void navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: (prev) => ({ judges: prev.judges, ep: a, compare: b }),
+    })
+  }
+
+  const failed =
+    Boolean(error) ||
+    Boolean(
+      data &&
+        !data.root &&
+        data.situations.length === 0 &&
+        (data.status === "error" || summaryWorld?.status === "error"),
+    )
+
+  const isHandWritten = Boolean(
+    data && data.root && !data.situations.some((s) => s.kind === "build_world"),
+  )
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col bg-background">
       <WorldTopBar
         left={
           <>
-            {data && data.situations.length > 0 && (() => {
-              const allOpen = data.situations.every((x) => openSits.has(x.name))
-              return (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="ghost" size="icon-xs" className="size-7 shrink-0 text-muted-foreground"
-                      aria-label={allOpen ? "Collapse every situation" : "Expand every situation"}
-                      onClick={() => setOpenSits(allOpen ? new Set() : new Set(data.situations.map((x) => x.name)))}>
-                      {allOpen ? <ChevronsDownUp className="size-4" /> : <ChevronsUpDown className="size-4" />}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{allOpen ? "Collapse every situation" : "Expand every situation"}</TooltipContent>
-                </Tooltip>
-              )
-            })()}
+            <Button variant="outline" size="xs" className="h-7 shrink-0 gap-1 px-2 text-xs" asChild>
+              <Link to="/worlds">
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                <span>Worlds</span>
+              </Link>
+            </Button>
+
             {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
-              <WorldSwitcher worlds={worlds} current={worldName} onSelect={(v) => navigate({ to: FROM, params: { world: v } })} />
+              <WorldSwitcher
+                worlds={worlds}
+                current={worldName}
+                onSelect={(v) => void navigate({ to: FROM, params: { world: v } })}
+              />
             ) : (
               <span className="truncate px-1 text-sm font-semibold tracking-tight text-foreground">
                 {worldName}
               </span>
             )}
 
-            {data?.split && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Badge variant="outline" className="h-5 cursor-help px-1.5 font-mono text-xs font-normal">
-                    {data.split}
-                  </Badge>
-                </TooltipTrigger>
-                <TooltipContent>{SPLIT_INFO[data.split] ?? `Split ${data.split}.`}</TooltipContent>
-              </Tooltip>
+            {data && timeline && (
+              <div className="hidden min-w-0 items-center gap-2 truncate text-xs text-muted-foreground tabular-nums md:flex">
+                {isHandWritten && <span>written by hand</span>}
+                <span>
+                  {timeline.sections.length} {timeline.sections.length === 1 ? "state" : "states"}
+                </span>
+                <span>
+                  {data.situations.length} {data.situations.length === 1 ? "situation" : "situations"}
+                </span>
+                <span>
+                  {timeline.totalRollouts} {timeline.totalRollouts === 1 ? "rollout" : "rollouts"}
+                </span>
+                {timeline.flaggedCount > 0 && (
+                  <span className="font-medium text-destructive">{timeline.flaggedCount} marked !</span>
+                )}
+                {data.gate && (
+                  <span
+                    className={
+                      data.gate.passed
+                        ? "text-emerald-700 dark:text-emerald-400"
+                        : "font-medium text-destructive"
+                    }
+                  >
+                    {data.gate.passed ? "gate passed" : "gate failed"}
+                  </span>
+                )}
+              </div>
             )}
-
           </>
         }
         right={
           <>
-            {filterCounts.all > 0 && (
-              <ToggleGroup
-                type="single"
-                variant="outline"
-                size="sm"
-                spacing={0}
-                value={filter}
-                onValueChange={(v) => {
-                  if (!v) return
-                  const next = v as StatusFilter
-                  setFilter(next)
-                  // open the situations that hold a match, so the filter shows its rollouts
-                  if (next !== "all" && data) {
-                    setOpenSits(new Set(data.situations.filter((x) => x.groups.some((g) => g.rollouts.some((r) => matchesFilter(r, next)))).map((x) => x.name)))
-                  }
-                }}
-                aria-label="Filter situations"
-              >
-                <ToggleGroupItem value="all" className="h-7 px-2 text-xs tabular-nums">
-                  All {filterCounts.all}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="cutoff" className="h-7 px-2 text-xs tabular-nums">
-                  Cut off {filterCounts.cutoff}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="judge_err" className="h-7 px-2 text-xs tabular-nums">
-                  Judge failures {filterCounts.judgeErr}
-                </ToggleGroupItem>
-              </ToggleGroup>
-            )}
-            {sharedEndpoint && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="mr-1 hidden cursor-help border-b border-dotted border-muted-foreground/40 text-xs text-muted-foreground md:inline-block">
-                    Model under test: <span className="font-mono text-foreground">{sharedEndpoint}</span>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>Played the subject actor(s) in every rollout.</TooltipContent>
-              </Tooltip>
-            )}
             {data && data.profiles.length > 1 && (
               <Select
                 value={data.profile || data.profiles[0]}
                 onValueChange={(p) =>
-                  navigate({
+                  void navigate({
                     to: FROM,
                     params: { world: worldName },
                     search: (prev) => ({ ...prev, judges: p }),
@@ -238,172 +168,259 @@ export function WorldOverview({
                 </SelectContent>
               </Select>
             )}
+
+            {comparableSituations.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs">
+                    <Columns2 className="size-3.5" aria-hidden="true" />
+                    <span>Compare</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-60">
+                  <DropdownMenuLabel className="text-xs">Compare rollouts in</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {comparableSituations.map((s) => (
+                    <DropdownMenuItem
+                      key={s.situation.name}
+                      onClick={() => openCompare(s.rollouts[0].rollout.ep_id, s.rollouts[1].rollout.ep_id)}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-medium">{s.label}</span>
+                      <span className="text-muted-foreground">
+                        {taskKindShort(s.situation.kind)} · {s.rollouts.length}
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+
+            <KeysDialog />
           </>
         }
       />
 
-      <div className="flex min-h-0 flex-1">
+      <main className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1120px] px-6 py-6">
+          {failed ? (
+            <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h1 className="text-sm font-semibold text-foreground">{worldName}</h1>
+                      <Badge
+                        variant="outline"
+                        className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-xs text-destructive"
+                      >
+                        {(data?.status ?? summaryWorld?.status) === "error" ? "build error" : "load error"}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      This world did not produce a loadable state.
+                    </p>
+                  </div>
+                </div>
+              </div>
 
-        {failed || !data ? (
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-[1380px] flex-col gap-5 px-4 py-4">
-            {failed ? (
-              <div className="space-y-4 rounded-lg border border-destructive/35 bg-card p-5">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h1 className="text-sm font-semibold text-foreground">{worldName}</h1>
-                        <Badge
-                          variant="outline"
-                          className="h-4.5 border-destructive/35 bg-destructive/10 px-1.5 font-mono text-xs text-destructive"
-                        >
-                          {(data?.status ?? summaryWorld?.status) === "error" ? "build error" : "load error"}
-                        </Badge>
-                        {(data?.endpoint ?? summaryWorld?.endpoint) && (
-                          <span className="font-mono text-xs text-muted-foreground">
-                            {data?.endpoint ?? summaryWorld?.endpoint}
-                          </span>
-                        )}
-                        {(data?.mode ?? summaryWorld?.mode) && (
-                          <span className="font-mono text-xs text-muted-foreground">
-                            {data?.mode ?? summaryWorld?.mode}
-                          </span>
+              {(data?.error || summaryWorld?.error || error?.message) && (
+                <pre className="max-h-96 overflow-auto rounded-md border bg-muted/35 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-destructive">
+                  {data?.error || summaryWorld?.error || String(error?.message)}
+                </pre>
+              )}
+
+              {((data?.errors && data.errors.length > 0) || worldErrors.length > 0) && (
+                <div className="space-y-2 border-t pt-3">
+                  <h2 className="text-xs font-medium text-muted-foreground">
+                    Recorded errors ({(data?.errors?.length ? data.errors : worldErrors).length})
+                  </h2>
+                  <div className="divide-y rounded-md border">
+                    {(data?.errors?.length ? data.errors : worldErrors).map((e) => (
+                      <div key={e.id} className="space-y-1.5 p-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant="outline" className="h-4 px-1.5 font-mono text-xs">
+                            {e.source}
+                          </Badge>
+                          <span className="font-mono text-xs text-muted-foreground">{e.kind}</span>
+                          <span className="text-foreground">{e.summary}</span>
+                        </div>
+                        {e.detail && (
+                          <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                            {e.detail}
+                          </pre>
                         )}
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        This world did not produce a loadable state. The recorded error log is shown below.
-                      </p>
-                    </div>
-                  </div>
-                  <Button variant="outline" size="xs" asChild>
-                    <Link to="/">
-                      <ArrowLeft className="size-3" aria-hidden="true" />
-                      Back to Dashboard
-                    </Link>
-                  </Button>
-                </div>
-
-                {(data?.error || summaryWorld?.error || error?.message) && (
-                  <pre className="max-h-96 overflow-auto rounded-md border bg-muted/35 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-destructive">
-                    {data?.error || summaryWorld?.error || String(error?.message)}
-                  </pre>
-                )}
-
-                {((data?.errors && data.errors.length > 0) || worldErrors.length > 0) && (
-                  <div className="space-y-2 border-t pt-3">
-                    <h2 className="text-xs font-medium text-muted-foreground">
-                      Recorded errors ({(data?.errors?.length ? data.errors : worldErrors).length})
-                    </h2>
-                    <div className="divide-y rounded-md border">
-                      {(data?.errors?.length ? data.errors : worldErrors).map((e) => (
-                        <div key={e.id} className="space-y-1.5 p-3 text-xs">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-xs">
-                              {e.source}
-                            </Badge>
-                            <span className="font-mono text-xs text-muted-foreground">{e.kind}</span>
-                            <span className="text-foreground">{e.summary}</span>
-                          </div>
-                          {e.detail && (
-                            <pre className="max-h-56 overflow-auto rounded border bg-muted/35 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
-                              {e.detail}
-                            </pre>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <Skeleton className="h-9 w-80" />
-                <Skeleton className="h-28 w-full" />
-                <Skeleton className="h-56 w-full" />
-              </div>
-            )}
-          </div>
-        </main>
-        ) : (
-          <ResizablePanelGroup orientation={stacked ? "vertical" : "horizontal"} className="min-w-0 flex-1 bg-muted px-2 pt-1"
-            defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
-            {/* Left: the world as it grew; the same panel id as a rollout's left half, so the divider stays put */}
-            <ResizablePanel id="rollout-conversation" defaultSize="50%" minSize={stacked ? "20%" : "18rem"}>
-              <section aria-label="Timeline" className="flex h-full min-h-0 flex-col">
-                <div className="flex h-9 shrink-0 items-end pl-1">
-                  <div className="relative z-10 -mb-px flex h-8 items-center gap-1.5 rounded-t-md border border-b-transparent bg-background px-3 text-sm font-medium">
-                    <GitCommitVertical className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                    Timeline
-                    <span className="text-xs font-normal text-muted-foreground tabular-nums">{filterCounts.all} {filterCounts.all === 1 ? "rollout" : "rollouts"}</span>
+                    ))}
                   </div>
                 </div>
-                <div className="min-h-0 flex-1">
-        <main className="h-full min-h-0 overflow-y-auto rounded-t-lg border border-b-0 bg-background">
-          <div className="flex w-full flex-col gap-5 px-4 py-4">
-            <>
-                {summaryWorld && summaryWorld.status !== "ok" && (
-                  <div
-                    role="status"
-                    className={`flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-xs ${
-                      summaryWorld.status === "error"
-                        ? "border-destructive/35 bg-destructive/8 text-destructive"
-                        : "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
-                    }`}
+              )}
+            </div>
+          ) : !data || !timeline ? (
+            <div className="space-y-4">
+              <Skeleton className="h-8 w-64" />
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+            </div>
+          ) : timeline.sections.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No states recorded for this world yet.</p>
+          ) : (
+            <ol className="relative space-y-6 pl-7 before:absolute before:top-2.5 before:bottom-2.5 before:left-[6px] before:w-px before:bg-border">
+              {timeline.sections.map((sec) => {
+                const isBuilt = sec.state.ep_id === data.build_rollout
+                return (
+                  <li
+                    key={sec.state.ep_id}
+                    className="relative"
+                    style={sec.state.depth > 0 ? { marginLeft: `${Math.min(sec.state.depth, 3) * 1.25}rem` } : undefined}
                   >
-                    <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span className="font-medium">
-                      {summaryWorld.status === "error" ? "World error:" : "Gate failed:"}
-                    </span>
-                    {summaryWorld.gate?.failed_checks?.length ? (
-                      <span className="font-mono text-xs">
-                        {summaryWorld.gate.failed_checks.join(", ")}
-                      </span>
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 -left-7 size-3.5 rounded-full border-2 border-foreground bg-background"
+                    />
+
+                    <div className="mb-2.5 flex flex-wrap items-center gap-2.5">
+                      <h2 className="text-sm font-semibold text-foreground">{sec.label}</h2>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        className="h-6 gap-1.5 px-2 text-xs font-normal tabular-nums"
+                        onClick={() => openState(sec.state.ep_id)}
+                      >
+                        <FolderOpen className="size-3 text-muted-foreground" aria-hidden="true" />
+                        <span>
+                          {sec.state.files_count} {sec.state.files_count === 1 ? "file" : "files"}
+                        </span>
+                      </Button>
+                      {sec.madeBy && (
+                        <span className="text-xs text-muted-foreground">from {sec.madeBy.label}</span>
+                      )}
+                      {isBuilt && data.gate && (
+                        <Badge
+                          variant="outline"
+                          className={`h-5 px-1.5 text-[11px] font-normal ${
+                            data.gate.passed
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                              : "border-destructive/35 bg-destructive/10 text-destructive"
+                          }`}
+                        >
+                          {data.gate.passed ? "gate passed" : "gate failed"}
+                        </Badge>
+                      )}
+                    </div>
+
+                    {sec.situations.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">No situations placed on this state.</p>
                     ) : (
-                      <span className="min-w-0 flex-1 truncate">{summaryWorld.error || "Check failed"}</span>
+                      <ul className="space-y-1.5">
+                        {sec.situations.map((sitEntry) => {
+                          const firstEp = sitEntry.rollouts[0]?.rollout.ep_id
+                          const summary = situationSummaryParts(
+                            sitEntry.situation,
+                            sitEntry.situation.kind === "build_world" ? data.gate : null,
+                          )
+                          return (
+                            <li key={sitEntry.situation.name}>
+                              <div
+                                role={firstEp ? "button" : undefined}
+                                tabIndex={firstEp ? 0 : undefined}
+                                onClick={firstEp ? () => openRollout(firstEp) : undefined}
+                                onKeyDown={
+                                  firstEp
+                                    ? (e) => {
+                                        if (e.key === "Enter" || e.key === " ") {
+                                          e.preventDefault()
+                                          openRollout(firstEp)
+                                        }
+                                      }
+                                    : undefined
+                                }
+                                className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 text-xs transition-colors sm:flex-nowrap ${
+                                  firstEp ? "cursor-pointer hover:border-foreground/35 hover:bg-muted/35" : ""
+                                }`}
+                              >
+                                <span className="w-24 shrink-0 font-semibold text-foreground">
+                                  {sitEntry.label}
+                                </span>
+                                <span className="w-28 shrink-0 text-muted-foreground">
+                                  {taskKindShort(sitEntry.situation.kind)}
+                                </span>
+
+                                <div className="flex min-w-28 shrink-0 items-center gap-1.5">
+                                  {sitEntry.rollouts.length === 0 ? (
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <span
+                                          className="inline-block size-3.5 rounded-full border border-dashed border-muted-foreground/60 bg-background"
+                                          aria-label={`${sitEntry.label}: not run yet`}
+                                        />
+                                      </TooltipTrigger>
+                                      <TooltipContent>{sitEntry.label} · Not run yet</TooltipContent>
+                                    </Tooltip>
+                                  ) : (
+                                    sitEntry.rollouts.map((r) => {
+                                      const tip = [
+                                        `${r.situationLabel} · rollout ${r.index}`,
+                                        r.modelLabel,
+                                        r.problems.length ? r.problems.join(", ") : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")
+                                      return (
+                                        <Tooltip key={r.rollout.ep_id}>
+                                          <TooltipTrigger asChild>
+                                            <button
+                                              type="button"
+                                              aria-label={tip}
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                openRollout(r.rollout.ep_id)
+                                              }}
+                                              className={`inline-flex size-4 items-center justify-center rounded-full font-mono text-[10px] leading-none transition-colors ${
+                                                r.flagged
+                                                  ? "border-[1.5px] border-destructive bg-destructive/10 font-bold text-destructive hover:bg-destructive/20"
+                                                  : "border border-muted-foreground/60 bg-background hover:border-foreground hover:bg-foreground hover:text-background"
+                                              }`}
+                                            >
+                                              {r.flagged ? "!" : null}
+                                            </button>
+                                          </TooltipTrigger>
+                                          <TooltipContent>{tip}</TooltipContent>
+                                        </Tooltip>
+                                      )
+                                    })
+                                  )}
+                                </div>
+
+                                <div className="flex min-w-0 flex-1 items-center gap-2 text-muted-foreground tabular-nums">
+                                  {sitEntry.rollouts.length === 0 ? (
+                                    <span>Not run yet</span>
+                                  ) : (
+                                    <>
+                                      <span className="min-w-0 truncate">{summary.models.join("   ·   ")}</span>
+                                      {summary.issues.length > 0 && (
+                                        <span className="shrink-0 font-medium text-destructive">
+                                          · {summary.issues.join(" · ")}
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </li>
+                          )
+                        })}
+                      </ul>
                     )}
-                  </div>
-                )}
-                <WorldTimeline
-                    world={data}
-                    gate={summaryWorld?.gate ?? null}
-                    filter={filter}
-                    open={openSits}
-                    onToggle={(name) => setOpenSits((prev) => {
-                      const next = new Set(prev)
-                      if (next.has(name)) next.delete(name)
-                      else next.add(name)
-                      return next
-                    })}
-                    onOpenRollout={openRollout}
-                    onCompare={openCompare}
-                    openWorkspace={workspaceAt}
-                    onOpenWorkspace={showWorkspace}
-                    onOpenRubric={setRubricOpen}
-                  />
-
-            </>
-          </div>
-        </main>
-                </div>
-              </section>
-            </ResizablePanel>
-            <ResizableHandle className="w-2 bg-transparent aria-[orientation=horizontal]:h-2" />
-            <ResizablePanel id="rollout-right" minSize={stacked ? "20%" : "18rem"}>
-              {workspaceAt ? <WorkspacePanel key={workspaceAt} world={data} at={workspaceAt} onOpenRollout={openRollout} />
-                : <p className="p-4 text-sm text-muted-foreground">This world has no workspace yet.</p>}
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        )}
-      </div>
-
-      <RubricDialog
-        rubric={rubricOpen}
-        docs={data?.rubric_docs}
-        onClose={() => setRubricOpen(null)}
-      />
+                  </li>
+                )
+              })}
+            </ol>
+          )}
+        </div>
+      </main>
     </div>
   )
 }
-

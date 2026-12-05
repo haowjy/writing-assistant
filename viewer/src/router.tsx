@@ -67,32 +67,41 @@ const errors = createRoute({
   component: ErrorsScreen,
 })
 
+const SIDE_TABS = new Set(["conversation", "findings", "gate", "situations"])
+
 function worldSearch(s: Record<string, unknown>): WorldSearch {
+  const tab = typeof s.tab === "string" && SIDE_TABS.has(s.tab) ? (s.tab as WorldSideTab) : undefined
   return {
-    ws: str(s.ws),
+    state: str(s.state),
     ep: str(s.ep),
     compare: str(s.compare),
+    tab,
+    file: str(s.file),
+    mode: s.mode === "diff" ? "diff" : undefined,
     actor: str(s.actor),
-    tab: s.tab === "judging" ? s.tab : undefined,
     verdict: str(s.verdict),
     rubric: str(s.rubric),
   }
 }
 
-// A library world: its overview (/worlds/$world, ?ws= opens a state's workspace beside it),
-// a rollout (?ep=), and two rollouts side by side (?ep=&compare=).
-/** the left half of a rollout: its conversation (default) or its judges' findings */
-export type WorldRolloutTab = "conversation" | "judging"
+// A library world: its overview (/worlds/$world), a state (?state=), a rollout (?ep=),
+// or two rollouts side by side (?ep=&compare=).
+export type WorldSideTab = "conversation" | "findings" | "gate" | "situations"
 
 export type WorldSearch = {
-  /** the state (or situation start) whose workspace is open on the overview */
-  ws?: string
+  /** the selected state in the reader */
+  state?: string
+  /** the selected rollout in the reader */
   ep?: string
   compare?: string
+  tab?: WorldSideTab
+  /** the open file path in the writing pane */
+  file?: string
+  /** file view mode: read (default, omitted) or diff */
+  mode?: "diff"
   actor?: string
-  tab?: WorldRolloutTab
   verdict?: string
-  /** a rubric to scroll to on the Judging tab */
+  /** a rubric to scroll to on the Findings tab */
   rubric?: string
 }
 

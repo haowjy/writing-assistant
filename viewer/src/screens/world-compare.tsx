@@ -257,8 +257,8 @@ export function WorldCompare({
   const [actorLens, setActorLens] = useState<string | undefined>(undefined)
   const [highlightedRubric, setHighlightedRubric] = useState<string | null>(null)
 
-  const labelA = rolloutName(situation, epA)
-  const labelB = rolloutName(situation, epB)
+  const labelA = rolloutName(situation, epA, { withModel: true })
+  const labelB = rolloutName(situation, epB, { withModel: true })
   const title = situation ? situationName(situation, world) : "Compare"
 
   const setPair = (nextA: string, nextB: string) => {
@@ -338,7 +338,7 @@ export function WorldCompare({
                     <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                        <span>A: {rolloutName(situation, r.ep_id)}</span>
+                        <span>A: {rolloutName(situation, r.ep_id, { withModel: true })}</span>
                         <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>
@@ -365,7 +365,7 @@ export function WorldCompare({
                     <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                        <span>B: {rolloutName(situation, r.ep_id)}</span>
+                        <span>B: {rolloutName(situation, r.ep_id, { withModel: true })}</span>
                         <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>

@@ -273,7 +273,7 @@ export function MarkdownView({
   className?: string
 }) {
   const resolvedVariant =
-    variant ?? (path?.startsWith("manuscript/") ? "manuscript" : "note")
+    variant ?? (path?.startsWith("manuscript/") || path?.startsWith("scenes/") ? "manuscript" : "note")
   const blocks = parseBlocks(content)
 
   if (blocks.length === 0) {
