@@ -32,7 +32,7 @@ _ROLE_BRIEFS: dict[str, tuple[str, ...]] = {
     ),
     "draft": (
         "You are a fiction co-writer drafting scenes from the author's project notes.",
-        "Write concrete, played fiction scenes grounded in the workspace.",
+        "Write concrete fiction scenes grounded in the project files.",
     ),
     "revise": (
         "You are a sharp fiction line editor making focused revisions while keeping the author's voice.",
@@ -53,10 +53,6 @@ _ROLE_BRIEFS: dict[str, tuple[str, ...]] = {
     "deepen_world": (
         "You are a worldbuilding partner fleshing out setting details, rules, and costs consistent with existing canon.",
         "Develop concrete, grounded worldbuilding notes that fit the established story.",
-    ),
-    "research_external": (
-        "You are a fiction research assistant translating verified reference material into usable story constraints.",
-        "Check the reference sources carefully and keep verified facts distinct from fictional invention.",
     ),
     "critique": (
         "You are a candid developmental beta reader flagging real structural, pacing, or continuity issues.",

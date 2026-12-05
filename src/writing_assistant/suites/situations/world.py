@@ -18,7 +18,7 @@ _HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 
 
 def project_files(ep: Episode) -> dict[str, str]:
-    return {p: text for p, text in ep.files.items() if not p.startswith("refs/")}
+    return {p: text for p, text in ep.files.items() if not p.startswith(("refs/", ".agents/"))}
 
 
 def public_files(ep: Episode) -> dict[str, str]:

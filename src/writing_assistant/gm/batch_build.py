@@ -42,12 +42,12 @@ _MAX_TOKENS = 65536
 _OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
                 "glm-5.3", "glm-5.4", "kimi-k3.1-pro", "hy4")
 _GATE_FIXES = {
-    "finished": "use conversation_end when you're done",
-    "word_budget": "add enough substantive material for this start",
-    "sections": "develop more distinct project notes",
+    "finished": "tell me when you're done and end the conversation",
+    "word_budget": "flesh the material out a bit more",
+    "sections": "break out more distinct project notes",
     "opening_scene": "save the requested scene or passage as prose",
     "private_notes": "fill in the private notes",
-    "no_private_overlap": "remove private notes from the public files",
+    "no_private_overlap": "keep the private notes separate from the public files",
     "context_copy": "replace copied prompt or research wording with your own",
     "source_names": "replace names borrowed from the reference",
     "memorization": "replace passages lifted from the reference",
@@ -341,6 +341,12 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
             root.file_revs = dict.fromkeys(root.files, 1)
             if root.files:
                 request += " I've saved a few research notes in the project already."
+        if depth == "research" and not root.files:
+            from writing_assistant.gm.prompt_rewrite import fallback_request
+
+            request = fallback_request(prime, "minimal")
+            depth = "minimal"
+            root.meta["init_depth"] = "minimal"
         request, rewrite_stamp = await rewrite(prime, depth, root.files, request)
         root.meta.update(provenance, batch_schedule="endpoint_pass", build_request=request)
         if rewrite_stamp:
@@ -397,9 +403,9 @@ async def _nudge(ep: Episode, binding: Binding) -> None:
     wrote_files = any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items())
     fixes = [_GATE_FIXES[check] for check in missing]
     if not wrote_files:
-        fixes.insert(0, "save the project in workspace files; the chat isn't kept")
-    fix = "; ".join(fixes)
-    message = f"One more pass, please: {fix}."
+        fixes.insert(0, "save the project into files so we have them to work from")
+    fix = ". ".join(f[0].upper() + f[1:] for f in fixes)
+    message = f"One more pass, please. {fix}."
     ep.state["nudged"] = True
     ep.status, ep.failure_reason = "running", None
     conv = ep.state["converse"]

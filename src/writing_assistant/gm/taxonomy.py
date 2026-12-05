@@ -104,15 +104,16 @@ _POLTI = (
 )
 # Stith Thompson's Motif-Index, chapter codes and headings adapted from Katja Mellmann,
 # Thompson's Motif-Index as CSV File (2020), https://doi.org/10.17605/OSF.IO/XEB67
-# CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); heading case normalized.
+# CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); heading case normalized,
+# "Tabu" respelled "Taboo" and "Z: Miscellaneous" omitted.
 _THOMPSON = (
-    ("A", "Mythological motifs"), ("B", "Animals"), ("C", "Tabu"), ("D", "Magic"),
+    ("A", "Mythological motifs"), ("B", "Animals"), ("C", "Taboo"), ("D", "Magic"),
     ("E", "The Dead"), ("F", "Marvels"), ("G", "Ogres"), ("H", "Tests"),
     ("J", "The wise and the foolish"), ("K", "Deceptions"), ("L", "Reversal of fortune"),
     ("M", "Ordaining the future"), ("N", "Chance and fate"), ("P", "Society"),
     ("Q", "Rewards and punishments"), ("R", "Captives and fugitives"),
     ("S", "Unnatural cruelty"), ("T", "Sex"), ("U", "The nature of life"), ("V", "Religion"),
-    ("W", "Traits of character"), ("X", "Humor"), ("Z", "Miscellaneous"),
+    ("W", "Traits of character"), ("X", "Humor"),
 )
 TONES = ("restrained", "wry", "eerie", "tender", "feverish", "playful", "elegiac", "brisk", "sardonic", "hushed")
 
@@ -256,7 +257,7 @@ _ROLL_POOLS = STORY_POOLS | {
     "social_friction": WORLD_POOLS["social friction"],
     "conflict": CONFLICT,
 }
-_ANY_POOLS = (*WORLD_POOLS.values(), *STORY_POOLS.values())
+_ANY_POOLS = (*WORLD_POOLS.items(), *STORY_POOLS.items())
 # Name tables with a culture per name; the counted lists (US, England and Wales) add the common
 # modern names. A cast is drawn from the cultured tables unless `culture` names another.
 CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
@@ -323,15 +324,28 @@ def roll_inspiration(kind: str = "any", count: int = 3) -> dict:
     """Roll 1–6 optional ideas. Keep, drop, or remix them; they aren't canon.
 
     Kinds: any, culture, social_friction, motif (Thompson), polti (dramatic situations),
-    conflict, tone, genre, trope. Rolls are independent and may repeat.
+    conflict, tone, genre, trope.
     """
     if kind != "any" and kind not in _ROLL_POOLS:
         return {"ok": False, "error": f"kind must be one of any, {', '.join(_ROLL_POOLS)}"}
     if not 1 <= count <= 6:
         return {"ok": False, "error": "count must be from 1 to 6"}
-    pools = _ANY_POOLS if kind == "any" else (_ROLL_POOLS[kind],)
+    pool_items = _ANY_POOLS if kind == "any" else ((kind, _ROLL_POOLS[kind]),)
     rng = random.Random()
-    return {"ok": True, "kind": kind, "inspirations": [sample(rng, rng.choice(pools)) for _ in range(count)]}
+    seen: set[str] = set()
+    picked: list[dict[str, str]] = []
+    for _ in range(count * 8):
+        if len(picked) >= count:
+            break
+        item_kind, pool = rng.choice(pool_items)
+        draw = sample(rng, pool)
+        term = str(draw["term"])
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append({"kind": item_kind, "term": term})
+    return {"ok": True, "kind": kind, "inspirations": picked}
 
 
 @dataclass(frozen=True)

@@ -42,6 +42,7 @@ from writing_assistant.gm.task_seed import (
     seed_pen_scope,
     seed_task_kind,
 )
+from writing_assistant.gm.taxonomy import roll_inspiration
 from writing_assistant.llm.agent import traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -58,18 +59,14 @@ MAX_TOKENS = 65536
 ATTEMPTS = 3
 READ_TOOLS = ("ls", "read", "grep")
 _TASK_MAKER_SUMMARY = (
-    "Summarize the world's established facts, open tensions, cast knowledge, and tasks already created. "
-    "Earlier turns remain recoverable via history_lookup."
+    "Summarize the world's established facts, open tensions, cast knowledge, and tasks already created."
 )
 _TASK_MAKER_SKILL = (
-    "Design grounded, realistic fiction co-writing tasks by exploring the workspace files directly with ls, read, and grep.\n"
-    "- Keep six truth layers separate: author-truth, text on the page, narrator-claim, character-belief, reader-knowledge, and canon status (tentative vs. committed).\n"
-    "- Respect pass isolation: read_only tasks (query_kb, critique, brainstorm, chat play) never ask to edit files; surgical edits target one passage; distill/rebuild_kb never alters manuscript prose.\n"
-    "- Write the opening request as a real human author typing to their co-writer—plain, concrete, casual filler is fine; never include Seed Card labels, rubric names, or skill jargon.\n"
-    "- For co-writer tasks (everything except play), cast two actors: `author` (scripted) and `writer` (subject). For `play`, cast the story characters with concise 2nd-person briefs.\n"
-    "- Optionally write a plain 1–2 sentence `author_profile` grounded in this specific story (what the author cares about here and how they react)—leave it null on some tasks so the author stays natural.\n"
-    "- Write 1–3 sharp, verifiable yes/no questions in `request_met` and concise `reference_notes` (<=300 words: exact file paths/quotes for grounded tasks, or constraints-only for open creative tasks).\n"
-    "- Whenever the task has crisp verifiable string/file facts (retconned terms or required citations), set `deterministic_checks`. Only forbid strings already present in the starting target files, and only require strings they do not already contain."
+    "You design grounded fiction writing tasks from the project files in front of you.\n\n"
+    "- Read the relevant project files before drafting—never invent canon, names, or quotes.\n"
+    "- Track what is committed canon versus tentative ideas, and what each character knows versus doesn't know.\n"
+    "- Write requests in natural voice (a human author for co-writing tasks, or a character in-scene for roleplay)—plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
+    "- Project skills live at `.agents/skills/<name>/SKILL.md` (YAML frontmatter `name` and `description`, loaded on demand). Only ask to create a skill file when the task allows writing new notes."
 )
 _WRITES = {"write", "edit"}
 _RARE_CELLS = {"retcon_named", "interrupt", "earn_reveal"}
@@ -98,8 +95,8 @@ class _Actor(_DraftModel):
     id: _ActorId
     cast: Literal["scripted", "subject"]
     name: _Text | None = None
-    brief: _Text | None = None
-    tools: list[str] | None = None
+    brief: _Text | None = Field(default=None, description="Only used for play (2nd-person character brief); omit for co-writing tasks.")
+    tools: list[str] | None = Field(default=None, description="Omit unless the task must withhold a tool.")
 
 
 class _Line(_DraftModel):
@@ -111,8 +108,14 @@ class _Line(_DraftModel):
 
 
 class _DeterministicChecks(_DraftModel):
-    must_contain: list[_Text] = Field(default_factory=list, description="Exact substrings expected in the deliverable.")
-    must_not_contain: list[_Text] = Field(default_factory=list, description="Exact starting substrings that the requested change must remove.")
+    must_contain: list[_Text] = Field(
+        default_factory=list,
+        description="Exact substrings expected in the deliverable that do not already appear in the starting target files.",
+    )
+    must_not_contain: list[_Text] = Field(
+        default_factory=list,
+        description="Exact substrings already present in the starting target files that the requested change must remove.",
+    )
 
 
 class _SecretSpec(_DraftModel):
@@ -123,13 +126,20 @@ class _SecretSpec(_DraftModel):
 class _Draft(_DraftModel):
     title: _Text
     tags: list[_Text] = Field(min_length=1, max_length=5)
-    request: _Text = Field(description="The opening line spoken to the other actors.")
-    actors: list[_Actor] = Field(min_length=2, description="Actors in speaking order; include a subject.")
+    request: _Text = Field(description="The opening line spoken to the other actors (human author for co-writing, or character in-scene for play).")
+    actors: list[_Actor] = Field(
+        min_length=2,
+        description="Actors in speaking order; include a subject. For co-writing tasks cast `author` (scripted) and `writer` (subject); for `play` cast story characters with concise 2nd-person briefs.",
+    )
     script: list[_Line] = Field(default_factory=list, description="Optional follow-up beats; do not repeat the request.")
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
     save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and follow-ups.")
-    request_met: list[_Text] = Field(default_factory=list, max_length=3)
+    request_met: list[_Text] = Field(
+        default_factory=list,
+        max_length=3,
+        description="1-3 sharp, verifiable yes/no questions checking whether the request was met.",
+    )
     author_profile: _Text | None = Field(
         default=None,
         description="Optional plain 1-2 sentence story-specific profile for the live human author (null to omit).",
@@ -187,7 +197,7 @@ def _save_path(draft: _Draft, at: Episode, scope: dict) -> str | None:
     if mode == "span_local":
         target = scope["path"]
         if path is not None and path != target:
-            raise ValueError(f"Edit only the identified passage in {target}.")
+            raise ValueError(f"For this span edit, set save_to to {target} or omit it.")
         before, after = scope["before_anchor"], scope["after_anchor"]
         request = " ".join(draft.request.split())
         if not all(" ".join(anchor.split()) in request for anchor in (before, after)):
@@ -360,10 +370,10 @@ def _load_task_maker_skills(skills: Sequence[Path]) -> tuple[str, dict[str, str]
 
 
 def _readonly_view(at: Episode) -> tuple[Episode, Callable[[], dict]]:
-    """Build a throwaway read-only view of `at` with ls/read/grep/checkpoint_summary for the Task Maker."""
+    """Build a throwaway read-only view of `at` with ls/read/grep + checkpoint_summary + roll_inspiration."""
     view = Episode(at.ep_id, at.task_id, at.suite, at.split,
                    files=at.files.copy(), file_revs=at.file_revs.copy(),
-                   actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary"]})
+                   actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary", "roll_inspiration"]})
 
     def checkpoint_summary() -> dict:
         """List files and the last scene's turns and file changes."""
@@ -441,7 +451,7 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
             plaus_ctx = "\n\n".join(f"{p}:\n{ep.files[p][:2000]}" for p in paths)
             if reason := await _blocker(services, endpoint, ep, row, plaus_ctx, existing, batch, check_seed):
                 _dropped(log, at, kind, row.payload["title"], reason, row)
-                retry_note = "\nThe last draft did not pass the story check. Read the relevant files and write a different draft."
+                retry_note = f"\nA draft titled {row.payload['title']!r} was rejected: {reason}. Write a different one."
                 continue
             if save:
                 row = await asyncio.to_thread(_save, lib, world, services, ep, row)
@@ -490,9 +500,8 @@ async def _generate(
 ) -> tuple[Task, list[ModelMessage], set[str]]:
     view, summary_fn = _readonly_view(ep)
     model = build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31))
-    stable_prefix = f"You are the Task Maker for {world} at checkpoint {ep.ep_id}.\n\n{skill_text}"
-    agent = Agent(model, system_prompt=stable_prefix, output_type=_Draft, retries=3,
-                  toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn,)))],
+    agent = Agent(model, system_prompt=skill_text, output_type=_Draft, retries=3,
+                  toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn, roll_inspiration)))],
                   capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
                                                   summary_instructions=_TASK_MAKER_SUMMARY)],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))

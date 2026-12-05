@@ -80,7 +80,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert "conversation_end" not in opening and "at least 300 words" not in opening
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
         "ls", "read", "write", "edit", "move", "delete", "grep", "history_lookup",
-        "message", "conversation_end", "roll_inspiration",
+        "conversation_end", "roll_inspiration",
     }
 
     new_opening = llm.requests[2]["messages"]
@@ -109,7 +109,8 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
     assert all(e["skills"] == skill_names for e in gates)
     assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
-    assert {e["depth"] for e in gates} == {"rich", "minimal", "research"}
+    # With --no-web-search, research starts have no files and fall back to minimal.
+    assert {e["depth"] for e in gates} == {"rich", "minimal"}
     traces = read_jsonl(sft)
     assert len(traces) == 4
     system, user, call, result, *_ = traces[1]["messages"]
@@ -137,7 +138,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
 
     def nudge_in_session(messages, tools, endpoint):
         assert messages[-2] == {"role": "assistant", "content": "Saved."}
-        assert "develop more distinct project notes" in messages[-1]["content"]
+        assert "Break out more distinct project notes" in messages[-1]["content"]
         return {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
 
     def task_maker(messages, tools, endpoint):
@@ -151,21 +152,20 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
             checked.append(issue)
             return json.dumps({"issue": issue, "reason": "Check the state of the stage door."})
         task_calls.append(messages)
-        assert {t["name"] for t in tools} == {"ls", "read", "grep", "checkpoint_summary"}
+        assert {t["name"] for t in tools} == {
+            "ls", "read", "grep", "checkpoint_summary", "roll_inspiration",
+        }
         assert read_jsonl(log_path)[-1]["event"] in {"world_gate", "dropped"}
         assert not any("Still saved." in m["content"] for m in messages)
         if checked:
-            assert all("Rejected landmark" not in m["content"] for m in messages)
-        assert messages[0] == {
-            "role": "system",
-            "content": f"You are the Task Maker for pilot-000 at checkpoint {rollout}.\n\nRead the current playbill.",
-        }
+            assert all("Rejected landmark" not in m["content"] for m in messages if m["role"] == "assistant")
+        assert messages[0] == {"role": "system", "content": "Read the current playbill."}
         tail = next(m["content"] for m in reversed(messages)
-                    if m["role"] == "user" and m["content"].startswith("Seed Card:"))
-        card = re.search(r"action=(\w+), scope=(\w+), epistemic=(\w+)", tail)
-        assert card is not None
-        action, scope, epistemic = card.groups()
-        if failure == "rerun" and action == "brainstorm" and not rerunning:
+                    if m["role"] == "user" and m["content"].startswith("Task goal:"))
+        is_brainstorm = "Explore genuinely distinct story directions" in tail
+        is_what_if = "Set save_to to a new path." in tail
+        needs_secret = "Bind secret to an existing path" in tail
+        if failure == "rerun" and is_brainstorm and not rerunning:
             return "Not JSON."
         if failure == "malformed" and len(task_calls) == 1:
             return "Not JSON."
@@ -179,9 +179,9 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
         request = "Could you set up the moment Ren calls for help?"
         return json.dumps({
             "title": title, "tags": ["setup"], "request": request,
-            "save_to": "stage-door.md" if scope == "what_if" else None,
+            "save_to": "stage-door.md" if is_what_if else None,
             "secret": {"path": PRIVATE_NOTES, "quote": "Tam secretly pawned her father's violin."}
-            if epistemic in {"keep_secret", "earn_reveal", "dont_know"} else None,
+            if needs_secret else None,
             "actors": [{"id": "author", "cast": "scripted", "name": "Author"},
                        {"id": "writer", "cast": "subject", "name": "Writer"}],
             "max_turns": 4,

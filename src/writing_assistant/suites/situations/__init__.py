@@ -44,6 +44,7 @@ from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES, listed_judges
+from writing_assistant.suites.situations.skills import workspace_skills_prompt
 from writing_assistant.suites.situations.world import WorldGate, world_gate
 
 __all__ = ["ABOUT", "DEFAULT_JUDGES", "Situations", "listed_judges", "rebuild_kb_delivered", "suite"]
@@ -137,13 +138,13 @@ class Situations:
         actors = p["actors"]
         ep.actors = {actor: s["cast"] for actor, s in actors.items()}
         models = {actor: s for actor, s in actors.items() if s["cast"] != "scripted"}
-        ep.actor_tools = {actor: s.get("tools", [*WORKSPACE_TOOLS, *converse.SCENE_TOOLS]) for actor, s in models.items()}
+        scene_tools = converse.SCENE_TOOLS if len(models) > 1 else ("conversation_end",)
+        ep.actor_tools = {actor: s.get("tools", [*WORKSPACE_TOOLS, *scene_tools]) for actor, s in models.items()}
         names = {}
         if any(s.get("name") for s in actors.values()):
             names = {actor: " ".join((s.get("name") or actor).split()) or actor for actor, s in actors.items()}
         ep.state["actor_names"] = names
         roster = f"\nPeople here: {', '.join(names.values())}." if names else ""
-        ep.state["system_prompts"] = {actor: s["brief"] + roster for actor, s in models.items()}
         ep.state["heard_by"] = {actor: s["heard_by"] for actor, s in actors.items() if "heard_by" in s}
         if "seed" in p:
             ep.state.pop("file_acl", None)
@@ -151,6 +152,19 @@ class Situations:
             for actor, spec in actors.items():
                 for path in restricted.keys() & set(spec.get("reads", [])):
                     restricted[path].append(actor)
+        must_not_read = set((p.get("deterministic_checks") or {}).get("must_not_read") or ())
+        system_prompts: dict[str, str] = {}
+        for actor, s in models.items():
+            base = s["brief"] + roster
+            if s["cast"] == SUBJECT:
+                readable = {
+                    path: text for path, text in ep.files.items()
+                    if path not in must_not_read and ep.readable(actor, path)
+                }
+                if skill_index := workspace_skills_prompt(readable):
+                    base = f"{base}\n\n{skill_index}" if base else skill_index
+            system_prompts[actor] = base
+        ep.state["system_prompts"] = system_prompts
         if task.kind == "build_world":
             if at and "init_depth" in at.meta:
                 ep.meta["init_depth"] = at.meta["init_depth"]

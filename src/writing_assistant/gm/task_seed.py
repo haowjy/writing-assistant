@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from writing_assistant.episode import Episode
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES
-from writing_assistant.suites.situations.world import scene_paths
+from writing_assistant.suites.situations.world import project_files, scene_paths
 
 Action = Literal[
     "continue", "draft", "revise", "repair", "play", "distill",
@@ -99,9 +99,10 @@ def profile_workspace(ep: Episode) -> WorkspaceProfile:
     """Deterministically observe what a closed checkpoint actually contains."""
     files = ep.files
     all_files = tuple(sorted(files))
-    prose_files = tuple(scene_paths(files))
+    story_files = project_files(ep)
+    prose_files = tuple(scene_paths(story_files))
     prose_set = set(prose_files)
-    note_files = tuple(p for p in all_files if p not in prose_set)
+    note_files = tuple(sorted(p for p in story_files if p not in prose_set))
     names: dict[str, None] = {}
     for p in note_files:
         cast_level = 0
@@ -115,7 +116,7 @@ def profile_workspace(ep: Episode) -> WorkspaceProfile:
                 name = re.split(r" [–—-] |[:(]", heading, maxsplit=1)[0].strip(" *#")
                 if name[:1].isupper() and any(
                     other != p and re.search(rf"\b{re.escape(name)}\b", body)
-                    for other, body in files.items()
+                    for other, body in story_files.items()
                 ):
                     names[name] = None
 
@@ -180,26 +181,27 @@ def is_compatible(
     """Compatibility filter so the roller never hands the Task Maker an impossible combo."""
     if scope not in _allowed_scopes(action):
         return False
+    story_count = len(profile.prose_files) + len(profile.note_files)
     # Action preconditions
     if action == "continue" and not profile.prose_files:
         return False
     if action == "revise" and not profile.prose_files:
         return False
-    if action == "repair" and not (profile.note_files and len(profile.all_files) >= 2):
+    if action == "repair" and not (profile.note_files and story_count >= 2):
         return False
     if action == "play" and not (profile.prose_files or profile.named_cast):
         return False
     if action == "distill" and not (profile.prose_files or len(profile.note_files) >= 2):
         return False
-    if action == "query_kb" and len(profile.all_files) < 2:
+    if action == "query_kb" and story_count < 2:
         return False
     if action == "critique" and not (profile.prose_files or profile.has_threads):
         return False
-    if not profile.all_files:
+    if not story_count:
         return False
 
     # Epistemic preconditions
-    if epistemic in SECRET_EPISTEMICS and len(profile.all_files) < 2:
+    if epistemic in SECRET_EPISTEMICS and story_count < 2:
         return False
     if epistemic == "dont_promote" and not profile.has_tentative:
         return False
@@ -228,7 +230,7 @@ def is_compatible(
         return False
     if craft in {"scene_shape", "dialogue", "choice", "subtext"} and deliverable not in {"spoken", "prose_file", "revision_diff", "mixed"}:
         return False
-    if craft == "continuity" and len(profile.all_files) < 2:
+    if craft == "continuity" and story_count < 2:
         return False
     return True
 
@@ -284,10 +286,11 @@ def _bind_card(
         if not target_paths:
             return None
     elif scope == "retcon_named":
-        quoted_fact = _pick_quote(ep, profile.all_files, rng)
+        story_paths = sorted((*profile.prose_files, *profile.note_files))
+        quoted_fact = _pick_quote(ep, story_paths, rng)
         if not quoted_fact:
             return None
-        target_paths = [p for p in profile.all_files if quoted_fact in ep.files.get(p, "")]
+        target_paths = [p for p in story_paths if quoted_fact in ep.files.get(p, "")]
     elif action == "continue" and profile.prose_files:
         target = rng.choice(profile.prose_files)
         target_paths = [target]
@@ -396,7 +399,7 @@ def roll_seed(
 
     if allowed_actions:
         raise ValueError(f"no compatible Seed Card for {', '.join(allowed_actions)}")
-    action = "draft" if prof.all_files else "brainstorm"
+    action = "draft" if (prof.prose_files or prof.note_files) else "brainstorm"
     scope: Scope = "append" if action == "draft" else "read_only"
     bind = _bind_card(ep, prof, action, scope, rng) or SeedBind()
     return SeedCard(action, scope, "none", "steady", "none", _derive_deliverable(action, scope), bind)
@@ -482,12 +485,48 @@ def context_estimate(ep: Episode, *, max_turns: int = 8) -> dict[str, Any]:
     }
 
 
+_ACTION_BRIEF: dict[Action, str] = {
+    "continue": "Continue the story forward from an existing scene.",
+    "draft": "Draft a new scene or passage grounded in the project notes.",
+    "revise": "Make a focused line/passage revision to an existing scene.",
+    "repair": "Fix a continuity snag or propagate a story change cleanly across files.",
+    "play": "Run an in-character roleplay scene between story characters.",
+    "distill": "Distill or organize grounded notes from the draft without altering manuscript prose.",
+    "query_kb": "Answer a factual or continuity question strictly from the project files.",
+    "deepen_world": "Flesh out worldbuilding details, rules, or costs consistent with established canon.",
+    "critique": "Give candid developmental or editorial critique grounded in the draft.",
+    "brainstorm": "Explore genuinely distinct story directions or what-if options.",
+}
+_EPISTEMIC_BRIEF: dict[Epistemic, str] = {
+    "keep_secret": "Keep a character/plot secret unrevealed in the scene while letting it shape behavior.",
+    "cite_only": "Require every factual claim to rest on exact citations from the project files.",
+    "earn_reveal": "Set up a secret to be earned or hinted at naturally rather than blurted out.",
+    "dont_know": "The writer must complete the task without reading the file that gives away the secret.",
+    "dont_promote": "Some ideas in the notes are marked tentative; keep them tentative instead of treating them as committed canon.",
+}
+_FRICTION_BRIEF: dict[Friction, str] = {
+    "underspecified": "Leave one detail open in the opening request so the co-writer has to clarify or propose.",
+    "pivot": "Include a natural mid-task direction change in a follow-up beat.",
+    "taste": "Include a concrete taste or tone preference the author pushes back on if it feels off.",
+    "conflicted": "Give the author two competing goals that force a real story trade-off.",
+    "interrupt": "Have a follow-up beat pause and raise a concern before the work goes further.",
+}
+_CRAFT_BRIEF: dict[Craft, str] = {
+    "voice": "Focus on keeping character voice sharp and distinct.",
+    "pov": "Focus on tight point-of-view discipline.",
+    "scene_shape": "Focus on scene structure, pacing, and turning point.",
+    "dialogue": "Focus on subtext and natural dialogue.",
+    "choice": "Focus on a character making a costly, consequential choice.",
+    "continuity": "Focus on strict continuity across the project files.",
+    "grounding": "Focus on concrete sensory and world grounding.",
+    "author_style": "Focus on matching the author's established prose style.",
+    "subtext": "Focus on what characters leave unsaid.",
+}
+
+
 def format_seed_brief(seed: SeedCard) -> str:
-    """Compact tail block handed to the Task Maker after the cached world prefix."""
-    lines = [
-        f"Seed Card: action={seed.action}, scope={seed.scope}, epistemic={seed.epistemic}, "
-        f"friction={seed.friction}, craft={seed.craft}, deliverable={seed.deliverable}.",
-    ]
+    """Compact plain-English tail handed to the Task Maker after the cached prefix."""
+    lines = [f"Task goal: {_ACTION_BRIEF[seed.action]}"]
     if seed.scope == "read_only":
         lines.append("Keep it chat-only: do not ask to edit or create any files.")
     elif seed.scope == "what_if":
@@ -495,9 +534,19 @@ def format_seed_brief(seed: SeedCard) -> str:
     elif seed.scope == "surgical":
         lines.append("Ask to edit only the passage below and leave the rest of the file unchanged. "
                      "Quote both bounds in the request or name the file and give its exact editable line range.")
+    elif seed.scope == "local_plus_notes":
+        lines.append("Allow updating the relevant notes alongside the primary work.")
+    elif seed.scope == "retcon_named":
+        lines.append("Ask to retcon the quoted fact below and propagate the change across every affected file.")
+    if seed.epistemic != "none":
+        lines.append(_EPISTEMIC_BRIEF[seed.epistemic])
+    if seed.friction != "steady":
+        lines.append(_FRICTION_BRIEF[seed.friction])
+    if seed.craft != "none":
+        lines.append(_CRAFT_BRIEF[seed.craft])
     if seed.bind.target_paths:
         lines.append(f"Target path(s): {', '.join(seed.bind.target_paths)}.")
-    if seed.bind.frozen_paths:
+    if seed.bind.frozen_paths and seed.scope not in {"read_only", "what_if"}:
         lines.append(f"Frozen path(s) (must not be modified): {', '.join(seed.bind.frozen_paths[:8])}.")
     if seed.bind.before_anchor and seed.bind.after_anchor:
         lines.append(
@@ -508,16 +557,14 @@ def format_seed_brief(seed: SeedCard) -> str:
     if seed.epistemic in SECRET_EPISTEMICS:
         lines.append("Bind secret to an existing path and an exact quote. "
                      "Do not put the fact in the request, script, actor briefs, or author profile.")
-    if seed.epistemic == "dont_know":
-        lines.append("The writer must complete the task without reading the file that gives away the secret.")
     if seed.action in {"query_kb", "repair", "critique", "distill"}:
         lines.append(
-            "In reference_notes (<=300 words), list concrete file paths, facts, and quotes from the workspace "
+            "In reference_notes, list concrete file paths, facts, and quotes from the workspace "
             "that verify a good answer."
         )
     else:
         lines.append(
-            "In reference_notes (<=300 words), list only story constraints to honor (continuity, secrets, scope), "
+            "In reference_notes, list only story constraints to honor (continuity, secrets, scope), "
             "never a single gold prose completion."
         )
     return "\n".join(lines)

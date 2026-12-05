@@ -146,13 +146,13 @@ def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
             conv["ended"] = actor
         return {"ok": True}
 
-    def message(actors: list[str], text: Nonempty) -> dict:
-        """Say something privately to one or more characters by name. Your final reply is public.
+    def message(to: list[str], text: Nonempty) -> dict:
+        """Say something privately to one or more characters by name (or ID). Your final reply is public.
         Leave it empty if the private line is all you want to say."""
-        recipients = actors
+        recipients = to
         if names := ep.state.get("actor_names"):
             recipients = []
-            for requested in actors:
+            for requested in to:
                 name = " ".join(requested.split()).casefold()
                 matches = [named for named, full in names.items() if name in (full.casefold(), full.split()[0].casefold())]
                 if len(matches) != 1:
@@ -160,10 +160,10 @@ def tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
                     choices = ", ".join(names[named] for named in matches) if matches else ", ".join(names.values())
                     return {"ok": False, "error": f"{problem}. Names: {choices}."}
                 recipients.append(matches[0])
-        to = list(dict.fromkeys(recipients))
-        if refused := _refused(ep.state["converse"]["actors"], actor, to):
+        resolved = list(dict.fromkeys(recipients))
+        if refused := _refused(ep.state["converse"]["actors"], actor, resolved):
             return {"ok": False, "error": refused}
-        _say(ep, actor, text, to)
+        _say(ep, actor, text, resolved)
         return {"ok": True}
 
     return message, conversation_end

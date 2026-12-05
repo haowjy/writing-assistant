@@ -29,8 +29,8 @@ def talk(actors: dict[str, dict], max_turns: int, lines: int = 0, **payload) -> 
         "script": [{"say": f"scripted line {n}"} for n in range(lines)]} | payload)
 
 
-def message(actors: list[str], text: str) -> dict:
-    return {"name": "message", "arguments": {"actors": actors, "text": text}}
+def message(to: list[str], text: str) -> dict:
+    return {"name": "message", "arguments": {"to": to, "text": text}}
 
 
 def numbered():
@@ -204,7 +204,7 @@ async def test_another_actor_cut_off_fails_the_episode_so_the_subject_is_not_sco
 
 async def test_a_model_cut_off_in_the_middle_of_a_tool_call_ends_the_turn_without_running_it(fake_turn):
     """Practice Run 1: the call was run and its broken arguments sent back, and the server answered HTTP 500."""
-    turn = fake_turn([{"tool_calls": [{"name": "message", "arguments": '{"to":'}], "finish": "length"}], converse.tools, max_tokens=64)
+    turn = fake_turn([{"tool_calls": [{"name": "write", "arguments": '{"path":'}], "finish": "length"}], converse.tools, max_tokens=64)
     ep = await played(talk(TWO, 50, lines=10), turn)
     assert ep.status == "truncated" and "64" in ep.calls[-1].ext["error"]
     assert [e for e in ep.events if e.kind == "tool"] == [] and len(turn.llm.requests) == 1

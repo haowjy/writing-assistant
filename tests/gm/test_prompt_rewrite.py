@@ -21,7 +21,9 @@ async def test_rewrite_uses_author_style_and_shared_research(fake_llm):
     assert "ferry interviews.md" in notes and "look through the research" in notes
     style = pick_user_style(seed)
     assert style.voice in notes
-    assert meta == {"style": style.name, "length": style.length, "endpoint": "rewrite"}
+    assert meta["style"] == style.name and meta["length"] == style.length and meta["endpoint"] == "rewrite"
+    assert [m["role"] for m in meta["transcript"]] == ["system", "user", "assistant"]
+    assert meta["transcript"][-1]["content"] == message
 
     root, task = idea_start("ferry", seed=seed, depth="research", prompt_override=revised, initial_files=files)
     assert task.payload["request"] == message
@@ -33,6 +35,28 @@ async def test_rewrite_rejects_harness_instructions(fake_llm):
     client = fake_llm(["Write at least 300 words. Call conversation_end."])
     with pytest.raises(ValueError, match="usable author prompt"):
         await rewrite_author_prompt(client, "rewrite", world_prime(43, draw_names=False))
+
+
+async def test_rewrite_meld_records_full_transcript_and_attempts(fake_llm):
+    client = fake_llm([
+        "A rich tapestry of intrigue awaits in this setting.",
+        "Thinking of a small town where everyone hides what they owe.",
+    ])
+    scores = iter([
+        {"score": 3.2, "flagged": True, "flagged_phrases": ["rich tapestry"]},
+        {"score": -0.8, "flagged": False, "flagged_phrases": []},
+    ])
+    revised, meta = await rewrite_author_prompt(
+        client, "rewrite", world_prime(44, draw_names=False),
+        meld_best_of=2, meld_scorer=lambda _: next(scores),
+    )
+    assert "small town" in revised
+    assert meta["meld_candidates"] == 2 and meta["meld_score"] == -0.8
+    assert [m["role"] for m in meta["transcript"]] == ["system", "user", "assistant", "user", "assistant"]
+    assert "rich tapestry" in meta["transcript"][3]["content"]
+    assert len(meta["meld_attempts"]) == 2
+    assert meta["meld_attempts"][0]["flagged"] is True and meta["meld_attempts"][0]["flagged_phrases"] == ["rich tapestry"]
+    assert meta["meld_attempts"][1]["flagged"] is False
 
 
 async def test_embedding_diversity_uses_cosine_and_returns_unit_vector(fake_llm):

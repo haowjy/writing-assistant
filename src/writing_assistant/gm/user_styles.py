@@ -56,7 +56,9 @@ USER_STYLES = (
 _WEIGHTS = tuple(style.weight for style in USER_STYLES)
 
 
-def pick_user_style(seed: int) -> UserStyle:
+def pick_user_style(seed: int, *, depth: str | None = None) -> UserStyle:
+    pool = USER_STYLES if depth in {None, "research"} else tuple(s for s in USER_STYLES if s.name != "research handoff")
+    weights = tuple(s.weight for s in pool)
     rng = random.Random(seed)
-    style, = rng.choices(USER_STYLES, weights=_WEIGHTS)
+    style, = rng.choices(pool, weights=weights)
     return style
