@@ -221,6 +221,8 @@ def _task(
         raise ValueError("Bind the secret to a workspace path and an exact quote.")
     secret_path = norm_path(secret.path) if secret else None
     quote = _fold_text(secret.quote) if secret else ""
+    if secret_path is not None and len(quote) < 12:
+        raise ValueError("The secret quote must be a concrete phrase (at least 12 characters), not a single word.")
     if secret_path is not None and (
         secret_path not in at.files or quote not in _fold_text(at.files[secret_path])
     ):
@@ -301,8 +303,8 @@ def _task(
                 and scene_paths({secret_path: files[secret_path]})
             )
         ):
-            if path == secret_path:
-                raise ValueError("The secret file cannot be the deliverable when the subject must not read it.")
+            if secret_path in (target_paths | set(draft.requires) | ({path} if path else set())):
+                raise ValueError("The secret file cannot be a target, required, or deliverable file when the subject must not read it.")
             checks["must_not_read"] = [secret_path]
     if frozen := [p for p in seed_card.bind.frozen_paths if p in at.files and p not in target_paths]:
         checks["must_leave_unchanged"] = frozen
