@@ -19,9 +19,18 @@ from writing_assistant.llm.client import ACCOUNT_STATUSES, TIMEOUT, AccountError
 
 
 def _cost_details(response, details: dict | None) -> dict | None:
-    # PydanticAI usage details accept integer counters, not DeepInfra's USD estimate.
-    cost = getattr(response.usage, "estimated_cost", None)
-    return {**(details or {}), "cost_usd": cost} if type(cost) in (int, float) else details
+    # PydanticAI usage details accept integer counters, not provider USD costs or routing hosts.
+    extra: dict[str, object] = {}
+    usage = getattr(response, "usage", None)
+    for field in ("estimated_cost", "cost"):
+        cost = getattr(usage, field, None)
+        if type(cost) in (int, float):
+            extra["cost_usd"] = cost
+            break
+    provider = getattr(response, "provider", None)
+    if isinstance(provider, str) and provider:
+        extra["host"] = provider
+    return {**(details or {}), **extra} if extra else details
 
 
 class _CostedOpenAIStreamedResponse(OpenAIStreamedResponse):

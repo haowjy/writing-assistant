@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import httpx
@@ -15,7 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ThinkingPart, repair_messages
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest
 from pydantic_ai.usage import UsageLimits
 from tenacity import AsyncRetrying, AttemptManager, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -64,51 +64,12 @@ class _SilentReply(Exception):
     """A scene actor may finish without a public line after using message."""
 
 
-FollowUp = Callable[[str], Awaitable[str]]
-
-
 @dataclass
 class Session:
     ep: Episode
     actor: str
     agent: Agent
     granted_tools: tuple[str, ...]
-    _make_compaction: Callable[[Callable[[CallRecord], None]], object] | None = None
-
-    def follow_up(
-        self, *, compact: bool = False, on_call: Callable[[CallRecord], None] | None = None,
-    ) -> FollowUp:
-        """Continue this conversation without changing its episode or running its tools.
-
-        Pass ``compact=True`` for long-running sessions (such as a cross-phase GM) to keep
-        ``traced_compaction`` active without mutating ``self.ep.calls``.
-        """
-        history = ModelMessagesTypeAdapter.validate_python(replay(self.ep.calls, self.actor))
-        caps: list[object] = []
-        if compact and self._make_compaction is not None:
-            caps = [self._make_compaction(on_call or (lambda _: None))]
-
-        async def ask(message: str) -> str:
-            nonlocal history
-            # Keep the tool schemas for caching, but stop before the agent executes
-            # any tools or model-requested retries. None of this history belongs to the rollout.
-            with self.agent.override(capabilities=caps):
-                async for attempt in _stream_retries(self):
-                    async with self.agent.iter(message, message_history=history) as run:
-                        async for node in run:
-                            if Agent.is_model_request_node(node) and not await _stream_completed(node, run.ctx, attempt):
-                                break
-                            if Agent.is_call_tools_node(node):
-                                history = repair_messages([
-                                    replace(m, parts=[p for p in m.parts if not isinstance(p, ThinkingPart)])
-                                    if isinstance(m, ModelResponse) else m for m in run.all_messages()
-                                ])
-                                return node.model_response.text or ""
-                        else:
-                            break
-            raise RuntimeError("follow-up made no model request")
-
-        return ask
 
 
 class Harness:
@@ -140,9 +101,6 @@ class Harness:
             self.client, endpoint, max_tokens=self.max_tokens, temperature=ep.meta.get("temperature", 0.7),
             session_id=f"{ep.ep_id}:{actor}",
         )
-        def make_compaction(sink: Callable[[CallRecord], None]):
-            return traced_compaction(self.client, endpoint, model, self.max_tokens, sink, summary_instructions=_SCENE_SUMMARY)
-
         agent = Agent(
             model,
             system_prompt=ep.state.get("system_prompts", {}).get(actor, ""),
@@ -150,11 +108,11 @@ class Harness:
             retries={"tools": UNBOUNDED_TOOL_RETRIES},
             toolsets=[MCPToolset(tool_server(ep, actor, self.tools, granted=granted))],
             capabilities=[
-                make_compaction(save),
+                traced_compaction(self.client, endpoint, model, self.max_tokens, save, summary_instructions=_SCENE_SUMMARY),
                 Hooks(tool_validate_error=invalid_arguments),
             ],
         )
-        return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted), _make_compaction=make_compaction)
+        return Session(ep, actor, agent, tuple(fn.__name__ for fn in granted))
 
     async def turn(self, session: Session, message: str) -> None:
         calls = session.ep.calls

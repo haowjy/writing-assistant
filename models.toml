@@ -220,8 +220,8 @@ api_key_env = "OPENROUTER_API_KEY"
 local = false
 concurrency = 4
 context_window = 262144
-# OpenRouter sticky routing requires omitting `order`; `only` + `allow_fallbacks = false` stays on open-weight hosts.
-params = { provider = { only = ["venice", "deepinfra", "coreweave", "fireworks", "friendli"], allow_fallbacks = false, data_collection = "deny" } }
+# OpenRouter sticky routing requires omitting `order`; `only` + `data_collection = "deny"` stays on open-weight hosts while allowing failover among them.
+params = { provider = { only = ["venice", "deepinfra", "coreweave", "fireworks", "friendli"], data_collection = "deny" } }
 
 [endpoints."or-deepseek-v4.1-flash"]
 kind = "openai"
@@ -250,7 +250,7 @@ local = false
 concurrency = 4
 context_window = 131072
 # Pin open-weight hosts (never Z.ai's hosted API). Omit `order` so OpenRouter sticky routing works; drop `relace` (cache-read > input).
-params = { provider = { only = ["wafer", "deepinfra", "fireworks"], allow_fallbacks = false, data_collection = "deny" } }
+params = { provider = { only = ["wafer", "deepinfra", "fireworks"], data_collection = "deny" } }
 
 [endpoints.nebius-deepseek-v4-pro]
 kind = "openai"

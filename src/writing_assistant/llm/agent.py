@@ -38,6 +38,11 @@ def _call_record(
         usage["cache_write_tokens"] = response.usage.cache_write_tokens
     if (cost := (response.provider_details or {}).get("cost_usd")) is not None:
         usage["cost_usd"] = cost
+    ext = {}
+    if response.model_name:
+        ext["served"] = response.model_name
+    if host := (response.provider_details or {}).get("host"):
+        ext["host"] = host
     return CallRecord(
         **fields,
         request=ModelMessagesTypeAdapter.dump_python(request, mode="json"),
@@ -51,7 +56,7 @@ def _call_record(
         ],
         usage=usage,
         finish_reason="refusal" if response.finish_reason == "content_filter" else response.finish_reason or "",
-        ext={"served": response.model_name} if response.model_name else {},
+        ext=ext,
     )
 
 

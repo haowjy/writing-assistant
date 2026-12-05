@@ -81,34 +81,6 @@ async def test_turn_retries_a_dropped_response_without_reexecuting_tools(monkeyp
         await client.aclose()
 
 
-async def test_follow_up_retries_without_executing_the_returned_tool(monkeypatch):
-    monkeypatch.setattr(harness, "wait_exponential", lambda **_: wait_none())
-    requests = []
-    streams = [
-        Stream(choice({"content": "Lost reply"}), fail=True),
-        Stream(choice({"content": "Draft."}), choice({
-            "tool_calls": [{"index": 0, "id": "call-1", "type": "function",
-                            "function": {"name": "write", "arguments": '{"path":"note.md","text":"No."}'}}],
-        }, "tool_calls")),
-    ]
-
-    def reply(request):
-        requests.append(json.loads(request.content))
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=streams.pop(0))
-
-    client = LLMClient(MODELS)
-    client._agent_http = httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
-    ep = Episode(ep_id="follow-up", suite="test", task_id="test", split="dev", actors={"subject": "subject"},
-                 actor_tools={"subject": ["write"]})
-    try:
-        session = Harness(client, None).open(ep, "subject", "inkling-2-mini")
-        assert await session.follow_up()("Draft a note.") == "Draft."
-        assert requests[0] == requests[1]
-        assert not (ep.calls or ep.events or ep.files)
-    finally:
-        await client.aclose()
-
-
 async def test_turn_does_not_retry_a_rejected_account():
     requests = []
 

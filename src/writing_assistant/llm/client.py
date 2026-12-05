@@ -228,7 +228,7 @@ async def _chat_stream(resp: httpx.Response) -> dict[str, Any]:
         chunk = json.loads(payload)
         if error := chunk.get("error"):
             raise ValueError(f"Streaming chat error: {str(error)[:300]}")
-        for key in ("model", "system_fingerprint", "usage"):
+        for key in ("model", "system_fingerprint", "usage", "provider"):
             if chunk.get(key):
                 data[key] = chunk[key]
         if choices := chunk.get("choices"):
@@ -261,8 +261,10 @@ def split_reasoning(content: str, reasoning: str = "") -> tuple[str, str]:
 
 def _usage(usage: dict[str, Any], names: tuple[tuple[str, str], ...]) -> dict[str, float]:
     out = {k: usage[src] for k, src in names if isinstance(usage.get(src), int | float)}
-    if isinstance(usage.get("estimated_cost"), int | float):  # DeepInfra reports the call's price
-        out["cost_usd"] = usage["estimated_cost"]
+    for field in ("estimated_cost", "cost"):  # DeepInfra (`estimated_cost`) / OpenRouter (`cost`)
+        if type(usage.get(field)) in (int, float):
+            out["cost_usd"] = usage[field]
+            break
     return out
 
 
@@ -287,12 +289,15 @@ async def _openai_compat(http, ep, headers, messages, temperature, max_tokens, *
     msg = choices[0]["message"]
     reply, reasoning = split_reasoning(msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "")
     finish = choices[0].get("finish_reason") or ""
+    ext = {"served": " ".join(str(x) for x in (data.get("model"), data.get("system_fingerprint")) if x)}
+    if isinstance(host := data.get("provider"), str) and host:
+        ext["host"] = host
     return CallRecord(
         response=reply,
         usage=_usage(data.get("usage") or {}, (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"))),
         finish_reason=_FINISH.get(finish, finish),
         reasoning=reasoning,
-        ext={"served": " ".join(str(x) for x in (data.get("model"), data.get("system_fingerprint")) if x)},
+        ext=ext,
     )
 
 

@@ -8,6 +8,7 @@ the same `Tools` behind FastMCP for PydanticAI; only it imports `fastmcp`.
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import time
 from collections.abc import Callable
@@ -18,7 +19,7 @@ import regex
 from pydantic import Field, StrictStr, TypeAdapter, ValidationError
 from pydantic.json_schema import GenerateJsonSchema
 
-from writing_assistant.episode.model import Episode, norm_path
+from writing_assistant.episode.model import Episode, Event, norm_path
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -26,9 +27,12 @@ if TYPE_CHECKING:
 ToolFactory = Callable[[Episode, str], tuple[Callable, ...]]
 Nonempty = Annotated[StrictStr, Field(min_length=1)]
 PathArg = Annotated[StrictStr, Field(min_length=1, description="Relative workspace path, separated by '/'; cannot leave the workspace.")]
-WORKSPACE_TOOLS = ("read", "write", "edit", "grep", "ls", "move", "delete")
+WORKSPACE_TOOLS = ("read", "write", "edit", "grep", "ls", "move", "delete", "history_lookup")
 GREP_LIMIT = 50
 GREP_SECONDS = 2.0
+HISTORY_LOOKUP_MAX_LIMIT = 20
+HISTORY_LOOKUP_MAX_CHARS = 2000
+HISTORY_LOOKUP_SECONDS = 1.0
 
 
 class ToolRefused(Exception):
@@ -167,6 +171,96 @@ def _outline(text: str) -> list[dict]:
     return headings
 
 
+def _history_event_allowed(ep: Episode, actor: str, ev: Event) -> bool:
+    """Skip self-calls and any event touching a path the actor's ACL cannot read."""
+    if ev.kind == "tool" and ev.data.get("name") == "history_lookup":
+        return False
+    if ev.kind == "file_write":
+        path = ev.data.get("path")
+        if path is not None:
+            if not isinstance(path, str):
+                return False
+            try:
+                if not ep.readable(actor, path):
+                    return False
+            except ValueError:
+                return False
+    elif ev.kind == "tool":
+        tool_name = ev.data.get("name")
+        for container in (ev.data.get("args"), ev.data.get("result")):
+            if not isinstance(container, dict):
+                continue
+            for key in ("path", "src", "dst"):
+                p = container.get(key)
+                if p is None or p == "":
+                    continue
+                if tool_name == "ls" and p in ("/", ".", "./"):
+                    continue
+                if not isinstance(p, str):
+                    return False
+                try:
+                    if not ep.readable(actor, p):
+                        return False
+                except ValueError:
+                    return False
+    return True
+
+
+def _format_history_event(ev: Event, actor: str) -> str:
+    mode = ev.visible_to.get(actor, "full")
+    if mode == "existence":
+        return "[existence]"
+    if mode == "redacted":
+        if "redacted" in ev.data:
+            val = ev.data["redacted"]
+            return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+        return "[redacted]"
+    data = ev.data
+    if ev.kind == "say":
+        text = str(data.get("text", ""))
+        if to := data.get("to"):
+            return f"(to {', '.join(str(x) for x in to)}) {text}"
+        return text
+    if ev.kind == "deliver":
+        return str(data.get("message", ""))
+    if ev.kind == "file_write":
+        path = data.get("path", "")
+        rev = data.get("rev", "")
+        after = data.get("after")
+        if after is None:
+            return f"deleted {path} (rev {rev})"
+        return f"wrote {path} (rev {rev}): {after}"
+    if ev.kind == "tool":
+        name = data.get("name", "")
+        args = json.dumps(data.get("args", {}), ensure_ascii=False)
+        result = json.dumps(data.get("result", {}), ensure_ascii=False)
+        return f"{name}({args}) -> {result}"
+    return json.dumps(data, ensure_ascii=False) if data else ""
+
+
+def _history_payload_len(matches: list[dict], total: int) -> int:
+    return len(json.dumps({"ok": True, "matches": matches, "total_matches": total, "truncated": False}, ensure_ascii=False))
+
+
+def _fit_history_entry(kept_rev: list[dict], entry: dict, total: int) -> dict | None:
+    empty = {**entry, "text": ""}
+    avail = HISTORY_LOOKUP_MAX_CHARS - _history_payload_len([*kept_rev, empty], total)
+    min_avail = 4 if not kept_rev else 20
+    if avail < min_avail:
+        return None
+    text = entry["text"]
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = {**entry, "text": text[:mid] + "..."}
+        if _history_payload_len([*kept_rev, cand], total) <= HISTORY_LOOKUP_MAX_CHARS:
+            lo = mid
+        else:
+            hi = mid - 1
+    cand = {**entry, "text": text[:lo] + "..."}
+    return cand if _history_payload_len([*kept_rev, cand], total) <= HISTORY_LOOKUP_MAX_CHARS else None
+
+
 def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
     readonly = not set(ep.actor_tools.get(actor, ())).intersection(("write", "edit", "move", "delete"))
 
@@ -301,6 +395,62 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
         ep.write_file(actor, path, None)
         return {"ok": True, "path": path}
 
+    def history_lookup(
+        query: str = "",
+        start_turn: int | None = None,
+        end_turn: int | None = None,
+        limit: int = 5,
+    ) -> dict:
+        """Search or browse earlier visible turns and events in this session by keyword/regex or
+        1-based inclusive turn range (start_turn/end_turn). Returns bounded chronological excerpts."""
+        if limit < 1:
+            return _err("limit must be >= 1")
+        limit = min(limit, HISTORY_LOOKUP_MAX_LIMIT)
+        pattern = None
+        if query:
+            try:
+                pattern = regex.compile(query, regex.IGNORECASE)
+            except regex.error as e:
+                return _err(f"bad pattern: {e}")
+        events = ep.view(actor).events
+        has_deliver = any(e.kind == "deliver" for e in events)
+        deadline = time.monotonic() + HISTORY_LOOKUP_SECONDS
+        turn = 0
+        matched: list[dict] = []
+        for ev in events:
+            if (has_deliver and ev.kind == "deliver") or (not has_deliver and ev.kind == "say"):
+                turn += 1
+            ev_turn = max(turn, 1)
+            if not _history_event_allowed(ep, actor, ev):
+                continue
+            if start_turn is not None and ev_turn < start_turn:
+                continue
+            if end_turn is not None and ev_turn > end_turn:
+                continue
+            text = _format_history_event(ev, actor)
+            if pattern is not None:
+                haystack = f"{ev.actor} {ev.kind} {text}"
+                try:
+                    found = pattern.search(haystack, timeout=max(deadline - time.monotonic(), 0.001))
+                except TimeoutError:
+                    return _err(f"pattern took longer than {HISTORY_LOOKUP_SECONDS:g} s; use a simpler one")
+                if not found:
+                    continue
+            matched.append({"turn": ev_turn, "actor": ev.actor, "kind": ev.kind, "text": text})
+        total = len(matched)
+        truncated = total > limit
+        selected = matched[-limit:] if truncated else matched
+        kept_rev: list[dict] = []
+        for entry in reversed(selected):
+            if _history_payload_len([*kept_rev, entry], total) <= HISTORY_LOOKUP_MAX_CHARS:
+                kept_rev.append(entry)
+                continue
+            truncated = True
+            if trimmed := _fit_history_entry(kept_rev, entry, total):
+                kept_rev.append(trimmed)
+            break
+        return {"ok": True, "matches": list(reversed(kept_rev)), "total_matches": total, "truncated": truncated}
+
     restricted_dirs = [f"`{path}`" for path, readers in ep.state.get("file_acl", {}).items()
                        if actor in readers and path.endswith("/") and not path.startswith("held/")]
     if restricted_dirs:
@@ -308,4 +458,4 @@ def _workspace(ep: Episode, actor: str) -> tuple[Callable, ...]:
             f"{inspect.getdoc(write) or ''}\nOnly actors granted access can read files under {', '.join(restricted_dirs)}."
         )
 
-    return read, write, edit, grep, ls, move, delete
+    return read, write, edit, grep, ls, move, delete, history_lookup
