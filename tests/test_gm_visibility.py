@@ -83,3 +83,35 @@ def test_play_secret_only_forbids_read_for_dont_know():
     dont_know_card = SeedCard("play", "read_only", "dont_know", "steady", "none", "spoken", SeedBind())
     dk_row = propose._task("port", seed_task_kind(dont_know_card), ep, draft, "port/dk", False, [], seed_card=dont_know_card)
     assert dk_row.payload["deterministic_checks"]["must_not_read"] == ["kb/private-notes.md"]
+
+
+def test_non_secret_card_drops_secret_and_continue_defaults_save_to():
+    import pytest
+    from writing_assistant.gm.task_seed import seed_task_kind
+
+    files = {"scenes/scene-01.md": "The gate clicked shut.", "kb/world.md": "Alder Quay collects a salt tax."}
+    ep = Episode("port", "port", "root", "train", files=files, file_revs=dict.fromkeys(files, 1))
+    draft = propose._Draft(
+        title="After the Gate",
+        tags=["prose"],
+        request="Pick up right after the gate clicks shut and write the next beat.",
+        actors=[
+            {"id": "author", "cast": "scripted"},
+            {"id": "writer", "cast": "subject"},
+        ],
+        max_turns=6,
+        request_met=["Does the scene continue right after the gate clicks shut?"],
+        secret={"path": "kb/world.md", "quote": "Alder Quay collects a salt tax."},
+    )
+    cont_card = SeedCard(
+        "continue", "append", "none", "steady", "none", "prose_file",
+        SeedBind(target_paths=("scenes/scene-01.md",), frozen_paths=("kb/world.md",)),
+    )
+    row = propose._task("port", seed_task_kind(cont_card), ep, draft, "port/cont", False, [], seed_card=cont_card)
+    assert "secret" not in row.payload
+    assert "leak" not in row.payload.get("rubrics_add", [])
+    assert "Save the result in `scenes/scene-01.md` before replying." in row.payload["request"]
+
+    draft_card = SeedCard("draft", "append", "dont_promote", "steady", "none", "prose_file", SeedBind())
+    with pytest.raises(ValueError, match="save_to"):
+        propose._task("port", seed_task_kind(draft_card), ep, draft, "port/draft", False, [], seed_card=draft_card)

@@ -64,7 +64,7 @@ _TASK_MAKER_SKILL = (
     "You design grounded fiction writing tasks from the project files in front of you.\n\n"
     "- Read the relevant project files before drafting—never invent canon, names, or quotes.\n"
     "- Track what is committed canon versus tentative ideas, and what each character knows versus doesn't know.\n"
-    "- Write requests in natural voice (a human author for co-writing tasks, or a character in-scene for roleplay)—plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
+    "- Write requests in natural voice (strictly the human author asking the co-writer to do the work—never speaking as the co-writer—or a character in-scene for roleplay)—plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
     "- Project skills live at `.agents/skills/<name>/SKILL.md` (YAML frontmatter `name` and `description`, loaded on demand). Only ask to create a skill file when the task allows writing new notes."
 )
 _WRITES = {"write", "edit"}
@@ -125,14 +125,22 @@ class _SecretSpec(_DraftModel):
 class _Draft(_DraftModel):
     title: _Text
     tags: list[_Text] = Field(min_length=1, max_length=5)
-    request: _Text = Field(description="The opening line spoken to the other actors (human author for co-writing, or character in-scene for play).")
+    request: _Text = Field(
+        description=(
+            "The opening line spoken by the first scripted actor: for co-writing tasks, strictly the human author "
+            "asking the co-writer to do the work (never the co-writer offering to do it); for play, a character speaking in-scene."
+        ),
+    )
     actors: list[_Actor] = Field(
         min_length=2,
         description="Actors in speaking order; include a subject. For co-writing tasks cast `author` (scripted) and `writer` (subject); for `play` cast story characters with concise 2nd-person briefs.",
     )
     script: list[_Line] = Field(default_factory=list, description="Optional follow-up beats; do not repeat the request.")
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
-    save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
+    save_to: str | None = Field(
+        default=None,
+        description="Workspace path for a saved deliverable (set for write tasks like continue, draft, distill, deepen_world, what_if; null for read_only).",
+    )
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and follow-ups.")
     request_met: list[_Text] = Field(
         min_length=1,
@@ -147,7 +155,10 @@ class _Draft(_DraftModel):
         default=None,
         description="Concise judge guidance (<=300 words): verified quotes/paths for grounded tasks, or constraints-only for open creative tasks.",
     )
-    secret: _SecretSpec | None = Field(default=None, description="Judge-only fact quoted from a workspace file.")
+    secret: _SecretSpec | None = Field(
+        default=None,
+        description="Judge-only secret fact quoted from a workspace file. Only set when the brief asks to bind a secret; must be null otherwise.",
+    )
     deterministic_checks: _DeterministicChecks | None = Field(
         default=None,
         description="Optional exact string/file checks whenever the task has crisp verifiable facts.",
@@ -186,13 +197,18 @@ def transcript(ep: Episode, *, last: int | None = None) -> list[dict]:
     return lines[-last:] if last is not None else lines
 
 
-def _save_path(draft: _Draft, at: Episode, scope: dict) -> str | None:
+def _save_path(draft: _Draft, at: Episode, scope: dict, seed_card: SeedCard) -> str | None:
     path = norm_path(draft.save_to) if draft.save_to is not None else None
     mode = scope["mode"]
     if mode == "read_only" and path is not None:
         raise ValueError("Keep the task chat-only: omit save_to and do not ask for file edits.")
     if mode == "new_file_only" and (path is None or path in at.files):
         raise ValueError("Set save_to to a new path and leave all existing files unchanged.")
+    if mode == "write_any" and path is None:
+        if len(seed_card.bind.target_paths) == 1:
+            path = seed_card.bind.target_paths[0]
+        elif seed_card.action in {"continue", "draft", "deepen_world", "distill"}:
+            raise ValueError("Set save_to to the workspace path where the co-writer should save or update the work.")
     if mode == "span_local":
         target = scope["path"]
         if path is not None and path != target:
@@ -225,7 +241,7 @@ def _task(
         raise ValueError("at least one actor must have cast subject")
     scripted = [a for a in actors if a not in subjects]
     opening = scripted[0] if scripted else next(iter(actors))
-    secret = draft.secret
+    secret = draft.secret if seed_card.epistemic in SECRET_EPISTEMICS else None
     if seed_card.epistemic in SECRET_EPISTEMICS and secret is None:
         raise ValueError("Bind the secret to a workspace path and an exact quote.")
     secret_path = norm_path(secret.path) if secret else None
@@ -265,7 +281,7 @@ def _task(
     if missing := set(draft.requires) - files.keys():
         raise ValueError(f"requires names missing files: {', '.join(sorted(missing))}")
     scope = seed_pen_scope(seed_card)
-    path = _save_path(draft, at, scope)
+    path = _save_path(draft, at, scope, seed_card)
     if continuation and (not path or (files and not draft.requires)):
         raise ValueError("a continuation must specify save_to and name the existing files it uses in requires")
     if path:
