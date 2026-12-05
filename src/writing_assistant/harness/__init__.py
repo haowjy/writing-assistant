@@ -138,6 +138,7 @@ class Harness:
 
         settings = agent_settings(
             self.client, endpoint, max_tokens=self.max_tokens, temperature=ep.meta.get("temperature", 0.7),
+            session_id=f"{ep.ep_id}:{actor}",
         )
         def make_compaction(sink: Callable[[CallRecord], None]):
             return traced_compaction(self.client, endpoint, model, self.max_tokens, sink, summary_instructions=_SCENE_SUMMARY)

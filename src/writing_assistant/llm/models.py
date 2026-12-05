@@ -113,9 +113,17 @@ def prepare_context(client: LLMClient, endpoint: str, history: list[ModelMessage
     return repair_messages(model.prepare_messages(repair_messages(history)))
 
 
-def agent_settings(client: LLMClient, endpoint: str, *, max_tokens: int, temperature: float) -> ModelSettings:
+def agent_settings(
+    client: LLMClient, endpoint: str, *, max_tokens: int, temperature: float, session_id: str | None = None,
+) -> ModelSettings:
     """Sampling settings the endpoint supports."""
+    ep = client.endpoints[endpoint]
     settings = ModelSettings(max_tokens=max_tokens)
-    if client.endpoints[endpoint]["kind"] != "anthropic":
+    if ep["kind"] != "anthropic":
         settings["temperature"] = temperature
+    if session_id and "openrouter.ai" in ep.get("base_url", ""):
+        extra_body = dict(ep.get("params", {}))
+        extra_body.setdefault("session_id", session_id)
+        extra_body.setdefault("prompt_cache_key", session_id)
+        settings["extra_body"] = extra_body
     return settings
