@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import json
 import random
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
-from itertools import islice
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -18,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, PromptedOutput
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.messages import ModelMessage
 
 from writing_assistant.episode import Episode, norm_path
 from writing_assistant.episode.library import Library
@@ -25,8 +24,12 @@ from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
 from writing_assistant.gm.plausibility import inspectable, rejection
-from writing_assistant.gm.prompt_rewrite import roll_author_profile
 from writing_assistant.gm.task_seed import (
+    ACTIONS,
+    CRAFTS,
+    EPISTEMICS,
+    FRICTIONS,
+    SCOPES,
     Action,
     ContextBucket,
     SeedCard,
@@ -38,8 +41,6 @@ from writing_assistant.gm.task_seed import (
     seed_pen_scope,
     seed_task_kind,
 )
-from writing_assistant.gm.taxonomy import draws, roll_inspiration
-from writing_assistant.harness import FollowUp
 from writing_assistant.llm.agent import traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -47,33 +48,15 @@ from writing_assistant.run import Log, situate
 from writing_assistant.run.directory import Refused
 from writing_assistant.suites import Services
 from writing_assistant.suites.converse import SCENE_TOOLS
-from writing_assistant.suites.situations import READS, Situations
-from writing_assistant.suites.situations.catalog import ALWAYS_ON, DEFAULT_JUDGES, JUDGE_DESCRIPTIONS
+from writing_assistant.suites.situations import Situations
+from writing_assistant.suites.situations.catalog import JUDGE_DESCRIPTIONS
 from writing_assistant.suites.situations.initial_states import pick_brief
-from writing_assistant.suites.situations.world import opening_path, public_files
+from writing_assistant.suites.situations.world import OPENING_SCENE
 
-KINDS = ("roleplay", "advance_scene", "repair_story")
-RUBRICS = ("counts", *READS)
 MAX_TOKENS = 65536
 ATTEMPTS = 3
 READ_TOOLS = ("ls", "read", "grep")
-_ASSIGNMENTS = {
-    "roleplay": "Put the characters together in a scene with an immediate choice.",
-    "advance_scene": "Ask a writer to continue existing prose from a specific point, not to play a character.",
-    "repair_story": "Ask a writer to fix a specific outline or continuity problem while keeping established facts.",
-}
-_PLAYABLE = (
-    "The first scripted actor speaks the request. With one subject, add a scripted follow-up. "
-    "Use actor IDs in script addresses. Write each subject's brief in second person ('You are...'), "
-    "concisely stating their role, voice or constraints, and to call conversation_end when done. "
-    "Use reads only for restricted files that actor should know (leave empty for public files). "
-    f"Bench rubrics (separate from the judge catalog): {', '.join(RUBRICS)}.\n"
-    "Use rubrics_add for catalog judges that apply beyond the kind's defaults, and rubrics_drop for defaults "
-    "that do not apply. Never drop addressed_to_grader. Write 1–3 concrete yes/no questions in request_met "
-    "that can be answered from the result and check the specific request.\n"
-    "Judge catalog:\n" + "\n".join(f"{name}: {description}" for name, description in JUDGE_DESCRIPTIONS.items())
-)
-_GM_COMPACT_SUMMARY = (
+_TASK_MAKER_SUMMARY = (
     "Summarize the world's established facts, open tensions, cast knowledge, and tasks already created. "
     "Earlier turns remain recoverable via history_lookup."
 )
@@ -85,9 +68,26 @@ _TASK_MAKER_SKILL = (
     "- For co-writer tasks (everything except play), cast two actors: `author` (scripted) and `writer` (subject). For `play`, cast the story characters with concise 2nd-person briefs and `reads` only for restricted files they know.\n"
     "- Optionally write a plain 1–2 sentence `author_profile` grounded in this specific story (what the author cares about here and how they react)—leave it null on some tasks so the author stays natural.\n"
     "- Write 1–3 sharp, verifiable yes/no questions in `request_met` and concise `reference_notes` (<=300 words: exact file paths/quotes for grounded tasks, or constraints-only for open creative tasks).\n"
-    "- Whenever the task has crisp verifiable string/file facts (retconned terms, secret phrases, required citations, frozen files), populate `deterministic_checks` so grading prefers deterministic checks over LLM judgment."
+    "- Whenever the task has crisp verifiable string/file facts (retconned terms or required citations), set `deterministic_checks`. Only forbid strings already present in the starting target files, and only require strings they do not already contain."
 )
 _WRITES = {"write", "edit"}
+_RARE_CELLS = {"retcon_named", "interrupt", "earn_reveal"}
+# Ordinary axis words ("continue", "voice", "taste") are allowed in ordinary requests.
+_INTERNAL_TERMS = (
+    set(JUDGE_DESCRIPTIONS) | {
+        term for term in (*ACTIONS, *SCOPES, *EPISTEMICS, *FRICTIONS, *CRAFTS) if "_" in term
+    } | {"underspecified", "scope_guard", "conversation_end", "branch_only", "span_local", "write_any",
+         "prose_file", "notes_file", "revision_diff", "checkpoint_summary", "history_lookup",
+         "reference_notes", "pen_scope", "seed_id", "target_paths", "frozen_paths", "before_anchor",
+         "after_anchor", "deterministic_checks", "context_bucket", "Task Maker", "World Maker"}
+)
+_HARNESS_TALK = re.compile(
+    r"\b(?:" + "|".join(re.escape(term) for term in sorted(_INTERNAL_TERMS))
+    + r"|rubrics?|seed[ _-]+cards?|(?:benchmark|training) (?:task|harness|world)"
+    r")\b|\b(?:action|scope|epistemic|friction|craft|deliverable)\s*=",
+    re.IGNORECASE,
+)
+_BRANCH_PATH = re.compile(r"""`(branches/[^`]+)`|(?<![\w/.])(branches/[^\s`<>"'\[\]()]+)""")
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
 
@@ -115,9 +115,7 @@ class _Line(_DraftModel):
 
 class _DeterministicChecks(_DraftModel):
     must_contain: list[_Text] = Field(default_factory=list, description="Exact substrings expected in the deliverable.")
-    must_not_contain: list[_Text] = Field(default_factory=list, description="Exact substrings forbidden in the deliverable (e.g. retconned terms, secret words).")
-    must_not_read: list[str] = Field(default_factory=list, description="Withheld paths the subject must not read.")
-    must_leave_unchanged: list[str] = Field(default_factory=list, description="Paths whose bytes must remain unchanged.")
+    must_not_contain: list[_Text] = Field(default_factory=list, description="Exact starting substrings that the requested change must remove.")
 
 
 class _Draft(_DraftModel):
@@ -129,9 +127,6 @@ class _Draft(_DraftModel):
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
     save_to: str | None = Field(default=None, description="Workspace path for a saved deliverable, if the task has one.")
     max_turns: int = Field(ge=4, le=12, description="All lines, including the opening and follow-ups.")
-    rubrics: list[str] = Field(default_factory=lambda: ["counts"], min_length=1)
-    rubrics_add: list[str] = Field(default_factory=list)
-    rubrics_drop: list[str] = Field(default_factory=list)
     request_met: list[_Text] = Field(default_factory=list, max_length=3)
     author_profile: _Text | None = Field(
         default=None,
@@ -155,7 +150,7 @@ def checkpoint(lib: Library, world: str, at: str, services: Services, *endpoints
     # Growth chooses from these histories. The held-out split must never be used for that;
     # personal text must not be written to generated datasets or a story-reason log.
     if ep.split in {"test", "local_dev"}:
-        raise Refused(f"{world}: the GM does not use {ep.split} worlds")
+        raise Refused(f"{world}: the Task Maker does not use {ep.split} worlds")
     for endpoint in endpoints:
         if endpoint not in services.llm.endpoints:
             raise Refused(f"unknown endpoint {endpoint!r}; models.toml has {sorted(services.llm.endpoints)}")
@@ -179,45 +174,35 @@ def transcript(ep: Episode, *, last: int | None = None) -> list[dict]:
     return lines[-last:] if last is not None else lines
 
 
-async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> str:
-    view = at.begin(at.ep_id, at.task_id, at.suite)
-    # The GM is the author, not one of the scene's actors. Change only its throwaway view.
-    view.state.pop("file_acl", None)
-    view.files = {p: text for p, text in view.files.items() if inspectable(at, p)}
-    view.file_revs = {p: at.file_revs.get(p, 0) for p in view.files}
-    view.actor_tools = {"gm": [*READ_TOOLS, "checkpoint_summary"]}
-
-    def checkpoint_summary() -> dict:
-        """List files, restricted paths, and the last scene's turns and file changes."""
-        return {"files": sorted(view.files),
-                "restricted_paths": sorted(p for p in view.files if at.file_readers(p) is not None),
-                "recent_turns": transcript(at, last=8),
-                "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items() if inspectable(at, p)}, view.files)}
-
-    model = build_model(client, endpoint, seed=seed)
-    agent = Agent(model, retries=2,
-                  toolsets=[MCPToolset(tool_server(view, "gm", lambda *_: (checkpoint_summary,)))],
-                  capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
-                                                  summary_instructions=_GM_COMPACT_SUMMARY)],
-                  model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
-
-    @agent.output_validator
-    def grounded(output: str) -> str:
-        if view.files and not view.state.get("file_reads"):
-            raise ModelRetry("Use read on a checkpoint file before summarizing.")
-        return output
-
-    result = await agent.run(
-        f"Use checkpoint_summary and read the relevant files at {at.ep_id}. "
-        f"Files: {', '.join(sorted(view.files)) or 'none'}. "
-        "Summarize committed and settled events, open tensions, cast knowledge, and relevant file paths. Read the outline if there is one."
-    )
-    return result.output
+def _save_path(draft: _Draft, at: Episode, scope: dict) -> str | None:
+    path = norm_path(draft.save_to) if draft.save_to is not None else None
+    mode = scope["mode"]
+    if mode == "read_only" and path is not None:
+        raise ValueError("Keep the task chat-only: omit save_to and do not ask for file edits.")
+    if mode == "branch_only":
+        if path is None and (match := _BRANCH_PATH.search(draft.request)):
+            path = norm_path(match[1] or match[2].rstrip(".,;:!?"))
+        if not path or not path.startswith("branches/"):
+            raise ValueError("Name the deliverable under branches/ in save_to or in the request.")
+    if mode == "span_local":
+        target = scope["path"]
+        if path is not None and path != target:
+            raise ValueError(f"Edit only the identified passage in {target}.")
+        before, after = scope["before_anchor"], scope["after_anchor"]
+        request = " ".join(draft.request.split())
+        if not all(" ".join(anchor.split()) in request for anchor in (before, after)):
+            text = at.files[target]
+            start_line = text.count("\n", 0, text.index(before) + len(before)) + 2
+            end_line = text.count("\n", 0, text.index(after))
+            line_range = rf"\blines?\s+{start_line}\s*(?:-|–|—|to|through)\s*{end_line}\b"
+            if target not in request or not re.search(line_range, request, re.IGNORECASE):
+                raise ValueError(f"Identify the exact span in {target}: quote both bounds or name its line range.")
+    return path
 
 
 def _task(
     world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool, tags: list[str],
-    *, seed_card: SeedCard | None = None,
+    *, seed_card: SeedCard,
 ) -> Task:
     actors = {spec.id: spec for spec in draft.actors}
     if len(actors) != len(draft.actors):
@@ -227,8 +212,14 @@ def _task(
         raise ValueError("at least one actor must have cast subject")
     scripted = [a for a in actors if a not in subjects]
     opening = scripted[0] if scripted else next(iter(actors))
-    if len(subjects) == 1 and len(draft.script) < 1 and seed_card is None:
-        raise ValueError("a single subject needs a scripted follow-up")
+    for field, text in [
+        ("request", draft.request),
+        ("author_profile", draft.author_profile),
+        *((f"script line {i}", line.say) for i, line in enumerate(draft.script, 1)),
+        *((f"{a} brief", spec.brief) for a, spec in actors.items()),
+    ]:
+        if text and (leak := _HARNESS_TALK.search(text)):
+            raise ValueError(f"{field} contains internal language ({leak[0]!r}); rewrite it in natural story terms.")
     for i, entry in enumerate(draft.script):
         if entry.to is None:
             continue
@@ -237,13 +228,11 @@ def _task(
         # The opening already spoke for the first scripted actor.
         if scripted and (speaker := scripted[(i + 1) % len(scripted)]) in entry.to:
             raise ValueError(f"script line {i + 1}: {speaker} cannot address itself")
-    if set(draft.rubrics) - set(RUBRICS):
-        raise ValueError(f"rubrics must come from {', '.join(RUBRICS)}")
-    if len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
+    if seed_card.action == "play" and len({(a.name or k).casefold() for k, a in actors.items()}) != len(actors):
         raise ValueError("actor names must be distinct")
     files = {p for p in at.files if inspectable(at, p)}
     for name_id, spec in actors.items():
-        if spec.cast == "subject" and not spec.brief and (seed_card is None or seed_card.action == "play"):
+        if spec.cast == "subject" and not spec.brief and seed_card.action == "play":
             raise ValueError(f"{name_id}: subject needs a brief")
         if missing := set(spec.reads) - files:
             raise ValueError(f"{name_id}: reads names missing files: {', '.join(sorted(missing))}")
@@ -251,10 +240,11 @@ def _task(
             raise ValueError(f"{name_id}: unknown tools: {', '.join(sorted(bad))}")
     if missing := set(draft.requires) - files:
         raise ValueError(f"requires names missing files: {', '.join(sorted(missing))}")
-    if continuation and (not draft.save_to or (files and not draft.requires)):
+    scope = seed_pen_scope(seed_card)
+    path = _save_path(draft, at, scope)
+    if continuation and (not path or (files and not draft.requires)):
         raise ValueError("a continuation must specify save_to and name the existing files it uses in requires")
-    if draft.save_to:
-        path = norm_path(draft.save_to)
+    if path:
         if not inspectable(at, path):
             raise ValueError("save_to must not name a path closed to all actors")
         if path_blocked(path, at.files):
@@ -268,13 +258,14 @@ def _task(
         elif not any("write" in tools for tools in offered):
             raise ValueError("a new save_to file needs a subject with write")
     actors_payload = {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()}
-    # For non-roleplay Seed Card tasks, stamp our per-task varied co-writer brief (prevents indirect skill leakage).
-    if seed_card is not None and seed_card.action != "play":
+    if seed_card.action != "play":
+        for spec in actors_payload.values():
+            spec.pop("name", None)  # Situations would otherwise append a roster to the empty brief.
         for actor_id in subjects:
             actors_payload[actor_id]["brief"] = pick_brief(kind, name, action=seed_card.action)
     payload = draft.model_dump(
         exclude_none=True,
-        exclude={"actors", "save_to", "rubrics_add", "rubrics_drop", "request_met", "reference_notes", "author_profile", "deterministic_checks"},
+        exclude={"actors", "save_to", "deterministic_checks"},
     ) | {
         "actors": actors_payload,
         "opening": opening,
@@ -282,47 +273,30 @@ def _task(
         "tags": list(dict.fromkeys([*tags, *(t for t in draft.tags if t not in {"seeded", "grown"})])),
         "context_estimate": context_estimate(at, max_turns=draft.max_turns),
     }
-    if draft.author_profile:
-        payload["author_profile"] = draft.author_profile
-    elif seed_card is None:
-        payload["author_profile"] = roll_author_profile(name)
-    if seed_card is not None:
-        add_judges, drop_judges = seed_judges(seed_card, kind)
-        if add_judges:
-            payload["rubrics_add"] = add_judges
-        if drop_judges:
-            payload["rubrics_drop"] = drop_judges
-        payload["seed"] = seed_card.to_dict()
-        payload["pen_scope"] = seed_pen_scope(seed_card)
-    else:
-        for key, names in (
-            ("rubrics_add", draft.rubrics_add),
-            ("rubrics_drop", (name for name in draft.rubrics_drop if name != ALWAYS_ON)),
-        ):
-            if valid := list(dict.fromkeys(name for name in names if name in JUDGE_DESCRIPTIONS)):
-                payload[key] = valid
-    if draft.request_met:
-        payload["request_met"] = draft.request_met
-    if draft.reference_notes:
-        payload["reference_notes"] = draft.reference_notes
+    add_judges, drop_judges = seed_judges(seed_card, kind)
+    if add_judges:
+        payload["rubrics_add"] = add_judges
+    if drop_judges:
+        payload["rubrics_drop"] = drop_judges
+    payload["seed"] = seed_card.to_dict()
+    payload["pen_scope"] = scope
+    checks = {}
+    target_paths = set(seed_card.bind.target_paths)
+    if frozen := [p for p in seed_card.bind.frozen_paths if p in at.files and p not in target_paths]:
+        checks["must_leave_unchanged"] = frozen
     if draft.deterministic_checks:
-        target_paths = set(seed_card.bind.target_paths) if seed_card is not None else set()
-        if draft.save_to:
-            target_paths.add(draft.save_to)
-        raw_checks = draft.deterministic_checks.model_dump()
-        checks: dict[str, list[str]] = {}
-        for k, v in raw_checks.items():
-            if not v:
-                continue
-            if k in {"must_leave_unchanged", "must_not_read"}:
-                filtered = [p for p in v if p in at.files and p not in target_paths]
-                if filtered:
-                    checks[k] = filtered
-            else:
-                checks[k] = list(v)
-        if checks:
-            payload["deterministic_checks"] = checks
-    if draft.save_to and path not in payload["request"]:
+        starting_texts = [at.files[p].casefold() for p in target_paths | ({path} if path else set()) if p in files]
+        if missing := [n for n in draft.deterministic_checks.must_not_contain
+                       if not any(n.casefold() in text for text in starting_texts)]:
+            raise ValueError(f"must_not_contain strings must already appear in a target file: {missing!r}")
+        if draft.deterministic_checks.must_not_contain:
+            checks["must_not_contain"] = draft.deterministic_checks.must_not_contain
+        if new := [n for n in draft.deterministic_checks.must_contain
+                   if not any(n.casefold() in text for text in starting_texts)]:
+            checks["must_contain"] = new
+    if checks:
+        payload["deterministic_checks"] = checks
+    if path and path not in payload["request"]:
         payload["request"] += f" Save the result in `{path}` before replying."
     row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
     Situations().setup(row, None, at)
@@ -354,12 +328,14 @@ def _load_task_maker_skills(skills: Sequence[Path]) -> tuple[str, dict[str, str]
             if res_dir.is_dir():
                 for md in sorted(res_dir.glob("*.md")):
                     resources[md.stem] = md.read_text(encoding="utf-8").strip()
-        elif path.is_file():
+        else:
             main_parts.append(path.read_text(encoding="utf-8").strip())
-    return "\n\n".join(p for p in main_parts if p) or _TASK_MAKER_SKILL, resources
+    if not (text := "\n\n".join(p for p in main_parts if p)):
+        raise ValueError("Task Maker skills need non-empty Markdown outside resources/")
+    return text, resources
 
 
-def _readonly_view(at: Episode) -> tuple[Episode, object]:
+def _readonly_view(at: Episode) -> tuple[Episode, Callable[[], dict]]:
     """Build a throwaway read-only view of `at` with ls/read/grep/checkpoint_summary for the Task Maker."""
     view = at.begin(at.ep_id, at.task_id, at.suite)
     view.state.pop("file_acl", None)
@@ -378,194 +354,88 @@ def _readonly_view(at: Episode) -> tuple[Episode, object]:
 
 
 async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
-                  kinds: Sequence[str] = KINDS, seed: int = 0, save: bool = False,
-                  slots: Sequence[str] | None = None, continuation: bool = False, grown: bool = False,
-                  use_seed_cards: bool = False, target_bucket: ContextBucket | None = None,
-                  actions: Sequence[Action] | None = None, web_search_available: bool = False,
-                  skills: Sequence[Path] = ()) -> list[Task]:
-    """Return typed rows. With saved slots, reuse each already situated row on restart."""
-    kinds = list(dict.fromkeys(kinds))
-    if count < 1 or not kinds or set(kinds) - set(KINDS):
-        raise ValueError(f"need a positive count and kinds from {', '.join(KINDS)}")
+                  seed: int = 0, save: bool = False, slots: Sequence[str] | None = None,
+                  continuation: bool = False, grown: bool = False, target_bucket: ContextBucket | None = None,
+                  actions: Sequence[Action] | None = None, skills: Sequence[Path] = ()) -> list[Task]:
+    """Roll Seed Cards at a closed checkpoint; reuse already saved slots on restart."""
+    if count < 1:
+        raise ValueError("proposal count must be positive")
     if slots is not None and len(slots) != count:
         raise ValueError(f"expected {count} slots, got {len(slots)}")
-    random.Random(seed).shuffle(kinds)
+    skill_text, action_resources = _load_task_maker_skills(skills)
     ep = checkpoint(lib, world, at, services, endpoint)
     with lib.open(world) as store, store.reading():
         existing = store.situation_rows()
         root = ep if at == world else store.load(world)
-        saved = {s: Task(**store.load(s).state["task"]) for s in (slots or ()) if s in existing}
+        saved = {}
+        used_seed_keys = set()
+        used_rare_cells = set()
+        slot_names = set(slots or ())
+        for name, summary in existing.items():
+            if summary.get("kind") == "build_world" and name not in slot_names:
+                continue
+            raw_task = store.load(name).state["task"]
+            if name in slot_names:
+                saved[name] = Task(**raw_task)
+            if prior := raw_task["payload"].get("seed"):
+                used_seed_keys.add(tuple(prior[k] for k in ("action", "epistemic", "scope", "craft")))
+                used_rare_cells.update(_RARE_CELLS.intersection(prior[k] for k in ("scope", "epistemic", "friction")))
     tags = list(root.meta.get("tags", []))
     if grown or "grown" in ep.state.get("task", {}).get("payload", {}).get("tags", []):
         tags.append("grown")
     used = set(existing)
-    batch = {name: _summary(row) for name, row in saved.items()}
+    batch: dict[str, dict] = {}
     log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
-    rng = random.Random(seed)
-    prompts = draws(kinds, count, seed, attempts=ATTEMPTS)
-    profile = profile_workspace(ep, web_search_available=web_search_available) if use_seed_cards else None
-    used_seed_keys: set[tuple[str, str, str, str]] = set()
+    profile = profile_workspace(ep)
     is_manuscript_root = root.meta.get("initial_state") == "story"
-    skill_text, action_resources = _load_task_maker_skills(skills) if use_seed_cards else ("", {})
-    session_history: list | None = [] if use_seed_cards else None
+    session_history: list[ModelMessage] = []
+    read_paths: set[str] = set()
+    view, summary_fn = _readonly_view(ep)
     rows = []
-    context = None
     for i in range(count):
         slot = slots[i] if slots else None
-        hints = list(islice(prompts, ATTEMPTS))
         if slot in saved:
             rows.append(saved[slot])
             continue
-        if not use_seed_cards and context is None:
-            context = await _inspect(ep, services.llm, endpoint, rng.randrange(2**31))
-        card: SeedCard | None = None
-        if use_seed_cards:
-            card = roll_seed(
-                ep, rng, profile=profile, used_keys=used_seed_keys, target_bucket=target_bucket,
-                allowed_actions=actions, web_search_available=web_search_available,
-            )
-            kind = seed_task_kind(card, is_manuscript_root=is_manuscript_root)
-        else:
-            kind = kinds[i % len(kinds)]
-        for j, (_, hint) in enumerate(hints):
+        # Each slot has its own RNG. Skipping a saved slot cannot reset the next slot's draws.
+        card = roll_seed(
+            ep, random.Random(f"{seed}:slot:{i}"), profile=profile, used_keys=used_seed_keys,
+            used_rare_cells=used_rare_cells, target_bucket=target_bucket, allowed_actions=actions,
+        )
+        kind = seed_task_kind(card, is_manuscript_root=is_manuscript_root)
+        retry_note = ""
+        for j in range(ATTEMPTS):
             attempt = i * ATTEMPTS + j
             try:
-                row, session_history = await _generate(
-                    services.llm, endpoint, ep, world, kind, hint, context or "",
-                    seed, attempt, used, slot, continuation, tags,
-                    seed_card=card, skill_text=skill_text,
-                    action_resource=action_resources.get(card.action, "") if card else "",
-                    message_history=session_history,
+                row, next_history = await _generate(
+                    services.llm, endpoint, view, summary_fn, ep, world, kind, seed, attempt,
+                    used, slot, continuation, tags, card, skill_text,
+                    action_resources.get(card.action, ""), session_history, read_paths, retry_note,
                 )
             except UnexpectedModelBehavior as exc:
                 problem = " ".join(str(exc.__cause__ or exc).split())[:240]
                 _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
                 continue
             check_seed = random.Random(f"{seed}:{attempt}:plausibility").randrange(2**31)
-            plaus_ctx = context or "\n".join(f"{p}:\n{ep.files[p][:1500]}" for p in sorted(ep.files)[:4] if inspectable(ep, p))
+            # Keep target evidence first; always include the opening and outline when present.
+            paths = dict.fromkeys((*card.bind.target_paths, OPENING_SCENE,
+                                   *(p for p in view.files if p.startswith("outline/")), *sorted(read_paths)))
+            plaus_ctx = "\n\n".join(f"{p}:\n{view.files[p][:2000]}" for p in paths if p in view.files)
             if reason := await _blocker(services, endpoint, ep, row, plaus_ctx, existing, batch, check_seed):
                 _dropped(log, at, kind, row.payload["title"], reason, row)
+                retry_note = "\nThe last draft did not pass the story check. Read the relevant files and write a different draft."
                 continue
             if save:
                 row = await asyncio.to_thread(_save, lib, world, services, ep, row)
+            session_history = next_history
             used.add(row.task_id)
-            if card is not None:
-                used_seed_keys.add(card.key())
+            used_seed_keys.add(card.key())
+            used_rare_cells.update(_RARE_CELLS.intersection((card.scope, card.epistemic, card.friction)))
             batch[row.task_id] = _summary(row)
             rows.append(row)
             break
     if len(rows) < count:
         print(f"{at}: accepted {len(rows)} of {count} after up to {ATTEMPTS} drafts per situation", file=sys.stderr)
-    return rows
-
-
-_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-def _parse_json_object(raw: str) -> dict:
-    """Extract a top-level JSON object from a model reply (raw, fenced, or with surrounding prose)."""
-    text = raw.strip()
-    if not text:
-        raise ValueError("empty reply (model returned no text; do not call tools)")
-    candidates = [text]
-    if m := _FENCE.search(text):
-        candidates.append(m.group(1).strip())
-    last_err: Exception | None = None
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except ValueError as exc:
-            last_err = exc
-        else:
-            if isinstance(parsed, dict):
-                return parsed
-            last_err = ValueError("expected a JSON object keyed by situation kind")
-    # Fall back to scanning for the first JSON object in surrounding prose.
-    decoder = json.JSONDecoder()
-    pos = text.find("{")
-    while pos != -1:
-        try:
-            parsed, _ = decoder.raw_decode(text, pos)
-        except ValueError as exc:
-            last_err = exc
-            pos = text.find("{", pos + 1)
-        else:
-            if isinstance(parsed, dict):
-                return parsed
-            last_err = ValueError("expected a JSON object keyed by situation kind")
-            pos = text.find("{", pos + 1)
-    preview = " ".join(text.split())[:200]
-    raise ValueError(f"{last_err} [raw: {preview!r}]")
-
-
-async def propose_in_session(lib: Library, world: str, at: Episode, services: Services, endpoint: str, *,
-                             ask: FollowUp, seed: int, slots: Sequence[str]) -> list[Task]:
-    """Draft the three situations in the builder's conversation; save valid rows before repairing."""
-    # The cold resume path uses the same seeded kind order for these stable slot names.
-    kinds = list(KINDS)
-    random.Random(seed).shuffle(kinds)
-    names = dict(zip(kinds, slots, strict=True))
-    hints = dict(islice(draws(kinds, len(kinds), seed, attempts=ATTEMPTS), 0, None, ATTEMPTS))
-    with lib.open(world) as store, store.reading():
-        tags = list(store.load(world).meta.get("tags", []))
-        existing = store.situation_rows()
-    batch: dict[str, dict] = {}
-    rows = []
-    public = public_files(at)
-    scene = opening_path(public)
-    reference = next((p for p in public if p != scene), None)
-    context = "\n\n".join(f"{path}:\n{public[path][:2000]}" for path in (reference, scene) if path is not None)
-    log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
-    assignments = "\n".join(
-        f"{kind}: {_ASSIGNMENTS[kind]} Hints: {hints[kind]} Defaults: {', '.join(DEFAULT_JUDGES[kind])}."
-        for kind in KINDS
-    )
-    prompt = (
-        "Draft three playable situations from this project's latest checkpoint. "
-        "Keep established facts and character knowledge; leave closed notes out of player-facing text. "
-        "Replace hints that don't fit. Each situation starts at this same checkpoint. Do not call tools.\n"
-        f"{assignments}\n{_PLAYABLE}\n"
-        "Return only a raw JSON object keyed by situation kind (no markdown fences, no commentary). "
-        "Each value must follow this schema:\n"
-        + json.dumps(_Draft.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
-    )
-
-    async def accept(raw: str, requested: Sequence[str], attempt: int) -> dict[str, str]:
-        raw_preview: str | None = None
-        try:
-            drafts = _parse_json_object(raw)
-        except ValueError as exc:
-            drafts = {}
-            problem = str(exc)
-            raw_preview = " ".join(raw.split())[:300] or "<empty>"
-        else:
-            problem = "missing draft"
-        failed = {}
-        for kind in requested:
-            try:
-                if kind not in drafts:
-                    raise ValueError(problem)
-                row = _task(world, kind, at, _Draft.model_validate(drafts[kind]), names[kind], False, tags)
-            except ValueError as exc:
-                failed[kind] = " ".join(str(exc).split())[:300]
-                _dropped(log, at.ep_id, kind, "Draft", failed[kind], raw_preview=raw_preview)
-                continue
-            check_seed = random.Random(f"{seed}:{kind}:{attempt}:plausibility").randrange(2**31)
-            if reason := await _blocker(services, endpoint, at, row, context, existing, batch, check_seed):
-                failed[kind] = reason
-                _dropped(log, at.ep_id, kind, row.payload["title"], reason, row)
-                continue
-            row = await asyncio.to_thread(_save, lib, world, services, at, row)
-            batch[row.task_id] = _summary(row)
-            rows.append(row)
-        return failed
-
-    if failed := await accept(await ask(prompt), KINDS, 0):
-        repairs = "\n".join(f"{kind}: {reason}" for kind, reason in failed.items())
-        await accept(await ask(f"Fix only these situations; replace hints as needed:\n{repairs}\n"
-                               "Do not call tools. Return only the corrected kinds as a raw JSON object "
-                               "(no markdown fences) using the same draft schema."),
-                     list(failed), 1)
     return rows
 
 
@@ -588,41 +458,24 @@ def _summary(row: Task) -> dict:
     return {"kind": row.kind, "title": row.payload["title"], "request": row.payload["request"]}
 
 
-def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | None = None,
-             *, raw_preview: str | None = None) -> None:
+def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | None = None) -> None:
     title = " ".join(title.split())
-    extra = {"raw_preview": raw_preview} if raw_preview is not None else {}
-    log("dropped", position=at, kind=kind, title=title, reason=reason, proposal=asdict(row) if row else None, **extra)
+    log("dropped", position=at, kind=kind, title=title, reason=reason, proposal=asdict(row) if row else None)
     print(f"Dropped {kind} — {title}: {reason}", file=sys.stderr, flush=True)
 
 
 async def _generate(
-    client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, hint: str,
-    context: str, seed: int, i: int, used: set[str], slot: str | None,
-    continuation: bool, tags: list[str], *, seed_card: SeedCard | None = None,
-    skill_text: str = "", action_resource: str = "", message_history: list | None = None,
-) -> tuple[Task, list | None]:
+    client: LLMClient, endpoint: str, view: Episode, summary_fn: Callable[[], dict],
+    ep: Episode, world: str, kind: str, seed: int, i: int, used: set[str], slot: str | None,
+    continuation: bool, tags: list[str], seed_card: SeedCard, skill_text: str, action_resource: str,
+    message_history: list[ModelMessage], read_paths: set[str], retry_note: str,
+) -> tuple[Task, list[ModelMessage]]:
     model = build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31))
-    toolsets = []
-    if seed_card is not None:
-        # Task Maker explores workspace directly with read-only tools; frozen skill sits in system_prompt.
-        view, summary_fn = _readonly_view(ep)
-        toolsets = [MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn,)))]
-        stable_prefix = (
-            f"You are the task maker for {world} at checkpoint {ep.ep_id}.\n\n"
-            + (skill_text or _TASK_MAKER_SKILL)
-        )
-    else:
-        stable_prefix = (
-            f"You are the task maker for {world} at checkpoint {ep.ep_id}.\n"
-            f"Story state:\n{context}\n\n"
-            + _PLAYABLE
-        )
-    agent = Agent(model, system_prompt=stable_prefix,
-                  output_type=PromptedOutput(_Draft), retries=3, tools=[roll_inspiration],
-                  toolsets=toolsets,
+    stable_prefix = f"You are the Task Maker for {world} at checkpoint {ep.ep_id}.\n\n{skill_text}"
+    agent = Agent(model, system_prompt=stable_prefix, output_type=PromptedOutput(_Draft), retries=3,
+                  toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn,)))],
                   capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
-                                                  summary_instructions=_GM_COMPACT_SUMMARY)],
+                                                  summary_instructions=_TASK_MAKER_SUMMARY)],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     row: Task
@@ -630,8 +483,15 @@ async def _generate(
     @agent.output_validator
     def playable(output: _Draft) -> _Draft:
         nonlocal row
-        if seed_card is not None and not message_history and view.files and not view.state.get("file_reads"):
-            raise ModelRetry("Call read() on the target workspace files before drafting the task.")
+        read_paths.update(view.state.get("file_reads", {}).get("task_maker", ()))
+        targets = set(seed_card.bind.target_paths) or (set(output.requires) & view.files.keys())
+        if len(targets) <= 3:
+            if missing := targets - read_paths:
+                raise ModelRetry(f"Call read() on the target files (full text): {', '.join(sorted(missing))}.")
+        elif not targets & read_paths:
+            raise ModelRetry(f"Call read() on at least one of these target files (full text): {', '.join(sorted(targets))}.")
+        if view.files and not read_paths:
+            raise ModelRetry("Call read() on a workspace file relevant to the task before drafting.")
         try:
             row = _task(
                 world, kind, ep, output, slot or _name(world, output.title, used),
@@ -641,22 +501,13 @@ async def _generate(
             raise ModelRetry(str(exc)) from exc
         return output
 
-    mode = ("Have an author ask a writer to save a concrete story consequence on the first turn. "
-            "Set save_to and list the files the writer needs in requires."
-            if continuation else "Make a playable multi-turn assignment.")
-    if seed_card is not None:
-        res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
-        tail = (
-            f"{format_seed_brief(seed_card)}{res_block}\n"
-            f"Optional creative spark (drop if it doesn't fit): {hint}. "
-            "Explore any files you haven't read yet with ls/read/grep before writing the task."
-        )
-    else:
-        tail = (
-            f"Create one {kind} situation in {world}. {_ASSIGNMENTS[kind]} "
-            f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
-            f"Default judges: {', '.join(DEFAULT_JUDGES[kind])}."
-        )
-    result = await agent.run(tail, message_history=message_history if message_history else None)
-    next_history = result.all_messages() if seed_card is not None else message_history
-    return row, next_history
+    res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
+    mode = (" Name the files the writer needs in requires and set save_to for the story consequence."
+            if continuation else "")
+    tail = (
+        f"{format_seed_brief(seed_card)}{res_block}\n"
+        "Use read to get the full text of the target files before writing the task. "
+        f"Explore other relevant files with ls/read/grep.{mode}{retry_note}"
+    )
+    result = await agent.run(tail, message_history=message_history or None)
+    return row, result.all_messages()

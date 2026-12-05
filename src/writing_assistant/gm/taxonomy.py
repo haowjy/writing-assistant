@@ -6,7 +6,7 @@ The vocabularies live under `DATA / "taxonomy"` and are read at run time: they a
 in that branch, so a branch with thousands of terms does not drown out one with ten. A source
 that is absent (tests, another machine) falls back to a few built-in paths.
 
-`world_prime` primes a new world (`seed.py`); `draws` gives `propose` situation hints without
+`world_prime` primes a new world (`seed.py`); `draws` gives the taxonomy preview situation hints without
 replacement. Both depend only on the seed and the files on disk.
 
 Names are indexed apart from the term paths, keeping culture, gender and meaning.
@@ -541,11 +541,7 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     reference_count, = reference_rng.choices(range(3), weights=(1, 4, 3))
     works = reference_rng.sample(list(inspirations), min(reference_count, len(inspirations)))
     cast = names(seed, culture=culture) if draw_names else []
-    chosen_culture = cast[0]["culture"] if cast else culture
-    if chosen_culture is None and not draw_names and rng.random() < 0.45:
-        cultures = [c["culture"] for c in list_name_cultures(limit=40) if c.get("culture")]
-        if cultures:
-            chosen_culture = rng.choice(cultures)
+    chosen_culture = (cast[0]["culture"] if cast else culture) if draw_names else None
     return {"seed": seed, "mode": mode, "facets": facets,
             "culture": chosen_culture, "names": cast,
             "inspirations": [w.model_dump() for w in works],

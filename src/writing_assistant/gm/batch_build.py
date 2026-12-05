@@ -19,7 +19,7 @@ from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.episode.tools import path_blocked
 from writing_assistant.gm.initial_states import idea_start
-from writing_assistant.gm.propose import KINDS, propose, propose_in_session
+from writing_assistant.gm.propose import _load_task_maker_skills, propose
 from writing_assistant.gm.taxonomy import MODES, WORLD_POOLS, roll_inspiration
 from writing_assistant.gm.taxonomy import Work as ReferenceWork
 from writing_assistant.run import LOG_FILE, Binding, Log, situate
@@ -66,7 +66,7 @@ async def build_worlds(
     prefix: str, seed: int = 0, concurrency: int = 4, models: Path = Path("models.toml"),
     skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
     web_search: bool = True, propose_situations: bool = False, propose_endpoint: str | None = None,
-    export_jsonl: Path | None = None,
+    propose_count: int = 4, propose_skills: Sequence[Path] = (), export_jsonl: Path | None = None,
     depth: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
 ) -> int:
@@ -84,6 +84,10 @@ async def build_worlds(
     if meld_best_of > 1 and not rewrite_endpoints:
         raise Refused("--meld-best-of needs --rewrite-endpoints")
     propose_situations = propose_situations or propose_endpoint is not None
+    if propose_situations:
+        if propose_count < 1:
+            raise Refused("--propose-count must be positive")
+        _load_task_maker_skills(propose_skills)
     configured = services.llm.endpoints
     # Builds in flight per endpoint, up to its `concurrency`: a build is one long conversation,
     # and more of them than the server has slots would take turns evicting each other's prompt
@@ -122,7 +126,13 @@ async def build_worlds(
     def builder_tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
         if ep.meta.get("task_kind") != "build_world" or actor != "writer":
             return ()
+        # This hook opens a session for the offline rollout, not the library start.
+        ep.state["system_prompts"]["writer"] = skill_text
         return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
+
+    async def finish(ep: Episode, binding: Binding) -> None:
+        await _finish_build(ep, binding)
+        ep.state["system_prompts"]["writer"] = ep.state["task"]["payload"]["actors"]["writer"]["brief"]
 
     pending = []
     failures = 0
@@ -134,7 +144,8 @@ async def build_worlds(
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
             mode=mode, depth=depth, skills=skill_names, web_search=web_search,
             rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
-            propose=propose_situations, propose_endpoint=propose_endpoint)
+            propose=propose_situations, propose_endpoint=propose_endpoint, propose_count=propose_count,
+            propose_skills=[str(path) for path in propose_skills])
 
         saved_requests = []
         check_saved_requests = embed_endpoint and any(not lib.path(world).exists() for world in worlds)
@@ -191,27 +202,13 @@ async def build_worlds(
             async with slots:
                 began = time.monotonic()
                 phase = "build"
-                situation_count = None
-                gm_endpoint = propose_endpoint if propose_endpoint is not None else endpoint
-
-                async def after_push(ep: Episode, binding: Binding) -> None:
-                    nonlocal situation_count, phase
-                    if ep.status != "completed":
-                        return
-                    record(world, ep, began)
-                    # A resumed rollout can close without making another delivery.
-                    if session := binding.sessions.get((ep.ep_id, "writer")):
-                        phase = "propose"
-                        rows = await propose_in_session(lib, world, ep, services, endpoint, ask=session.follow_up(),
-                                                        seed=world_seed, slots=_proposal_slots(world))
-                        situation_count = len(rows)
-
+                task_endpoint = propose_endpoint or endpoint
                 try:
                     if world not in completed:
                         legacy_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else None
                         actual_mode, actual_depth = await _start(
                             lib, services, world, source, split, world_seed, world_mode, world_depth, inspirations,
-                            provenance, skill_text, legacy_mode=legacy_mode, search=search if web_search else None,
+                            provenance, legacy_mode=legacy_mode, search=search if web_search else None,
                             rewrite=lambda prime, depth, files, request: rewrite(i, prime, depth, files, request),
                         )
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
@@ -221,36 +218,33 @@ async def build_worlds(
                                             models=models, runs=batch_dir / "runs")
                         async with build_slots[endpoint]:
                             groups = await play_groups(lib, [work], settings, grant_tools=builder_tools,
-                                                       before_close=_finish_build, client=services.llm,
-                                                       after_push=after_push if propose_situations and propose_endpoint is None else None)
-                        if world not in completed:
-                            with lib.open(world) as store:
-                                name, = store.rollouts(source, 0, groups[work])
-                                ep = store.load(name)
-                            record(world, ep, began)
-                            if ep.status != "completed":
-                                raise ValueError(ep.failure_reason or ep.status)
+                                                       before_close=finish, client=services.llm)
+                        with lib.open(world) as store, store.reading():
+                            name, = store.rollouts(source, 0, groups[work])
+                            ep = store.load(name)
+                        record(world, ep, began)
+                        if ep.status != "completed":
+                            raise ValueError(ep.failure_reason or ep.status)
                     if propose_situations:
                         phase = "propose"
-                        if situation_count is None:
-                            rows = await propose(lib, world, completed[world], services, gm_endpoint, len(KINDS),
-                                                 seed=world_seed, save=True, slots=_proposal_slots(world))
-                            situation_count = len(rows)
-                        if not situation_count:
+                        rows = await propose(lib, world, completed[world], services, task_endpoint, propose_count,
+                                             seed=world_seed, save=True, slots=_proposal_slots(world, propose_count),
+                                             skills=propose_skills)
+                        if not rows:
                             raise ValueError(f"saved no situations at {completed[world]}")
-                        if situation_count < len(KINDS):
-                            log("propose_partial", world=world, ep_id=completed[world], endpoint=gm_endpoint,
-                                saved=situation_count, expected=len(KINDS))
+                        if len(rows) < propose_count:
+                            log("propose_partial", world=world, ep_id=completed[world], endpoint=task_endpoint,
+                                saved=len(rows), expected=propose_count)
                     return True
                 except Exception as exc:  # retain progress; cancellation still stops the batch
-                    log("failed", world=world, phase=phase, endpoint=gm_endpoint if phase == "propose" else endpoint,
+                    log("failed", world=world, phase=phase, endpoint=task_endpoint if phase == "propose" else endpoint,
                         seconds=round(time.monotonic() - began, 3),
                         error=f"{type(exc).__name__}: {exc}")
                     return False
 
         failures += (await asyncio.gather(*(one(*work) for work in pending))).count(False)
         if export_jsonl is not None:
-            _export(lib, worlds, completed, export_jsonl)
+            _export(lib, worlds, completed, export_jsonl, propose_count)
         if export_sft is not None:
             log("exported_sft", rows=export_sft_jsonl(lib, worlds, export_sft), path=str(export_sft))
         log.finished(completed=len(completed), failed=failures)
@@ -319,7 +313,7 @@ def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
 
 
 async def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
-                 depth: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, skill_text: str, *,
+                 depth: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, *,
                  legacy_mode: str | None, search: SearchCache | None,
                  rewrite: Callable[[dict, str, dict[str, str], str], Awaitable[tuple[str, dict]]]) -> tuple[str, str]:
     saved = None
@@ -357,8 +351,8 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
 
     task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
-    # Offline generator GM runs on "" (or pure --skills); Inkling's perturbed brief is stamped on export.
-    task.payload["actors"]["writer"]["brief"] = skill_text
+    task.payload["actors"]["writer"]["brief"] = pick_brief("build_world", world)
+
     def save() -> None:
         with lib.writing(world) as store:
             situate(store, services, task.suite, task.kind, task.payload, world, name=source)
@@ -419,22 +413,11 @@ async def _nudge(ep: Episode, binding: Binding) -> None:
     await suite.next_delivery(ep, ep.last_reply())
 
 
-def _proposal_slots(world: str) -> list[str]:
-    return [f"{world}/proposed-{i + 1}" for i in range(len(KINDS))]
+def _proposal_slots(world: str, count: int) -> list[str]:
+    return [f"{world}/proposed-{i + 1}" for i in range(count)]
 
 
-def _export_row(row: dict, world: str) -> dict:
-    """Stamp Inkling's per-world perturbed brief on exported build_world rows (never generator --skills)."""
-    if row.get("kind") != "build_world":
-        return row
-    out = json.loads(json.dumps(row))
-    prime_seed = (out.get("payload", {}).get("prime") or {}).get("seed")
-    key = str(prime_seed) if prime_seed is not None else world
-    out["payload"]["actors"]["writer"]["brief"] = pick_brief("build_world", key)
-    return out
-
-
-def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Path) -> None:
+def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Path, propose_count: int) -> None:
     """Rebuild the export from the library so a rerun never duplicates a row."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -444,8 +427,8 @@ def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Pa
         if world not in completed:
             continue
         with lib.open(world) as store, store.reading():
-            append_jsonl(tmp, (_export_row(store.load(name).state["task"], world) for name in
-                               [f"{world}/build_world", *_proposal_slots(world)] if store.is_closed(name)))
+            append_jsonl(tmp, (store.load(name).state["task"] for name in
+                               [f"{world}/build_world", *_proposal_slots(world, propose_count)] if store.is_closed(name)))
     tmp.replace(path)
 
 
@@ -504,9 +487,7 @@ def export_sft_jsonl(lib: Library, world_names: Iterable[str], out_path: Path, *
                             or not ep.meta.get("open_weight", _open_model(ep.meta.get("generator_model", "")))
                             or not build_world_gate(ep)["passed"]):
                         continue
-                    prime_seed = (ep.meta.get("prime") or {}).get("seed")
-                    key = str(prime_seed) if prime_seed is not None else world
-                    system = pick_brief("build_world", key) if bare_system_prompt is None else bare_system_prompt
+                    system = pick_brief("build_world", world) if bare_system_prompt is None else bare_system_prompt
                     messages = _chat_trace(ep, system)
                     yield {"messages": messages}
 

@@ -1,11 +1,11 @@
 import json
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.store import Task
 from writing_assistant.gm import plausibility, propose
+from writing_assistant.gm.task_seed import SeedBind, SeedCard
 
 
-async def test_gm_inspection_and_plausibility_never_receive_held_files(fake_llm, monkeypatch):
+async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, monkeypatch):
     files = {
         "public.md": "The tide turned.",
         "cast.md": "Tomas wants to leave.",
@@ -17,15 +17,23 @@ async def test_gm_inspection_and_plausibility_never_receive_held_files(fake_llm,
     llm = fake_llm([
         {"tool_calls": [{"name": "checkpoint_summary"}, {"name": "ls"},
                         {"name": "read", "arguments": {"path": "public.md"}}]},
-        "The tide turned.",
+        json.dumps({"title": "Turn", "tags": ["plot"], "request": "Which ship would Tomas choose?",
+                    "max_turns": 4, "requires": ["public.md"],
+                    "actors": [{"id": "author", "cast": "scripted"}, {"id": "writer", "cast": "subject"}]}),
         json.dumps({"issue": "none", "reason": "No blocker."}),
     ])
     for module in (propose, plausibility):
         monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
     endpoint = "gemma-4-26b"
-    context = await propose._inspect(ep, llm, endpoint, seed=7)
-    row = Task("port/test", "situations", "roleplay", "dev",
-               payload={"title": "Turn", "request": "Choose a ship.", "requires": ["public.md"]})
+    view, summary = propose._readonly_view(ep)
+    read_paths = set()
+    seed_card = SeedCard("query_kb", "read_only", "none", "steady", "none", "report",
+                         SeedBind(target_paths=("public.md",)))
+    row, _ = await propose._generate(
+        llm, endpoint, view, summary, ep, "port", "repair_story", 7, 0, set(), None,
+        False, [], seed_card, "Explore the workspace.", "", [], read_paths, "",
+    )
+    context = "\n".join(view.files[path] for path in read_paths)
     assert await plausibility.rejection(llm, endpoint, ep, row, context, {}, {}, seed=7) is None
 
     seen = json.dumps(llm.requests)

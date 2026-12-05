@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -103,6 +104,8 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             assert ep.meta["prime"]["names"] == []
             start = store.load(f"{world}/build_world")
             assert ("feel like it could really have happened" in start.state["task"]["payload"]["request"]) == (mode == "real-world")
+            assert start.state["task"]["payload"]["actors"]["writer"]["brief"] == pick_brief("build_world", world)
+            assert start.state["system_prompts"]["writer"] == ep.state["system_prompts"]["writer"] == pick_brief("build_world", world)
             assert ep.file_readers(PRIVATE_NOTES) == []
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
     assert all(e["skills"] == skill_names for e in gates)
@@ -111,7 +114,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     traces = read_jsonl(sft)
     assert len(traces) == 4
     system, user, call, result, *_ = traces[1]["messages"]
-    assert system == {"role": "system", "content": pick_brief("build_world", "8")}
+    assert system == {"role": "system", "content": pick_brief("build_world", "pilot-001")}
     assert user == {"role": "user", "content": opening.removeprefix("author: ")}
     assert call["reasoning_content"] == "Build the project notes first."
     tool = call["tool_calls"][0]
@@ -123,97 +126,111 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
 @pytest.mark.parametrize("failure", [None, "malformed", "implausible", "rerun"])
 def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeypatch, failure):
     endpoint = "or-gemma-4-31b"
-    draft = {
-        "title": "Open the door", "tags": ["setup"], "request": "Open the stage door before the cue.",
-        "actors": [{"id": "author", "cast": "scripted"}, {"id": "writer", "cast": "subject", "brief": "Write what comes next."}],
-        "script": [{"say": "The handle is loose."}], "requires": [OPENING_SCENE], "max_turns": 4, "rubrics": ["counts"],
-    }
+    task_endpoint = "or-qwen3.8-27b"
+    library = Library(tmp_path)
     build = build_reply("A stage hand finds tomorrow's playbill.")
     build["tool_calls"] = [call for call in build["tool_calls"] if call["arguments"].get("path") not in set(_SECTIONS[2:])]
-    drafts = {kind: draft | {"title": kind, "request": f"Develop the {kind} thread."} for kind in propose.KINDS}
-    kind = "advance_scene"
-    accepted = json.dumps({"issue": "none", "reason": "No blocker."})
-    bad = json.dumps({"issue": "state", "reason": "The door is already open."})
-    first = drafts | ({kind: "not a draft"} if failure in {"malformed", "rerun"} else {})
-    checks = [bad if failure == "implausible" and k == kind else accepted
-              for k in propose.KINDS if isinstance(first[k], dict)]
-    repair = [] if failure is None else [
-        json.dumps({kind: "still not a draft" if failure == "rerun" else drafts[kind]}),
-        *([] if failure == "rerun" else [accepted]),
-    ]
-
-    def draft_after_checkpoint(messages, tools, endpoint):
-        with Library(tmp_path).open("pilot-000") as store:
-            rollout, = store.rollouts("pilot-000/build_world")
-            assert store.is_closed(rollout)
-        log = tmp_path / "build-worlds" / "pilot" / "log.jsonl"
-        assert read_jsonl(log)[-1]["event"] == "world_gate"
-        return json.dumps(first)
+    log_path = tmp_path / "build-worlds" / "pilot" / "log.jsonl"
+    checked = []
+    task_calls = []
+    read_paths = set()
+    rerunning = False
 
     def nudge_in_session(messages, tools, endpoint):
         assert messages[-2] == {"role": "assistant", "content": "Saved."}
         assert "develop more distinct project notes" in messages[-1]["content"]
         return {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
 
-    llm = fake_llm([build, "Saved.", nudge_in_session, "Still saved.", draft_after_checkpoint, *checks, *repair])
+    def task_maker(messages, tools, endpoint):
+        with library.open("pilot-000") as store:
+            rollout, = store.rollouts("pilot-000/build_world")
+            assert store.is_closed(rollout)
+        prompt = messages[-1]["content"]
+        if prompt.startswith("Check whether this task"):
+            assert OPENING_SCENE in prompt and "said Ren" in prompt
+            issue = "state" if failure == "implausible" and not checked else "none"
+            checked.append(issue)
+            return json.dumps({"issue": issue, "reason": "Check the state of the stage door."})
+        task_calls.append(messages)
+        assert {t["name"] for t in tools} == {"ls", "read", "grep", "checkpoint_summary"}
+        assert read_jsonl(log_path)[-1]["event"] in {"world_gate", "dropped"}
+        assert not any("Still saved." in m["content"] for m in messages)
+        if checked:
+            assert all("Rejected landmark" not in m["content"] for m in messages)
+        assert messages[0] == {
+            "role": "system",
+            "content": f"You are the Task Maker for pilot-000 at checkpoint {rollout}.\n\nRead the current playbill.",
+        }
+        tail = next(m["content"] for m in reversed(messages)
+                    if m["role"] == "user" and m["content"].startswith("Seed Card:"))
+        card = re.search(r"action=(\w+), scope=(\w+)", tail)
+        assert card is not None
+        action, scope = card.groups()
+        if failure == "rerun" and action == "brainstorm" and not rerunning:
+            return "Not JSON."
+        if failure == "malformed" and len(task_calls) == 1:
+            return "Not JSON."
+        # Deliberately draft before reading: the validator needs the bound file, not any file.
+        if "Call read()" in prompt:
+            paths = re.search(r"Target path\(s\): (.+)\.", tail)
+            needed = paths[1].split(", ") if paths else [OPENING_SCENE]
+            read_paths.update(needed)
+            return {"tool_calls": [{"name": "read", "arguments": {"path": path}} for path in needed]}
+        title = "Rejected landmark" if failure == "implausible" and not checked else f"Stage door {len(checked) + 1}"
+        request = "Could you set up the moment Ren calls for help?"
+        if scope == "what_if":
+            request += " Save the alternate take in `branches/stage-door.md`."
+        return json.dumps({
+            "title": title, "tags": ["setup"], "request": request,
+            "actors": [{"id": "author", "cast": "scripted", "name": "Author"},
+                       {"id": "writer", "cast": "subject", "name": "Writer"}],
+            "max_turns": 4,
+        })
+
+    llm = fake_llm([build, "Saved.", nudge_in_session, "Still saved.", *([task_maker] * 35)])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
     for module in (propose, plausibility):
         monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
     export = tmp_path / "rows.jsonl"
+    sft = tmp_path / "sft.jsonl"
+    skills = tmp_path / "task-skill.md"
+    skills.write_text("Read the current playbill.")
     args = ["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "pilot", "--library", str(tmp_path),
-            "--propose", "--export-jsonl", str(export), "--export-sft", str(tmp_path / "sft.jsonl")]
+            "--propose", "--propose-skills", str(skills), "--export-jsonl", str(export), "--export-sft", str(sft),
+            "--no-web-search", "--seed", "3"]
     assert main(args) == 0
-    first_turn, _, _, last_build_request, second_turn, *later = llm.requests
-    prefix = [*last_build_request["messages"], {"role": "assistant", "content": "Still saved."}]
-    assert second_turn["messages"][:-1] == prefix
-    assert second_turn["messages"][-1]["role"] == "user"
-    assert all(k in second_turn["messages"][-1]["content"] for k in propose.KINDS)
-    assert "pressure:" in second_turn["messages"][-1]["content"]
-    assert second_turn["tools"] == first_turn["tools"]
-    assert first_turn["max_tokens"] == second_turn["max_tokens"] == 65536
-    if failure:
-        follow_up, = [r for r in later if r["messages"][:len(prefix)] == prefix]
-        assert follow_up["messages"][:-1] == [*second_turn["messages"],
-                                              {"role": "assistant", "content": json.dumps(first)}]
-        assert kind in follow_up["messages"][-1]["content"]
-        assert all(k not in follow_up["messages"][-1]["content"] for k in propose.KINDS if k != kind)
-
+    assert checked.count("state") == (failure == "implausible")
+    assert {OPENING_SCENE, "kb/world.md"} <= read_paths
     if failure == "rerun":
-        assert {r["kind"] for r in read_jsonl(export)} == {"build_world", "roleplay", "repair_story"}
-        log = read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
-        partial, = [row for row in log if row["event"] == "propose_partial"]
-        assert partial["saved"] == 2 and partial["expected"] == 3
+        partial, = [row for row in read_jsonl(log_path) if row["event"] == "propose_partial"]
+        assert partial["saved"] == 3 and partial["expected"] == 4
         llm.requests.clear()
-        llm.replies.extend([
-            {"tool_calls": [{"name": "read", "arguments": {"path": OPENING_SCENE}}]}, "They are on stage.",
-            json.dumps(drafts[kind]), accepted,
-        ])
-        gm_endpoint = "or-qwen3.8-27b"
-        assert main([*args, "--propose-endpoint", gm_endpoint]) == 0
-        assert len(llm.requests) == 4  # inspect, draft only the missing slot, check
-        assert {request["endpoint"] for request in llm.requests} == {gm_endpoint}
-    assert {r["kind"] for r in read_jsonl(export)} == {"build_world", *propose.KINDS}
-    start = read_jsonl(export)[0]
-    assert start["payload"]["skills"] == []
-    assert start["payload"]["prime"]["mode"] == "original"
-    gate, = [e for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
-             if e["event"] == "world_gate" and not e["skipped"]]
+        rerunning = True
+        assert main([*args, "--propose-endpoint", task_endpoint]) == 0
+        assert len(llm.requests) == 4  # target read retry, tool call, redraft, plausibility check
+        assert {request["endpoint"] for request in llm.requests} == {task_endpoint}
+    rows = read_jsonl(export)
+    assert [row["task_id"] for row in rows] == [
+        "pilot-000/build_world", *(f"pilot-000/proposed-{i}" for i in range(1, 5))
+    ]
+    assert rows[0]["payload"]["skills"] == []
+    assert rows[0]["payload"]["prime"]["mode"] == "original"
+    gate, = [e for e in read_jsonl(log_path) if e["event"] == "world_gate" and not e["skipped"]]
     assert gate["nudged"] and not gate["passed"] and not gate["checks"]["sections"]
-    assert read_jsonl(tmp_path / "sft.jsonl") == []
-    with Library(tmp_path).open("pilot-000") as store:
+    assert read_jsonl(sft) == []
+    with library.open("pilot-000") as store:
         rollout, = store.rollouts("pilot-000/build_world")
         ep = store.load(rollout)
         assert len(ep.calls) == 4 and sum(e.kind == "deliver" for e in ep.events) == 2
-        for row in read_jsonl(export)[1:]:
+        for row in rows[1:]:
             assert store.chain(row["task_id"])[-2] == ep.seg
             saved = store.load(row["task_id"])
-            assert saved.state["task"] == row
-            assert saved.files == ep.files and not saved.calls
+            assert saved.state["task"] == row and saved.files == ep.files and not saved.calls
+            assert row["payload"]["seed"]
+            assert not saved.state["actor_names"]
     llm.requests.clear()
     assert main(args) == 0
-    assert not llm.requests and len(read_jsonl(export)) == 4
-    assert all(e["nudged"] for e in read_jsonl(tmp_path / "build-worlds" / "pilot" / "log.jsonl")
-               if e["event"] == "world_gate")
+    assert not llm.requests and read_jsonl(export) == rows
 
 
 def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake_llm, monkeypatch, search_server):

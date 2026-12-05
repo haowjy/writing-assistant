@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from writing_assistant.gm.propose import ATTEMPTS, KINDS
+from writing_assistant.gm.propose import ATTEMPTS
 from writing_assistant.gm.seed import brief
 from writing_assistant.gm.taxonomy import (SOURCES, Work, discovered, draws, list_name_cultures, name_index, on_disk,
                                            paths, search_names, world_prime)
@@ -86,7 +86,7 @@ def roll(q: dict[str, list[str]]) -> dict:
         command += ["--synopsis", premise.synopsis] if premise.synopsis else []
         command += ["--premise-tags", ",".join(premise_tags)] if premise_tags else []
     # As `propose --seed` draws them: kinds shuffled, `ATTEMPTS` hints per situation, one per draft.
-    kinds = list(KINDS)
+    kinds = ["roleplay", "advance_scene", "repair_story"]
     random.Random(seed).shuffle(kinds)
     situations = [{"kind": f"{kind} · draft {i % ATTEMPTS + 1}", "hints": hint}
                   for i, (kind, hint) in enumerate(draws(kinds, len(kinds), seed, attempts=ATTEMPTS))]

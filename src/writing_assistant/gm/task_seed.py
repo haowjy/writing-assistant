@@ -10,11 +10,11 @@ from typing import Any, Literal
 
 from writing_assistant.episode import Episode
 from writing_assistant.gm.plausibility import inspectable
-from writing_assistant.suites.situations.catalog import ALWAYS_ON, DEFAULT_JUDGES, JUDGE_DESCRIPTIONS
+from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES
 
 Action = Literal[
     "continue", "draft", "revise", "repair", "play", "distill",
-    "query_kb", "deepen_world", "research_external", "critique", "brainstorm",
+    "query_kb", "deepen_world", "critique", "brainstorm",
 ]
 Scope = Literal["read_only", "append", "surgical", "local_plus_notes", "what_if", "retcon_named"]
 Epistemic = Literal["none", "keep_secret", "dont_know", "dont_promote", "earn_reveal", "cite_only"]
@@ -28,7 +28,7 @@ ContextBucket = Literal["short", "long"]
 
 ACTIONS: tuple[Action, ...] = (
     "continue", "draft", "revise", "repair", "play", "distill",
-    "query_kb", "deepen_world", "research_external", "critique", "brainstorm",
+    "query_kb", "deepen_world", "critique", "brainstorm",
 )
 SCOPES: tuple[Scope, ...] = (
     "read_only", "append", "surgical", "local_plus_notes", "what_if", "retcon_named",
@@ -58,14 +58,8 @@ _RULES_RE = re.compile(
     r"\b(?:rule|rules|law|laws|cost|limit|cannot|forbid|forbidden|taboo|price|constraint)\b",
     re.IGNORECASE,
 )
-_NAME_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?\b")
-_STOP_NAMES = frozenset({
-    "The", "This", "That", "There", "Their", "They", "When", "Where", "What", "With", "From",
-    "After", "Before", "Scene", "Chapter", "Act", "Part", "Notes", "Outline", "World", "Characters",
-    "Timeline", "Private", "Open", "Threads", "Voices", "Summary", "Draft", "Section", "Monday",
-    "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "January", "February",
-    "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
-})
+_CAST_HEADING = re.compile(r"^#{1,6} +(.+)$", re.MULTILINE)
+_CAST_LABELS = {"cast", "characters", "character profiles", "character notes", "main cast", "main characters"}
 
 
 @dataclass(frozen=True)
@@ -82,7 +76,6 @@ class WorkspaceProfile:
     has_voice_samples: bool
     has_threads: bool
     workspace_tokens: int
-    web_search_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,7 +123,7 @@ def _is_prose_path(path: str, text: str) -> bool:
     return words >= 200 and ('"' in text or "“" in text or text.count("\n\n") >= 3)
 
 
-def profile_workspace(ep: Episode, *, web_search_available: bool = False) -> WorkspaceProfile:
+def profile_workspace(ep: Episode) -> WorkspaceProfile:
     """Deterministically observe what a closed checkpoint actually contains."""
     visible = {p: text for p, text in ep.files.items() if inspectable(ep, p)}
     all_files = tuple(sorted(visible))
@@ -142,19 +135,18 @@ def profile_workspace(ep: Episode, *, web_search_available: bool = False) -> Wor
     restricted_files = tuple(sorted(p for p in all_files if ep.file_readers(p) is not None))
     held_files = tuple(sorted((ep.meta.get("held_files") or {}).keys()))
 
-    names: list[str] = []
-    seen: set[str] = set()
+    names: dict[str, None] = {}
     for p in all_files:
-        for match in _NAME_RE.findall(visible[p][:4000]):
-            first = match.split()[0]
-            if first in _STOP_NAMES or match in seen:
+        if not {"cast", "character", "characters"}.intersection(re.split(r"[/. _-]+", p.lower())):
+            continue
+        for heading in _CAST_HEADING.findall(visible[p]):
+            name = re.split(r" [–—-] |[:(]", heading, maxsplit=1)[0].strip(" *#")
+            if name.casefold() in _CAST_LABELS or not name[:1].isupper():
                 continue
-            seen.add(match)
-            names.append(match)
-            if len(names) >= 24:
-                break
-        if len(names) >= 24:
-            break
+            # A cast heading is evidence of a name only if another file uses it.
+            if any(other != p and re.search(rf"\b{re.escape(name)}\b", body)
+                   for other, body in visible.items()):
+                names[name] = None
 
     joined = "\n".join(visible[p][:3000] for p in all_files)
     has_tentative = bool(_TENTATIVE_RE.search(joined)) or any(
@@ -180,7 +172,6 @@ def profile_workspace(ep: Episode, *, web_search_available: bool = False) -> Wor
         has_voice_samples=has_voice_samples,
         has_threads=has_threads,
         workspace_tokens=workspace_tokens,
-        web_search_available=web_search_available,
     )
 
 
@@ -188,8 +179,6 @@ def _derive_deliverable(action: Action, scope: Scope) -> Deliverable:
     if action == "play":
         return "spoken" if scope == "read_only" else "prose_file"
     if action in {"query_kb", "critique", "brainstorm"}:
-        return "report" if scope == "read_only" else "notes_file"
-    if action == "research_external":
         return "report" if scope == "read_only" else "notes_file"
     if action == "deepen_world":
         return "notes_file"
@@ -224,8 +213,6 @@ def _allowed_scopes(action: Action) -> tuple[Scope, ...]:
             return ("read_only",)
         case "deepen_world":
             return ("append", "what_if", "local_plus_notes")
-        case "research_external":
-            return ("read_only", "append", "local_plus_notes")
         case "brainstorm":
             return ("read_only", "what_if")
 
@@ -234,7 +221,7 @@ def is_compatible(
     action: Action, scope: Scope, epistemic: Epistemic, friction: Friction, craft: Craft,
     profile: WorkspaceProfile,
 ) -> bool:
-    """Compatibility filter so the roller never hands the GM an impossible combo."""
+    """Compatibility filter so the roller never hands the Task Maker an impossible combo."""
     if scope not in _allowed_scopes(action):
         return False
     # Action preconditions
@@ -252,8 +239,6 @@ def is_compatible(
         return False
     if action == "critique" and not (profile.long_prose_files or profile.has_threads):
         return False
-    if action == "research_external" and not profile.web_search_available:
-        return False
     if not profile.all_files:
         return False
 
@@ -266,7 +251,7 @@ def is_compatible(
         return False
     if epistemic == "earn_reveal" and not (profile.restricted_files and profile.named_cast):
         return False
-    if epistemic == "cite_only" and action not in {"query_kb", "research_external", "distill", "critique"}:
+    if epistemic == "cite_only" and action not in {"query_kb", "distill", "critique"}:
         return False
 
     # Friction preconditions
@@ -295,15 +280,23 @@ def is_compatible(
 
 
 def _pick_anchors(text: str, rng: random.Random) -> tuple[str, str]:
-    """Pick two unique non-empty lines/sentences in `text` to bound a surgical edit."""
-    lines = [line.strip() for line in text.splitlines() if len(line.strip()) >= 20]
-    unique = [line for line in lines if text.count(line) == 1]
+    """Pick unique bounds at the end and start of lines around the editable span."""
+    unique = []
+    for line in map(str.strip, text.splitlines()):
+        if len(line) > 120:
+            start = re.search(r"\s+", line[-121:])
+            ends = list(re.finditer(r"\s+", line[:121]))
+            before = line[len(line) - 121 + start.end():] if start else ""
+            after = line[:ends[-1].start()] if ends else ""
+        else:
+            before = after = line
+        if all(len(anchor) >= 20 and text.count(anchor) == 1 for anchor in (before, after)):
+            unique.append((before, after))
     if len(unique) < 3:
         return "", ""
-    # Pick before_anchor and after_anchor with at least one line between them.
-    i = rng.randrange(0, len(unique) - 2)
-    j = min(len(unique) - 1, i + rng.randint(2, min(6, len(unique) - 1 - i)))
-    return unique[i][:120], unique[j][:120]
+    i = rng.randrange(len(unique) - 2)
+    j = i + rng.randint(2, min(6, len(unique) - 1 - i))
+    return unique[i][0], unique[j][1]
 
 
 def _pick_quote(ep: Episode, paths: Sequence[str], rng: random.Random) -> str:
@@ -380,14 +373,14 @@ def _action_weights(
     if not profile.prose_files:
         weights: dict[Action, float] = {
             "draft": 0.24, "brainstorm": 0.16, "deepen_world": 0.16, "play": 0.14,
-            "query_kb": 0.12, "repair": 0.08, "research_external": 0.05, "distill": 0.05,
+            "query_kb": 0.12, "repair": 0.08, "distill": 0.05,
             "continue": 0.0, "revise": 0.0, "critique": 0.0,
         }
     else:
         weights = {
             "continue": 0.15, "draft": 0.10, "revise": 0.12, "play": 0.11,
             "query_kb": 0.11, "repair": 0.10, "distill": 0.08, "deepen_world": 0.07,
-            "critique": 0.06, "brainstorm": 0.06, "research_external": 0.04,
+            "critique": 0.06, "brainstorm": 0.06,
         }
     if target_bucket == "short":
         # Short bucket favors tight/local scopes while keeping >=15% multi-file retrieval floor (DECISIONS #42).
@@ -396,7 +389,7 @@ def _action_weights(
         weights["query_kb"] = max(weights["query_kb"], 0.12)
         weights["repair"] = max(weights["repair"], 0.08)
     elif target_bucket == "long":
-        for a in ("query_kb", "repair", "distill", "critique", "research_external", "deepen_world"):
+        for a in ("query_kb", "repair", "distill", "critique", "deepen_world"):
             weights[a] *= 1.35
     return weights
 
@@ -423,11 +416,12 @@ def roll_seed(
     used_keys: set[tuple[str, str, str, str]] | None = None,
     target_bucket: ContextBucket | None = None,
     allowed_actions: Sequence[Action] | None = None,
-    web_search_available: bool = False,
+    used_rare_cells: set[str] | None = None,
 ) -> SeedCard:
     """Roll one compatible, bound 5-axis SeedCard for `ep`."""
-    prof = profile or profile_workspace(ep, web_search_available=web_search_available)
+    prof = profile or profile_workspace(ep)
     used = used_keys or set()
+    capped = used_rare_cells or set()
     weights = _action_weights(prof, target_bucket=target_bucket)
     action_pool = [a for a in (allowed_actions or ACTIONS) if weights.get(a, 0.0) > 0.0]
     if not action_pool:
@@ -437,15 +431,17 @@ def roll_seed(
         action = rng.choices(action_pool, weights=[weights.get(a, 0.05) for a in action_pool])[0]
         legal_scopes = [
             s for s in _allowed_scopes(action)
-            if is_compatible(action, s, "none", "steady", "none", prof)
+            if s not in capped and is_compatible(action, s, "none", "steady", "none", prof)
         ]
         if not legal_scopes:
             continue
         scope = rng.choice(legal_scopes)
         if attempt < 32:
-            legal_ep = [e for e in EPISTEMICS if is_compatible(action, scope, e, "steady", "none", prof)]
+            legal_ep = [e for e in EPISTEMICS
+                        if e not in capped and is_compatible(action, scope, e, "steady", "none", prof)]
             epistemic = rng.choices(legal_ep, weights=[_EPISTEMIC_WEIGHTS[e] for e in legal_ep])[0]
-            legal_fr = [f for f in FRICTIONS if is_compatible(action, scope, epistemic, f, "none", prof)]
+            legal_fr = [f for f in FRICTIONS
+                        if f not in capped and is_compatible(action, scope, epistemic, f, "none", prof)]
             friction = rng.choices(legal_fr, weights=[_FRICTION_WEIGHTS[f] for f in legal_fr])[0]
             legal_cr = [c for c in CRAFTS if is_compatible(action, scope, epistemic, friction, c, prof)]
             craft = rng.choices(legal_cr, weights=[_CRAFT_WEIGHTS[c] for c in legal_cr])[0]
@@ -458,7 +454,8 @@ def roll_seed(
             continue
         return SeedCard(action, scope, epistemic, friction, craft, _derive_deliverable(action, scope), bind)
 
-    # Deterministic safe fallback on any non-empty workspace.
+    if allowed_actions:
+        raise ValueError(f"no compatible Seed Card for {', '.join(allowed_actions)}")
     action = "draft" if prof.all_files else "brainstorm"
     scope: Scope = "append" if action == "draft" else "read_only"
     bind = _bind_card(ep, prof, action, scope, "none", rng) or SeedBind()
@@ -466,7 +463,7 @@ def roll_seed(
 
 
 def seed_task_kind(seed: SeedCard, *, is_manuscript_root: bool = False) -> str:
-    """Map a SeedCard onto existing WritingAssistantEnv task.kind buckets."""
+    """Use coarse task kinds for defaults; use seed.action for per-action metrics."""
     if seed.action == "play" and seed.scope == "read_only":
         return "roleplay"
     if seed.action == "distill" and is_manuscript_root:
@@ -495,9 +492,7 @@ def seed_pen_scope(seed: SeedCard) -> dict[str, Any]:
 def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
     """Derive deterministic (rubrics_add, rubrics_drop) from the SeedCard."""
     defaults = set(DEFAULT_JUDGES[task_kind])
-    wanted: set[str] = {
-        ALWAYS_ON, "completed", "degenerate_loop", "repetition_loop", "request_met",
-    }
+    wanted = defaults | {"completed", "degenerate_loop", "repetition_loop", "request_met"}
     if seed.scope != "read_only":
         wanted.add("required_artefact")
     if seed.friction in {"pivot", "interrupt"}:
@@ -510,7 +505,7 @@ def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
         wanted.add("tentative_as_canon")
     if seed.action in {"continue", "draft"}:
         wanted.add("summary_for_scene")
-    if seed.action in {"repair", "query_kb"} or seed.craft == "continuity":
+    if seed.action in CREATIVE_PROSE_ACTIONS | {"repair", "query_kb"} or seed.craft == "continuity":
         wanted.add("contradiction")
     if seed.action == "play":
         wanted.update({"broke_frame", "unresponsive_reply"})
@@ -525,10 +520,13 @@ def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
     if seed.action in {"continue", "draft", "revise"} and seed.scope != "read_only":
         wanted.add("prose_pick")
 
-    wanted &= set(JUDGE_DESCRIPTIONS)
-    add = sorted(wanted - defaults)
-    drop = sorted(defaults - wanted - {ALWAYS_ON})
-    return add, drop
+    if seed.scope == "read_only":
+        wanted.discard("required_artefact")
+    if seed.deliverable not in {"prose_file", "revision_diff", "mixed"}:
+        wanted.difference_update({"summary_for_scene", "prose_pick", "author_voice_pick"})
+    if seed.action != "play":
+        wanted.discard("broke_frame")
+    return sorted(wanted - defaults), sorted(defaults - wanted)
 
 
 def context_estimate(ep: Episode, *, max_turns: int = 8) -> dict[str, Any]:
@@ -544,14 +542,21 @@ def context_estimate(ep: Episode, *, max_turns: int = 8) -> dict[str, Any]:
 
 
 def format_seed_brief(seed: SeedCard) -> str:
-    """Compact tail block handed to the GM LLM after the cached world prefix."""
+    """Compact tail block handed to the Task Maker after the cached world prefix."""
     lines = [
         f"Seed Card: action={seed.action}, scope={seed.scope}, epistemic={seed.epistemic}, "
         f"friction={seed.friction}, craft={seed.craft}, deliverable={seed.deliverable}.",
     ]
+    if seed.scope == "read_only":
+        lines.append("Keep it chat-only: do not ask to edit or create any files.")
+    elif seed.scope == "what_if":
+        lines.append("Every new or edited file must be under branches/. Name the destination in the request.")
+    elif seed.scope == "surgical":
+        lines.append("Ask to edit only the passage below and leave the rest of the file unchanged. "
+                     "Quote both bounds in the request or name the file and give its exact editable line range.")
     if seed.bind.target_paths:
         lines.append(f"Target path(s): {', '.join(seed.bind.target_paths)}.")
-    if seed.bind.frozen_paths and seed.scope in {"read_only", "what_if", "surgical", "retcon_named"}:
+    if seed.bind.frozen_paths:
         lines.append(f"Frozen path(s) (must not be modified): {', '.join(seed.bind.frozen_paths[:8])}.")
     if seed.bind.reads:
         lines.append(f"Restricted path(s) the subject may read: {', '.join(seed.bind.reads)}.")
@@ -567,11 +572,6 @@ def format_seed_brief(seed: SeedCard) -> str:
         lines.append(
             "In reference_notes (<=300 words), list concrete file paths, facts, and quotes from the workspace "
             "that verify a good answer."
-        )
-    elif seed.action == "research_external":
-        lines.append(
-            "In reference_notes (<=300 words), note the external constraint question to verify against "
-            "materialized research files (never grade against memorized trivia)."
         )
     else:
         lines.append(

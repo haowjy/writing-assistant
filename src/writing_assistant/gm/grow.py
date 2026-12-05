@@ -12,7 +12,7 @@ from pydantic_ai import Agent, ModelRetry, PromptedOutput
 
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import read_jsonl
-from writing_assistant.gm.propose import KINDS, MAX_TOKENS, changed_files, checkpoint, diffs, propose, transcript
+from writing_assistant.gm.propose import MAX_TOKENS, changed_files, checkpoint, diffs, propose, transcript
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log
 from writing_assistant.run.control import Settings, Work, play_groups
@@ -58,8 +58,6 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
         selected = {e["generation"]: e for e in events if e["event"] == "selected"}
         prepared = {e["generation"] for e in events if e["event"] == "situated"}
         rng = random.Random(seed)
-        kinds = list(KINDS)
-        rng.shuffle(kinds)
         try:
             for gen in range(1, generations + 1):
                 proposal_seed, choice_seed, situation_seed = (rng.randrange(2**31) for _ in range(3))
@@ -69,7 +67,7 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
                     print(f"Generation {gen} at {position.ep_id}: proposing {candidates} continuations", flush=True)
                     prefix = f"{world}/grow-{run}-{gen}"
                     rows = await propose(lib, world, position.ep_id, services, endpoint, candidates,
-                                         kinds=("advance_scene", "repair_story"), seed=proposal_seed, save=True,
+                                         actions=("continue", "draft", "repair"), seed=proposal_seed, save=True,
                                          slots=[f"{prefix}-candidate-{i+1}" for i in range(candidates)], continuation=True, grown=True)
                     if not rows:
                         raise Refused(f"generation {gen}: no plausible continuations at {position.ep_id}")
@@ -97,10 +95,8 @@ async def grow(lib: Library, world: str, at: str, services: Services, settings: 
                 print(f"Generation {gen}: {position.ep_id} — {pick['reason']} "
                       f"({', '.join(pick['candidates'][position.ep_id]['changed'])})", flush=True)
                 if situations_per_gen and gen not in prepared:
-                    i = ((gen - 1) * situations_per_gen) % len(kinds)
-                    batch_kinds = (kinds[i:] + kinds[:i])[:situations_per_gen]
                     rows = await propose(lib, world, position.ep_id, services, endpoint, situations_per_gen,
-                                         kinds=batch_kinds, seed=situation_seed, save=True, grown=True, slots=[
+                                         seed=situation_seed, save=True, grown=True, slots=[
                                              f"{world}/grow-{run}-{gen}-situation-{j+1}" for j in range(situations_per_gen)])
                     log("situated", generation=gen, position=position.ep_id, situations=[r.task_id for r in rows])
                     for r in rows:

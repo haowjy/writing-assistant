@@ -67,9 +67,6 @@ _ROLE_BRIEFS: dict[str, tuple[str, ...]] = {
         "Explore concrete what-if options with the author without altering committed canon.",
     ),
 }
-# Kept for backwards compatibility with callers/tests referencing these names.
-BUILD_BRIEFS = ("", *_MINIMAL_BRIEFS, *_ROLE_BRIEFS["build_world"])
-REBUILD_BRIEFS = ("", *_MINIMAL_BRIEFS, *_ROLE_BRIEFS["rebuild_kb"])
 BUILD_REQUEST = (
     "Help me turn this premise into a story project. Develop the setting, characters, open threads, "
     "and working outline, and write an opening scene. Save the work so we can pick it up together."

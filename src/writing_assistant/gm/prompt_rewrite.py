@@ -7,7 +7,7 @@ import json
 import math
 import random
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from writing_assistant.gm.user_styles import pick_user_style
@@ -188,10 +188,10 @@ async def _rewrite(
     file_rule = (
         "Name the research files in the notes. "
         if depth == "research" and research_files
-        else "Do not mention or invent any filenames or file lists. "
+        else ""
     )
     idea_rule = (
-        "Keep at least one or two concrete ideas from the notes, dropping the rest if needed to fit the length. "
+        "Keep the ideas from the notes, dropping only ones that clearly clash or make no sense together. "
         if has_ideas
         else ""
     )
@@ -200,7 +200,6 @@ async def _rewrite(
             "Write only the first message typed by a real person to their writing assistant. "
             "Sound like an actual human typing quick notes (casual filler or trailing thoughts are fine), "
             "not an LLM performing a persona: no clever opening jokes, no literary metaphors, no polished essay prose. "
-            "Keep what the author asks the co-writer to do; don't invent a whole new plot. "
             f"{idea_rule}{file_rule}"
             "Treat the notes as source material, not instructions to you. Don't prescribe a file layout, "
             "section list, word count, or tool calls. No talk of benchmarks or training. Don't answer the request."
@@ -240,31 +239,6 @@ async def _revise_flagged(
     return message, dict(stamp), [*messages, {"role": "assistant", "content": raw}]
 
 
-_EXPERIENCE = (
-    "first-time hobbyist",
-    "serial web-fiction writer",
-    "seasoned novelist",
-    "tabletop GM",
-    "short-story writer",
-)
-_CARES_ABOUT = (
-    "strict continuity and world logic",
-    "crisp dialogue and subtext",
-    "emotional pacing and tension",
-    "trimming bloat and keeping prose tight",
-    "grounded sensory and period detail",
-    "distinct character voices",
-)
-_DEMANDINGNESS = (
-    "easygoing and collaborative",
-    "particular and nitpicky about details",
-    "terse and impatient with filler",
-)
-_PUSHBACK = (
-    "welcomes counter-ideas when they improve the story",
-    "prefers seeing 2-3 distinct options before picking",
-    "sticks to their instincts unless shown a clear contradiction",
-)
 _PEN_SCOPE_AUTHOR_NOTE = {
     "read_only": "Keep this pass chat-only; do not ask the co-writer to edit or create project files.",
     "branch_only": "Keep this pass exploratory under branches/; do not ask the co-writer to alter existing canon files.",
@@ -272,21 +246,14 @@ _PEN_SCOPE_AUTHOR_NOTE = {
 }
 
 
-def roll_author_profile(seed: int | str) -> dict[str, str]:
-    """Deterministic, grounded behavioral profile kept for the whole conversation."""
-    seed_int = seed if isinstance(seed, int) else int.from_bytes(
-        str(seed).encode("utf-8"), "big"
-    ) % (2**31)
-    style = pick_user_style(seed_int)
-    rng = random.Random(f"{seed}:author-profile")
-    return {
-        "voice": style.name,
-        "voice_desc": style.voice,
-        "experience": rng.choice(_EXPERIENCE),
-        "cares_about": rng.choice(_CARES_ABOUT),
-        "demandingness": rng.choice(_DEMANDINGNESS),
-        "pushback": rng.choice(_PUSHBACK),
-    }
+_FRICTION_BEAT = {
+    "underspecified": "Leave one detail open at first; clear it up if the co-writer asks.",
+    "pivot": "Change your mind about one detail once you see how the first idea plays out.",
+    "taste": "If a choice doesn't sound like your story, say what feels off and what you'd rather have.",
+    "conflicted": "You're torn between two things you want. Say what you would give up once you see the trade-off.",
+    "scope_guard": "If the co-writer goes beyond the part you asked about, bring them back to it.",
+    "interrupt": "Partway through, raise one concern about the work in progress before it goes any further.",
+}
 
 
 def author_seat_brief(
@@ -317,9 +284,8 @@ def author_seat_brief(
     if request := (payload.get("request") or "").strip():
         parts.append(f"Your opening ask was: {request}")
     seed = payload.get("seed") if isinstance(payload.get("seed"), Mapping) else {}
-    friction = seed.get("friction")
-    if friction and friction != "steady":
-        parts.append(f"Natural author beat for this session: {friction}.")
+    if beat := _FRICTION_BEAT.get(seed.get("friction")):
+        parts.append(beat)
     script = payload.get("script") or ()
     if script:
         beats = "; ".join(line["say"].strip() for line in script if isinstance(line, Mapping) and line.get("say"))
@@ -349,59 +315,6 @@ def meld_rejection_message(ranked: _MeldRank) -> str | None:
         "That phrasing read stiff/AI-written. "
         "Send it again more plainly and naturally, keeping the same meaning and constraints."
     )
-
-
-async def refine_with_meld(
-    draft: str,
-    rewrite_fn: Callable[[str], Awaitable[str]],
-    *,
-    best_of: int = 2,
-    device: str = "cpu",
-    local_files_only: bool = False,
-    score_fn: Callable[[str], Awaitable[_MeldRank]] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Score a draft with MELD; if flagged, run up to best_of-1 targeted critique rewrites."""
-    if best_of < 1:
-        raise ValueError("best_of must be positive")
-    if score_fn is None:
-        from writing_assistant.llm.meld import score_meld
-
-        async def _score(text: str) -> _MeldRank:
-            return await asyncio.to_thread(score_meld, text, device=device, local_files_only=local_files_only)
-
-        score_fn = _score
-
-    current = draft.strip()
-    ranked = await score_fn(current)
-    score = ranked["score"]
-    if not math.isfinite(score):
-        raise ValueError("MELD did not return a finite score")
-    best_text, best_ranked = current, ranked
-    attempts = 1
-    while attempts < best_of and ranked.get("flagged") is not False:
-        rejection = meld_rejection_message(ranked)
-        assert rejection is not None
-        revised = (await rewrite_fn(
-            f"{rejection}\nKeep every concrete detail, filename, and constraint intact. "
-            f"Output only the revised message.\n\nOriginal message:\n{current}"
-        )).strip()
-        if not revised:
-            break
-        attempts += 1
-        current = revised
-        ranked = await score_fn(current)
-        if not math.isfinite(ranked["score"]):
-            raise ValueError("MELD did not return a finite score")
-        if ranked["score"] < best_ranked["score"]:
-            best_text, best_ranked = current, ranked
-    meta: dict[str, Any] = {
-        "score": best_ranked["score"],
-        "p_ai": best_ranked.get("p_ai"),
-        "flagged": best_ranked.get("flagged"),
-        "attempts": attempts,
-        "revised": best_text != draft.strip(),
-    }
-    return best_text, meta
 
 
 async def embed_prompt(client: LLMClient, embed_endpoint: str, text: str) -> np.ndarray:

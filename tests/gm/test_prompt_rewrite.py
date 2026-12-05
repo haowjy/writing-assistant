@@ -51,7 +51,7 @@ def test_idea_primes_always_seed_at_least_one_facet_and_mixed_inspirations():
     assert {bool(p["inspirations"]) for p in primes} == {False, True}
     draws = [p["facets"] for p in primes]
     assert min(map(len, draws)) == 1 and max(map(len, draws)) == 6
-    assert any(p["culture"] for p in primes) and any(not p["culture"] for p in primes)
+    assert all(p["culture"] is None for p in primes)
     assert all(len({f["term"].casefold() for f in draw}) == len(draw) for draw in draws)
     assert any(len({f["facet"] for f in draw}) < len(draw) for draw in draws)
     assert any({"culture", "myth or folklore", "fictional tradition"} <= {f["facet"] for f in draw} for draw in draws)

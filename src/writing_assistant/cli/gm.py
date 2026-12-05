@@ -15,7 +15,7 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.gm.batch_build import build_worlds
 from writing_assistant.gm.grow import grow
-from writing_assistant.gm.propose import KINDS, propose
+from writing_assistant.gm.propose import propose
 from writing_assistant.gm.seed import SEED_SPLITS, seed_world
 from writing_assistant.gm.taxonomy import MODES, Work, read_works
 from writing_assistant.llm.client import AccountError
@@ -63,12 +63,15 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
                    help="export completed open-weight build traces that passed the gate")
     b.add_argument("--inspire-file", type=Path, metavar="JSONL", help="reference works in seed-world's JSONL format")
     b.add_argument("--skills", type=Path, action="append", default=[],
-                   help="Markdown file or directory of Markdown files to append to the builder brief (repeatable)")
+                   help="Markdown file or directory of Markdown files for the offline World Maker (repeatable)")
     b.add_argument("--web-search", action=argparse.BooleanOptionalAction, default=True,
-                   help="let the world builder search and read public references (default: on)")
-    b.add_argument("--propose", action="store_true", help="save one situation of each kind on each completed world")
+                   help="let the World Maker search and read public references (default: on)")
+    b.add_argument("--propose", action="store_true", help="save Seed Card situations on each completed world")
     b.add_argument("--propose-endpoint", metavar="ENDPOINT",
-                   help="propose from the saved build using this chat endpoint (implies --propose)")
+                   help="Task Maker endpoint (implies --propose; default: World Maker endpoint)")
+    b.add_argument("--propose-count", type=int, default=4, help="situations per completed world (default: 4)")
+    b.add_argument("--propose-skills", type=Path, action="append", default=[],
+                   help="Markdown file or directory for the Task Maker (repeatable)")
     b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
@@ -78,11 +81,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         parser.add_argument("--endpoint", required=True, metavar="EP")
         parser.add_argument("--seed", type=int, default=0)
     p.add_argument("--count", required=True, type=int)
-    p.add_argument("--kinds", nargs="+", choices=KINDS, default=KINDS)
-    p.add_argument("--seed-cards", action="store_true",
-                   help="roll orthogonal 5-axis Seed Cards instead of fixed KINDS rotation")
-    p.add_argument("--target-bucket", choices=("short", "long"), default=None,
-                   help="with --seed-cards, bias rolled actions toward short (<=14k) or long (14k-28k) context")
+    p.add_argument("--target-bucket", choices=("short", "long"),
+                   help="bias which actions are rolled; the stored bucket is still estimated from the world and turns")
     p.add_argument("--skills", type=Path, action="append", default=[],
                    help="Markdown file or directory of Markdown files for the task maker (repeatable; optional resources/<action>.md)")
     p.add_argument("--out", type=Path, help="append task rows to this JSONL file instead of stdout")
@@ -112,7 +112,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
                 meld_best_of=args.meld_best_of,
                 web_search=args.web_search, propose_situations=args.propose, propose_endpoint=args.propose_endpoint,
-                export_jsonl=args.export_jsonl,
+                propose_count=args.propose_count, propose_skills=args.propose_skills, export_jsonl=args.export_jsonl,
             )
             return int(bool(failures))
         if args.cmd == "seed-world":
@@ -130,8 +130,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
                        situations_per_gen=args.situations_per_gen, seed=args.seed)
         else:
             rows = await propose(lib, args.world, args.at, services, args.endpoint, args.count,
-                                 kinds=args.kinds, seed=args.seed, save=args.situate,
-                                 use_seed_cards=args.seed_cards, target_bucket=args.target_bucket,
+                                 seed=args.seed, save=args.situate, target_bucket=args.target_bucket,
                                  skills=args.skills)
             if args.out is not None:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
