@@ -24,8 +24,22 @@ from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
 from writing_assistant.gm.plausibility import inspectable, rejection
+from writing_assistant.gm.prompt_rewrite import roll_author_profile
+from writing_assistant.gm.task_seed import (
+    Action,
+    ContextBucket,
+    SeedCard,
+    context_estimate,
+    format_seed_brief,
+    profile_workspace,
+    roll_seed,
+    seed_judges,
+    seed_pen_scope,
+    seed_task_kind,
+)
 from writing_assistant.gm.taxonomy import draws, roll_inspiration
 from writing_assistant.harness import FollowUp
+from writing_assistant.llm.agent import traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log, situate
@@ -56,6 +70,10 @@ _PLAYABLE = (
     "that do not apply. Never drop addressed_to_grader. Write 1–3 concrete yes/no questions in request_met "
     "that can be answered from the result and check the specific request.\n"
     "Judge catalog:\n" + "\n".join(f"{name}: {description}" for name, description in JUDGE_DESCRIPTIONS.items())
+)
+_GM_COMPACT_SUMMARY = (
+    "Summarize the world's established facts, open tensions, cast knowledge, and situations already proposed. "
+    "Earlier turns remain recoverable via history_lookup."
 )
 _WRITES = {"write", "edit"}
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -96,6 +114,10 @@ class _Draft(_DraftModel):
     rubrics_add: list[str] = Field(default_factory=list)
     rubrics_drop: list[str] = Field(default_factory=list)
     request_met: list[_Text] = Field(default_factory=list, max_length=3)
+    reference_notes: _Text | None = Field(
+        default=None,
+        description="Concise judge guidance (<=300 words): verified quotes/paths for grounded tasks, or constraints-only for open creative tasks.",
+    )
 
 
 def checkpoint(lib: Library, world: str, at: str, services: Services, *endpoints: str) -> Episode:
@@ -145,8 +167,11 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
                 "recent_turns": transcript(at, last=8),
                 "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items() if inspectable(at, p)}, view.files)}
 
-    agent = Agent(build_model(client, endpoint, seed=seed), retries=2,
+    model = build_model(client, endpoint, seed=seed)
+    agent = Agent(model, retries=2,
                   toolsets=[MCPToolset(tool_server(view, "gm", lambda *_: (checkpoint_summary,)))],
+                  capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
+                                                  summary_instructions=_GM_COMPACT_SUMMARY)],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     @agent.output_validator
@@ -163,7 +188,10 @@ async def _inspect(at: Episode, client: LLMClient, endpoint: str, seed: int) -> 
     return result.output
 
 
-def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool, tags: list[str]) -> Task:
+def _task(
+    world: str, kind: str, at: Episode, draft: _Draft, name: str, continuation: bool, tags: list[str],
+    *, seed_card: SeedCard | None = None,
+) -> Task:
     actors = {spec.id: spec for spec in draft.actors}
     if len(actors) != len(draft.actors):
         raise ValueError("actor IDs must be distinct")
@@ -213,21 +241,34 @@ def _task(world: str, kind: str, at: Episode, draft: _Draft, name: str, continua
         elif not any("write" in tools for tools in offered):
             raise ValueError("a new save_to file needs a subject with write")
     payload = draft.model_dump(
-        exclude_none=True, exclude={"actors", "save_to", "rubrics_add", "rubrics_drop", "request_met"},
+        exclude_none=True, exclude={"actors", "save_to", "rubrics_add", "rubrics_drop", "request_met", "reference_notes"},
     ) | {
         "actors": {k: spec.model_dump(exclude_none=True, exclude={"id"}) for k, spec in actors.items()},
         "opening": opening,
         "source_group": world,
         "tags": list(dict.fromkeys([*tags, *(t for t in draft.tags if t not in {"seeded", "grown"})])),
+        "author_profile": roll_author_profile(name),
+        "context_estimate": context_estimate(at, max_turns=draft.max_turns),
     }
-    for key, names in (
-        ("rubrics_add", draft.rubrics_add),
-        ("rubrics_drop", (name for name in draft.rubrics_drop if name != ALWAYS_ON)),
-    ):
-        if valid := list(dict.fromkeys(name for name in names if name in JUDGE_DESCRIPTIONS)):
-            payload[key] = valid
+    if seed_card is not None:
+        add_judges, drop_judges = seed_judges(seed_card, kind)
+        if add_judges:
+            payload["rubrics_add"] = add_judges
+        if drop_judges:
+            payload["rubrics_drop"] = drop_judges
+        payload["seed"] = seed_card.to_dict()
+        payload["pen_scope"] = seed_pen_scope(seed_card)
+    else:
+        for key, names in (
+            ("rubrics_add", draft.rubrics_add),
+            ("rubrics_drop", (name for name in draft.rubrics_drop if name != ALWAYS_ON)),
+        ):
+            if valid := list(dict.fromkeys(name for name in names if name in JUDGE_DESCRIPTIONS)):
+                payload[key] = valid
     if draft.request_met:
         payload["request_met"] = draft.request_met
+    if draft.reference_notes:
+        payload["reference_notes"] = draft.reference_notes
     if draft.save_to and path not in payload["request"]:
         payload["request"] += f" Save the result in `{path}` before replying."
     row = Task(name, "situations", kind, at.split, list(at.state.get("work_ids", [])), payload)
@@ -247,7 +288,9 @@ def _name(world: str, title: str, used: set[str]) -> str:
 
 async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
                   kinds: Sequence[str] = KINDS, seed: int = 0, save: bool = False,
-                  slots: Sequence[str] | None = None, continuation: bool = False, grown: bool = False) -> list[Task]:
+                  slots: Sequence[str] | None = None, continuation: bool = False, grown: bool = False,
+                  use_seed_cards: bool = False, target_bucket: ContextBucket | None = None,
+                  actions: Sequence[Action] | None = None, web_search_available: bool = False) -> list[Task]:
     """Return typed rows. With saved slots, reuse each already situated row on restart."""
     kinds = list(dict.fromkeys(kinds))
     if count < 1 or not kinds or set(kinds) - set(KINDS):
@@ -268,10 +311,12 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
     log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
     rng = random.Random(seed)
     prompts = draws(kinds, count, seed, attempts=ATTEMPTS)
+    profile = profile_workspace(ep, web_search_available=web_search_available) if use_seed_cards else None
+    used_seed_keys: set[tuple[str, str, str, str]] = set()
+    is_manuscript_root = root.meta.get("initial_state") == "story"
     rows = []
     context = None
     for i in range(count):
-        kind = kinds[i % len(kinds)]
         slot = slots[i] if slots else None
         hints = list(islice(prompts, ATTEMPTS))
         if slot in saved:
@@ -279,11 +324,20 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
             continue
         if context is None:
             context = await _inspect(ep, services.llm, endpoint, rng.randrange(2**31))
+        card: SeedCard | None = None
+        if use_seed_cards:
+            card = roll_seed(
+                ep, rng, profile=profile, used_keys=used_seed_keys, target_bucket=target_bucket,
+                allowed_actions=actions, web_search_available=web_search_available,
+            )
+            kind = seed_task_kind(card, is_manuscript_root=is_manuscript_root)
+        else:
+            kind = kinds[i % len(kinds)]
         for j, (_, hint) in enumerate(hints):
             attempt = i * ATTEMPTS + j
             try:
                 row = await _generate(services.llm, endpoint, ep, world, kind, hint, context,
-                                      seed, attempt, used, slot, continuation, tags)
+                                      seed, attempt, used, slot, continuation, tags, seed_card=card)
             except UnexpectedModelBehavior as exc:
                 problem = " ".join(str(exc.__cause__ or exc).split())[:240]
                 _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
@@ -295,6 +349,8 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
             if save:
                 row = await asyncio.to_thread(_save, lib, world, services, ep, row)
             used.add(row.task_id)
+            if card is not None:
+                used_seed_keys.add(card.key())
             batch[row.task_id] = _summary(row)
             rows.append(row)
             break
@@ -442,9 +498,18 @@ def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | 
 
 async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, hint: str,
                     context: str, seed: int, i: int, used: set[str], slot: str | None,
-                    continuation: bool, tags: list[str]) -> Task:
-    agent = Agent(build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31)),
+                    continuation: bool, tags: list[str], *, seed_card: SeedCard | None = None) -> Task:
+    model = build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31))
+    # Stable prefix in system_prompt (identical across all N proposals on this checkpoint for KV caching).
+    stable_prefix = (
+        f"You are the per-world GM for {world} at checkpoint {ep.ep_id}.\n"
+        f"Story state:\n{context}\n\n"
+        + _PLAYABLE
+    )
+    agent = Agent(model, system_prompt=stable_prefix,
                   output_type=PromptedOutput(_Draft), retries=3, tools=[roll_inspiration],
+                  capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
+                                                  summary_instructions=_GM_COMPACT_SUMMARY)],
                   model_settings=agent_settings(client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4))
 
     row: Task
@@ -453,7 +518,10 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
     def playable(output: _Draft) -> _Draft:
         nonlocal row
         try:
-            row = _task(world, kind, ep, output, slot or _name(world, output.title, used), continuation, tags)
+            row = _task(
+                world, kind, ep, output, slot or _name(world, output.title, used),
+                continuation, tags, seed_card=seed_card,
+            )
         except ValueError as exc:
             raise ModelRetry(str(exc)) from exc
         return output
@@ -461,11 +529,18 @@ async def _generate(client: LLMClient, endpoint: str, ep: Episode, world: str, k
     mode = ("Have an author ask a writer to save a concrete story consequence on the first turn. "
             "Set save_to and list the files the writer needs in requires."
             if continuation else "Make a playable multi-turn assignment.")
-    await agent.run(
-        f"At {ep.ep_id}, the story stands here:\n{context}\n\n"
-        f"Create one {kind} situation in {world}. {_ASSIGNMENTS[kind]} "
-        f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
-        f"Default judges: {', '.join(DEFAULT_JUDGES[kind])}.\n"
-        + _PLAYABLE
-    )
+    if seed_card is not None:
+        tail = (
+            f"{format_seed_brief(seed_card)}\n"
+            f"Keep the established characters and facts. Optional creative spark (drop if it doesn't fit): {hint}. "
+            "Write only the human author's opening request, actor briefs, scripted beats, request_met, and reference_notes. "
+            "Never put taxonomy labels, Seed Card field names, or judge names in the author's text."
+        )
+    else:
+        tail = (
+            f"Create one {kind} situation in {world}. {_ASSIGNMENTS[kind]} "
+            f"Keep the established characters and facts. Adapt only hints that fit: {hint}. {mode}\n"
+            f"Default judges: {', '.join(DEFAULT_JUDGES[kind])}."
+        )
+    await agent.run(tail)
     return row

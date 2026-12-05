@@ -7,8 +7,8 @@ import json
 import math
 import random
 import re
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, TypedDict
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from writing_assistant.gm.user_styles import pick_user_style
 
@@ -238,6 +238,169 @@ async def _revise_flagged(
     casual = stamp.get("length") in {"messy_notes", "short"}
     message = _finalize(raw, result.finish_reason, endpoint, prime, research_files, casual, seed)
     return message, dict(stamp), [*messages, {"role": "assistant", "content": raw}]
+
+
+_EXPERIENCE = (
+    "first-time hobbyist",
+    "serial web-fiction writer",
+    "seasoned novelist",
+    "tabletop GM",
+    "short-story writer",
+)
+_CARES_ABOUT = (
+    "strict continuity and world logic",
+    "crisp dialogue and subtext",
+    "emotional pacing and tension",
+    "trimming bloat and keeping prose tight",
+    "grounded sensory and period detail",
+    "distinct character voices",
+)
+_DEMANDINGNESS = (
+    "easygoing and collaborative",
+    "particular and nitpicky about details",
+    "terse and impatient with filler",
+)
+_PUSHBACK = (
+    "welcomes counter-ideas when they improve the story",
+    "prefers seeing 2-3 distinct options before picking",
+    "sticks to their instincts unless shown a clear contradiction",
+)
+_PEN_SCOPE_AUTHOR_NOTE = {
+    "read_only": "Keep this pass chat-only; do not ask the co-writer to edit or create project files.",
+    "branch_only": "Keep this pass exploratory under branches/; do not ask the co-writer to alter existing canon files.",
+    "span_local": "Keep edits strictly inside the requested passage; do not ask to rewrite unrelated sections.",
+}
+
+
+def roll_author_profile(seed: int | str) -> dict[str, str]:
+    """Deterministic, grounded behavioral profile kept for the whole conversation."""
+    seed_int = seed if isinstance(seed, int) else int.from_bytes(
+        str(seed).encode("utf-8"), "big"
+    ) % (2**31)
+    style = pick_user_style(seed_int)
+    rng = random.Random(f"{seed}:author-profile")
+    return {
+        "voice": style.name,
+        "voice_desc": style.voice,
+        "experience": rng.choice(_EXPERIENCE),
+        "cares_about": rng.choice(_CARES_ABOUT),
+        "demandingness": rng.choice(_DEMANDINGNESS),
+        "pushback": rng.choice(_PUSHBACK),
+    }
+
+
+def author_seat_brief(
+    payload: Mapping[str, Any],
+    *,
+    style_key: str | None = None,
+    end_instruction: str = "Call conversation_end once your request is satisfied.",
+) -> str:
+    """Build the live author's system prompt from task fields (never exposing grading checks)."""
+    profile = payload.get("author_profile")
+    if not isinstance(profile, Mapping):
+        key = style_key or str(payload.get("source_group") or payload.get("title") or "author")
+        profile = roll_author_profile(key)
+    parts = [
+        "You are the human author working with your co-writer on this project.",
+        f"Background: {profile.get('experience', 'fiction writer')}. "
+        f"Style: {profile.get('voice', 'quick casual')} ({profile.get('voice_desc', 'plain, direct chat')}). "
+        f"Priorities: {profile.get('cares_about', 'continuity and strong prose')}. "
+        f"Manner: {profile.get('demandingness', 'collaborative')}; {profile.get('pushback', 'welcomes good counter-ideas')}.",
+        "Stay in character as the human author: react naturally to the co-writer's reply and file changes, "
+        "keep messages concise and plain (no filler 'hey so...', no clever jokes, no assistant-speak), "
+        "and never write the scene or notes for them.",
+    ]
+    author_spec = (payload.get("actors") or {}).get("author") or {}
+    if custom := (author_spec.get("brief") or "").strip():
+        parts.append(f"Session context: {custom}")
+    if request := (payload.get("request") or "").strip():
+        parts.append(f"Your opening ask was: {request}")
+    seed = payload.get("seed") if isinstance(payload.get("seed"), Mapping) else {}
+    friction = seed.get("friction")
+    if friction and friction != "steady":
+        parts.append(f"Natural author beat for this session: {friction}.")
+    script = payload.get("script") or ()
+    if script:
+        beats = "; ".join(line["say"].strip() for line in script if isinstance(line, Mapping) and line.get("say"))
+        if beats:
+            parts.append(f"Follow-up beats you have in mind (adapt naturally to what they actually did): {beats}")
+    pen_scope = payload.get("pen_scope") if isinstance(payload.get("pen_scope"), Mapping) else {}
+    if scope_note := _PEN_SCOPE_AUTHOR_NOTE.get(str(pen_scope.get("mode") or "")):
+        parts.append(scope_note)
+    parts.append("Do not widen or change the requested file scope mid-conversation.")
+    if end_instruction:
+        parts.append(end_instruction)
+    return "\n".join(parts)
+
+
+def meld_rejection_message(ranked: _MeldRank) -> str | None:
+    """Return a short in-turn rejection message if MELD flags a draft, else None."""
+    if ranked.get("flagged") is False:
+        return None
+    phrases = list(ranked.get("flagged_phrases") or ())
+    if phrases:
+        quoted = ", ".join(repr(p) for p in phrases)
+        return (
+            f"That phrasing read stiff/AI-written around: {quoted}. "
+            "Send it again more plainly and naturally, keeping the same meaning and constraints."
+        )
+    return (
+        "That phrasing read stiff/AI-written. "
+        "Send it again more plainly and naturally, keeping the same meaning and constraints."
+    )
+
+
+async def refine_with_meld(
+    draft: str,
+    rewrite_fn: Callable[[str], Awaitable[str]],
+    *,
+    best_of: int = 2,
+    device: str = "cpu",
+    local_files_only: bool = False,
+    score_fn: Callable[[str], Awaitable[_MeldRank]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Score a draft with MELD; if flagged, run up to best_of-1 targeted critique rewrites."""
+    if best_of < 1:
+        raise ValueError("best_of must be positive")
+    if score_fn is None:
+        from writing_assistant.llm.meld import score_meld
+
+        async def _score(text: str) -> _MeldRank:
+            return await asyncio.to_thread(score_meld, text, device=device, local_files_only=local_files_only)
+
+        score_fn = _score
+
+    current = draft.strip()
+    ranked = await score_fn(current)
+    score = ranked["score"]
+    if not math.isfinite(score):
+        raise ValueError("MELD did not return a finite score")
+    best_text, best_ranked = current, ranked
+    attempts = 1
+    while attempts < best_of and ranked.get("flagged") is not False:
+        rejection = meld_rejection_message(ranked)
+        assert rejection is not None
+        revised = (await rewrite_fn(
+            f"{rejection}\nKeep every concrete detail, filename, and constraint intact. "
+            f"Output only the revised message.\n\nOriginal message:\n{current}"
+        )).strip()
+        if not revised:
+            break
+        attempts += 1
+        current = revised
+        ranked = await score_fn(current)
+        if not math.isfinite(ranked["score"]):
+            raise ValueError("MELD did not return a finite score")
+        if ranked["score"] < best_ranked["score"]:
+            best_text, best_ranked = current, ranked
+    meta: dict[str, Any] = {
+        "score": best_ranked["score"],
+        "p_ai": best_ranked.get("p_ai"),
+        "flagged": best_ranked.get("flagged"),
+        "attempts": attempts,
+        "revised": best_text != draft.strip(),
+    }
+    return best_text, meta
 
 
 async def embed_prompt(client: LLMClient, embed_endpoint: str, text: str) -> np.ndarray:
