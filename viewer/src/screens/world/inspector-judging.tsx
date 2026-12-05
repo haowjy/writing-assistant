@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { AlertCircle, Check, ChevronDown, Copy, ExternalLink, FileCode2, Scale } from "lucide-react"
+import { AlertCircle, Check, ChevronDown, Copy, FileCode2, Scale } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
@@ -14,7 +14,6 @@ import {
   type Judgment,
   type RawCallRecord,
   type RubricScore,
-  type WorkspaceHistory,
   type WorldFamily,
 } from "@/lib/api"
 import { readable } from "@/lib/view"
@@ -142,9 +141,9 @@ export function InspectorJudging({
   profiles?: string[]
   onSelectProfile?: (profile: string) => void
   highlightedFindingId: string | null
-  highlightedRubric: string | null
+  highlightedRubric?: string | null
   onJumpToTurn: (turnIdx: number) => void
-  onSelectFile: (path: string) => void
+  onSelectFile: (path: string, opts?: { revision?: number; quotes?: string[] }) => void
 }) {
   const findings = episode.judgments
   const rubricEntries = useMemo(() => Object.entries(family.rubric_scores ?? {}), [family.rubric_scores])
@@ -329,7 +328,6 @@ export function InspectorJudging({
                               finding={finding}
                               highlighted={highlightedFindingId === finding.id}
                               actorNames={episode.actor_names}
-                              workspace={family.workspace}
                               onJumpToTurn={onJumpToTurn}
                               onSelectFile={onSelectFile}
                             />
@@ -352,15 +350,6 @@ export function InspectorJudging({
   )
 }
 
-function resolveFileRevision(workspace: WorkspaceHistory, path: string, revision: number): string | null {
-  if (revision === 0) {
-    return workspace.initial_files[path] ?? workspace.final_files[path] ?? null
-  }
-  const write = workspace.writes.find((w) => w.path === path && w.rev === revision)
-  if (write) return write.after
-  return workspace.final_files[path] ?? workspace.initial_files[path] ?? null
-}
-
 function FindingCard({
   worldName,
   epId,
@@ -369,7 +358,6 @@ function FindingCard({
   finding,
   highlighted,
   actorNames,
-  workspace,
   onJumpToTurn,
   onSelectFile,
 }: {
@@ -380,11 +368,9 @@ function FindingCard({
   finding: Judgment
   highlighted: boolean
   actorNames: Record<string, string>
-  workspace: WorkspaceHistory
   onJumpToTurn: (turnIdx: number) => void
-  onSelectFile: (path: string) => void
+  onSelectFile: (path: string, opts?: { revision?: number; quotes?: string[] }) => void
 }) {
-  const [openFileKey, setOpenFileKey] = useState<string | null>(null)
   const [copiedFinding, setCopiedFinding] = useState(false)
   const copyFeedback = () => {
     const text = formatFindingForFeedback({
@@ -402,10 +388,7 @@ function FindingCard({
   }
   const turnCites = finding.turn_cites ?? []
   const fileRefs = finding.evidence_refs ?? []
-  const activeFileRef = fileRefs.find((r, idx) => `${r.path}#${r.revision}#${idx}` === openFileKey) ?? null
-  const activeFileText = activeFileRef
-    ? resolveFileRevision(workspace, activeFileRef.path, activeFileRef.revision)
-    : null
+  const citeQuotes = turnCites.map((c) => c.quote).filter(Boolean)
 
   return (
     <li
@@ -527,75 +510,26 @@ function FindingCard({
         </ul>
       )}
 
-      {/* File evidence refs — clicking expands the cited revision inline under the finding */}
+      {/* File evidence refs — opens the cited file and save in the writing pane */}
       {fileRefs.length > 0 && (
-        <div className="mt-2 space-y-2 border-t pt-2">
+        <div className="mt-2 border-t pt-2">
           <div className="flex flex-wrap gap-1.5">
             {fileRefs.map((ref, idx) => {
               const key = `${ref.path}#${ref.revision}#${idx}`
-              const isOpen = openFileKey === key
               return (
                 <button
                   key={key}
                   type="button"
-                  onClick={() => {
-                    setOpenFileKey(isOpen ? null : key)
-                    if (!isOpen) onSelectFile(ref.path)
-                  }}
-                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs transition-colors ${
-                    isOpen
-                      ? "border-foreground/50 bg-foreground text-background"
-                      : "bg-muted/40 text-foreground hover:bg-muted"
-                  }`}
+                  onClick={() => onSelectFile(ref.path, { revision: ref.revision, quotes: citeQuotes })}
+                  className="inline-flex items-center gap-1 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-muted"
                 >
-                  <FileCode2
-                    className={`size-3 ${isOpen ? "text-background/80" : "text-muted-foreground"}`}
-                    aria-hidden="true"
-                  />
+                  <FileCode2 className="size-3 text-muted-foreground" aria-hidden="true" />
                   <span>{ref.path}</span>
-                  <span className={isOpen ? "text-background/75" : "text-muted-foreground"}>
-                    save {ref.revision}
-                  </span>
+                  <span className="text-muted-foreground">save {ref.revision}</span>
                 </button>
               )
             })}
           </div>
-
-          {activeFileRef && (
-            <div className="overflow-hidden rounded-md border bg-muted/20">
-              <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
-                <span className="truncate">
-                  {activeFileRef.path} · save {activeFileRef.revision}
-                </span>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onSelectFile(activeFileRef.path)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-xs text-foreground hover:bg-muted"
-                  >
-                    <span>Open in workspace</span>
-                    <ExternalLink className="size-2.5" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOpenFileKey(null)}
-                    className="rounded px-1.5 py-0.5 font-sans text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    Hide
-                  </button>
-                </div>
-              </div>
-              <div className="max-h-72 overflow-y-auto px-3 py-2.5">
-                {activeFileText !== null ? (
-                  <MarkdownView content={activeFileText} path={activeFileRef.path} />
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    Saved text for {activeFileRef.path} (save {activeFileRef.revision}) is not in this workspace snapshot.
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
         </div>
       )}
     </li>

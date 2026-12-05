@@ -1,29 +1,13 @@
 // World Reader (frames 1–6): top bar, collapsible one-row horizontal timeline,
-// writing pane (left, larger) with file explorer + Read/Diff + turn stepper, and
-// side pane (right) with Conversation/Findings for rollouts or Gate/Placed here for states.
+// primary writing pane (left, 62%) and side pane (right, 38%).
+// Rollouts that changed files show "What it wrote" on the left and Conversation/Findings on the right.
+// Rollouts that changed no files (e.g. roleplay) show Conversation on the left and Files/Findings on the right.
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
-import {
-  ArrowLeft,
-  Brain,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Columns2,
-  Eye,
-  Maximize2,
-  MessagesSquare,
-  Minimize2,
-  PanelRight,
-  Scale,
-  ShieldCheck,
-  X,
-} from "lucide-react"
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Columns2, Menu } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
 
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -34,40 +18,35 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Toggle } from "@/components/ui/toggle"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { rolloutQuery, worldsQuery, type World } from "@/lib/api"
-import { fmt, readable } from "@/lib/view"
+import { fmt } from "@/lib/view"
 import type { WorldSearch, WorldSideTab } from "@/router"
 import { rolloutCapabilityScores } from "@/screens/world/capability-scores"
 import { DetailsSidebar, type DetailsTab } from "@/screens/world/details-sidebar"
 import { HorizontalTimeline } from "@/screens/world/horizontal-timeline"
-import { InspectorJudging } from "@/screens/world/inspector-judging"
 import { KeysDialog } from "@/screens/world/keys-dialog"
+import {
+  ConversationPrimaryPane,
+  RolloutSidePane,
+  type FileCiteOptions,
+} from "@/screens/world/rollout-side-pane"
 import { narrow, useMedia } from "@/screens/world/split"
-import { TrajectoryTimeline } from "@/screens/world/timeline"
+import { StateSidePane } from "@/screens/world/state-side-pane"
 import {
   buildWorldTimeline,
-  stepFlaggedItem,
   stepNavItem,
-  stepSituationItem,
   type ActiveSelection,
   type TimelineNavItem,
+  type TimelineRolloutItem,
 } from "@/screens/world/timeline-model"
+import { useReaderKeyboard } from "@/screens/world/use-reader-keyboard"
 import {
-  actorName,
-  isTypingTarget,
   metricValueClass,
   normalizeRecipients,
-  rolloutName,
-  situationBrief,
-  situationRollouts,
-  statusDotClass,
+  stateProblems,
   statusLabel,
-  taskKindShort,
 } from "@/screens/world/utils"
 import { WorkspacePanel } from "@/screens/world/workspace-panel"
 import { rolloutWorkspaceFiles, WorkspaceView, type WorkspaceViewMode } from "@/screens/world/workspace-view"
@@ -75,10 +54,6 @@ import { WorldSwitcher } from "@/screens/world/world-switcher"
 import { WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
-
-function hasOpenModal(): boolean {
-  return Boolean(document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"]'))
-}
 
 export function WorldReader({
   worldName,
@@ -95,11 +70,24 @@ export function WorldReader({
   const { data: worlds = [] } = useQuery(worldsQuery)
   const stacked = useMedia(narrow)
 
-  const selection: ActiveSelection = search.ep
-    ? { kind: "rollout", epId: search.ep }
-    : { kind: "state", stateId: search.state! }
+  const selection = useMemo<ActiveSelection>(
+    () => (search.ep ? { kind: "rollout", epId: search.ep } : { kind: "state", stateId: search.state! }),
+    [search.ep, search.state],
+  )
 
   const timeline = useMemo(() => (world ? buildWorldTimeline(world) : null), [world])
+
+  // Map ep_id -> situation name so we know when navigation crosses a situation boundary.
+  const epToSituation = useMemo(() => {
+    const map = new Map<string, string>()
+    if (!timeline) return map
+    for (const sec of timeline.sections) {
+      for (const sit of sec.situations) {
+        for (const r of sit.rollouts) map.set(r.rollout.ep_id, sit.situation.name)
+      }
+    }
+    return map
+  }, [timeline])
 
   // Load episode data only when a rollout is selected.
   const rolloutQ = useQuery({
@@ -115,6 +103,7 @@ export function WorldReader({
   const [showThinking, setShowThinking] = useState(false)
   const [pendingTurn, setPendingTurn] = useState<number | null>(null)
   const [highlightTick, setHighlightTick] = useState(0)
+  const [highlightQuote, setHighlightQuote] = useState<string | null>(null)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("run")
   const [selectedCallIdx, setSelectedCallIdx] = useState<number | null>(null)
@@ -123,6 +112,7 @@ export function WorldReader({
   useEffect(() => {
     setTurnStep(null)
     setSelectedCallIdx(null)
+    setHighlightQuote(null)
   }, [search.ep])
 
   const split = useDefaultLayout({
@@ -150,9 +140,12 @@ export function WorldReader({
     })
   }, [navigate, worldName])
 
-  // Keep file, Read/Diff mode, and rollout side tab steady when flipping!
+  // Keep file, Read/Diff mode, and rollout side tab steady when flipping; keep actor only within the same situation.
   const goRollout = useCallback(
     (epId: string) => {
+      const targetSit = epToSituation.get(epId)
+      const currentSit = search.ep ? epToSituation.get(search.ep) : undefined
+      const sameSituation = Boolean(targetSit && currentSit && targetSit === currentSit)
       void navigate({
         to: FROM,
         params: { world: worldName },
@@ -162,13 +155,14 @@ export function WorldReader({
           file: prev.file,
           mode: prev.mode,
           tab: prev.tab === "findings" || prev.tab === "conversation" ? prev.tab : undefined,
-          actor: prev.actor,
+          actor: sameSituation ? prev.actor : undefined,
         }),
       })
     },
-    [navigate, worldName],
+    [navigate, worldName, epToSituation, search.ep],
   )
 
+  // Preserve Findings tab preference across state boundaries so flipping rollout -> state -> rollout stays on Findings.
   const goState = useCallback(
     (stateId: string) => {
       void navigate({
@@ -179,6 +173,7 @@ export function WorldReader({
           state: stateId,
           file: prev.file,
           mode: prev.mode,
+          tab: prev.tab === "findings" ? "findings" : undefined,
         }),
       })
     },
@@ -204,35 +199,47 @@ export function WorldReader({
   }
 
   // Locate current rollout or state in the timeline model.
-  const activeRolloutItem = useMemo(() => {
+  const activeRolloutContext = useMemo(() => {
     if (!timeline || selection.kind !== "rollout") return null
     for (const sec of timeline.sections) {
       for (const sit of sec.situations) {
         const hit = sit.rollouts.find((r) => r.rollout.ep_id === selection.epId)
-        if (hit) return hit
+        if (hit) return { item: hit, siblings: sit.rollouts.filter((r) => r.rollout.ep_id !== selection.epId) }
       }
     }
     return null
   }, [timeline, selection])
+
+  const activeRolloutItem = activeRolloutContext?.item ?? null
+  const siblings: TimelineRolloutItem[] = activeRolloutContext?.siblings ?? []
 
   const activeStateSection = useMemo(() => {
     if (!timeline || selection.kind !== "state") return null
     return timeline.sections.find((s) => s.state.ep_id === selection.stateId) ?? null
   }, [timeline, selection])
 
+  // When a rollout changed no files (e.g. roleplay), the writing is the conversation,
+  // so Conversation takes the wide left pane and Files/Findings take the narrow right pane.
+  const conversationPrimary =
+    selection.kind === "rollout" &&
+    (activeRolloutItem
+      ? activeRolloutItem.rollout.files_changed.length === 0
+      : (family?.workspace?.writes.length ?? 0) === 0)
+
   const viewMode: WorkspaceViewMode = search.mode === "diff" ? "diff" : "read"
   const setViewMode = (mode: WorkspaceViewMode) => {
     updateSearch({ mode: mode === "diff" ? "diff" : undefined })
   }
 
-  const actorLens = search.actor
+  const allActors = useMemo(() => (episode ? Object.keys(episode.actors) : []), [episode])
+  const actorLens = search.actor && allActors.includes(search.actor) ? search.actor : undefined
 
   // Side pane tab resolution
   const hasStateGate = Boolean(
     selection.kind === "state" && world && selection.stateId === world.build_rollout && world.gate,
   )
-  const rolloutTab: "conversation" | "findings" =
-    search.verdict || search.rubric || search.tab === "findings" ? "findings" : "conversation"
+  const rolloutTab: "primary" | "findings" =
+    search.verdict || search.tab === "findings" ? "findings" : "primary"
   const stateTab: "gate" | "situations" =
     search.tab === "situations" ? "situations" : hasStateGate ? "gate" : "situations"
 
@@ -263,7 +270,6 @@ export function WorldReader({
     [family?.workspace, turnStep, actorLens, episode?.actor_names],
   )
 
-  const allActors = useMemo(() => (episode ? Object.keys(episode.actors) : []), [episode])
   const showActorLens = useMemo(() => {
     if (!episode) return false
     const modelActors = Object.values(episode.actors).filter((cast) => cast !== "scripted").length
@@ -279,108 +285,126 @@ export function WorldReader({
     [episode],
   )
 
-  const siblings = useMemo(() => {
-    if (!activeRolloutItem) return []
-    return situationRollouts(activeRolloutItem.situation).filter(
-      (item) => item.rollout.ep_id !== activeRolloutItem.rollout.ep_id,
-    )
-  }, [activeRolloutItem])
-
   const topScores = useMemo(() => {
     if (!activeRolloutItem) return []
     return rolloutCapabilityScores(activeRolloutItem.rollout, activeRolloutItem.situation)
   }, [activeRolloutItem])
 
+  const activeProblems = useMemo(() => {
+    if (selection.kind === "rollout") return activeRolloutItem?.problems ?? []
+    if (activeStateSection) return stateProblems(activeStateSection.state, world)
+    return []
+  }, [selection.kind, activeRolloutItem, activeStateSection, world])
+
   const prevNav = timeline ? stepNavItem(timeline.navItems, selection, -1) : null
   const nextNav = timeline ? stepNavItem(timeline.navItems, selection, 1) : null
 
-  // Keyboard shortcuts from mockup D
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || hasOpenModal()) return
+  const handleToggleSideTab = useCallback(
+    (next: WorldSideTab | undefined) => {
+      updateSearch({ tab: next, verdict: undefined })
+    },
+    [updateSearch],
+  )
 
-      if (e.key === "ArrowRight") {
-        e.preventDefault()
-        if (!timeline) return
-        if (e.shiftKey) goNavItem(stepSituationItem(timeline, selection, 1))
-        else goNavItem(stepNavItem(timeline.navItems, selection, 1))
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault()
-        if (!timeline) return
-        if (e.shiftKey) goNavItem(stepSituationItem(timeline, selection, -1))
-        else goNavItem(stepNavItem(timeline.navItems, selection, -1))
-      } else if (e.key === ".") {
-        e.preventDefault()
-        if (timeline) goNavItem(stepFlaggedItem(timeline.navItems, selection, 1))
-      } else if (e.key === ",") {
-        e.preventDefault()
-        if (timeline) goNavItem(stepFlaggedItem(timeline.navItems, selection, -1))
-      } else if (e.key === "w" || e.key === "W") {
-        e.preventDefault()
-        setFullscreen((f) => (f === "writing" ? null : "writing"))
-      } else if (e.key === "c" || e.key === "C") {
-        e.preventDefault()
-        setFullscreen((f) => (f === "side" ? null : "side"))
-      } else if (e.key === "t" || e.key === "T") {
-        e.preventDefault()
-        setTimelineHidden((h) => !h)
-      } else if (e.key === "Tab") {
-        e.preventDefault()
-        if (selection.kind === "rollout") {
-          const nextTab: WorldSideTab = rolloutTab === "conversation" ? "findings" : "conversation"
-          updateSearch({
-            tab: nextTab === "findings" ? "findings" : undefined,
-            verdict: undefined,
-            rubric: undefined,
-          })
-        } else if (hasStateGate) {
-          const nextTab: WorldSideTab = stateTab === "gate" ? "situations" : "gate"
-          updateSearch({ tab: nextTab })
-        }
-      } else if (e.key === "[" && selection.kind === "rollout" && turnCount > 0) {
-        e.preventDefault()
+  const handleToggleFullscreen = useCallback((pane: "writing" | "side") => {
+    setFullscreen((f) => (f === pane ? null : pane))
+  }, [])
+
+  const handleToggleTimeline = useCallback(() => {
+    setTimelineHidden((h) => !h)
+  }, [])
+
+  const handleStepTurn = useCallback(
+    (dir: -1 | 1) => {
+      setHighlightQuote(null)
+      if (dir === -1) {
         setTurnStep((cur) => {
           const idx = cur === null ? turnCount - 1 : cur
           return Math.max(0, idx - 1)
         })
-      } else if (e.key === "]" && selection.kind === "rollout" && turnCount > 0) {
-        e.preventDefault()
+      } else {
         setTurnStep((cur) => {
           if (cur === null) return null
           return cur + 1 >= turnCount - 1 ? null : cur + 1
         })
-      } else if (e.key === "Escape") {
-        e.preventDefault()
-        if (detailsOpen) {
-          setDetailsOpen(false)
-        } else {
-          goOverview()
-        }
       }
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [
+    },
+    [turnCount],
+  )
+
+  useReaderKeyboard({
     timeline,
     selection,
     goNavItem,
+    goOverview,
     rolloutTab,
     stateTab,
     hasStateGate,
-    updateSearch,
+    onToggleSideTab: handleToggleSideTab,
+    onToggleFullscreen: handleToggleFullscreen,
+    onToggleTimeline: handleToggleTimeline,
     turnCount,
-    detailsOpen,
-    goOverview,
-  ])
+    onStepTurn: handleStepTurn,
+  })
 
   const handleSelectFile = useCallback(
-    (path: string) => {
-      updateSearch({ file: path })
+    (path: string, opts?: FileCiteOptions) => {
+      let nextTurnStep: number | null | undefined = undefined
+      if (opts?.revision !== undefined && family?.workspace) {
+        const write = family.workspace.writes.find((w) => w.path === path && w.rev === opts.revision)
+        if (write && write.turn_idx !== null) {
+          nextTurnStep = write.turn_idx >= turnCount - 1 ? null : write.turn_idx
+        }
+      }
+      if (nextTurnStep !== undefined) {
+        setTurnStep(nextTurnStep)
+      }
+
+      // Highlight the first finding quote that actually appears in the cited file text.
+      let matchedQuote: string | null = null
+      if (opts?.quotes?.length && family?.workspace) {
+        const targetText =
+          opts.revision !== undefined
+            ? (family.workspace.writes.find((w) => w.path === path && w.rev === opts.revision)?.after ??
+              family.workspace.final_files[path] ??
+              family.workspace.initial_files[path] ??
+              "")
+            : (family.workspace.final_files[path] ?? family.workspace.initial_files[path] ?? "")
+        const lower = targetText.toLowerCase()
+        for (const q of opts.quotes) {
+          const trimmed = q.trim()
+          if (trimmed.length >= 4 && lower.includes(trimmed.toLowerCase())) {
+            matchedQuote = trimmed
+            break
+          }
+        }
+      }
+      setHighlightQuote(matchedQuote)
       setHighlightTick((n) => n + 1)
-      if (fullscreen === "side") setFullscreen(null)
+
+      if (conversationPrimary) {
+        updateSearch({ file: path, tab: undefined, verdict: undefined })
+        if (fullscreen === "writing") setFullscreen(null)
+      } else {
+        updateSearch({ file: path })
+        if (fullscreen === "side") setFullscreen(null)
+      }
     },
-    [updateSearch, fullscreen],
+    [family?.workspace, turnCount, conversationPrimary, updateSearch, fullscreen],
   )
+
+  const handleSelectFilePath = useCallback(
+    (path: string) => {
+      setHighlightQuote(null)
+      updateSearch({ file: path })
+    },
+    [updateSearch],
+  )
+
+  const handleTurnStepChange = useCallback((step: number | null) => {
+    setHighlightQuote(null)
+    setTurnStep(step)
+  }, [])
 
   const handleInspectCall = (callIdx: number) => {
     setSelectedCallIdx(callIdx)
@@ -393,9 +417,14 @@ export function WorldReader({
   }
 
   const handleJumpToTurn = (turnIdx: number) => {
+    if (conversationPrimary) {
+      if (fullscreen === "side") setFullscreen(null)
+      scrollToTurn(turnIdx)
+      return
+    }
     if (fullscreen === "writing") setFullscreen(null)
-    if (rolloutTab !== "conversation") {
-      updateSearch({ tab: undefined, verdict: undefined, rubric: undefined })
+    if (rolloutTab !== "primary") {
+      updateSearch({ tab: undefined, verdict: undefined })
       setPendingTurn(turnIdx)
       return
     }
@@ -403,16 +432,13 @@ export function WorldReader({
   }
 
   useEffect(() => {
-    if (pendingTurn === null || rolloutTab !== "conversation") return
+    if (pendingTurn === null || rolloutTab !== "primary") return
     const frame = requestAnimationFrame(() => {
       scrollToTurn(pendingTurn)
       setPendingTurn(null)
     })
     return () => cancelAnimationFrame(frame)
   }, [pendingTurn, rolloutTab])
-
-  const findingCount = episode?.judgments?.length ?? 0
-  const judgeErrorCount = Object.values(family?.rubric_scores ?? {}).filter((sc) => sc.error).length
 
   // Top bar title & facts
   const activeTitle =
@@ -442,7 +468,7 @@ export function WorldReader({
       return [
         activeStateSection.madeBy ? `the end of ${activeStateSection.madeBy.label}` : null,
         `${st.files_count} ${st.files_count === 1 ? "file" : "files"}`,
-        isBuilt && world.gate ? (world.gate.passed ? "gate passed" : "gate failed") : null,
+        isBuilt && world.gate && world.gate.passed ? "gate passed" : null,
       ]
         .filter(Boolean)
         .join(" · ")
@@ -450,7 +476,7 @@ export function WorldReader({
     return ""
   })()
 
-  // Render the writing pane (left)
+  // Primary left pane (62%)
   const writingPane =
     selection.kind === "rollout" ? (
       rolloutQ.error ? (
@@ -459,21 +485,43 @@ export function WorldReader({
         <div className="p-4">
           <Skeleton className="h-96 w-full" />
         </div>
+      ) : conversationPrimary ? (
+        <ConversationPrimaryPane
+          epId={search.ep!}
+          family={family}
+          episode={episode}
+          allActors={allActors}
+          showActorLens={showActorLens}
+          actorLens={actorLens}
+          onActorLensChange={(actor) => updateSearch({ actor })}
+          hasAnyThinking={hasAnyThinking}
+          showThinking={showThinking}
+          onShowThinkingChange={setShowThinking}
+          detailsOpen={detailsOpen}
+          onToggleDetails={() => setDetailsOpen((o) => !o)}
+          fullscreen={fullscreen === "writing"}
+          onToggleFullscreen={() => handleToggleFullscreen("writing")}
+          onSelectFile={handleSelectFile}
+          onInspectCall={handleInspectCall}
+          onSelectFinding={handleSelectFinding}
+          onJumpToTurn={handleJumpToTurn}
+        />
       ) : (
         <WorkspaceView
           title="What it wrote"
           files={rolloutFiles}
           selectedPath={search.file ?? null}
-          onSelectPath={(path) => updateSearch({ file: path })}
+          onSelectPath={handleSelectFilePath}
           viewMode={viewMode}
           onViewModeChange={setViewMode}
           turnCount={turnCount}
           turnsWithWrites={turnsWithWrites}
           turnStep={turnStep}
-          onTurnStepChange={setTurnStep}
+          onTurnStepChange={handleTurnStepChange}
           fullscreen={fullscreen === "writing"}
-          onToggleFullscreen={() => setFullscreen((f) => (f === "writing" ? null : "writing"))}
+          onToggleFullscreen={() => handleToggleFullscreen("writing")}
           highlightTick={highlightTick}
+          highlightQuote={highlightQuote}
           empty="No workspace files recorded."
         />
       )
@@ -482,11 +530,11 @@ export function WorldReader({
         world={world}
         at={selection.stateId}
         selectedPath={search.file ?? null}
-        onSelectPath={(path) => updateSearch({ file: path })}
+        onSelectPath={handleSelectFilePath}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         fullscreen={fullscreen === "writing"}
-        onToggleFullscreen={() => setFullscreen((f) => (f === "writing" ? null : "writing"))}
+        onToggleFullscreen={() => handleToggleFullscreen("writing")}
       />
     ) : (
       <div className="p-4">
@@ -494,7 +542,7 @@ export function WorldReader({
       </div>
     )
 
-  // Render the side pane (right)
+  // Secondary right pane (38%)
   const sidePane =
     selection.kind === "rollout" ? (
       rolloutQ.error ? (
@@ -504,296 +552,72 @@ export function WorldReader({
           <Skeleton className="h-96 w-full" />
         </div>
       ) : (
-        <Tabs
-          value={rolloutTab}
-          onValueChange={(v) =>
+        <RolloutSidePane
+          worldName={worldName}
+          epId={search.ep!}
+          family={family}
+          episode={episode}
+          profiles={family.profiles ?? world?.profiles ?? []}
+          onSelectProfile={(p) => updateSearch({ judges: p })}
+          conversationPrimary={conversationPrimary}
+          activeTab={rolloutTab}
+          onTabChange={(v) =>
             updateSearch({
               tab: v === "findings" ? "findings" : undefined,
               verdict: v === "findings" ? search.verdict : undefined,
-              rubric: v === "findings" ? search.rubric : undefined,
             })
           }
-          className="flex h-full min-h-0 flex-col gap-0 bg-background"
-        >
-          <div className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-muted/25 px-2">
-            <TabsList variant="line" aria-label="Rollout details" className="h-9 gap-1 border-0 p-0">
-              <TabsTrigger value="conversation" className="h-9 gap-1.5 px-2.5 text-xs">
-                <MessagesSquare className="size-3.5" aria-hidden="true" />
-                <span>Conversation</span>
-                <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                  {episode.turns.length}
-                </span>
-              </TabsTrigger>
-              <TabsTrigger value="findings" className="h-9 gap-1.5 px-2.5 text-xs">
-                <Scale className="size-3.5" aria-hidden="true" />
-                <span>Findings</span>
-                {judgeErrorCount > 0 ? (
-                  <Badge variant="destructive" className="h-4.5 px-1.5 font-mono text-[11px] tabular-nums">
-                    {judgeErrorCount} err
-                  </Badge>
-                ) : (
-                  <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                    {findingCount}
-                  </span>
-                )}
-              </TabsTrigger>
-            </TabsList>
-
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              {rolloutTab === "conversation" && showActorLens && (
-                <Select
-                  value={actorLens ?? "__all__"}
-                  onValueChange={(v) => updateSearch({ actor: v === "__all__" ? undefined : v })}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    className="h-6 w-28 gap-1 px-1.5 text-xs"
-                    aria-label="Filter conversation by actor"
-                  >
-                    <Eye className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    <SelectItem value="__all__" className="text-xs">
-                      All actors
-                    </SelectItem>
-                    {allActors.map((a) => (
-                      <SelectItem key={a} value={a} className="text-xs">
-                        {actorName(a, episode.actor_names)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-
-              {rolloutTab === "conversation" && hasAnyThinking && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Toggle
-                      variant="outline"
-                      size="sm"
-                      className="h-6 gap-1 px-1.5 text-xs"
-                      pressed={showThinking}
-                      onPressedChange={setShowThinking}
-                      aria-label="Show thinking inline"
-                    >
-                      <Brain className="size-3" aria-hidden="true" />
-                      <span className="hidden xl:inline">Thinking</span>
-                    </Toggle>
-                  </TooltipTrigger>
-                  <TooltipContent>Show thinking inline</TooltipContent>
-                </Tooltip>
-              )}
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant={detailsOpen ? "secondary" : "ghost"}
-                    size="icon-xs"
-                    className="size-6"
-                    onClick={() => setDetailsOpen((o) => !o)}
-                    aria-pressed={detailsOpen}
-                    aria-label="Raw call inspector"
-                  >
-                    <PanelRight className="size-3.5" aria-hidden="true" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Run details &amp; raw calls</TooltipContent>
-              </Tooltip>
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant={fullscreen === "side" ? "secondary" : "outline"}
-                    size="icon-xs"
-                    className="size-6"
-                    onClick={() => setFullscreen((f) => (f === "side" ? null : "side"))}
-                    aria-pressed={fullscreen === "side"}
-                    aria-label={fullscreen === "side" ? "Restore split view" : "Full screen conversation"}
-                  >
-                    {fullscreen === "side" ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{fullscreen === "side" ? "Restore split (C)" : "Full screen (C)"}</TooltipContent>
-              </Tooltip>
-            </div>
-          </div>
-
-          <TabsContent value="conversation" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <TrajectoryTimeline
-              key={search.ep}
-              family={family}
-              episode={episode}
-              actorLens={actorLens}
-              showThinking={showThinking}
-              onSelectFile={handleSelectFile}
-              onInspectCall={handleInspectCall}
-              onSelectFinding={handleSelectFinding}
-              onJumpToTurn={handleJumpToTurn}
-            />
-          </TabsContent>
-
-          <TabsContent value="findings" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <InspectorJudging
-              key={`${search.ep}-${family.profile}`}
-              worldName={worldName}
-              epId={search.ep!}
-              family={family}
-              episode={episode}
-              profiles={family.profiles ?? world?.profiles ?? []}
-              onSelectProfile={(p) => updateSearch({ judges: p })}
-              highlightedFindingId={search.verdict ?? null}
-              highlightedRubric={search.rubric ?? null}
-              onJumpToTurn={handleJumpToTurn}
-              onSelectFile={handleSelectFile}
-            />
-          </TabsContent>
-        </Tabs>
+          rolloutFiles={rolloutFiles}
+          selectedFilePath={search.file ?? null}
+          onSelectFilePath={handleSelectFilePath}
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+          highlightTick={highlightTick}
+          highlightQuote={highlightQuote}
+          allActors={allActors}
+          showActorLens={showActorLens}
+          actorLens={actorLens}
+          onActorLensChange={(actor) => updateSearch({ actor })}
+          hasAnyThinking={hasAnyThinking}
+          showThinking={showThinking}
+          onShowThinkingChange={setShowThinking}
+          detailsOpen={detailsOpen}
+          onToggleDetails={() => setDetailsOpen((o) => !o)}
+          fullscreen={fullscreen === "side"}
+          onToggleFullscreen={() => handleToggleFullscreen("side")}
+          highlightedFindingId={search.verdict ?? null}
+          onSelectFile={handleSelectFile}
+          onInspectCall={handleInspectCall}
+          onSelectFinding={handleSelectFinding}
+          onJumpToTurn={handleJumpToTurn}
+        />
       )
     ) : (
-      // State side pane: Gate checks + Placed here situations
-      <Tabs
-        value={stateTab}
-        onValueChange={(v) => updateSearch({ tab: v as WorldSideTab })}
-        className="flex h-full min-h-0 flex-col gap-0 bg-background"
-      >
-        <div className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-muted/25 px-2">
-          <TabsList variant="line" aria-label="State details" className="h-9 gap-1 border-0 p-0">
-            {hasStateGate && world?.gate && (
-              <TabsTrigger value="gate" className="h-9 gap-1.5 px-2.5 text-xs">
-                <ShieldCheck className="size-3.5" aria-hidden="true" />
-                <span>
-                  Gate{" "}
-                  {Object.values(world.gate.checks).filter(Boolean).length}/
-                  {Object.keys(world.gate.checks).length}
-                </span>
-              </TabsTrigger>
-            )}
-            <TabsTrigger value="situations" className="h-9 gap-1.5 px-2.5 text-xs">
-              <span>Placed here</span>
-              <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                {activeStateSection?.situations.length ?? 0}
-              </span>
-            </TabsTrigger>
-          </TabsList>
-
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant={fullscreen === "side" ? "secondary" : "outline"}
-                  size="icon-xs"
-                  className="size-6"
-                  onClick={() => setFullscreen((f) => (f === "side" ? null : "side"))}
-                  aria-pressed={fullscreen === "side"}
-                  aria-label={fullscreen === "side" ? "Restore split view" : "Full screen state details"}
-                >
-                  {fullscreen === "side" ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{fullscreen === "side" ? "Restore split (C)" : "Full screen (C)"}</TooltipContent>
-            </Tooltip>
-          </div>
-        </div>
-
-        {hasStateGate && world?.gate && (
-          <TabsContent value="gate" className="mt-0 min-h-0 flex-1 overflow-y-auto p-4">
-            <div className="space-y-2">
-              {Object.entries(world.gate.checks)
-                .sort(([, a], [, b]) => Number(a) - Number(b))
-                .map(([name, ok]) => (
-                  <div
-                    key={name}
-                    className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs ${
-                      ok
-                        ? "border-border bg-card text-foreground"
-                        : "border-destructive/35 bg-destructive/8 text-destructive"
-                    }`}
-                  >
-                    {ok ? (
-                      <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                    ) : (
-                      <X className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                    )}
-                    <span className="font-medium">{readable(name)}</span>
-                  </div>
-                ))}
-
-              {activeStateSection?.madeBy && (
-                <button
-                  type="button"
-                  onClick={() => goRollout(activeStateSection.madeBy!.epId)}
-                  className="mt-3 flex w-full items-center justify-between rounded-md border bg-muted/35 px-3 py-2 text-left text-xs transition-colors hover:bg-muted"
-                >
-                  <span>
-                    Made by <strong className="font-semibold text-foreground">{activeStateSection.madeBy.label}</strong>
-                  </span>
-                  <span className="text-muted-foreground">Open rollout →</span>
-                </button>
-              )}
-            </div>
-          </TabsContent>
-        )}
-
-        <TabsContent value="situations" className="mt-0 min-h-0 flex-1 overflow-y-auto p-4">
-          {!activeStateSection || activeStateSection.situations.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {activeStateSection.situations.map((s) => {
-                const firstEp = s.rollouts[0]?.rollout.ep_id
-                const brief = situationBrief(s.situation)
-                return (
-                  <div
-                    key={s.situation.name}
-                    role={firstEp ? "button" : undefined}
-                    tabIndex={firstEp ? 0 : undefined}
-                    onClick={firstEp ? () => goRollout(firstEp) : undefined}
-                    onKeyDown={
-                      firstEp
-                        ? (e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault()
-                              goRollout(firstEp)
-                            }
-                          }
-                        : undefined
-                    }
-                    className={`space-y-1 rounded-md border bg-card px-3 py-2.5 text-xs ${
-                      firstEp ? "cursor-pointer transition-colors hover:border-foreground/35 hover:bg-muted/35" : ""
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground">{s.label}</span>
-                      <span className="text-muted-foreground">
-                        {taskKindShort(s.situation.kind)} ·{" "}
-                        {s.rollouts.length > 0
-                          ? `${s.rollouts.length} ${s.rollouts.length === 1 ? "rollout" : "rollouts"}`
-                          : "not run yet"}
-                      </span>
-                    </div>
-                    {brief && <p className="line-clamp-3 text-muted-foreground">{brief}</p>}
-                  </div>
-                )
-              })}
-
-              {!hasStateGate && activeStateSection.madeBy && (
-                <button
-                  type="button"
-                  onClick={() => goRollout(activeStateSection.madeBy!.epId)}
-                  className="mt-2 flex w-full items-center justify-between rounded-md border bg-muted/35 px-3 py-2 text-left text-xs transition-colors hover:bg-muted"
-                >
-                  <span>
-                    Made by <strong className="font-semibold text-foreground">{activeStateSection.madeBy.label}</strong>
-                  </span>
-                  <span className="text-muted-foreground">Open rollout →</span>
-                </button>
-              )}
-            </div>
-          )}
-        </TabsContent>
-      </Tabs>
+      <StateSidePane
+        world={world}
+        section={activeStateSection}
+        hasStateGate={hasStateGate}
+        activeTab={stateTab}
+        onTabChange={(tab) => updateSearch({ tab })}
+        onSelectRollout={goRollout}
+        fullscreen={fullscreen === "side"}
+        onToggleFullscreen={() => handleToggleFullscreen("side")}
+      />
     )
+
+  const rightRailLabel =
+    selection.kind === "rollout"
+      ? conversationPrimary
+        ? "Files · Findings"
+        : "Conversation · Findings"
+      : "Gate · Placed here"
+
+  const leftRailLabel =
+    selection.kind === "rollout"
+      ? conversationPrimary
+        ? "Conversation"
+        : "What it wrote"
+      : "Files"
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
@@ -859,6 +683,18 @@ export function WorldReader({
                   {activeFacts}
                 </span>
               )}
+
+              {activeProblems.length > 0 && (
+                <span
+                  title={activeProblems.join(" · ")}
+                  className="inline-flex max-w-64 shrink-0 items-center gap-1 truncate rounded-full border border-destructive/35 bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive"
+                >
+                  <span className="font-mono font-bold" aria-hidden="true">
+                    !
+                  </span>
+                  <span className="truncate">{activeProblems.join(" · ")}</span>
+                </span>
+              )}
             </div>
           </>
         }
@@ -880,20 +716,32 @@ export function WorldReader({
             )}
 
             {timelineHidden && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    className="h-7 gap-1 px-2 text-xs"
-                    onClick={() => setTimelineHidden(false)}
-                  >
-                    <ChevronDown className="size-3.5" aria-hidden="true" />
-                    <span>Timeline</span>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Show timeline (T)</TooltipContent>
-              </Tooltip>
+              <>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" onClick={goOverview}>
+                      <Menu className="size-3.5" aria-hidden="true" />
+                      <span>Overview</span>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>World overview (Esc)</TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="h-7 gap-1 px-2 text-xs"
+                      onClick={() => setTimelineHidden(false)}
+                    >
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
+                      <span>Timeline</span>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Show timeline (T)</TooltipContent>
+                </Tooltip>
+              </>
             )}
 
             {selection.kind === "rollout" && activeRolloutItem && siblings.length > 0 && (
@@ -904,18 +752,29 @@ export function WorldReader({
                     <span>Compare</span>
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-60">
+                <DropdownMenuContent align="end" className="w-64">
                   <DropdownMenuLabel className="text-xs">Compare with</DropdownMenuLabel>
                   <DropdownMenuSeparator />
                   {siblings.map((item) => (
                     <DropdownMenuItem
                       key={item.rollout.ep_id}
                       onClick={() => openCompare(item.rollout.ep_id)}
+                      title={item.problems.length ? item.problems.join(" · ") : undefined}
                       className="flex items-center gap-2 text-xs"
                     >
-                      <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass(item.rollout.status)}`} />
+                      {item.flagged ? (
+                        <span
+                          aria-label={item.problems.join(", ")}
+                          className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full border-[1.5px] border-destructive bg-destructive/10 font-mono text-[9px] font-bold leading-none text-destructive"
+                        >
+                          !
+                        </span>
+                      ) : (
+                        <span className="size-2.5 shrink-0 rounded-full border border-muted-foreground/60 bg-background" />
+                      )}
                       <span className="truncate font-mono">
-                        {rolloutName(activeRolloutItem.situation, item.rollout.ep_id, { withModel: true })}
+                        rollout {item.index}
+                        {item.modelLabel ? ` · ${item.modelLabel}` : ""}
                       </span>
                     </DropdownMenuItem>
                   ))}
@@ -949,9 +808,10 @@ export function WorldReader({
               onClick={() => setFullscreen(null)}
               aria-label="Restore side pane"
               title="Restore side pane (W)"
-              className="flex w-9 shrink-0 cursor-pointer items-center justify-center border-l bg-muted/40 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground [writing-mode:vertical-rl]"
+              className="flex w-9 shrink-0 cursor-pointer flex-col items-center justify-center gap-2 border-l bg-muted/40 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
-              {selection.kind === "rollout" ? "Conversation · Findings ◂" : "Gate · Placed here ◂"}
+              <span aria-hidden="true">◂</span>
+              <span className="[writing-mode:vertical-rl]">{rightRailLabel}</span>
             </button>
           </>
         ) : fullscreen === "side" ? (
@@ -961,9 +821,10 @@ export function WorldReader({
               onClick={() => setFullscreen(null)}
               aria-label="Restore writing pane"
               title="Restore writing pane (C)"
-              className="flex w-9 shrink-0 cursor-pointer items-center justify-center border-r bg-muted/40 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground [writing-mode:vertical-rl]"
+              className="flex w-9 shrink-0 cursor-pointer flex-col items-center justify-center gap-2 border-r bg-muted/40 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
-              {selection.kind === "rollout" ? "▸ What it wrote" : "▸ Files"}
+              <span aria-hidden="true">▸</span>
+              <span className="[writing-mode:vertical-rl]">{leftRailLabel}</span>
             </button>
             <div className="min-h-0 min-w-0 flex-1">{sidePane}</div>
           </>

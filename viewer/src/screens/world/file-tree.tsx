@@ -80,17 +80,39 @@ function TreeBranch<T extends FileEntry>({
         const name = file.path.slice(file.path.lastIndexOf("/") + 1)
         const active = file.path === activePath
         const trailing = metadata?.(file)
-        const statusText =
-          trailing?.status === "new" ? "+ new" : trailing?.status === "edited" ? "● edited" : trailing?.status
+        const statusGlyph =
+          trailing?.status === "new" ? "+" : trailing?.status === "edited" ? "●" : trailing?.status === "deleted" ? "−" : null
+        const statusTitle =
+          trailing?.status === "new"
+            ? "New file"
+            : trailing?.status === "edited"
+              ? "Edited file"
+              : trailing?.status === "deleted"
+                ? "Deleted file"
+                : undefined
         const content = (
           <>
             <FileText className="ml-1.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="min-w-0 flex-1 truncate">{name}</span>
+            <span className="min-w-0 flex-1 truncate" title={file.path}>
+              {name}
+            </span>
             {trailing && (
               <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-                {trailing.locked && <LockKeyhole className="size-3 shrink-0 text-amber-700 dark:text-amber-400" role="img" aria-label="Private file" />}
-                {trailing.status ? (
-                  <span className={cn("font-medium whitespace-nowrap", statusClass[trailing.status])}>{statusText}</span>
+                {trailing.locked && (
+                  <LockKeyhole
+                    className="size-3 shrink-0 text-amber-700 dark:text-amber-400"
+                    role="img"
+                    aria-label="Private file"
+                  />
+                )}
+                {trailing.status && statusGlyph ? (
+                  <span
+                    title={statusTitle}
+                    aria-label={statusTitle}
+                    className={cn("font-mono text-xs font-semibold leading-none", statusClass[trailing.status])}
+                  >
+                    {statusGlyph}
+                  </span>
                 ) : trailing.label ? (
                   <span className="truncate">{trailing.label}</span>
                 ) : trailing.text !== undefined ? (

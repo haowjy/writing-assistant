@@ -1,12 +1,20 @@
 import type { DiffLine } from "@/lib/api"
 
 export function DiffView({ lines, maxHeightClass = "max-h-none" }: { lines: DiffLine[]; maxHeightClass?: string }) {
-  if (!lines.length) {
+  // Brand-new files carry a leading empty "@" hunk from the server with nothing skipped above it.
+  const displayLines =
+    lines.length > 0 &&
+    lines[0][0] === "@" &&
+    !lines[0][1] &&
+    !lines.some(([op]) => op === " " || op === "-")
+      ? lines.slice(1)
+      : lines
+  if (!displayLines.length) {
     return <p className="rounded-md border border-dashed px-3 py-4 text-sm text-muted-foreground">No line differences.</p>
   }
   return (
     <pre className={`${maxHeightClass} overflow-auto rounded-md border bg-muted/30 py-2 font-mono text-sm leading-relaxed`}>
-      {lines.map(([op, t], i) =>
+      {displayLines.map(([op, t], i) =>
         op === "@" ? (
           <div key={i} className="my-0.5 border-y border-border/50 bg-muted/50 px-3 py-0.5 text-xs text-muted-foreground select-none">
             {t || "⋯"}

@@ -3,6 +3,7 @@
 // agree on order, numbering, and "!" flags.
 import type { World, WorldGroup, WorldRollout, WorldSituation, WorldState } from "@/lib/api"
 import {
+  buildErrorSummary,
   rolloutProblems,
   situationName,
   situationRollouts,
@@ -42,6 +43,8 @@ export type TimelineSituationEntry = {
   rollouts: TimelineRolloutItem[]
   /** True if any rollout in this situation produced the immediately following state. */
   makesNextStateId: string | null
+  /** Non-null when this is a build_world situation that errored without producing a rollout. */
+  buildError: string | null
 }
 
 export type TimelineStateSection = {
@@ -58,6 +61,7 @@ export type WorldTimelineModel = {
   flaggedItems: TimelineRolloutItem[]
   totalRollouts: number
   flaggedCount: number
+  buildError: string | null
 }
 
 export function buildWorldTimeline(world: World): WorldTimelineModel {
@@ -83,6 +87,7 @@ export function buildWorldTimeline(world: World): WorldTimelineModel {
   const navItems: TimelineNavItem[] = []
   const flaggedItems: TimelineRolloutItem[] = []
   let totalRollouts = 0
+  const worldBuildError = !world.build_rollout ? buildErrorSummary(world) : null
 
   orderedStates.forEach((st, stateIndex) => {
     const label = stateLabel(st, world)
@@ -123,7 +128,9 @@ export function buildWorldTimeline(world: World): WorldTimelineModel {
         return entry
       })
 
-      return { situation: sit, label: sitLabel, rollouts, makesNextStateId }
+      const buildError =
+        sit.kind === "build_world" && rollouts.length === 0 ? worldBuildError : null
+      return { situation: sit, label: sitLabel, rollouts, makesNextStateId, buildError }
     })
 
     sections.push({
@@ -141,12 +148,13 @@ export function buildWorldTimeline(world: World): WorldTimelineModel {
     flaggedItems,
     totalRollouts,
     flaggedCount: flaggedItems.length,
+    buildError: worldBuildError,
   }
 }
 
 export type ActiveSelection = { kind: "rollout"; epId: string } | { kind: "state"; stateId: string }
 
-export function findActiveNavIndex(navItems: TimelineNavItem[], selection: ActiveSelection): number {
+function findActiveNavIndex(navItems: TimelineNavItem[], selection: ActiveSelection): number {
   return navItems.findIndex((item) =>
     selection.kind === "rollout"
       ? item.kind === "rollout" && item.rollout.ep_id === selection.epId

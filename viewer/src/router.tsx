@@ -71,16 +71,16 @@ const SIDE_TABS = new Set(["conversation", "findings", "gate", "situations"])
 
 function worldSearch(s: Record<string, unknown>): WorldSearch {
   const tab = typeof s.tab === "string" && SIDE_TABS.has(s.tab) ? (s.tab as WorldSideTab) : undefined
+  const ep = str(s.ep)
   return {
-    state: str(s.state),
-    ep: str(s.ep),
+    state: ep ? undefined : str(s.state),
+    ep,
     compare: str(s.compare),
     tab,
     file: str(s.file),
     mode: s.mode === "diff" ? "diff" : undefined,
     actor: str(s.actor),
     verdict: str(s.verdict),
-    rubric: str(s.rubric),
   }
 }
 
@@ -101,8 +101,6 @@ export type WorldSearch = {
   mode?: "diff"
   actor?: string
   verdict?: string
-  /** a rubric to scroll to on the Findings tab */
-  rubric?: string
 }
 
 export const worldRoute = createRoute({

@@ -128,6 +128,11 @@ export function WorldOverview({
                 {timeline.flaggedCount > 0 && (
                   <span className="font-medium text-destructive">{timeline.flaggedCount} marked !</span>
                 )}
+                {timeline.buildError && (
+                  <span className="font-medium text-destructive" title={timeline.buildError}>
+                    build error
+                  </span>
+                )}
                 {data.gate && (
                   <span
                     className={
@@ -324,41 +329,54 @@ export function WorldOverview({
                           return (
                             <li key={sitEntry.situation.name}>
                               <div
-                                role={firstEp ? "button" : undefined}
-                                tabIndex={firstEp ? 0 : undefined}
-                                onClick={firstEp ? () => openRollout(firstEp) : undefined}
-                                onKeyDown={
-                                  firstEp
-                                    ? (e) => {
-                                        if (e.key === "Enter" || e.key === " ") {
-                                          e.preventDefault()
-                                          openRollout(firstEp)
-                                        }
-                                      }
-                                    : undefined
-                                }
-                                className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 text-xs transition-colors sm:flex-nowrap ${
-                                  firstEp ? "cursor-pointer hover:border-foreground/35 hover:bg-muted/35" : ""
+                                className={`relative flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 text-xs transition-colors sm:flex-nowrap ${
+                                  firstEp ? "hover:border-foreground/35 hover:bg-muted/35" : ""
                                 }`}
                               >
-                                <span className="w-24 shrink-0 font-semibold text-foreground">
-                                  {sitEntry.label}
-                                </span>
+                                {firstEp ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRollout(firstEp)}
+                                    className="w-24 shrink-0 cursor-pointer text-left font-semibold text-foreground after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-ring"
+                                  >
+                                    {sitEntry.label}
+                                  </button>
+                                ) : (
+                                  <span className="w-24 shrink-0 font-semibold text-foreground">
+                                    {sitEntry.label}
+                                  </span>
+                                )}
                                 <span className="w-28 shrink-0 text-muted-foreground">
                                   {taskKindShort(sitEntry.situation.kind)}
                                 </span>
 
-                                <div className="flex min-w-28 shrink-0 items-center gap-1.5">
+                                <div className="relative z-10 flex min-w-28 shrink-0 items-center gap-1.5">
                                   {sitEntry.rollouts.length === 0 ? (
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <span
-                                          className="inline-block size-3.5 rounded-full border border-dashed border-muted-foreground/60 bg-background"
-                                          aria-label={`${sitEntry.label}: not run yet`}
-                                        />
-                                      </TooltipTrigger>
-                                      <TooltipContent>{sitEntry.label} · Not run yet</TooltipContent>
-                                    </Tooltip>
+                                    sitEntry.buildError ? (
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <span
+                                            className="inline-flex size-4 items-center justify-center rounded-full border-[1.5px] border-destructive bg-destructive/10 font-mono text-[10px] font-bold leading-none text-destructive"
+                                            aria-label={`${sitEntry.label}: build error: ${sitEntry.buildError}`}
+                                          >
+                                            !
+                                          </span>
+                                        </TooltipTrigger>
+                                        <TooltipContent>
+                                          {sitEntry.label} · build error: {sitEntry.buildError}
+                                        </TooltipContent>
+                                      </Tooltip>
+                                    ) : (
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <span
+                                            className="inline-block size-3.5 rounded-full border border-dashed border-muted-foreground/60 bg-background"
+                                            aria-label={`${sitEntry.label}: not run yet`}
+                                          />
+                                        </TooltipTrigger>
+                                        <TooltipContent>{sitEntry.label} · Not run yet</TooltipContent>
+                                      </Tooltip>
+                                    )
                                   ) : (
                                     sitEntry.rollouts.map((r) => {
                                       const tip = [
@@ -374,11 +392,8 @@ export function WorldOverview({
                                             <button
                                               type="button"
                                               aria-label={tip}
-                                              onClick={(e) => {
-                                                e.stopPropagation()
-                                                openRollout(r.rollout.ep_id)
-                                              }}
-                                              className={`inline-flex size-4 items-center justify-center rounded-full font-mono text-[10px] leading-none transition-colors ${
+                                              onClick={() => openRollout(r.rollout.ep_id)}
+                                              className={`inline-flex size-4 cursor-pointer items-center justify-center rounded-full font-mono text-[10px] leading-none transition-colors ${
                                                 r.flagged
                                                   ? "border-[1.5px] border-destructive bg-destructive/10 font-bold text-destructive hover:bg-destructive/20"
                                                   : "border border-muted-foreground/60 bg-background hover:border-foreground hover:bg-foreground hover:text-background"
@@ -396,7 +411,13 @@ export function WorldOverview({
 
                                 <div className="flex min-w-0 flex-1 items-center gap-2 text-muted-foreground tabular-nums">
                                   {sitEntry.rollouts.length === 0 ? (
-                                    <span>Not run yet</span>
+                                    sitEntry.buildError ? (
+                                      <span className="min-w-0 truncate font-medium text-destructive" title={sitEntry.buildError}>
+                                        build error: {sitEntry.buildError}
+                                      </span>
+                                    ) : (
+                                      <span>Not run yet</span>
+                                    )
                                   ) : (
                                     <>
                                       <span className="min-w-0 truncate">{summary.models.join("   ·   ")}</span>

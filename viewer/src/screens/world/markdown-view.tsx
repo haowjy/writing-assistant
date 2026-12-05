@@ -157,7 +157,37 @@ function isSafeHref(url: string): boolean {
 const INLINE_RE =
   /(`[^`]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|(?<!\w)_[^_\n]+?_(?!\w)|\[[^\]]+\]\([^)\s]+\))/g
 
-function renderInline(text: string): ReactNode[] {
+function highlightPlain(text: string, needle: string | null): ReactNode {
+  if (!needle) return text
+  const lower = text.toLowerCase()
+  const q = needle.toLowerCase()
+  const idx = lower.indexOf(q)
+  if (idx < 0) return text
+  const out: ReactNode[] = []
+  let pos = 0
+  let k = 0
+  while (pos < text.length) {
+    const hit = lower.indexOf(q, pos)
+    if (hit < 0) {
+      out.push(text.slice(pos))
+      break
+    }
+    if (hit > pos) out.push(text.slice(pos, hit))
+    out.push(
+      <mark
+        key={`hl-${k++}`}
+        data-cited-passage="true"
+        className="rounded bg-amber-200/80 px-0.5 text-foreground dark:bg-amber-500/35"
+      >
+        {text.slice(hit, hit + needle.length)}
+      </mark>,
+    )
+    pos = hit + needle.length
+  }
+  return out
+}
+
+function renderInline(text: string, highlight: string | null = null): ReactNode[] {
   const out: ReactNode[] = []
   let lastIndex = 0
   let key = 0
@@ -165,7 +195,7 @@ function renderInline(text: string): ReactNode[] {
   for (const match of text.matchAll(INLINE_RE)) {
     const idx = match.index ?? 0
     if (idx > lastIndex) {
-      out.push(text.slice(lastIndex, idx))
+      out.push(<Fragment key={`t-${key++}`}>{highlightPlain(text.slice(lastIndex, idx), highlight)}</Fragment>)
     }
     const token = match[0]
     if (token.startsWith("`") && token.endsWith("`")) {
@@ -174,7 +204,7 @@ function renderInline(text: string): ReactNode[] {
           key={key++}
           className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em] text-foreground"
         >
-          {token.slice(1, -1)}
+          {highlightPlain(token.slice(1, -1), highlight)}
         </code>,
       )
     } else if (
@@ -183,13 +213,13 @@ function renderInline(text: string): ReactNode[] {
     ) {
       out.push(
         <strong key={key++} className="font-semibold text-foreground">
-          {renderInline(token.slice(2, -2))}
+          {renderInline(token.slice(2, -2), highlight)}
         </strong>,
       )
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       out.push(
         <del key={key++} className="text-muted-foreground line-through">
-          {renderInline(token.slice(2, -2))}
+          {renderInline(token.slice(2, -2), highlight)}
         </del>,
       )
     } else if (
@@ -198,7 +228,7 @@ function renderInline(text: string): ReactNode[] {
     ) {
       out.push(
         <em key={key++} className="italic">
-          {renderInline(token.slice(1, -1))}
+          {renderInline(token.slice(1, -1), highlight)}
         </em>,
       )
     } else if (token.startsWith("[")) {
@@ -213,30 +243,30 @@ function renderInline(text: string): ReactNode[] {
             rel={external ? "noreferrer noopener" : undefined}
             className="underline decoration-foreground/35 underline-offset-2 hover:decoration-foreground"
           >
-            {renderInline(linkMatch[1])}
+            {renderInline(linkMatch[1], highlight)}
           </a>,
         )
       } else {
-        out.push(token)
+        out.push(highlightPlain(token, highlight))
       }
     } else {
-      out.push(token)
+      out.push(highlightPlain(token, highlight))
     }
     lastIndex = idx + token.length
   }
 
   if (lastIndex < text.length) {
-    out.push(text.slice(lastIndex))
+    out.push(<Fragment key={`t-${key++}`}>{highlightPlain(text.slice(lastIndex), highlight)}</Fragment>)
   }
   return out
 }
 
-function renderLines(lines: string[], preserveSoftBreaks: boolean): ReactNode {
+function renderLines(lines: string[], preserveSoftBreaks: boolean, highlight: string | null = null): ReactNode {
   if (preserveSoftBreaks) {
     return lines.map((line, i) => (
       <Fragment key={i}>
         {i > 0 && <br />}
-        {renderInline(line)}
+        {renderInline(line, highlight)}
       </Fragment>
     ))
   }
@@ -256,7 +286,7 @@ function renderLines(lines: string[], preserveSoftBreaks: boolean): ReactNode {
   return segments.map((seg, i) => (
     <Fragment key={i}>
       {i > 0 && <br />}
-      {renderInline(seg)}
+      {renderInline(seg, highlight)}
     </Fragment>
   ))
 }
@@ -265,13 +295,16 @@ export function MarkdownView({
   content,
   path,
   variant,
+  highlightQuote,
   className = "",
 }: {
   content: string
   path?: string
   variant?: "manuscript" | "note" | "chat" | "compact"
+  highlightQuote?: string | null
   className?: string
 }) {
+  const needle = highlightQuote && highlightQuote.trim().length >= 4 ? highlightQuote.trim() : null
   const resolvedVariant =
     variant ?? (path?.startsWith("manuscript/") || path?.startsWith("scenes/") ? "manuscript" : "note")
   const blocks = parseBlocks(content)
@@ -305,7 +338,7 @@ export function MarkdownView({
                       : "mt-1 border-b pb-1.5 text-base"
                   }`}
                 >
-                  {renderInline(block.text)}
+                  {renderInline(block.text, needle)}
                 </h1>
               )
             }
@@ -317,20 +350,20 @@ export function MarkdownView({
                     resolvedVariant === "manuscript" ? "text-lg font-serif" : "text-[14.5px]"
                   }`}
                 >
-                  {renderInline(block.text)}
+                  {renderInline(block.text, needle)}
                 </h2>
               )
             }
             if (block.level === 3) {
               return (
                 <h3 key={i} className="pt-1 text-sm font-semibold text-foreground">
-                  {renderInline(block.text)}
+                  {renderInline(block.text, needle)}
                 </h3>
               )
             }
             return (
               <h4 key={i} className="pt-1 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                {renderInline(block.text)}
+                {renderInline(block.text, needle)}
               </h4>
             )
           }
@@ -342,7 +375,7 @@ export function MarkdownView({
                 key={i}
                 className="overflow-x-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground wrap-break-word"
               >
-                <code>{block.code}</code>
+                <code>{highlightPlain(block.code, needle)}</code>
               </pre>
             )
           case "quote":
@@ -351,14 +384,14 @@ export function MarkdownView({
                 key={i}
                 className="border-l-2 border-border pl-3.5 text-muted-foreground italic"
               >
-                {renderLines(block.lines, resolvedVariant === "chat")}
+                {renderLines(block.lines, resolvedVariant === "chat", needle)}
               </blockquote>
             )
           case "ul":
             return (
               <ul key={i} className={`list-disc ${listSpacing} marker:text-muted-foreground`}>
                 {block.items.map((item, idx) => (
-                  <li key={idx}>{renderInline(item)}</li>
+                  <li key={idx}>{renderInline(item, needle)}</li>
                 ))}
               </ul>
             )
@@ -366,12 +399,12 @@ export function MarkdownView({
             return (
               <ol key={i} className={`list-decimal ${listSpacing} marker:text-muted-foreground`}>
                 {block.items.map((item, idx) => (
-                  <li key={idx}>{renderInline(item)}</li>
+                  <li key={idx}>{renderInline(item, needle)}</li>
                 ))}
               </ol>
             )
           case "paragraph":
-            return <p key={i}>{renderLines(block.lines, resolvedVariant === "chat")}</p>
+            return <p key={i}>{renderLines(block.lines, resolvedVariant === "chat", needle)}</p>
         }
       })}
     </div>

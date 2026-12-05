@@ -141,7 +141,6 @@ export function actorWithRole(actor: string, actorNames?: Record<string, string>
   return `${alias} (${role})`
 }
 
-/** Human-readable label for a WorldState node (root or branched rollout). */
 /** A state's name everywhere it shows: "Initial state", "Built world", or the rollout it
  *  continues from. */
 export function stateLabel(state: WorldState, world?: World): string {
@@ -363,20 +362,6 @@ export function rubricBody(markdown: string): string {
   return markdown.replace(/^#\s[^\n]*\n+/, "")
 }
 
-/** The rubric's sentences about one criterion (those naming it in backticks), else its first paragraph. */
-export function rubricExcerpt(markdown: string, criterion: string | null): string {
-  const paragraphs = markdown
-    .split(/\n\s*\n/)
-    .map((p) => p.replace(/\s+/g, " ").trim())
-    .filter((p) => p && !p.startsWith("#"))
-  if (criterion) {
-    const sentences = paragraphs.flatMap((p) => p.split(/(?<=\.)\s+(?=[A-Z`"])/))
-    const hits = sentences.filter((x) => x.includes(`\`${criterion}\``))
-    if (hits.length) return hits.join(" ").replace(/`/g, "")
-  }
-  return (paragraphs[0] ?? "").replace(/`/g, "")
-}
-
 export function situationHealth(s: WorldSituation): {
   completed: number
   total: number
@@ -418,6 +403,16 @@ export function rolloutHasJudgeError(r: WorldRollout): boolean {
   )
 }
 
+/** Short error summary when a world's build failed without producing a completed rollout. */
+export function buildErrorSummary(world?: World): string | null {
+  if (!world) return null
+  const buildErr = world.errors?.find((e) => e.phase === "build" && e.severity === "error")
+  if (buildErr?.summary) return buildErr.summary
+  if (world.status === "error" && world.error) return world.error
+  if (world.status === "error") return "Build error"
+  return null
+}
+
 /** Human-readable reasons why a rollout dot is marked "!" (empty when clean). */
 export function rolloutProblems(r: WorldRollout, world?: World): string[] {
   const reasons: string[] = []
@@ -433,18 +428,41 @@ export function rolloutProblems(r: WorldRollout, world?: World): string[] {
   ) {
     reasons.push("run error")
   }
-  if (rolloutHasJudgeError(r)) {
+  const judgeReasons = new Set<string>()
+  let hasScorerError = false
+  for (const sc of Object.values(r.scores ?? {})) {
+    if (sc.error) hasScorerError = true
+    for (const reasonsMap of Object.values(sc.unscored ?? {})) {
+      for (const reason of unscoredProblems(reasonsMap)) {
+        judgeReasons.add(unscoredLabel(reason).toLowerCase())
+      }
+    }
+  }
+  if (judgeReasons.size > 0) {
+    reasons.push(`judge failed: ${[...judgeReasons].join(", ")}`)
+  } else if (hasScorerError) {
     reasons.push("judge failed")
   }
   if (world && r.ep_id === world.build_rollout && world.gate?.passed === false) {
-    const failed = world.gate.failed_checks.length ? ` (${world.gate.failed_checks.join(", ")})` : ""
+    const failed = world.gate.failed_checks.length ? `: ${world.gate.failed_checks.join(", ")}` : ""
     reasons.push(`gate failed${failed}`)
   }
   return reasons
 }
 
-export function isRolloutFlagged(r: WorldRollout, world?: World): boolean {
-  return rolloutProblems(r, world).length > 0
+/** Human-readable reasons why a state is marked (empty when clean). */
+export function stateProblems(state: WorldState, world?: World): string[] {
+  if (!world) return []
+  const reasons: string[] = []
+  if (state.ep_id === world.build_rollout && world.gate?.passed === false) {
+    const failed = world.gate.failed_checks.length ? `: ${world.gate.failed_checks.join(", ")}` : ""
+    reasons.push(`gate failed${failed}`)
+  }
+  if (state.kind === "root" && !world.build_rollout) {
+    const err = buildErrorSummary(world)
+    if (err) reasons.push(`build error: ${err}`)
+  }
+  return reasons
 }
 
 export function normalizeRecipients(to?: string[] | string): string[] {

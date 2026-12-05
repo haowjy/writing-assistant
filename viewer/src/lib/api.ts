@@ -393,6 +393,7 @@ export type SummaryWorld = WorldSummary & {
   mode: string | null
   words: number | null
   at: string | null
+  build_rollout?: string | null
   gate: { passed: boolean; checks: Record<string, boolean>; failed_checks: string[] } | null
   error: string | null
 }

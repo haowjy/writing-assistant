@@ -184,15 +184,29 @@ export function HorizontalTimeline({
                           )}
 
                           {sitEntry.rollouts.length === 0 ? (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span
-                                  className="inline-block size-3.5 rounded-full border border-dashed border-muted-foreground/60 bg-background"
-                                  aria-label={`${sitEntry.label}: not run yet`}
-                                />
-                              </TooltipTrigger>
-                              <TooltipContent>{sitEntry.label} · Not run yet</TooltipContent>
-                            </Tooltip>
+                            sitEntry.buildError ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="inline-flex size-3.5 items-center justify-center rounded-full border-[1.5px] border-destructive bg-destructive/10 font-mono text-[9px] font-bold leading-none text-destructive"
+                                    aria-label={`${sitEntry.label}: build error: ${sitEntry.buildError}`}
+                                  >
+                                    !
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent>{sitEntry.label} · build error: {sitEntry.buildError}</TooltipContent>
+                              </Tooltip>
+                            ) : (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="inline-block size-3.5 rounded-full border border-dashed border-muted-foreground/60 bg-background"
+                                    aria-label={`${sitEntry.label}: not run yet`}
+                                  />
+                                </TooltipTrigger>
+                                <TooltipContent>{sitEntry.label} · Not run yet</TooltipContent>
+                              </Tooltip>
+                            )
                           ) : (
                             sitEntry.rollouts.map((r) => {
                               const active = selection.kind === "rollout" && selection.epId === r.rollout.ep_id

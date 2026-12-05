@@ -104,7 +104,7 @@ export function rolloutWorkspaceFiles(
   })
 }
 
-export function pickDefaultFile(files: WorkspaceFile[], requestedPath: string | null): WorkspaceFile | null {
+function pickDefaultFile(files: WorkspaceFile[], requestedPath: string | null): WorkspaceFile | null {
   if (requestedPath) {
     const hit = files.find((f) => f.path === requestedPath)
     if (hit) return hit
@@ -127,6 +127,8 @@ export function WorkspaceView({
   fullscreen = false,
   onToggleFullscreen,
   highlightTick = 0,
+  highlightQuote = null,
+  compact = false,
   empty,
 }: {
   title: string
@@ -146,6 +148,10 @@ export function WorkspaceView({
   onToggleFullscreen?: () => void
   /** Increment to briefly highlight and scroll the reading area (e.g. file citation click). */
   highlightTick?: number
+  /** Passage quoted by a finding to highlight inside the open file. */
+  highlightQuote?: string | null
+  /** Narrower file tree when rendered inside the side pane (e.g. no-write rollouts). */
+  compact?: boolean
   empty: string
 }) {
   const [copied, setCopied] = useState(false)
@@ -163,10 +169,20 @@ export function WorkspaceView({
 
   useEffect(() => {
     if (highlightTick === 0) return
-    contentRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+    const frame = requestAnimationFrame(() => {
+      const mark = contentRef.current?.querySelector<HTMLElement>('[data-cited-passage="true"]')
+      if (mark) {
+        mark.scrollIntoView({ behavior: "smooth", block: "center" })
+      } else {
+        contentRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+      }
+    })
     setFlashing(true)
     const id = window.setTimeout(() => setFlashing(false), 1200)
-    return () => window.clearTimeout(id)
+    return () => {
+      cancelAnimationFrame(frame)
+      window.clearTimeout(id)
+    }
   }, [highlightTick])
 
   const copyActive = () => {
@@ -343,7 +359,7 @@ export function WorkspaceView({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <nav
             aria-label="Workspace files"
-            className="w-48 shrink-0 overflow-y-auto border-r bg-muted/15 p-1.5 lg:w-52"
+            className={`shrink-0 overflow-y-auto border-r bg-muted/15 p-1.5 ${compact ? "w-40" : "w-48 lg:w-52"}`}
           >
             <WorkspaceFileTree
               files={files}
@@ -365,7 +381,7 @@ export function WorkspaceView({
 
           <div
             ref={contentRef}
-            className={`min-w-0 flex-1 overflow-y-auto px-6 py-4 transition-shadow ${
+            className={`min-w-0 flex-1 overflow-y-auto py-4 transition-shadow ${compact ? "px-4" : "px-6"} ${
               flashing ? "ring-2 ring-inset ring-ring" : ""
             }`}
           >
@@ -378,7 +394,7 @@ export function WorkspaceView({
                     <p className="text-sm text-muted-foreground">No changes in this file.</p>
                   )
                 ) : (
-                  <MarkdownView content={activeFile.content} path={activeFile.path} />
+                  <MarkdownView content={activeFile.content} path={activeFile.path} highlightQuote={highlightQuote} />
                 )}
               </div>
             )}

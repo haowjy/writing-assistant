@@ -4,13 +4,13 @@ import type { WorldGroup, WorldRollout, WorldSituation } from "@/lib/api"
 import { fmt, readable } from "@/lib/view"
 import { actorName, rolloutHasJudgeError, unscoredProblems } from "@/screens/world/utils"
 
-export type CapabilityColumn = {
+type CapabilityColumn = {
   id: string
   label: string
   rubric: string
 }
 
-export type CapabilityCell = {
+type CapabilityCell = {
   mean: number | null
   min: number | null
   max: number | null
@@ -41,7 +41,7 @@ function capabilityLabel(id: string): string {
   return readable(id)
 }
 
-export function collectCapabilities(situations: WorldSituation[]): CapabilityColumn[] {
+function collectCapabilities(situations: WorldSituation[]): CapabilityColumn[] {
   const seen = new Map<string, CapabilityColumn>()
   for (const sit of situations) {
     for (const group of sit.groups) {
@@ -68,7 +68,7 @@ export function collectCapabilities(situations: WorldSituation[]): CapabilityCol
   return [...seen.values()]
 }
 
-export function summarizeGroupCapability(
+function summarizeGroupCapability(
   group: WorldGroup,
   capId: string,
   actorNames: Record<string, string>,
@@ -135,7 +135,7 @@ export function summarizeGroupCapability(
   }
 }
 
-export type RolloutCapabilityScore = {
+type RolloutCapabilityScore = {
   id: string
   label: string
   mean: number | null
