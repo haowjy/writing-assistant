@@ -570,7 +570,7 @@ function FindingCard({
                     onClick={() => onSelectFile(activeFileRef.path)}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-xs text-foreground hover:bg-muted"
                   >
-                    <span>Final KB</span>
+                    <span>Open in workspace</span>
                     <ExternalLink className="size-2.5" aria-hidden="true" />
                   </button>
                   <button

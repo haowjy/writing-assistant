@@ -3,9 +3,7 @@ import type {
   Judgment,
   RubricDoc,
   World,
-  WorldGroup,
   WorldRollout,
-  WorldRolloutScore,
   WorldSituation,
   WorldState,
 } from "@/lib/api"
@@ -55,9 +53,14 @@ export function situationBrief(sit: Pick<WorldSituation, "description" | "reques
   return (sit.description || sit.request || "").trim()
 }
 
-/** Last dot-separated suffix of an ep_id, or index label `#i`. */
-export function rolloutLabel(epId: string, index?: number): string {
-  if (index !== undefined) return `#${index}`
+/** A rollout's name: its number among its own model's rollouts, led by the model when the
+ *  situation ran more than one ("gemma-4-26b #0"). Every screen numbers rollouts this way. */
+export function rolloutName(sit: Pick<WorldSituation, "groups"> | undefined, epId: string): string {
+  const groups = sit?.groups ?? []
+  for (const g of groups) {
+    const n = g.rollouts.findIndex((r) => r.ep_id === epId)
+    if (n >= 0) return groups.length > 1 && g.endpoint ? `${g.endpoint} #${n}` : `#${n}`
+  }
   return epId.split(".").at(-1) ?? epId
 }
 
@@ -111,6 +114,10 @@ export const TASK_KIND_INFO: Record<string, { label: string; summary: string }> 
     label: "Advance scene",
     summary:
       "Continues a manuscript scene from the current world state while honoring established canon, character knowledge, and author direction.",
+  },
+  build_world: {
+    label: "Build world",
+    summary: "Turns a list of ideas into a story project: setting, cast, voices, timeline, outline, private notes and an opening scene.",
   },
   repair_story: {
     label: "Repair sprawling story",
@@ -250,16 +257,6 @@ export function findingResultText(finding: Judgment): string {
   return finding.criterion ? `${finding.model}/2` : finding.model.toFixed(2)
 }
 
-export type GroupMetricColumn = {
-  key: string
-  rubric: string
-  metric: string | null
-  label: string
-  dimension: string | null
-  criterion: string | null
-  actor: string | null
-}
-
 const KNOWN_CRITERIA: Record<string, { short: string; full: string; description: string }> = {
   voice_consistency: {
     short: "Voice",
@@ -301,20 +298,6 @@ export function metricLabel(metric: string, actorNames?: Record<string, string> 
   return actor ? `${name} · ${actorName(actor, actorNames)}` : name
 }
 
-/** The judge's raw points behind a normalized score: `2/2`, `4/4 across 2 turns`. Without recorded
- * points, a known 0–2 criterion is read back from the normalized value; anything else has none. */
-export function pointsText(
-  sc: WorldRolloutScore,
-  metric: string,
-  value: number,
-): { points: string; across: string | null } | null {
-  const p = sc.points?.[metric]
-  if (!p) {
-    return KNOWN_CRITERIA[parseMetricKey(metric).criterion] ? { points: `${Math.round(value * 2)}/2`, across: null } : null
-  }
-  return { points: `${p.value}/${p.max}`, across: p.count !== undefined && p.count > 1 ? `across ${p.count} turns` : null }
-}
-
 export function rubricPath(name: string, doc?: RubricDoc): string {
   return doc?.path || `judges/rubrics/${name}.md`
 }
@@ -336,125 +319,6 @@ export function rubricExcerpt(markdown: string, criterion: string | null): strin
     if (hits.length) return hits.join(" ").replace(/`/g, "")
   }
   return (paragraphs[0] ?? "").replace(/`/g, "")
-}
-
-/** Ordered rubric/metric columns for a rollout triage table. Groups columns by actor when multiple actors are scored. */
-export function groupMetricColumns(group: WorldGroup): GroupMetricColumn[] {
-  const judgedRubrics = new Set<string>()
-  const allRubrics = new Set<string>()
-  const metricsByRubric = new Map<string, Set<string>>()
-
-  for (const r of group.rollouts) {
-    for (const [rubric, sc] of Object.entries(r.scores)) {
-      allRubrics.add(rubric)
-      if (sc.judged || sc.error || sc.not_scored) judgedRubrics.add(rubric)
-      const set = metricsByRubric.get(rubric) ?? new Set<string>()
-      for (const m of [...Object.keys(sc.metrics), ...Object.keys(sc.unscored)]) set.add(m)
-      metricsByRubric.set(rubric, set)
-    }
-  }
-
-  const targetRubrics = judgedRubrics.size > 0 ? [...judgedRubrics] : [...allRubrics]
-  const cols: GroupMetricColumn[] = []
-  const multipleRubrics = targetRubrics.length > 1
-
-  for (const rubric of targetRubrics) {
-    const metrics = [...(metricsByRubric.get(rubric) ?? [])]
-    if (metrics.length === 0) {
-      cols.push({
-        key: `${rubric}::__status`,
-        rubric,
-        metric: null,
-        label: readable(rubric),
-        dimension: null,
-        criterion: null,
-        actor: null,
-      })
-    } else {
-      for (const metric of metrics) {
-        const { dimension, criterion, actor } = parseMetricKey(metric)
-        cols.push({
-          key: `${rubric}::${metric}`,
-          rubric,
-          metric,
-          label: multipleRubrics && metric === "score" ? `${rubric}.${metric}` : metric,
-          dimension,
-          criterion,
-          actor,
-        })
-      }
-    }
-  }
-
-  // If multiple actors are scored, group columns by actor (first-seen order) so each actor's metrics sit together.
-  const actors: string[] = []
-  for (const c of cols) {
-    if (c.actor && !actors.includes(c.actor)) actors.push(c.actor)
-  }
-  if (actors.length > 1) {
-    const grouped: GroupMetricColumn[] = []
-    for (const act of actors) {
-      for (const c of cols) {
-        if (c.actor === act) grouped.push(c)
-      }
-    }
-    for (const c of cols) {
-      if (!c.actor) grouped.push(c)
-    }
-    return grouped
-  }
-
-  return cols
-}
-
-export type MetricColumnHeader = {
-  top: string
-  sub: string | null
-  fullTitle: string
-  scope: string
-  description: string
-}
-
-export function formatMetricColHeader(
-  col: GroupMetricColumn,
-  actorNames?: Record<string, string> | null,
-  groupedByActor = false,
-): MetricColumnHeader {
-  const known = col.criterion ? KNOWN_CRITERIA[col.criterion] : undefined
-  const rubricTitle = readable(col.rubric)
-  const actorDisplay = col.actor ? actorName(col.actor, actorNames) : null
-  const scopeParts = [rubricTitle]
-  if (actorDisplay) scopeParts.push(actorDisplay)
-  if (col.dimension) scopeParts.push(`from the ${col.dimension}`)
-
-  if (known) {
-    return {
-      top: known.short,
-      sub: groupedByActor ? null : actorDisplay,
-      fullTitle: known.full,
-      scope: scopeParts.join(" · "),
-      description: known.description,
-    }
-  }
-
-  if (!col.metric || col.metric === "score") {
-    return {
-      top: rubricTitle,
-      sub: null,
-      fullTitle: rubricTitle,
-      scope: rubricTitle,
-      description: `Normalized [0, 1] judge score for ${rubricTitle}.`,
-    }
-  }
-
-  const top = col.criterion ? readable(col.criterion) : readable(col.metric)
-  return {
-    top,
-    sub: groupedByActor ? null : actorDisplay,
-    fullTitle: top,
-    scope: scopeParts.join(" · "),
-    description: `Normalized [0, 1] judge score for ${top} (${rubricTitle}).`,
-  }
 }
 
 export function situationHealth(s: WorldSituation): {

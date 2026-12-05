@@ -39,7 +39,7 @@ import {
   basename,
   computeUnifiedDiff,
   metricLabel,
-  rolloutLabel,
+  rolloutName,
   situationName,
   statusBadgeClass,
   statusDotClass,
@@ -257,10 +257,8 @@ export function WorldCompare({
   const [actorLens, setActorLens] = useState<string | undefined>(undefined)
   const [highlightedRubric, setHighlightedRubric] = useState<string | null>(null)
 
-  const idxA = siblings.findIndex((r) => r.ep_id === epA)
-  const idxB = siblings.findIndex((r) => r.ep_id === epB)
-  const labelA = rolloutLabel(epA, idxA >= 0 ? idxA : undefined)
-  const labelB = rolloutLabel(epB, idxB >= 0 ? idxB : undefined)
+  const labelA = rolloutName(situation, epA)
+  const labelB = rolloutName(situation, epB)
   const title = situation ? situationName(situation, world) : "Compare"
 
   const setPair = (nextA: string, nextB: string) => {
@@ -336,11 +334,11 @@ export function WorldCompare({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {siblings.map((r, i) => (
+                  {siblings.map((r) => (
                     <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                        <span>A: {rolloutLabel(r.ep_id, i)}</span>
+                        <span>A: {rolloutName(situation, r.ep_id)}</span>
                         <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>
@@ -363,11 +361,11 @@ export function WorldCompare({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {siblings.map((r, i) => (
+                  {siblings.map((r) => (
                     <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                        <span>B: {rolloutLabel(r.ep_id, i)}</span>
+                        <span>B: {rolloutName(situation, r.ep_id)}</span>
                         <span className="text-muted-foreground">{statusLabel(r.status)}</span>
                       </span>
                     </SelectItem>
@@ -411,7 +409,7 @@ export function WorldCompare({
             <TabsList variant="line" className="h-7 gap-1 border-0 p-0">
               <TabsTrigger value="kb" className="h-7 gap-1.5 px-2.5 text-sm">
                 <FolderOpen className="size-3.5" aria-hidden="true" />
-                Final KB
+                Workspace
               </TabsTrigger>
               <TabsTrigger value="conversation" className="h-7 gap-1.5 px-2.5 text-sm">
                 <MessageSquare className="size-3.5" aria-hidden="true" />
@@ -419,7 +417,7 @@ export function WorldCompare({
               </TabsTrigger>
               <TabsTrigger value="judging" className="h-7 gap-1.5 px-2.5 text-sm">
                 <Scale className="size-3.5" aria-hidden="true" />
-                Judging
+                Findings
               </TabsTrigger>
             </TabsList>
 

@@ -260,7 +260,7 @@ export function ThinkingTrace({
                 type="button"
                 onClick={() => onSelectFile?.(p)}
                 className="inline-flex h-5 items-center gap-1 rounded border bg-muted/40 px-1.5 font-mono text-xs text-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
-                title={`Open ${p} in Final KB`}
+                title={`Open ${p} in the workspace`}
               >
                 <FilePenLine className="size-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
                 <span>{basename(p)}</span>

@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useTheme } from "@/lib/theme"
 import { countsQuery, errorsQuery, latestErrors, summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
-import { situationName, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
+import { rolloutName, situationName, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
   const [jump, setJump] = useState(false)
@@ -301,10 +301,10 @@ function WorldJump({
               {world.situations.flatMap((s) => {
                 const title = situationName(s, world)
                 return s.groups.flatMap((g) =>
-                  g.rollouts.map((r, i) => (
+                  g.rollouts.map((r) => (
                     <CommandItem
                       key={r.ep_id}
-                      value={`${title} ${r.ep_id} #${i} ${r.status} ${g.endpoint ?? ""} ${r.failure ?? ""}`}
+                      value={`${title} ${rolloutName(s, r.ep_id)} ${r.ep_id} ${r.status} ${g.endpoint ?? ""} ${r.failure ?? ""}`}
                       onSelect={() =>
                         go(() =>
                           navigate({
@@ -316,8 +316,8 @@ function WorldJump({
                       }
                     >
                       <span className={`size-2 shrink-0 rounded-full ${statusDotClass(r.status)}`} aria-hidden="true" />
-                      <span className="font-mono text-xs tabular-nums">#{i}</span>
                       <span className="truncate">{title}</span>
+                      <span className="truncate font-mono text-xs tabular-nums">{rolloutName(s, r.ep_id)}</span>
                       <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
                         {r.status === "completed" ? "completed" : r.status}
                       </span>

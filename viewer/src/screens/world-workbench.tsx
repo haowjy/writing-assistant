@@ -40,7 +40,7 @@ import { TrajectoryTimeline } from "@/screens/world/timeline"
 import {
   actorName,
   normalizeRecipients,
-  rolloutLabel,
+  rolloutName,
   situationName,
   TASK_KIND_INFO,
   statusDotClass,
@@ -137,11 +137,11 @@ export function WorldWorkbench({
           judges: prev.judges,
           ep: nextEp,
           actor: prev.actor,
-          tab: prev.tab,
+          tab: activeTab === "judging" ? "judging" : undefined,
         }),
       })
     },
-    [navigate, worldName],
+    [navigate, worldName, activeTab],
   )
 
   const goSituation = useCallback(
@@ -169,7 +169,6 @@ export function WorldWorkbench({
   }
 
   // Keyboard shortcuts: j/k step sibling rollouts, t toggles thinking, Escape closes details or clears lens.
-  // ([ belongs to World Detail: it hides the section nav.)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return
@@ -300,44 +299,47 @@ export function WorldWorkbench({
               <span className="truncate text-sm font-medium text-foreground">{title}</span>
             )}
 
-            {/* Sibling rollout switcher pills */}
-            {siblings.length > 1 && (
-              <nav
-                aria-label="Sibling rollouts"
-                className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
-              >
-                {siblings.map((r, i) => {
-                  const active = r.ep_id === ep
-                  return (
-                    <Tooltip key={r.ep_id}>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          onClick={() => goRollout(r.ep_id)}
-                          className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-xs tabular-nums transition-colors ${
-                            active
-                              ? "bg-background font-semibold text-foreground shadow-2xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                          aria-current={active ? "page" : undefined}
-                        >
-                          <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
-                          <span>{rolloutLabel(r.ep_id, i)}</span>
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        {`${rolloutLabel(r.ep_id, i)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
-                      </TooltipContent>
-                    </Tooltip>
-                  )
-                })}
+            {/* This situation's rollouts, each model's numbered on its own */}
+            {situation && siblings.length > 1 && (
+              <nav aria-label="Rollouts of this situation" className="ml-1 flex shrink-0 items-center gap-2">
+                {situation.groups.map((g) => (
+                  <div key={`${g.group}:${g.endpoint}`} className="flex items-center gap-1">
+                    {situation.groups.length > 1 && <span className="font-mono text-xs text-muted-foreground">{g.endpoint}</span>}
+                    <div className="flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5">
+                      {g.rollouts.map((r, i) => {
+                        const active = r.ep_id === ep
+                        return (
+                          <Tooltip key={r.ep_id}>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                onClick={() => goRollout(r.ep_id)}
+                                className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono text-xs tabular-nums transition-colors ${
+                                  active ? "bg-background font-semibold text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                                }`}
+                                aria-current={active ? "page" : undefined}
+                                aria-label={rolloutName(situation, r.ep_id)}
+                              >
+                                <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
+                                <span>#{i}</span>
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {`${rolloutName(situation, r.ep_id)} · ${statusLabel(r.status)}${r.failure ? ` · ${r.failure}` : ""}`}
+                            </TooltipContent>
+                          </Tooltip>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
               </nav>
             )}
           </>
         }
         right={
           <>
-            {showActorLens && episode && (
+            {activeTab === "conversation" && showActorLens && episode && (
               <div className="flex items-center gap-1">
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -372,7 +374,7 @@ export function WorldWorkbench({
               </div>
             )}
 
-            {hasAnyThinking && (
+            {activeTab === "conversation" && hasAnyThinking && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Toggle
@@ -403,7 +405,6 @@ export function WorldWorkbench({
                   <DropdownMenuLabel className="text-xs">Compare with</DropdownMenuLabel>
                   <DropdownMenuSeparator />
                   {otherSiblings.map((r) => {
-                    const idx = siblings.findIndex((x) => x.ep_id === r.ep_id)
                     return (
                       <DropdownMenuItem
                         key={r.ep_id}
@@ -411,7 +412,7 @@ export function WorldWorkbench({
                         className="flex items-center gap-2 text-xs"
                       >
                         <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass(r.status)}`} />
-                        <span className="font-mono font-medium">{rolloutLabel(r.ep_id, idx)}</span>
+                        <span className="font-mono font-medium">{rolloutName(situation, r.ep_id)}</span>
                         <span className="truncate text-muted-foreground">{statusLabel(r.status)}</span>
                       </DropdownMenuItem>
                     )
