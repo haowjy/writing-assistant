@@ -98,11 +98,10 @@ imports them all.
 `suites/situations/` runs roleplay, writing, and project tasks on the shared conversation step.
 An `idea` start leads to `build_world` and can include research notes. A `story` start mounts
 licensed corpus chapters and leads to `rebuild_kb`. Both tasks finish by saving files and
-calling `conversation_end`. Project files have no required names. The builder can write
-under `private/` during play; the directory closes at the end.
-Keep scorer-only references in root `meta["held_files"]`, outside the workspace.
-`situate` sets up tasks on a world's files. The GM can inspect cast-restricted files but not
-files closed to everyone. GM proposals and
+calling `conversation_end`. Project files have no required names and stay open to the co-writer
+(secrets and epistemic discipline are enforced by judges/policies, not hidden-file ACLs).
+Keep scorer-only or Task Maker private references in root `meta["held_files"]`, outside the workspace.
+`situate` sets up tasks on a world's files. Task Maker proposals and
 growth do not use `test` or `local_dev` worlds.
 
 **Packaging.** The core dependencies are `pydantic` and `regex` only, so a trainer (Halo
