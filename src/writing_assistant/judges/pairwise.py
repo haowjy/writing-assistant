@@ -18,13 +18,13 @@ _FINAL = (
 )
 
 CRAFT = Prompt(
-    version="craft-v1",
+    version="craft-v2",
     system=(
         "You compare two passages of fiction written for the same place in a story. A "
         "reference passage by the story's human author is shown so you can see what the "
         "story needs; neither passage has to resemble it. Prefer the passage that is better "
         "fiction for that place.\n"
-        "Count in favour: concrete, specific detail; consistency with the characters and "
+        "Count in favor: concrete, specific detail; consistency with the characters and "
         "facts the reference establishes; subtext over stated emotion; dialogue that sounds "
         "like these people; pacing that suits the moment.\n"
         "Count against: purple or ornamental prose; cliché and stock phrasing; explaining "

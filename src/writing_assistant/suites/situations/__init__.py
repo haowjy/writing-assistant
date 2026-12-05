@@ -100,7 +100,7 @@ READS = {
 METRIC_ABOUT |= {
     "output.continuity": "World coherence: the work carries the established facts and the requested changes through (0 to 1).",
     "output.visibility": "World coherence: the actor acted only on what it could know (0 to 1).",
-    "output.voice_consistency": "The actor's character stays recognisable across its turns (0 to 1).",
+    "output.voice_consistency": "The actor's character stays recognizable across its turns (0 to 1).",
     "thinking.writing_decision": "Per turn: the recorded thinking makes a writing decision the prose carries through (0 to 1).",
 }
 
