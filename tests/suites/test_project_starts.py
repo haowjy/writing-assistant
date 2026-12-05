@@ -12,13 +12,13 @@ from writing_assistant.suites import listed_rubrics, play
 from writing_assistant.suites.situations import Situations, build_world_gate, listed_judges, rebuild_kb_delivered
 from writing_assistant.suites.situations.initial_states import story_start
 from writing_assistant.suites.situations.opening_pack import opening_pack, opening_pack_prompt, paired_openings
-from writing_assistant.suites.situations.world import PRIVATE_DIR, world_gate
+from writing_assistant.suites.situations.world import world_gate
 
 _SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 4
 _SCENE = '“It is too late,” said Lena as the tide dropped below the stairs. ' * 30
 _SECRET = "The mayor paid the ferryman to abandon the red boats."
 OPENING_SCENE = "chapter-one.md"
-PRIVATE_NOTES = f"{PRIVATE_DIR}the-mayor.md"
+PRIVATE_NOTES = "private/the-mayor.md"
 _SECTIONS = ("people.md", "maps/harbour.md", "plans/next.md")
 _FILES = dict.fromkeys(_SECTIONS, _SECTION) | {PRIVATE_NOTES: _SECRET, OPENING_SCENE: _SCENE}
 
@@ -44,21 +44,18 @@ def test_catalog_and_bench_rubric_edits():
     assert listed_rubrics(Situations(), ep) == ["world_coherence"]
 
 
-async def test_build_world_plays_from_idea_and_seals_private_notes(fake_turn):
+async def test_build_world_plays_from_idea_and_leaves_notes_open(fake_turn):
     root, task = idea_start("port", seed=37)
     assert root.files == {} and root.meta["initial_state"] == "idea" and root.meta["origin"] == "generated"
     assert root.meta["prime"]["seed"] == 37 and task.payload["initial_state"] == "idea"
     suite = Situations()
     ep, = suite.setup(task, None, root)
-    assert ep.readable("writer", PRIVATE_NOTES) and not ep.readable("author", PRIVATE_NOTES)
-    write, = [s["function"] for s in Tools(ep, "writer", suite.tools).schemas() if s["function"]["name"] == "write"]
-    assert "Only actors granted access can read files under `private/`." in write["description"]
     turn = fake_turn([{"tool_calls": [_write(p, text) for p, text in _FILES.items()] + [_end()]}, "Done."],
                      suite.tools)
     await play(suite, [ep], turn)
     ep.complete()
     assert ep.files == _FILES
-    assert not ep.readable("writer", PRIVATE_NOTES)
+    assert ep.readable("writer", PRIVATE_NOTES) and ep.readable("author", PRIVATE_NOTES)
     scored = await suite.score(ep, None, {"world_gate": None})
     assert scored["world_gate"]["passed"] == 1
 

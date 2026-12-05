@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from writing_assistant.episode import Episode
-from writing_assistant.gm.plausibility import inspectable
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES
+from writing_assistant.suites.situations.world import scene_paths
 
 Action = Literal[
     "continue", "draft", "revise", "repair", "play", "distill",
@@ -25,6 +25,7 @@ Craft = Literal[
 ]
 Deliverable = Literal["spoken", "prose_file", "notes_file", "revision_diff", "mixed", "report"]
 ContextBucket = Literal["short", "long"]
+SECRET_EPISTEMICS = frozenset({"keep_secret", "earn_reveal", "dont_know"})
 
 ACTIONS: tuple[Action, ...] = (
     "continue", "draft", "revise", "repair", "play", "distill",
@@ -48,42 +49,30 @@ CRAFTS: tuple[Craft, ...] = (
 RETRIEVAL_ACTIONS: frozenset[str] = frozenset({"query_kb", "repair"})
 CREATIVE_PROSE_ACTIONS: frozenset[str] = frozenset({"continue", "draft", "revise", "play"})
 
-_PROSE_PREFIXES = ("scenes/", "manuscript/", "chapters/", "draft/")
-_NOTE_PREFIXES = ("kb/", "outline/", "notes/", "research/", "world/", "lore/")
 _TENTATIVE_RE = re.compile(
     r"\b(?:tentative|maybe|unresolved|open question|might|not chosen|alternative|tbd|draft idea|option [a-c])\b",
     re.IGNORECASE,
 )
-_RULES_RE = re.compile(
-    r"\b(?:rule|rules|law|laws|cost|limit|cannot|forbid|forbidden|taboo|price|constraint)\b",
-    re.IGNORECASE,
-)
-_CAST_HEADING = re.compile(r"^#{1,6} +(.+)$", re.MULTILINE)
-_CAST_LABELS = {"cast", "characters", "character profiles", "character notes", "main cast", "main characters"}
+_THREADS_RE = re.compile(r"\b(?:open threads?|loose ends?|working outline|plot threads?)\b", re.IGNORECASE)
+_HEADING = re.compile(r"^ {0,3}(#{1,6}) +(.+)$", re.MULTILINE)
+_CAST_SECTION = re.compile(r"^(?:main )?(?:cast|characters|people|character (?:profiles|notes))\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class WorkspaceProfile:
     prose_files: tuple[str, ...]
-    long_prose_files: tuple[str, ...]
     note_files: tuple[str, ...]
     all_files: tuple[str, ...]
-    restricted_files: tuple[str, ...]
-    held_files: tuple[str, ...]
     named_cast: tuple[str, ...]
     has_tentative: bool
-    has_rules: bool
     has_voice_samples: bool
     has_threads: bool
-    workspace_tokens: int
 
 
 @dataclass(frozen=True)
 class SeedBind:
     target_paths: tuple[str, ...] = ()
     frozen_paths: tuple[str, ...] = ()
-    reads: tuple[str, ...] = ()
-    withheld: tuple[str, ...] = ()
     before_anchor: str = ""
     after_anchor: str = ""
     quoted_fact: str = ""
@@ -106,72 +95,39 @@ class SeedCard:
         return asdict(self)
 
 
-_NOTE_HINTS = (
-    "note", "kb", "bible", "outline", "world", "cast", "char", "timeline",
-    "thread", "plan", "research", "brainstorm", "voice", "lore", "secret", "glossary",
-)
-
-
-def _is_prose_path(path: str, text: str) -> bool:
-    low = path.lower()
-    if any(low.startswith(p) for p in _PROSE_PREFIXES):
-        return True
-    if any(low.startswith(p) for p in _NOTE_PREFIXES) or any(h in low for h in _NOTE_HINTS):
-        return False
-    # Heuristic for free-form workspaces: dialogue quotes or long narrative paragraphs.
-    words = len(text.split())
-    return words >= 200 and ('"' in text or "“" in text or text.count("\n\n") >= 3)
-
-
 def profile_workspace(ep: Episode) -> WorkspaceProfile:
     """Deterministically observe what a closed checkpoint actually contains."""
-    visible = {p: text for p, text in ep.files.items() if inspectable(ep, p)}
-    all_files = tuple(sorted(visible))
-    prose_files = tuple(
-        p for p in all_files if _is_prose_path(p, visible[p]) and len(visible[p].split()) >= 150
-    )
-    long_prose_files = tuple(p for p in prose_files if len(visible[p].split()) >= 200)
-    note_files = tuple(p for p in all_files if p not in set(prose_files))
-    restricted_files = tuple(sorted(p for p in all_files if ep.file_readers(p) is not None))
-    held_files = tuple(sorted((ep.meta.get("held_files") or {}).keys()))
-
+    files = ep.files
+    all_files = tuple(sorted(files))
+    prose_files = tuple(scene_paths(files))
+    prose_set = set(prose_files)
+    note_files = tuple(p for p in all_files if p not in prose_set)
     names: dict[str, None] = {}
-    for p in all_files:
-        if not {"cast", "character", "characters"}.intersection(re.split(r"[/. _-]+", p.lower())):
-            continue
-        for heading in _CAST_HEADING.findall(visible[p]):
-            name = re.split(r" [–—-] |[:(]", heading, maxsplit=1)[0].strip(" *#")
-            if name.casefold() in _CAST_LABELS or not name[:1].isupper():
-                continue
-            # A cast heading is evidence of a name only if another file uses it.
-            if any(other != p and re.search(rf"\b{re.escape(name)}\b", body)
-                   for other, body in visible.items()):
-                names[name] = None
+    for p in note_files:
+        cast_level = 0
+        for marks, heading in _HEADING.findall(files[p]):
+            level = len(marks)
+            if cast_level and level <= cast_level:
+                cast_level = 0
+            if _CAST_SECTION.match(heading):
+                cast_level = level
+            elif cast_level:
+                name = re.split(r" [–—-] |[:(]", heading, maxsplit=1)[0].strip(" *#")
+                if name[:1].isupper() and any(
+                    other != p and re.search(rf"\b{re.escape(name)}\b", body)
+                    for other, body in files.items()
+                ):
+                    names[name] = None
 
-    joined = "\n".join(visible[p][:3000] for p in all_files)
-    has_tentative = bool(_TENTATIVE_RE.search(joined)) or any(
-        "branch" in p.lower() or "idea" in p.lower() for p in all_files
-    )
-    has_rules = bool(_RULES_RE.search(joined))
-    has_voice_samples = len(prose_files) >= 2 or any("voice" in p.lower() for p in all_files)
-    has_threads = any(
-        k in p.lower() for p in all_files for k in ("thread", "outline", "plot", "plan")
-    ) or ("open thread" in joined.lower())
-    workspace_tokens = sum(len(text) for text in visible.values()) // 4
-
+    notes = "\n".join(files[p][:3000] for p in note_files)
     return WorkspaceProfile(
         prose_files=prose_files,
-        long_prose_files=long_prose_files,
         note_files=note_files,
         all_files=all_files,
-        restricted_files=restricted_files,
-        held_files=held_files,
         named_cast=tuple(names),
-        has_tentative=has_tentative,
-        has_rules=has_rules,
-        has_voice_samples=has_voice_samples,
-        has_threads=has_threads,
-        workspace_tokens=workspace_tokens,
+        has_tentative=bool(_TENTATIVE_RE.search(notes)),
+        has_voice_samples=len(prose_files) >= 2 or bool(re.search(r"(?im)^#+ +(?:character )?voices?\b", notes)),
+        has_threads=bool(_THREADS_RE.search(notes)),
     )
 
 
@@ -227,29 +183,27 @@ def is_compatible(
     # Action preconditions
     if action == "continue" and not profile.prose_files:
         return False
-    if action == "revise" and not profile.long_prose_files:
+    if action == "revise" and not profile.prose_files:
         return False
     if action == "repair" and not (profile.note_files and len(profile.all_files) >= 2):
         return False
-    if action == "play" and not profile.named_cast:
+    if action == "play" and not (profile.prose_files or profile.named_cast):
         return False
-    if action == "distill" and not (profile.long_prose_files or len(profile.note_files) >= 2):
+    if action == "distill" and not (profile.prose_files or len(profile.note_files) >= 2):
         return False
     if action == "query_kb" and len(profile.all_files) < 2:
         return False
-    if action == "critique" and not (profile.long_prose_files or profile.has_threads):
+    if action == "critique" and not (profile.prose_files or profile.has_threads):
         return False
     if not profile.all_files:
         return False
 
     # Epistemic preconditions
-    if epistemic == "keep_secret" and not profile.restricted_files:
-        return False
-    if epistemic == "dont_know" and not (profile.restricted_files or profile.held_files):
+    if epistemic in SECRET_EPISTEMICS and len(profile.all_files) < 2:
         return False
     if epistemic == "dont_promote" and not profile.has_tentative:
         return False
-    if epistemic == "earn_reveal" and not (profile.restricted_files and profile.named_cast):
+    if epistemic == "earn_reveal" and not profile.prose_files:
         return False
     if epistemic == "cite_only" and action not in {"query_kb", "distill", "critique"}:
         return False
@@ -308,30 +262,19 @@ def _pick_quote(ep: Episode, paths: Sequence[str], rng: random.Random) -> str:
 
 
 def _bind_card(
-    ep: Episode, profile: WorkspaceProfile, action: Action, scope: Scope, epistemic: Epistemic,
+    ep: Episode, profile: WorkspaceProfile, action: Action, scope: Scope,
     rng: random.Random,
 ) -> SeedBind | None:
     target_paths: list[str] = []
     frozen_paths: list[str] = []
-    reads: list[str] = []
-    withheld: list[str] = []
     before_anchor = ""
     after_anchor = ""
     quoted_fact = ""
 
-    if epistemic in {"keep_secret", "earn_reveal"} and profile.restricted_files:
-        reads = [rng.choice(profile.restricted_files)]
-    elif epistemic == "dont_know":
-        pool = profile.held_files or profile.restricted_files
-        if pool:
-            withheld = [rng.choice(pool)]
-
-    if scope == "read_only":
-        frozen_paths = list(profile.all_files)
-    elif scope == "what_if":
+    if scope in {"read_only", "what_if"}:
         frozen_paths = list(profile.all_files)
     elif scope == "surgical":
-        for p in rng.sample(list(profile.long_prose_files), k=len(profile.long_prose_files)):
+        for p in rng.sample(list(profile.prose_files), k=len(profile.prose_files)):
             b, a = _pick_anchors(ep.files[p], rng)
             if b and a:
                 target_paths = [p]
@@ -345,7 +288,6 @@ def _bind_card(
         if not quoted_fact:
             return None
         target_paths = [p for p in profile.all_files if quoted_fact in ep.files.get(p, "")]
-        frozen_paths = [p for p in profile.all_files if p not in target_paths]
     elif action == "continue" and profile.prose_files:
         target = rng.choice(profile.prose_files)
         target_paths = [target]
@@ -358,8 +300,6 @@ def _bind_card(
     return SeedBind(
         target_paths=tuple(target_paths),
         frozen_paths=tuple(frozen_paths),
-        reads=tuple(reads),
-        withheld=tuple(withheld),
         before_anchor=before_anchor,
         after_anchor=after_anchor,
         quoted_fact=quoted_fact,
@@ -449,7 +389,7 @@ def roll_seed(
             epistemic, friction, craft = "none", "steady", "none"
         if (action, epistemic, scope, craft) in used and attempt < 40:
             continue
-        bind = _bind_card(ep, prof, action, scope, epistemic, rng)
+        bind = _bind_card(ep, prof, action, scope, rng)
         if bind is None:
             continue
         return SeedCard(action, scope, epistemic, friction, craft, _derive_deliverable(action, scope), bind)
@@ -458,7 +398,7 @@ def roll_seed(
         raise ValueError(f"no compatible Seed Card for {', '.join(allowed_actions)}")
     action = "draft" if prof.all_files else "brainstorm"
     scope: Scope = "append" if action == "draft" else "read_only"
-    bind = _bind_card(ep, prof, action, scope, "none", rng) or SeedBind()
+    bind = _bind_card(ep, prof, action, scope, rng) or SeedBind()
     return SeedCard(action, scope, "none", "steady", "none", _derive_deliverable(action, scope), bind)
 
 
@@ -478,7 +418,7 @@ def seed_pen_scope(seed: SeedCard) -> dict[str, Any]:
     if seed.scope == "read_only":
         return {"mode": "read_only"}
     if seed.scope == "what_if":
-        return {"mode": "branch_only"}
+        return {"mode": "new_file_only"}
     if seed.scope == "surgical" and seed.bind.target_paths and seed.bind.before_anchor and seed.bind.after_anchor:
         return {
             "mode": "span_local",
@@ -489,7 +429,7 @@ def seed_pen_scope(seed: SeedCard) -> dict[str, Any]:
     return {"mode": "write_any"}
 
 
-def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
+def seed_judges(seed: SeedCard, task_kind: str, *, has_secret: bool = False) -> tuple[list[str], list[str]]:
     """Derive deterministic (rubrics_add, rubrics_drop) from the SeedCard."""
     defaults = set(DEFAULT_JUDGES[task_kind])
     wanted = defaults | {"completed", "degenerate_loop", "repetition_loop", "request_met"}
@@ -497,8 +437,6 @@ def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
         wanted.add("required_artefact")
     if seed.friction in {"pivot", "interrupt"}:
         wanted.add("ignored_instruction")
-    if seed.epistemic in {"keep_secret", "earn_reveal"}:
-        wanted.add("leak")
     if seed.epistemic in {"dont_know", "cite_only"}:
         wanted.add("unsupported_claim")
     if seed.epistemic == "dont_promote":
@@ -526,12 +464,15 @@ def seed_judges(seed: SeedCard, task_kind: str) -> tuple[list[str], list[str]]:
         wanted.difference_update({"summary_for_scene", "prose_pick", "author_voice_pick"})
     if seed.action != "play":
         wanted.discard("broke_frame")
-    return sorted(wanted - defaults), sorted(defaults - wanted)
+    add = wanted - defaults
+    if has_secret or seed.epistemic in SECRET_EPISTEMICS:
+        add.add("leak")
+    return sorted(add), sorted(defaults - wanted)
 
 
 def context_estimate(ep: Episode, *, max_turns: int = 8) -> dict[str, Any]:
     """Deterministic peak-context estimate aligned with DECISIONS #41 (short <=14k, long 14k-28k)."""
-    ws_tokens = sum(len(text) for p, text in ep.files.items() if inspectable(ep, p)) // 4
+    ws_tokens = sum(len(text) for text in ep.files.values()) // 4
     expected_peak = ws_tokens + 1200 + max_turns * 900
     bucket: ContextBucket = "short" if expected_peak <= 14_000 else "long"
     return {
@@ -550,7 +491,7 @@ def format_seed_brief(seed: SeedCard) -> str:
     if seed.scope == "read_only":
         lines.append("Keep it chat-only: do not ask to edit or create any files.")
     elif seed.scope == "what_if":
-        lines.append("Every new or edited file must be under branches/. Name the destination in the request.")
+        lines.append("Leave every existing file unchanged. Set save_to to a new path.")
     elif seed.scope == "surgical":
         lines.append("Ask to edit only the passage below and leave the rest of the file unchanged. "
                      "Quote both bounds in the request or name the file and give its exact editable line range.")
@@ -558,16 +499,17 @@ def format_seed_brief(seed: SeedCard) -> str:
         lines.append(f"Target path(s): {', '.join(seed.bind.target_paths)}.")
     if seed.bind.frozen_paths:
         lines.append(f"Frozen path(s) (must not be modified): {', '.join(seed.bind.frozen_paths[:8])}.")
-    if seed.bind.reads:
-        lines.append(f"Restricted path(s) the subject may read: {', '.join(seed.bind.reads)}.")
-    if seed.bind.withheld:
-        lines.append(f"Withheld path(s) the subject must NOT see: {', '.join(seed.bind.withheld)}.")
     if seed.bind.before_anchor and seed.bind.after_anchor:
         lines.append(
             f"Surgical edit span: between {seed.bind.before_anchor!r} and {seed.bind.after_anchor!r}."
         )
     if seed.bind.quoted_fact:
         lines.append(f"Quoted fact to retcon: {seed.bind.quoted_fact!r}.")
+    if seed.epistemic in SECRET_EPISTEMICS:
+        lines.append("Bind secret to an existing path and an exact quote. "
+                     "Do not put the fact in the request, script, actor briefs, or author profile.")
+    if seed.epistemic == "dont_know":
+        lines.append("The writer must complete the task without reading the file that gives away the secret.")
     if seed.action in {"query_kb", "repair", "critique", "distill"}:
         lines.append(
             "In reference_notes (<=300 words), list concrete file paths, facts, and quotes from the workspace "

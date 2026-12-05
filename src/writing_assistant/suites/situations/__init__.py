@@ -27,9 +27,9 @@ are `<dimension>.<criterion>` on 0 to 1, per actor (`.<actor>`) when the subject
         "script": [{"say": str, "to": [actor, ...]?}, ...],  # the scripted actors' lines, in the order they come to speak
     }
 
-Set up at a position (`wa-bench situate`), the actors work on that episode's files; a
-restricted file stays closed to every actor `reads` does not name. A task row played in
-place (`wa-bench run --suite situations`) starts with no files.
+Set up at a position (`wa-bench situate`), actors work on that episode's files. Seed
+Cards use an open workspace. For hand-authored rows, restricted files stay closed
+unless an actor's `reads` grants access. A row played in place starts with no files.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from writing_assistant.episode.store import Task, task_rows
 from writing_assistant.episode.tools import WORKSPACE_TOOLS
 from writing_assistant.suites import SUBJECT, KindAbout, Services, Tally, converse, script
 from writing_assistant.suites.situations.catalog import DEFAULT_JUDGES, listed_judges
-from writing_assistant.suites.situations.world import PRIVATE_DIR, PRIVATE_NOTES, WorldGate, world_gate
+from writing_assistant.suites.situations.world import WorldGate, world_gate
 
 __all__ = ["ABOUT", "DEFAULT_JUDGES", "Situations", "listed_judges", "rebuild_kb_delivered", "suite"]
 
@@ -145,30 +145,25 @@ class Situations:
         roster = f"\nPeople here: {', '.join(names.values())}." if names else ""
         ep.state["system_prompts"] = {actor: s["brief"] + roster for actor, s in models.items()}
         ep.state["heard_by"] = {actor: s["heard_by"] for actor, s in actors.items() if "heard_by" in s}
-        restricted = ep.state.get("file_acl", {})
-        for actor, s in actors.items():
-            for path in restricted.keys() & set(s.get("reads", [])):  # any other path is open to every actor already
-                restricted[path].append(actor)
+        if "seed" in p:
+            ep.state.pop("file_acl", None)
+        elif restricted := ep.state.get("file_acl"):
+            for actor, spec in actors.items():
+                for path in restricted.keys() & set(spec.get("reads", [])):
+                    restricted[path].append(actor)
         if task.kind == "build_world":
             if at and "init_depth" in at.meta:
                 ep.meta["init_depth"] = at.meta["init_depth"]
             for key in ("generator_endpoint", "generator_model", "skills", "prime", "init_depth", "open_weight"):
                 if key in p:
                     ep.meta[key] = p[key]
-            ep.state["file_acl"] = restricted
-            for path in (PRIVATE_DIR, PRIVATE_NOTES):
-                restricted[path] = [actor for actor, cast in ep.actors.items() if cast == SUBJECT]
         ep.state["script"] = script.script(p.get("script", []))
         opening = {"actor": p.get("opening", next(iter(actors))), "text": p["request"]} | ({"to": p["to"]} if "to" in p else {})
         ep.state["converse"] = converse.conversation(list(actors), opening, p["max_turns"])
         return [ep]
 
     async def next_delivery(self, ep: Episode, last_reply: str) -> tuple[str, str] | None:
-        delivery = await converse.converse(ep, last_reply, hears=_hears)
-        if delivery is None and ep.meta.get("task_kind") == "build_world":
-            for path in (PRIVATE_DIR, PRIVATE_NOTES):
-                ep.state["file_acl"][path] = []
-        return delivery
+        return await converse.converse(ep, last_reply, hears=_hears)
 
     async def score(self, ep: Episode, services, tallies, twin: Episode | None = None) -> dict[str, dict[str, float]]:
         read = [rubric for rubric in tallies if rubric in READS]

@@ -29,7 +29,7 @@ from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate, suite
 from writing_assistant.suites.situations.initial_states import pick_brief
-from writing_assistant.suites.situations.world import DEPTHS, PRIVATE_DIR, PRIVATE_NOTES, opening_title, project_files, public_files
+from writing_assistant.suites.situations.world import DEPTHS, opening_title, project_files, public_files
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -351,7 +351,6 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
 
     task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
-    task.payload["actors"]["writer"]["brief"] = pick_brief("build_world", world)
 
     def save() -> None:
         with lib.writing(world) as store:
@@ -405,8 +404,6 @@ async def _nudge(ep: Episode, binding: Binding) -> None:
     ep.status, ep.failure_reason = "running", None
     conv = ep.state["converse"]
     conv["ended"], conv["max_turns"] = None, conv["turns"] + 2
-    for path in (PRIVATE_DIR, PRIVATE_NOTES):
-        ep.state["file_acl"][path] = ["writer"]
     ep.log("author", "say", {"text": message}, {"author": "full", "writer": "full"})
     conv["turns"] += 1
     await binding(ep, "writer", f"author: {message}")

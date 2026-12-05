@@ -241,7 +241,7 @@ async def _revise_flagged(
 
 _PEN_SCOPE_AUTHOR_NOTE = {
     "read_only": "Keep this pass chat-only; do not ask the co-writer to edit or create project files.",
-    "branch_only": "Keep this pass exploratory under branches/; do not ask the co-writer to alter existing canon files.",
+    "new_file_only": "Ask for the alternative in a new file, with no changes to existing project files.",
     "span_local": "Keep edits strictly inside the requested passage; do not ask to rewrite unrelated sections.",
 }
 
@@ -251,7 +251,6 @@ _FRICTION_BEAT = {
     "pivot": "Change your mind about one detail once you see how the first idea plays out.",
     "taste": "If a choice doesn't sound like your story, say what feels off and what you'd rather have.",
     "conflicted": "You're torn between two things you want. Say what you would give up once you see the trade-off.",
-    "scope_guard": "If the co-writer goes beyond the part you asked about, bring them back to it.",
     "interrupt": "Partway through, raise one concern about the work in progress before it goes any further.",
 }
 

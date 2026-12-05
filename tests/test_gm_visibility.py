@@ -6,13 +6,8 @@ from writing_assistant.gm.task_seed import SeedBind, SeedCard
 
 
 async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, monkeypatch):
-    files = {
-        "public.md": "The tide turned.",
-        "cast.md": "Tomas wants to leave.",
-        "closed/notes.md": "PRIVATE ANSWER",
-    }
-    ep = Episode("port", "port", "root", "dev", files=files.copy(), file_revs=dict.fromkeys(files, 1),
-                 state={"file_acl": {"closed/": [], "cast.md": ["tomas"]}})
+    files = {"public.md": "The tide turned.", "cast.md": "Tomas wants to leave."}
+    ep = Episode("port", "port", "root", "dev", files=files, file_revs=dict.fromkeys(files, 1))
     ep.meta["held_files"] = {"key.md": "SCORER'S ANSWER"}
     llm = fake_llm([
         {"tool_calls": [{"name": "checkpoint_summary"}, {"name": "ls"},
@@ -25,18 +20,16 @@ async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, mo
     for module in (propose, plausibility):
         monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
     endpoint = "gemma-4-26b"
-    view, summary = propose._readonly_view(ep)
-    read_paths = set()
     seed_card = SeedCard("query_kb", "read_only", "none", "steady", "none", "report",
                          SeedBind(target_paths=("public.md",)))
-    row, _ = await propose._generate(
-        llm, endpoint, view, summary, ep, "port", "repair_story", 7, 0, set(), None,
-        False, [], seed_card, "Explore the workspace.", "", [], read_paths, "",
+    row, _, read_paths = await propose._generate(
+        llm, endpoint, ep, "port", "repair_story", 7, 0, set(), None,
+        False, [], seed_card, "Explore the workspace.", "", [], set(), "",
     )
-    context = "\n".join(view.files[path] for path in read_paths)
+    context = "\n".join(ep.files[path] for path in read_paths)
     assert await plausibility.rejection(llm, endpoint, ep, row, context, {}, {}, seed=7) is None
 
     seen = json.dumps(llm.requests)
-    for hidden in ("key.md", "closed/notes.md", "SCORER'S ANSWER", "PRIVATE ANSWER"):
+    for hidden in ("key.md", "SCORER'S ANSWER"):
         assert hidden not in seen
     assert "cast.md" in seen and files["public.md"] in seen

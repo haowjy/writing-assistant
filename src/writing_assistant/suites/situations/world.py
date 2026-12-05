@@ -10,7 +10,6 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.model import files_at
 
 DEPTHS = ("rich", "minimal", "research")
-PRIVATE_DIR = "private/"
 PRIVATE_NOTES = "kb/private-notes.md"
 OPENING_SCENE = "scenes/scene-01.md"
 _DIALOGUE = re.compile(r'“[^”\n]+”|"[^"\n]+"|(?m:^\s*[—–]\s*\w)')

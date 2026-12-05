@@ -81,8 +81,6 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
         "ls", "read", "write", "edit", "move", "delete", "grep", "message", "conversation_end", "roll_inspiration",
     }
-    write, = [t for t in llm.requests[0]["tools"] if t["name"] == "write"]
-    assert "Only actors granted access can read files under `private/`." in write["description"]
 
     new_opening = llm.requests[2]["messages"]
     assert not any(premise in m["content"] or later_premise in m["content"] for m in new_opening if m["role"] == "user")
@@ -106,7 +104,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             assert ("feel like it could really have happened" in start.state["task"]["payload"]["request"]) == (mode == "real-world")
             assert start.state["task"]["payload"]["actors"]["writer"]["brief"] == pick_brief("build_world", world)
             assert start.state["system_prompts"]["writer"] == ep.state["system_prompts"]["writer"] == pick_brief("build_world", world)
-            assert ep.file_readers(PRIVATE_NOTES) == []
+            assert ep.file_readers(PRIVATE_NOTES) is None
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
     assert all(e["skills"] == skill_names for e in gates)
     assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
@@ -163,9 +161,9 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
         }
         tail = next(m["content"] for m in reversed(messages)
                     if m["role"] == "user" and m["content"].startswith("Seed Card:"))
-        card = re.search(r"action=(\w+), scope=(\w+)", tail)
+        card = re.search(r"action=(\w+), scope=(\w+), epistemic=(\w+)", tail)
         assert card is not None
-        action, scope = card.groups()
+        action, scope, epistemic = card.groups()
         if failure == "rerun" and action == "brainstorm" and not rerunning:
             return "Not JSON."
         if failure == "malformed" and len(task_calls) == 1:
@@ -178,10 +176,11 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
             return {"tool_calls": [{"name": "read", "arguments": {"path": path}} for path in needed]}
         title = "Rejected landmark" if failure == "implausible" and not checked else f"Stage door {len(checked) + 1}"
         request = "Could you set up the moment Ren calls for help?"
-        if scope == "what_if":
-            request += " Save the alternate take in `branches/stage-door.md`."
         return json.dumps({
             "title": title, "tags": ["setup"], "request": request,
+            "save_to": "stage-door.md" if scope == "what_if" else None,
+            "secret": {"path": PRIVATE_NOTES, "quote": "Tam secretly pawned her father's violin."}
+            if epistemic in {"keep_secret", "earn_reveal", "dont_know"} else None,
             "actors": [{"id": "author", "cast": "scripted", "name": "Author"},
                        {"id": "writer", "cast": "subject", "name": "Writer"}],
             "max_turns": 4,
