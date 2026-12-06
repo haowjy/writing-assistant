@@ -192,6 +192,21 @@ export type WorldSituation = {
   actor_names: Record<string, string>
   max_turns: number | null
   rubrics: string[]
+  // What the Task Maker set up; null on hand-written situations.
+  /** the actor who says `request` */
+  opening?: string | null
+  /** follow-up lines a scripted actor says, in order */
+  script?: { say: string; to?: string[] }[] | null
+  /** the questions the request_met judge asks */
+  request_met?: string[] | null
+  reference_notes?: string | null
+  pen_scope?: { mode: string; path?: string; before_anchor?: string; after_anchor?: string } | null
+  /** e.g. must_leave_unchanged: paths, must_not_contain: strings */
+  deterministic_checks?: Record<string, string[]> | null
+  /** a fact the subject must not reveal (the leak judge checks it) */
+  secret?: { path: string; quote: string } | null
+  seed?: Record<string, unknown> | null
+  tags?: string[] | null
   files: string[]
   groups: WorldGroup[]
 }

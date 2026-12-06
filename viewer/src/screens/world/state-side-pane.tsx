@@ -9,45 +9,35 @@ import type { World } from "@/lib/api"
 import { readable } from "@/lib/view"
 import type { WorldSideTab } from "@/router"
 import type { TimelineSituationEntry, TimelineStateSection } from "@/screens/world/timeline-model"
-import { situationBrief, taskKindShort } from "@/screens/world/utils"
+import { SituationSetup } from "@/screens/world/situation-setup"
+import { situationBrief, situationCastLine, taskKindShort } from "@/screens/world/utils"
 
-function UnrunSituationCard({ entry }: { entry: TimelineSituationEntry }) {
-  const [expanded, setExpanded] = useState(false)
-  const brief = situationBrief(entry.situation)
-  const canExpand = brief.length > 140 || brief.includes("\n")
-
+function SituationCard({ entry, onOpen }: { entry: TimelineSituationEntry; onOpen: () => void }) {
+  const sit = entry.situation
+  const cast = situationCastLine(sit)
+  const brief = situationBrief(sit)
+  const n = entry.rollouts.length
   return (
-    <div className="space-y-1.5 rounded-md border bg-card px-3 py-2.5 text-xs">
+    <button
+      type="button"
+      onClick={onOpen}
+      className="block w-full cursor-pointer space-y-1 rounded-md border bg-card px-3 py-2.5 text-left text-xs transition-colors hover:border-foreground/35 hover:bg-muted/35"
+    >
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold text-foreground">{entry.label}</span>
         {entry.buildError ? (
-          <span className="font-medium text-destructive" title={entry.buildError}>
-            build error
-          </span>
+          <span className="font-medium text-destructive">build error</span>
         ) : (
-          <span className="text-muted-foreground">{taskKindShort(entry.situation.kind)} · not run yet</span>
+          <span className="text-muted-foreground">
+            {taskKindShort(sit.kind)} · {n === 0 ? "not run yet" : `${n} ${n === 1 ? "rollout" : "rollouts"}`}
+          </span>
         )}
       </div>
-      {entry.buildError && (
-        <p className="font-mono text-xs text-destructive">{entry.buildError}</p>
-      )}
-      {brief && (
-        <div className="space-y-1">
-          <p className={`whitespace-pre-wrap text-muted-foreground ${expanded ? "" : "line-clamp-3"}`}>
-            {brief}
-          </p>
-          {canExpand && (
-            <button
-              type="button"
-              onClick={() => setExpanded((e) => !e)}
-              className="text-xs font-medium text-foreground underline-offset-2 hover:underline"
-            >
-              {expanded ? "Show less" : "Show full request"}
-            </button>
-          )}
-        </div>
-      )}
-    </div>
+      {entry.buildError && <p className="font-mono text-xs text-destructive">{entry.buildError}</p>}
+      {sit.title && <p className="font-medium text-foreground">{sit.title}</p>}
+      {cast && <p className="text-muted-foreground">{cast}</p>}
+      {brief && <p className="line-clamp-2 text-muted-foreground">{brief}</p>}
+    </button>
   )
 }
 
@@ -70,6 +60,10 @@ export function StateSidePane({
   fullscreen: boolean
   onToggleFullscreen: () => void
 }) {
+  // The situation whose setup is open; stepping to a state without it shows the list again.
+  const [openName, setOpenName] = useState<string | null>(null)
+  const openEntry = section?.situations.find((s) => s.situation.name === openName)
+
   return (
     <Tabs
       value={activeTab}
@@ -155,34 +149,15 @@ export function StateSidePane({
       )}
 
       <TabsContent value="situations" className="mt-0 min-h-0 flex-1 overflow-y-auto p-4">
-        {!section || section.situations.length === 0 ? (
+        {openEntry ? (
+          <SituationSetup entry={openEntry} onBack={() => setOpenName(null)} onSelectRollout={onSelectRollout} />
+        ) : !section || section.situations.length === 0 ? (
           <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
         ) : (
           <div className="space-y-2">
-            {section.situations.map((s) => {
-              const firstEp = s.rollouts[0]?.rollout.ep_id
-              if (!firstEp) {
-                return <UnrunSituationCard key={s.situation.name} entry={s} />
-              }
-              const brief = situationBrief(s.situation)
-              return (
-                <button
-                  key={s.situation.name}
-                  type="button"
-                  onClick={() => onSelectRollout(firstEp)}
-                  className="block w-full cursor-pointer space-y-1 rounded-md border bg-card px-3 py-2.5 text-left text-xs transition-colors hover:border-foreground/35 hover:bg-muted/35"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-foreground">{s.label}</span>
-                    <span className="text-muted-foreground">
-                      {taskKindShort(s.situation.kind)} · {s.rollouts.length}{" "}
-                      {s.rollouts.length === 1 ? "rollout" : "rollouts"}
-                    </span>
-                  </div>
-                  {brief && <p className="line-clamp-3 text-muted-foreground">{brief}</p>}
-                </button>
-              )
-            })}
+            {section.situations.map((s) => (
+              <SituationCard key={s.situation.name} entry={s} onOpen={() => setOpenName(s.situation.name)} />
+            ))}
 
             {!hasStateGate && section.madeBy && (
               <button

@@ -622,6 +622,9 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             "actor_names": sit.state.get("actor_names", {}),
             "max_turns": payload.get("max_turns"),
             "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
+            # What the Task Maker set up, under the payload's own names; hand-written situations have none.
+            **{k: payload.get(k) for k in ("opening", "script", "request_met", "reference_notes", "pen_scope",
+                                           "deterministic_checks", "secret", "seed", "tags")},
             "files": sorted(sit.files),
             "groups": groups,
         })

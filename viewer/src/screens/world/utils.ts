@@ -54,6 +54,21 @@ export function situationBrief(sit: Pick<WorldSituation, "description" | "reques
   return (sit.description || sit.request || "").trim()
 }
 
+/** An actor's name in a situation: its brief's name, else its alias, else its role. */
+export function situationActorName(sit: Pick<WorldSituation, "actors_info" | "actor_names">, id: string): string {
+  return sit.actors_info.find((a) => a.id === id)?.name || actorName(id, sit.actor_names)
+}
+
+/** Who speaks first and who the model plays: "Dr. Soria → Mara Venn (model)". */
+export function situationCastLine(
+  sit: Pick<WorldSituation, "actors_info" | "actor_names" | "opening">,
+): string | null {
+  const subject = sit.actors_info.find((a) => a.cast === "subject")
+  const opener = sit.opening ?? sit.actors_info.find((a) => a.cast !== "subject")?.id
+  if (!subject || !opener || opener === subject.id) return null
+  return `${situationActorName(sit, opener)} → ${situationActorName(sit, subject.id)} (model)`
+}
+
 export type IndexedRollout = {
   /** 1-based rollout number within the situation (1..N). */
   index: number
