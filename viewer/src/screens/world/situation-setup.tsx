@@ -49,10 +49,12 @@ export function SituationSetup({
   entry,
   onBack,
   onSelectRollout,
+  onOpenRun,
 }: {
   entry: TimelineSituationEntry
   onBack: () => void
   onSelectRollout: (epId: string) => void
+  onOpenRun: (runId: string) => void
 }) {
   const sit = entry.situation
   const cast = situationCastLine(sit)
@@ -86,7 +88,7 @@ export function SituationSetup({
         {sit.proposed_by && (
           <button
             type="button"
-            onClick={() => onSelectRollout(sit.proposed_by!)}
+            onClick={() => onOpenRun(sit.proposed_by!)}
             className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
           >
             Proposed by the Task Maker · open its run →

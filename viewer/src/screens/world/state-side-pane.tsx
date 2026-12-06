@@ -1,5 +1,5 @@
 // Side pane for a world state in the reader: Gate checks (failed first) and Placed here situations.
-import { Check, Maximize2, Minimize2, ShieldCheck, X } from "lucide-react"
+import { Check, ChevronRight, Maximize2, Minimize2, ShieldCheck, WandSparkles, X } from "lucide-react"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -9,6 +9,7 @@ import type { World } from "@/lib/api"
 import { readable } from "@/lib/view"
 import type { WorldSideTab } from "@/router"
 import type { TimelineSituationEntry, TimelineStateSection } from "@/screens/world/timeline-model"
+import { ProposeRunView } from "@/screens/world/propose-run"
 import { SituationSetup } from "@/screens/world/situation-setup"
 import { situationBrief, situationCastLine, taskKindShort } from "@/screens/world/utils"
 
@@ -60,9 +61,19 @@ export function StateSidePane({
   fullscreen: boolean
   onToggleFullscreen: () => void
 }) {
-  // The situation whose setup is open; stepping to a state without it shows the list again.
-  const [openName, setOpenName] = useState<string | null>(null)
-  const openEntry = section?.situations.find((s) => s.situation.name === openName)
+  // What the pane has open: a situation's setup or a Task Maker run. Stepping to a state
+  // without it shows the list again.
+  const [open, setOpen] = useState<{ kind: "situation" | "run"; id: string } | null>(null)
+  const openEntry = open?.kind === "situation" ? section?.situations.find((s) => s.situation.name === open.id) : undefined
+  const openRun = open?.kind === "run" ? section?.state.proposals.find((r) => r.ep_id === open.id) : undefined
+  const back = () => setOpen(null)
+
+  // Each Task Maker run with the situations it made; the rest have no recorded run.
+  const runs = section?.state.proposals ?? []
+  const groups = [
+    ...runs.map((run) => ({ run, entries: section!.situations.filter((s) => s.situation.proposed_by === run.ep_id) })),
+    { run: null, entries: (section?.situations ?? []).filter((s) => !runs.some((r) => r.ep_id === s.situation.proposed_by)) },
+  ].filter((g) => g.run || g.entries.length > 0)
 
   return (
     <Tabs
@@ -150,30 +161,53 @@ export function StateSidePane({
 
       <TabsContent value="situations" className="mt-0 min-h-0 flex-1 overflow-y-auto p-4">
         {openEntry ? (
-          <SituationSetup entry={openEntry} onBack={() => setOpenName(null)} onSelectRollout={onSelectRollout} />
+          <SituationSetup
+            entry={openEntry}
+            onBack={back}
+            onSelectRollout={onSelectRollout}
+            onOpenRun={(id) => setOpen({ kind: "run", id })}
+          />
+        ) : openRun && world ? (
+          <ProposeRunView
+            worldName={world.name}
+            runId={openRun.ep_id}
+            situations={section!.situations}
+            onBack={back}
+            onOpenSituation={(id) => setOpen({ kind: "situation", id })}
+            onOpenTrace={() => onSelectRollout(openRun.ep_id)}
+          />
         ) : !section || section.situations.length === 0 ? (
           <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
         ) : (
-          <div className="space-y-2">
-            {section.state.proposals.map((run) => (
-              <button
-                key={run.ep_id}
-                type="button"
-                onClick={() => onSelectRollout(run.ep_id)}
-                className="flex w-full items-center justify-between gap-2 rounded-md border bg-muted/35 px-3 py-2 text-left text-xs transition-colors hover:bg-muted"
-              >
-                <span>
-                  Proposed by <strong className="font-semibold text-foreground">Task Maker</strong>
-                  <span className="text-muted-foreground">
-                    {" "}
-                    · {run.kept} kept · {run.dropped} dropped
-                  </span>
-                </span>
-                <span className="text-muted-foreground">Open run →</span>
-              </button>
-            ))}
-            {section.situations.map((s) => (
-              <SituationCard key={s.situation.name} entry={s} onOpen={() => setOpenName(s.situation.name)} />
+          <div className="space-y-4">
+            {groups.map((g) => (
+              <div key={g.run?.ep_id ?? "unrecorded"} className="space-y-2">
+                {g.run ? (
+                  <button
+                    type="button"
+                    onClick={() => setOpen({ kind: "run", id: g.run!.ep_id })}
+                    className="flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs hover:bg-muted"
+                  >
+                    <WandSparkles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="font-semibold text-foreground">Task Maker</span>
+                    <span className="text-muted-foreground">
+                      {g.run.model} · {g.run.kept} kept · {g.run.dropped} dropped
+                    </span>
+                    <ChevronRight className="ml-auto size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </button>
+                ) : (
+                  groups.length > 1 && <p className="px-1 text-xs font-semibold text-muted-foreground">No recorded run</p>
+                )}
+                <div className={groups.length > 1 ? "space-y-2 border-l pl-3" : "space-y-2"}>
+                  {g.entries.map((s) => (
+                    <SituationCard
+                      key={s.situation.name}
+                      entry={s}
+                      onOpen={() => setOpen({ kind: "situation", id: s.situation.name })}
+                    />
+                  ))}
+                </div>
+              </div>
             ))}
 
             {!hasStateGate && section.madeBy && (

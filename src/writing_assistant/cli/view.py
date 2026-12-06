@@ -684,7 +684,7 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     for name, r in rollouts.items():
         if r.meta["task_kind"] == "propose" and (at := seg_to_id.get(r.parent)):
             proposals[at].append({"ep_id": name, "kept": r.meta["kept"], "dropped": r.meta["dropped"],
-                                  "model": r.meta["model"] or r.meta["endpoint"]})
+                                  "model": r.meta["endpoint"] or r.meta["model"]})
     states = []
     depth_of: dict[str, int] = {}
     for sid in state_ids:
