@@ -18,10 +18,10 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.episode.tools import path_blocked
-from writing_assistant.gm.initial_states import idea_start
-from writing_assistant.gm.propose import _load_task_maker_skills, propose
-from writing_assistant.gm.taxonomy import MODES, WORLD_POOLS, roll_inspiration
-from writing_assistant.gm.taxonomy import Work as ReferenceWork
+from writing_assistant.makers.initial_states import idea_start
+from writing_assistant.makers.propose import _load_task_maker_skills, propose
+from writing_assistant.makers.taxonomy import MODES, WORLD_POOLS, roll_inspiration
+from writing_assistant.makers.taxonomy import Work as ReferenceWork
 from writing_assistant.run import LOG_FILE, Binding, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
@@ -34,7 +34,7 @@ from writing_assistant.suites.situations.world import DEPTHS, opening_title, pro
 if TYPE_CHECKING:
     from numpy import ndarray
 
-    from writing_assistant.gm.prompt_rewrite import MeldScorer
+    from writing_assistant.makers.prompt_rewrite import MeldScorer
 
 _ROUND = "build-worlds-"
 _MAX_TOKENS = 65536
@@ -172,7 +172,7 @@ async def build_worlds(
             request = original_request
             if not rewrite_endpoints and not embed_endpoint:
                 return request, {}
-            from writing_assistant.gm.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
+            from writing_assistant.makers.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
 
             for attempt in range(3 if rewrite_endpoints else 1):
                 stamp = {}
@@ -342,7 +342,7 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
             if root.files:
                 request += " I've saved a few research notes in the project already."
         if depth == "research" and not root.files:
-            from writing_assistant.gm.prompt_rewrite import fallback_request
+            from writing_assistant.makers.prompt_rewrite import fallback_request
 
             request = fallback_request(prime, "minimal")
             depth = "minimal"
@@ -381,7 +381,7 @@ def _save_chat_draft(ep: Episode) -> None:
     for i in count_from(1):
         path = "brainstorm.md" if i == 1 else f"brainstorm-{i}.md"
         if path not in ep.files and not path_blocked(path, ep.files):
-            ep.write_file("gm", path, "\n\n".join(replies) + "\n")
+            ep.write_file("world_maker", path, "\n\n".join(replies) + "\n")
             return
 
 

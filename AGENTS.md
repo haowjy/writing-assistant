@@ -28,7 +28,7 @@ Anything that needs episodes played (a generation loop, a trainer) calls `run`, 
 
 **Judging is a separate pass that nothing growing a world imports.** `Runner` plays and
 closes; scoring is `run/scoring.py`, which the module that holds `Runner`, `run/control.py`
-and `gm/` do not import, nor `judges` (`tests/test_layering.py`). `wa-bench run` scores
+and `makers/` do not import, nor `judges` (`tests/test_layering.py`). `wa-bench run` scores
 what it played for suites 1a and 3 as a step of the command; a rollout of a situation is
 scored only by `wa-bench score`. A run killed between a close and its scoring leaves a closed
 episode with no row, which the same command scores first when run again.
@@ -234,7 +234,7 @@ the reasons).
   command that asks for it (`meta["group_size"]`, per source episode); more rollouts are
   another round. A group is **played** (`Store.groups()`, which reads no score) when every
   source episode in it has that many closed members: that is all a runner, the controller
-  or the GM asks. It is **settled** under one judging (`Store.settled(judging)`) when
+  or the Task Maker asks. It is **settled** under one judging (`Store.settled(judging)`) when
   it is played, no member's row is an `error`, and no two rows were scored by different
   judges for one use. A rollout carries its own metrics and no `net_*` (its source's twin
   had another conversation, so subtracting it is no matched counterfactual). `report`,
@@ -306,7 +306,7 @@ uv run wa-bench view --world alder-quay                                        #
 
 - `seed-world` creates a `dev` or `train` world with a manuscript already underway, a working
   outline, and KB notes, including a closed file for private knowledge. The seed fixes the
-  creative prompts (`gm/taxonomy.py` `world_prime`), not the endpoint's replies.
+  creative prompts (`makers/taxonomy.py` `world_prime`), not the endpoint's replies.
   Both modes draw zero to six hints from story and world facets. A facet can repeat, but
   a term cannot. Polti's situations and Thompson's motifs are story facets. The pools use
   `$WA_DATA/taxonomy/` with built-in terms when files are missing. Each draw picks a branch
@@ -314,7 +314,7 @@ uv run wa-bench view --world alder-quay                                        #
   names share one culture (`--culture`, or one the seed picks from the Wikidata and
   Wiktionary tables), never from `ai-slop-names.csv`. The prompt calls prompts and names
   suggestions; the seeder can look names, origins and meanings up with the
-  `list_name_cultures` and `search_names` tools (`gm/seed.py`), which read every name list
+  `list_name_cultures` and `search_names` tools (`makers/seed.py`), which read every name list
   (SSA, ONS and Census too). Wiktionary holds only the first ~50 titles of each culture's
   category, so most of its given names start with A.
   `--inspire`/`--inspire-file` blend one or two works into the prompts (more than two are a
@@ -380,7 +380,7 @@ uv run wa-bench view --world alder-quay                                        #
   It prints JSONL unless `--out` names a file and saves rows to the world only with
   `--situate`. `grow`
   plays every candidate with the subject endpoint and follows one that changed files.
-  `--gm-endpoint` can use a different model to propose and choose. Keep the output
+  `--task-maker-endpoint` can use a different model to propose and choose. Keep the output
   directory and rerun the same command to resume; `growth.jsonl` records the winners.
 - `--at` is a closed episode of the world: its own name (the root), a situation, or a
   played rollout. A row that depends on added files should list them in

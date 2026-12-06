@@ -77,7 +77,7 @@ async def test_world_ladder_model_edits_gate_and_position_swap(tmp_path):
         if endpoint == "pref":
             # Always pick slot A: the preference ladder must not give it a win.
             return "ANSWER: A"
-        if endpoint == "gm":
+        if endpoint == "task_maker":
             assert "questions.json" not in prompt and PRIVATE_NOTES not in prompt
             return {"pitch": "A city must open its gates.", "situations": ["A toll", "A ship", "A quarrel"]}
         if "Summarize this scene" in system:
@@ -100,7 +100,7 @@ async def test_world_ladder_model_edits_gate_and_position_swap(tmp_path):
         return []
 
     client = FakeClient(respond)
-    report = await world_ladder(client, maker="maker", auditor="audit", gm="gm", preference="pref",
+    report = await world_ladder(client, maker="maker", auditor="audit", task_maker="task_maker", preference="pref",
                                 cases=[case(i) for i in range(10)])
     assert all(report["summary"][name]["passed"] for name in GATE_COPIES)
     assert report["summary"]["original"]["gate_passed"]
@@ -132,10 +132,10 @@ def test_audit_requires_final_file_quotes_and_two_files():
 async def test_human_pairs_match_starts_balance_builders_and_repeat():
     def respond(endpoint, *_):
         return ({"pitch": "Read this.", "situations": ["One", "Two", "Three"]}
-                if endpoint == "gm" else "ANSWER: A")
+                if endpoint == "task_maker" else "ANSWER: A")
 
     candidates = [HumanWorld(f"start-{i // 6}", f"builder-{i % 2}", world(i)) for i in range(60)]
-    rows = await human_pairs(FakeClient(respond), "gm", "pref", candidates)
+    rows = await human_pairs(FakeClient(respond), "task_maker", "pref", candidates)
     primary = [r for r in rows if "repeat_of" not in r]
     assert len(rows) == 55 and len(primary) == 49
     assert sum(r["same_model"] for r in primary) == 25

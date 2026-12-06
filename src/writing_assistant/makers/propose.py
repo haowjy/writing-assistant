@@ -24,8 +24,8 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
-from writing_assistant.gm.plausibility import assess
-from writing_assistant.gm.task_seed import (
+from writing_assistant.makers.plausibility import assess
+from writing_assistant.makers.task_seed import (
     ACTIONS,
     CRAFTS,
     EPISTEMICS,
@@ -43,7 +43,7 @@ from writing_assistant.gm.task_seed import (
     seed_pen_scope,
     seed_task_kind,
 )
-from writing_assistant.gm.taxonomy import roll_inspiration
+from writing_assistant.makers.taxonomy import roll_inspiration
 from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
@@ -406,19 +406,19 @@ def _propose_episode(
     return Episode(
         ep_id=run_id,
         task_id=run_id,
-        suite="gm",
+        suite="task_maker",
         split=ep.split,
         parent=(ep.seg, 0, 0),
         files=dict(ep.files),
         file_revs=dict(ep.file_revs),
-        actors={"task_maker": "gm"},
+        actors={"task_maker": "task_maker"},
         actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary", "roll_inspiration"]},
         state={
             "system_prompts": {"task_maker": skill_text},
             "actor_names": {"task_maker": "Task Maker"},
             "task": {
                 "task_id": run_id,
-                "suite": "gm",
+                "suite": "task_maker",
                 "kind": "propose",
                 "split": ep.split,
                 "work_ids": list(ep.state.get("work_ids", [])),

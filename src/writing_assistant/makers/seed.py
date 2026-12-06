@@ -9,8 +9,8 @@ from pydantic_ai import Agent, ModelRetry, PromptedOutput, Tool
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
-from writing_assistant.gm import taxonomy
-from writing_assistant.gm.taxonomy import Work, world_prime
+from writing_assistant.makers import taxonomy
+from writing_assistant.makers.taxonomy import Work, world_prime
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run.directory import Refused

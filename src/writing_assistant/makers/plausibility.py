@@ -23,7 +23,7 @@ def _words(text: str) -> set[str]:
 
 
 def inspectable(at: Episode, path: str) -> bool:
-    """The GM can inspect cast-restricted files, but not files closed to all actors."""
+    """The Task Maker can inspect cast-restricted files, but not files closed to all actors."""
     return at.file_readers(path) != []
 
 

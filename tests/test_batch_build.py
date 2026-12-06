@@ -7,7 +7,7 @@ from writing_assistant.cli import main
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import read_jsonl
 from writing_assistant.episode.tools import Tools
-from writing_assistant.gm import plausibility, propose
+from writing_assistant.makers import plausibility, propose
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run import directory
 from writing_assistant.suites.situations import suite

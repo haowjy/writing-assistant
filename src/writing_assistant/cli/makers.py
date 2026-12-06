@@ -13,11 +13,11 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
-from writing_assistant.gm.batch_build import build_worlds
-from writing_assistant.gm.grow import grow
-from writing_assistant.gm.propose import propose
-from writing_assistant.gm.seed import SEED_SPLITS, seed_world
-from writing_assistant.gm.taxonomy import MODES, Work, read_works
+from writing_assistant.makers.batch_build import build_worlds
+from writing_assistant.makers.grow import grow
+from writing_assistant.makers.propose import propose
+from writing_assistant.makers.seed import SEED_SPLITS, seed_world
+from writing_assistant.makers.taxonomy import MODES, Work, read_works
 from writing_assistant.llm.client import AccountError
 from writing_assistant.run.control import Settings, Unplayed
 from writing_assistant.run.directory import services_for
@@ -87,14 +87,14 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
                    help="Markdown file or directory of Markdown files for the task maker (repeatable; optional resources/<action>.md)")
     p.add_argument("--out", type=Path, help="append task rows to this JSONL file instead of stdout")
     p.add_argument("--situate", action="store_true", help="also save each task to the world")
-    g.add_argument("--gm-endpoint", metavar="EP", help="default: use the same endpoint for the GM and cast")
+    g.add_argument("--task-maker-endpoint", metavar="EP", help="default: use the same endpoint for the Task Maker and cast")
     g.add_argument("--generations", required=True, type=int)
     g.add_argument("--candidates", type=int, default=2)
     g.add_argument("--situations-per-gen", type=int, default=0)
     g.add_argument("--out", required=True, type=Path, metavar="RUNS_DIR", help="reuse this directory and flags to resume")
 
 
-async def cmd_gm(args: argparse.Namespace) -> int:
+async def cmd_makers(args: argparse.Namespace) -> int:
     lib = Library(getattr(args, "library", None))
     services = services_for(args.models, "none")
     try:
@@ -126,7 +126,7 @@ async def cmd_gm(args: argparse.Namespace) -> int:
             print(f"Closed: {', '.join(ep.state['file_acl'])}")
         elif args.cmd == "grow":
             await grow(lib, args.world, args.at, services, Settings(args.endpoint, None, models=args.models, runs=args.out),
-                       gm_endpoint=args.gm_endpoint, generations=args.generations, candidates=args.candidates,
+                       task_maker_endpoint=args.task_maker_endpoint, generations=args.generations, candidates=args.candidates,
                        situations_per_gen=args.situations_per_gen, seed=args.seed)
         else:
             rows = await propose(lib, args.world, args.at, services, args.endpoint, args.count,

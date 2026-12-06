@@ -2,7 +2,7 @@ import random
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.store import Task
-from writing_assistant.gm.task_seed import _bind_card, is_compatible, profile_workspace
+from writing_assistant.makers.task_seed import _bind_card, is_compatible, profile_workspace
 from writing_assistant.suites.situations import Situations
 from writing_assistant.suites.situations.skills import discover_workspace_skills, workspace_skills_prompt
 from writing_assistant.suites.situations.world import project_files

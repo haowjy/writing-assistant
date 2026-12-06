@@ -4,8 +4,8 @@ from collections.abc import Sequence
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.store import Task
-from writing_assistant.gm.prompt_rewrite import fallback_request
-from writing_assistant.gm.taxonomy import Work, world_prime
+from writing_assistant.makers.prompt_rewrite import fallback_request
+from writing_assistant.makers.taxonomy import Work, world_prime
 from writing_assistant.suites.situations.initial_states import initial_state
 
 

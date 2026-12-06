@@ -242,7 +242,7 @@ async def judge_pair(client: LLMClient, endpoint: str, pair_id: str, a: OpeningP
 
 
 async def world_ladder(
-    client: LLMClient, *, maker: str, auditor: str, gm: str, preference: str, cases: list[WorldCase],
+    client: LLMClient, *, maker: str, auditor: str, task_maker: str, preference: str, cases: list[WorldCase],
 ) -> dict:
     rows = []
     for case in cases:
@@ -271,8 +271,8 @@ async def world_ladder(
                 if name in PREFERENCE_COPIES:
                     try:
                         if originals_pack is None:
-                            originals_pack = await make_pack(client, gm, ep)
-                        other = await make_pack(client, gm, copy, scene_path=scene_path)
+                            originals_pack = await make_pack(client, task_maker, ep)
+                        other = await make_pack(client, task_maker, copy, scene_path=scene_path)
                         row["preference"] = await judge_pair(client, preference, copy.ep_id, originals_pack, other)
                     except Unscored as e:
                         row["preference_unscored"] = e.reason
@@ -314,7 +314,7 @@ class HumanWorld:
 
 
 async def human_pairs(
-    client: LLMClient, gm: str, preference: str, worlds: list[HumanWorld], *, seed: int = 20261204,
+    client: LLMClient, task_maker: str, preference: str, worlds: list[HumanWorld], *, seed: int = 20261204,
     n_pairs: int = 49, repeats: int = 6,
 ) -> list[dict]:
     """Sample same-start pairs evenly by starts, half same-model and half cross-model."""
@@ -350,7 +350,7 @@ async def human_pairs(
         with local_only(private):
             for candidate in (a, b):
                 if candidate.world.seg not in packs:
-                    packs[candidate.world.seg] = await make_pack(client, gm, candidate.world)
+                    packs[candidate.world.seg] = await make_pack(client, task_maker, candidate.world)
             row = await judge_pair(client, preference, f"world-pair-{i:03}", packs[a.world.seg], packs[b.world.seg])
         rows.append(row | {"same_model": a.builder == b.builder, "start": a.start,
                            "worlds": [a.world.ep_id, b.world.ep_id], "local_only": private})

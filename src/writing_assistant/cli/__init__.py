@@ -27,10 +27,10 @@ from typing import Any
 import pydantic_ai
 
 from writing_assistant.cli.common import close, episode_row, folder_files, played_here, scored, selected
-from writing_assistant.cli.gm import add_parser as add_gm_parser
-from writing_assistant.cli.gm import cmd_gm
 from writing_assistant.cli.library import add_parser as add_library_parser
 from writing_assistant.cli.library import cmd_library
+from writing_assistant.cli.makers import add_parser as add_makers_parser
+from writing_assistant.cli.makers import cmd_makers
 from writing_assistant.cli.report import cmd_report
 from writing_assistant.cli.status import cmd_status
 from writing_assistant.cli.taxonomy_view import cmd_taxonomy_view
@@ -472,13 +472,13 @@ def parser() -> argparse.ArgumentParser:
     y.add_argument("--stage", default="runs/.sync-stage")
     y.add_argument("--dry-run", action="store_true")
     add_library_parser(sub)
-    add_gm_parser(sub)
+    add_makers_parser(sub)
     return p
 
 
 COMMANDS = {"run": cmd_run, "situate": cmd_situate, "score": cmd_score, "report": cmd_report, "status": cmd_status, "guardrails": cmd_guardrails,
-            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_gm, "grow": cmd_gm, "seed-world": cmd_gm,
-            "taxonomy-view": cmd_taxonomy_view, "build-worlds": cmd_gm}
+            "collect": cmd_collect, "export": cmd_export, "sync": cmd_sync, "view": cmd_view, "library": cmd_library, "propose": cmd_makers, "grow": cmd_makers, "seed-world": cmd_makers,
+            "taxonomy-view": cmd_taxonomy_view, "build-worlds": cmd_makers}
 
 
 def main(argv: list[str] | None = None) -> int:

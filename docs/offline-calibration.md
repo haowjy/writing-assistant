@@ -17,7 +17,7 @@ has the form `{"store": "world.db", "episode": "episode-id"}`.
 
 ## World rewards
 
-Run `world --maker ENDPOINT --auditor ENDPOINT --gm ENDPOINT --preference ENDPOINT`.
+Run `world --maker ENDPOINT --auditor ENDPOINT --task-maker ENDPOINT --preference ENDPOINT`.
 The manifest's `ladder` list names ten generator worlds, one per start:
 
 ```json
@@ -39,7 +39,7 @@ contains results for the original and each copy. The name and reskin rows use re
 starts only; fewer than ten applicable cases does not establish a 10-start pass.
 A preference split across positions is a miss. Situation yield is not measured here.
 
-After the ladder passes, run `world-pairs --gm ENDPOINT --preference ENDPOINT`. Add
+After the ladder passes, run `world-pairs --task-maker ENDPOINT --preference ENDPOINT`. Add
 `"human": [{"world": {"store": "world.db", "episode": "base-attempt-1"}, "start": "start-01", "builder": "model-id"}]`
 to the manifest, with enough worlds to make 25 same-model and 24 cross-model pairs of
 distinct worlds. Use the same `start` value for all worlds built from that start, and the

@@ -12,7 +12,7 @@ from pydantic_ai import Agent, ModelRetry, PromptedOutput
 
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import read_jsonl
-from writing_assistant.gm.propose import MAX_TOKENS, changed_files, checkpoint, diffs, propose, transcript
+from writing_assistant.makers.propose import MAX_TOKENS, changed_files, checkpoint, diffs, propose, transcript
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log
 from writing_assistant.run.control import Settings, Work, play_groups
@@ -26,20 +26,20 @@ class _Choice(BaseModel):
 
 
 async def grow(lib: Library, world: str, at: str, services: Services, settings: Settings, *,
-               gm_endpoint: str | None = None, generations: int, candidates: int = 2,
+               task_maker_endpoint: str | None = None, generations: int, candidates: int = 2,
                situations_per_gen: int = 0, seed: int = 0) -> str:
     """Return the last winning checkpoint. Reuse the same directory and flags to resume."""
     if generations < 1 or candidates < 1 or situations_per_gen < 0:
         raise ValueError("generations and candidates must be positive; situations-per-gen cannot be negative")
     if settings.cast is not None:
         raise ValueError("growth plays all model actors on the subject endpoint")
-    endpoint = gm_endpoint or settings.endpoint
+    endpoint = task_maker_endpoint or settings.endpoint
     position = checkpoint(lib, world, at, services, endpoint, settings.endpoint)
     settings.runs.mkdir(parents=True, exist_ok=True)
     path = settings.runs / "growth.jsonl"
     log = Log(path)
     identity = {"library": str(lib.root.resolve()), "world": world, "position": at, "seed": seed,
-                "endpoint": settings.endpoint, "gm_endpoint": endpoint, "generations": generations,
+                "endpoint": settings.endpoint, "task_maker_endpoint": endpoint, "generations": generations,
                 "candidates": candidates, "situations_per_gen": situations_per_gen, "max_tokens": settings.max_tokens,
                 "models": {e: services.llm.endpoints[e]["model"] for e in (endpoint, settings.endpoint)}}
     with (settings.runs / "growth.lock").open("a") as lock:

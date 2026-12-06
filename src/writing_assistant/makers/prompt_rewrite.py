@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from writing_assistant.gm.user_styles import pick_user_style
+from writing_assistant.makers.user_styles import pick_user_style
 
 if TYPE_CHECKING:
     import numpy as np

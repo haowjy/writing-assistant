@@ -1,8 +1,8 @@
 import json
 
 from writing_assistant.episode import Episode
-from writing_assistant.gm import plausibility, propose
-from writing_assistant.gm.task_seed import SeedBind, SeedCard
+from writing_assistant.makers import plausibility, propose
+from writing_assistant.makers.task_seed import SeedBind, SeedCard
 
 
 async def test_task_maker_and_plausibility_never_receive_held_files(fake_llm, monkeypatch):
@@ -54,7 +54,7 @@ def test_draft_requires_nonempty_request_met():
 
 
 def test_play_secret_only_forbids_read_for_dont_know():
-    from writing_assistant.gm.task_seed import _allowed_scopes, seed_task_kind
+    from writing_assistant.makers.task_seed import _allowed_scopes, seed_task_kind
 
     assert _allowed_scopes("play") == ("read_only",)
     files = {
@@ -87,7 +87,7 @@ def test_play_secret_only_forbids_read_for_dont_know():
 
 def test_non_secret_card_drops_secret_and_continue_defaults_save_to():
     import pytest
-    from writing_assistant.gm.task_seed import seed_task_kind
+    from writing_assistant.makers.task_seed import seed_task_kind
 
     files = {"scenes/scene-01.md": "The gate clicked shut.", "kb/world.md": "Alder Quay collects a salt tax."}
     ep = Episode("port", "port", "root", "train", files=files, file_revs=dict.fromkeys(files, 1))

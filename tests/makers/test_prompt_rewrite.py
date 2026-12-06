@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 
-from writing_assistant.gm.initial_states import idea_start
-from writing_assistant.gm.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
-from writing_assistant.gm.taxonomy import STORY_POOLS, WORLD_POOLS, Work, world_prime
-from writing_assistant.gm.user_styles import pick_user_style
+from writing_assistant.makers.initial_states import idea_start
+from writing_assistant.makers.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
+from writing_assistant.makers.taxonomy import STORY_POOLS, WORLD_POOLS, Work, world_prime
+from writing_assistant.makers.user_styles import pick_user_style
 
 
 async def test_rewrite_uses_author_style_and_shared_research(fake_llm):

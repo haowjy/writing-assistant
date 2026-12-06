@@ -94,14 +94,14 @@ async def _run(args: argparse.Namespace) -> dict:
                 if len(cases) != 10:
                     raise ValueError("the world ladder needs ten starts")
                 _distinct([case.world for case in cases])
-                report = await world_ladder(client, maker=args.maker, auditor=args.auditor, gm=args.gm,
+                report = await world_ladder(client, maker=args.maker, auditor=args.auditor, task_maker=args.task_maker,
                                             preference=args.preference, cases=cases)
                 save_json(args.out / "summary.json", report)
                 return report["summary"]
             case "world-pairs":
                 inputs = _WorldInputs.model_validate_json(content)
                 candidates = [HumanWorld(row.start, row.builder, row.world.load(directory)) for row in inputs.human]
-                rows = await human_pairs(client, args.gm, args.preference, candidates)
+                rows = await human_pairs(client, args.task_maker, args.preference, candidates)
                 save_labels(args.out / "opening-pairs.jsonl", rows)
                 return {"pairs": len(rows), "unscored": sum(r.get("model") is None for r in rows)}
             case "checks":
@@ -148,10 +148,10 @@ def main() -> None:
         return p
 
     world = runner("world", "score damaged worlds and their originals")
-    for role in ("maker", "auditor", "gm", "preference"):
+    for role in ("maker", "auditor", "task-maker", "preference"):
         world.add_argument("--" + role, required=True, help="models.toml endpoint")
     human = runner("world-pairs", "score and export 49 human pairs and six repeats")
-    for role in ("gm", "preference"):
+    for role in ("task-maker", "preference"):
         human.add_argument("--" + role, required=True, help="models.toml endpoint")
     agreement = sub.add_parser("world-agreement", help="apply world preference's human gate to labeled pairs")
     agreement.add_argument("--file", type=Path, required=True)

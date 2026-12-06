@@ -7,7 +7,7 @@ from writing_assistant.corpus import Work
 from writing_assistant.corpus.overlap import shingles
 from writing_assistant.episode import Episode
 from writing_assistant.episode.tools import Tools
-from writing_assistant.gm.initial_states import idea_start
+from writing_assistant.makers.initial_states import idea_start
 from writing_assistant.suites import listed_rubrics, play
 from writing_assistant.suites.situations import Situations, build_world_gate, listed_judges, rebuild_kb_delivered
 from writing_assistant.suites.situations.initial_states import story_start

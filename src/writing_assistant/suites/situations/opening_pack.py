@@ -1,4 +1,4 @@
-"""Prepare and pair the evidence a fixed GM writes for world preference."""
+"""Prepare and pair the evidence a fixed Task Maker writes for world preference."""
 
 import json
 import re
@@ -21,7 +21,7 @@ class OpeningPack:
 
 
 def opening_pack_prompt(ep: Episode) -> str:
-    """Give the fixed GM only the public project files."""
+    """Give the fixed Task Maker only the public project files."""
     files = public_files(ep)
     return (
         "From these project files, write a pitch of at most 150 words and three distinct "
@@ -32,7 +32,7 @@ def opening_pack_prompt(ep: Episode) -> str:
 
 def opening_pack(ep: Episode, pitch: str, situations: tuple[str, str, str], *,
                  scene_path: str | None = None) -> OpeningPack:
-    """Use the GM's pitch and situations with the subject's unmodified scene."""
+    """Use the Task Maker's pitch and situations with the subject's unmodified scene."""
     public = public_files(ep)
     path = scene_path or opening_path(public)
     if path is None:

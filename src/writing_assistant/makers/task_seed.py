@@ -1,4 +1,4 @@
-"""Deterministic workspace profiling and 5-axis Task Seed Card rolling for gm/propose.py."""
+"""Deterministic workspace profiling and 5-axis Task Seed Card rolling for makers/propose.py."""
 
 from __future__ import annotations
 
