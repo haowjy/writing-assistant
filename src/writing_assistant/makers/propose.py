@@ -11,9 +11,9 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -116,8 +116,16 @@ class _Line(_DraftModel):
     say: _Text
     to: list[_ActorId] | None = Field(
         default=None,
-        description="Optional list of recipient actor IDs (never the speaker); omit for public lines.",
+        description='Optional JSON list of recipient actor IDs, e.g. ["writer"] (never the speaker); omit for public lines.',
     )
+
+    @field_validator("to", mode="before")
+    @classmethod
+    def _coerce_to_list(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return [stripped] if stripped else None
+        return value
 
 
 class _DeterministicChecks(_DraftModel):
@@ -568,6 +576,7 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                         services.llm, endpoint, ep, world, kind, seed, attempt,
                         used, slot, continuation, tags, card, skill_text,
                         action_resources.get(card.action, ""), session_history, read_paths, retry_note,
+                        prior_situations=_prior_situations_block(existing, batch),
                         recorder=run_ep,
                     )
                 except _ATTEMPT_ERRORS as exc:
@@ -707,11 +716,29 @@ def _dropped(log: Log, at: str, kind: str, title: str, reason: str, row: Task | 
     print(f"Dropped {kind} — {title}: {reason}", file=sys.stderr, flush=True)
 
 
+def _prior_situations_block(existing: dict[str, dict], batch: dict[str, dict]) -> str:
+    """Compact ledger of situations already placed on this world so later slots don't repeat them."""
+    merged = existing | batch
+    rows = [
+        s for s in merged.values()
+        if s.get("kind") != "build_world" and (s.get("title") or s.get("request"))
+    ]
+    if not rows:
+        return ""
+    lines = []
+    for s in rows[-12:]:
+        title = " ".join(str(s.get("title") or "").split())[:80]
+        req = " ".join(str(s.get("request") or "").split())[:140]
+        kind = s.get("kind") or ""
+        lines.append(f"- [{kind}] {title}: {req}")
+    return "\nAlready placed here (write a distinct situation; do not repeat):\n" + "\n".join(lines) + "\n"
+
+
 async def _generate(
     client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, seed: int, i: int, used: set[str], slot: str | None,
     continuation: bool, tags: list[str], seed_card: SeedCard, skill_text: str, action_resource: str,
     message_history: list[ModelMessage], read_paths: set[str], retry_note: str,
-    *, recorder: Episode | None = None,
+    *, prior_situations: str = "", recorder: Episode | None = None,
 ) -> tuple[Task, list[ModelMessage], set[str]]:
     view, summary_fn = _readonly_view(ep, target=recorder)
     res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
@@ -723,7 +750,7 @@ async def _generate(
         else "Use read to inspect the relevant workspace files before writing the task. "
     )
     tail = (
-        f"{format_seed_brief(seed_card)}{res_block}\n"
+        f"{format_seed_brief(seed_card)}{res_block}{prior_situations}\n"
         f"{read_hint}"
         f"Explore other relevant files with ls/read/grep.{mode}{retry_note}"
     )

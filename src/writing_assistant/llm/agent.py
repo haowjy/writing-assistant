@@ -9,7 +9,15 @@ from typing import Any
 
 from pydantic_ai._output import are_tool_call_args_cut_off, incomplete_tool_call_message
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+)
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
@@ -108,11 +116,18 @@ class _TracedCompaction(TieredCompaction):
         if isinstance(error, ModelContextWindowExceededError) or (
             isinstance(error, ModelHTTPError) and "exceeds the available context size" in str(error.body)
         ):
-            finish, reason = "context_overflow", "exceeded the server context window"
+            finish, reason, cutoff = "context_overflow", "exceeded the server context window", True
         elif isinstance(error, ModelHTTPError) and error.status_code == 500 and (
             "Failed to parse tool call arguments" in str(error.body)
         ):
-            finish, reason = "unparseable_tool_call", "made a tool call whose arguments were not valid JSON"
+            finish, reason, cutoff = "unparseable_tool_call", "made a tool call whose arguments were not valid JSON", True
+        elif isinstance(error, (ModelAPIError, TimeoutError)) and not isinstance(
+            error, (ModelAuthenticationError, ModelQuotaExceededError),
+        ):
+            finish = "timeout" if isinstance(error, (ModelTimeoutError, ModelRequestTimeout, TimeoutError)) else "error"
+            problem = " ".join(str(error.__cause__ or error).split())[:240]
+            reason = f"{type(error).__name__}: {problem}" if problem else type(error).__name__
+            cutoff = False
         else:
             raise error
         messages = ctx.messages
@@ -121,7 +136,9 @@ class _TracedCompaction(TieredCompaction):
             history=ModelMessagesTypeAdapter.dump_python(messages[:-1], mode="json") if self._rewrote else None,
             finish_reason=finish, ext={"error": reason}, **self._fields(request_context),
         ))
-        raise DeliveryCutoff(reason) from error
+        if cutoff:
+            raise DeliveryCutoff(reason) from error
+        raise error
 
 
 def traced_compaction(
