@@ -4,7 +4,7 @@
 // Rollouts that changed no files (e.g. roleplay) show Conversation on the left and Files/Findings on the right.
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Columns2, LayoutList } from "lucide-react"
+import { Columns2, Info, LayoutList } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
 
@@ -36,7 +36,6 @@ import { narrow, useMedia } from "@/screens/world/split"
 import { StateSidePane } from "@/screens/world/state-side-pane"
 import {
   buildWorldTimeline,
-  stepNavItem,
   type ActiveSelection,
   type TimelineNavItem,
   type TimelineRolloutItem,
@@ -97,7 +96,6 @@ export function WorldReader({
   const family = search.ep ? rolloutQ.data : undefined
   const episode = family?.episodes[0]
 
-  const [timelineHidden, setTimelineHidden] = useState(false)
   const [fullscreen, setFullscreen] = useState<"writing" | "side" | null>(null)
   const [turnStep, setTurnStep] = useState<number | null>(null)
   const [showThinking, setShowThinking] = useState(false)
@@ -293,8 +291,6 @@ export function WorldReader({
     return []
   }, [selection.kind, activeRolloutItem, activeStateSection, world])
 
-  const prevNav = timeline ? stepNavItem(timeline.navItems, selection, -1) : null
-  const nextNav = timeline ? stepNavItem(timeline.navItems, selection, 1) : null
 
   const handleToggleSideTab = useCallback(
     (next: WorldSideTab | undefined) => {
@@ -305,10 +301,6 @@ export function WorldReader({
 
   const handleToggleFullscreen = useCallback((pane: "writing" | "side") => {
     setFullscreen((f) => (f === pane ? null : pane))
-  }, [])
-
-  const handleToggleTimeline = useCallback(() => {
-    setTimelineHidden((h) => !h)
   }, [])
 
   const handleStepTurn = useCallback(
@@ -339,7 +331,6 @@ export function WorldReader({
     hasStateGate,
     onToggleSideTab: handleToggleSideTab,
     onToggleFullscreen: handleToggleFullscreen,
-    onToggleTimeline: handleToggleTimeline,
     turnCount,
     onStepTurn: handleStepTurn,
   })
@@ -441,9 +432,7 @@ export function WorldReader({
   const activeTitle =
     selection.kind === "rollout"
       ? activeRolloutItem
-        ? `${activeRolloutItem.situationLabel} · rollout ${activeRolloutItem.index}${
-            timelineHidden ? ` of ${activeRolloutItem.total}` : ""
-          }`
+        ? `${activeRolloutItem.situationLabel} · rollout ${activeRolloutItem.index} of ${activeRolloutItem.total}`
         : family?.propose
           ? (family.title ?? "Task Maker run")
           : "Rollout"
@@ -643,66 +632,36 @@ export function WorldReader({
                 </TooltipTrigger>
                 <TooltipContent>World overview (Esc)</TooltipContent>
               </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="icon-xs"
-                    className="size-7"
-                    onClick={handleToggleTimeline}
-                    aria-label={timelineHidden ? "Show timeline" : "Hide timeline"}
-                    aria-expanded={!timelineHidden}
-                  >
-                    {timelineHidden ? (
-                      <ChevronDown className="size-3.5" aria-hidden="true" />
-                    ) : (
-                      <ChevronUp className="size-3.5" aria-hidden="true" />
-                    )}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{timelineHidden ? "Show timeline (T)" : "Hide timeline (T)"}</TooltipContent>
-              </Tooltip>
             </div>
 
-            <div className="flex min-w-0 items-center gap-2 overflow-hidden">
-              {timelineHidden && (
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <Button
-                    variant="outline"
-                    size="icon-xs"
-                    className="size-6"
-                    disabled={!prevNav}
-                    onClick={() => goNavItem(prevNav)}
-                    aria-label="Previous in timeline"
-                  >
-                    <ChevronLeft className="size-3.5" aria-hidden="true" />
-                  </Button>
-                  <span className="px-1.5 text-xs font-semibold whitespace-nowrap text-foreground tabular-nums">
-                    {activeTitle}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="icon-xs"
-                    className="size-6"
-                    disabled={!nextNav}
-                    onClick={() => goNavItem(nextNav)}
-                    aria-label="Next in timeline"
-                  >
-                    <ChevronRight className="size-3.5" aria-hidden="true" />
-                  </Button>
-                </div>
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+              {world && timeline && (
+                <HorizontalTimeline
+                  world={world}
+                  model={timeline}
+                  selection={selection}
+                  onSelectRollout={goRollout}
+                  onSelectState={goState}
+                />
               )}
 
-              {!timelineHidden && (
-                <span className="shrink-0 text-xs font-semibold whitespace-nowrap text-foreground tabular-nums">
-                  {activeTitle}
-                </span>
-              )}
-
-              {activeFacts && (
-                <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums">
-                  {activeFacts}
-                </span>
+              {/* What is selected, on hover: the timeline already marks where you are. */}
+              {(
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                      aria-label={[activeTitle, activeFacts].filter(Boolean).join(" · ")}
+                    >
+                      <Info className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p className="font-semibold">{activeTitle}</p>
+                    {activeFacts && <p>{activeFacts}</p>}
+                  </TooltipContent>
+                </Tooltip>
               )}
 
               {activeProblems.length > 0 && (
@@ -782,16 +741,6 @@ export function WorldReader({
           </>
         }
       />
-
-      {!timelineHidden && world && timeline && (
-        <HorizontalTimeline
-          world={world}
-          model={timeline}
-          selection={selection}
-          onSelectRollout={goRollout}
-          onSelectState={goState}
-        />
-      )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {fullscreen === "writing" ? (

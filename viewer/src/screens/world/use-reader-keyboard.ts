@@ -48,7 +48,6 @@ export function useReaderKeyboard({
   hasStateGate,
   onToggleSideTab,
   onToggleFullscreen,
-  onToggleTimeline,
   turnCount,
   onStepTurn,
 }: {
@@ -61,7 +60,6 @@ export function useReaderKeyboard({
   hasStateGate: boolean
   onToggleSideTab: (next: WorldSideTab | undefined) => void
   onToggleFullscreen: (pane: "writing" | "side") => void
-  onToggleTimeline: () => void
   turnCount: number
   onStepTurn: (dir: -1 | 1) => void
 }) {
@@ -114,9 +112,6 @@ export function useReaderKeyboard({
       } else if (e.key === "c" || e.key === "C") {
         e.preventDefault()
         onToggleFullscreen("side")
-      } else if (e.key === "t" || e.key === "T") {
-        e.preventDefault()
-        onToggleTimeline()
       } else if (e.key === "Tab") {
         e.preventDefault()
         if (selection.kind === "rollout") {
@@ -149,7 +144,6 @@ export function useReaderKeyboard({
     hasStateGate,
     onToggleSideTab,
     onToggleFullscreen,
-    onToggleTimeline,
     turnCount,
     onStepTurn,
   ])

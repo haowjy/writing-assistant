@@ -14,7 +14,10 @@ export function HorizontalTimeline({
   selection,
   onSelectRollout,
   onSelectState,
+  className = "",
 }: {
+  /** extra classes for the outer row, e.g. to sit inside the world bar */
+  className?: string
   world: World
   model: WorldTimelineModel
   selection: ActiveSelection
@@ -75,7 +78,7 @@ export function HorizontalTimeline({
     <div
       role="navigation"
       aria-label="World timeline"
-      className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-muted/35 px-2 text-xs"
+      className={`flex h-9 min-w-0 flex-1 items-center gap-1.5 text-xs ${className}`}
     >
       <div className="relative flex h-full min-w-0 flex-1 items-center overflow-hidden">
         <div
@@ -234,7 +237,7 @@ export function HorizontalTimeline({
         {canScrollRight && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-linear-to-r from-transparent to-muted/95"
+            className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-linear-to-r from-transparent to-background"
           />
         )}
       </div>

@@ -20,7 +20,6 @@ const SHORTCUTS: { move: string; keys: string[]; click: string }[] = [
   { move: "Side pane full screen, and back", keys: ["C"], click: "⤢ on side pane" },
   { move: "Switch side tab (Conversation ↔ Findings)", keys: ["Tab"], click: "Side tab" },
   { move: "Step files through turns", keys: ["[", "]"], click: "Turn buttons above the file" },
-  { move: "Hide / show horizontal timeline", keys: ["T"], click: "▴ on timeline" },
   { move: "Back to overview", keys: ["Esc"], click: "Overview button" },
 ]
 
