@@ -26,8 +26,14 @@ const OPEN_OVERLAY_SELECTOR = [
   '[data-slot="dropdown-menu-content"][data-state="open"]',
 ].join(", ")
 
+const OPEN_TOOLTIP_SELECTOR = '[data-slot="tooltip-content"]:not([data-state="closed"])'
+
 function hasOpenOverlay(): boolean {
   return Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR))
+}
+
+function hasOpenTooltip(): boolean {
+  return Boolean(document.querySelector(OPEN_TOOLTIP_SELECTOR))
 }
 
 function isArrowControlTarget(target: EventTarget | null): boolean {
@@ -74,6 +80,7 @@ export function useReaderKeyboard({
   onToggleFullscreen,
   turnCount,
   onStepTurn,
+  hasError = false,
 }: {
   timeline: WorldTimelineModel | null
   selection: ActiveSelection
@@ -93,6 +100,7 @@ export function useReaderKeyboard({
   onToggleFullscreen: (pane: "writing" | "side") => void
   turnCount: number
   onStepTurn: (dir: -1 | 1) => void
+  hasError?: boolean
 }): ReaderShortcut[] {
   const inTimeline = Boolean(
     timeline?.navItems.some((item) =>
@@ -135,7 +143,7 @@ export function useReaderKeyboard({
 
   const bound: BoundShortcut[] = []
 
-  if (timeline && inTimeline && timeline.navItems.length > 1) {
+  if (!hasError && timeline && inTimeline && timeline.navItems.length > 1) {
     bound.push({
       id: "step-nav",
       move: "Next / previous rollout or state",
@@ -147,7 +155,7 @@ export function useReaderKeyboard({
     })
   }
 
-  if (timeline && inTimeline && timeline.flaggedCount > 0) {
+  if (!hasError && timeline && inTimeline && timeline.flaggedCount > 0) {
     bound.push({
       id: "step-flagged",
       move: "Next / previous rollout marked !",
@@ -158,7 +166,7 @@ export function useReaderKeyboard({
     })
   }
 
-  if (timeline && inTimeline && runnableSituationCount > 1) {
+  if (!hasError && timeline && inTimeline && runnableSituationCount > 1) {
     bound.push({
       id: "step-situation",
       move: "Next / previous situation (same rollout #)",
@@ -170,68 +178,72 @@ export function useReaderKeyboard({
     })
   }
 
-  bound.push({
-    id: "fullscreen-writing",
-    move:
-      selection.kind === "state"
-        ? "Files full screen, and back"
-        : conversationPrimary
-          ? "Conversation full screen, and back"
-          : "Writing full screen, and back",
-    keys: ["W"],
-    click:
-      selection.kind === "state"
-        ? "⤢ on Files pane"
-        : conversationPrimary
-          ? "⤢ on Conversation pane"
-          : "⤢ on writing pane",
-    match: (e) => e.key === "w" || e.key === "W",
-    run: () => onToggleFullscreen("writing"),
-  })
-
-  bound.push({
-    id: "fullscreen-side",
-    move: "Side pane full screen, and back",
-    keys: ["C"],
-    click: "⤢ on side pane",
-    match: (e) => e.key === "c" || e.key === "C",
-    run: () => onToggleFullscreen("side"),
-  })
-
-  if (selection.kind === "rollout" && !isTaskMakerTrace) {
+  if (!hasError) {
     bound.push({
-      id: "side-tab",
-      move: conversationPrimary
-        ? "Switch side tab (Files ↔ Findings)"
-        : "Switch side tab (Conversation ↔ Findings)",
-      keys: ["T"],
-      click: "Side tab",
-      match: (e) => e.key === "t" || e.key === "T",
-      run: () => onToggleSideTab(rolloutTab === "findings" ? undefined : "findings"),
+      id: "fullscreen-writing",
+      move:
+        selection.kind === "state"
+          ? "Files full screen, and back"
+          : conversationPrimary
+            ? "Conversation full screen, and back"
+            : "Writing full screen, and back",
+      keys: ["W"],
+      click:
+        selection.kind === "state"
+          ? "⤢ on Files pane"
+          : conversationPrimary
+            ? "⤢ on Conversation pane"
+            : "⤢ on writing pane",
+      match: (e) => e.key === "w" || e.key === "W",
+      run: () => onToggleFullscreen("writing"),
     })
-  } else if (selection.kind === "state" && hasStateGate) {
+
     bound.push({
-      id: "side-tab",
-      move: "Switch side tab (Gate ↔ Placed here)",
-      keys: ["T"],
-      click: "Side tab",
-      match: (e) => e.key === "t" || e.key === "T",
-      run: () => onToggleSideTab(stateTab === "gate" ? "situations" : "gate"),
+      id: "fullscreen-side",
+      move: "Side pane full screen, and back",
+      keys: ["C"],
+      click: "⤢ on side pane",
+      match: (e) => e.key === "c" || e.key === "C",
+      run: () => onToggleFullscreen("side"),
     })
+
+    if (fullscreen !== "writing") {
+      if (selection.kind === "rollout" && !isTaskMakerTrace) {
+        bound.push({
+          id: "side-tab",
+          move: conversationPrimary
+            ? "Switch side tab (Files ↔ Findings)"
+            : "Switch side tab (Conversation ↔ Findings)",
+          keys: ["T"],
+          click: "Side tab",
+          match: (e) => e.key === "t" || e.key === "T",
+          run: () => onToggleSideTab(rolloutTab === "findings" ? undefined : "findings"),
+        })
+      } else if (selection.kind === "state" && hasStateGate) {
+        bound.push({
+          id: "side-tab",
+          move: "Switch side tab (Gate ↔ Placed here)",
+          keys: ["T"],
+          click: "Side tab",
+          match: (e) => e.key === "t" || e.key === "T",
+          run: () => onToggleSideTab(stateTab === "gate" ? "situations" : "gate"),
+        })
+      }
+    }
+
+    if (fullscreen !== "side" && selection.kind === "rollout" && !conversationPrimary && turnCount > 1) {
+      bound.push({
+        id: "step-turn",
+        move: "Step files through turns",
+        keys: ["[", "]"],
+        click: "Turn buttons above the file",
+        match: (e) => e.key === "[" || e.key === "]",
+        run: (e) => onStepTurn(e.key === "[" ? -1 : 1),
+      })
+    }
   }
 
-  if (selection.kind === "rollout" && !conversationPrimary && turnCount > 1) {
-    bound.push({
-      id: "step-turn",
-      move: "Step files through turns",
-      keys: ["[", "]"],
-      click: "Turn buttons above the file",
-      match: (e) => e.key === "[" || e.key === "]",
-      run: (e) => onStepTurn(e.key === "[" ? -1 : 1),
-    })
-  }
-
-  if (fullscreen !== null) {
+  if (!hasError && fullscreen !== null) {
     bound.push({
       id: "escape",
       move: "Exit full screen",
@@ -241,7 +253,7 @@ export function useReaderKeyboard({
       match: (e) => e.key === "Escape",
       run: () => onExitFullscreen(),
     })
-  } else if (hasOpenItem) {
+  } else if (!hasError && hasOpenItem) {
     bound.push({
       id: "escape",
       move: "Back to Placed here",
@@ -251,7 +263,7 @@ export function useReaderKeyboard({
       match: (e) => e.key === "Escape",
       run: () => onCloseOpen(),
     })
-  } else if (selection.kind === "rollout" && proposeRunStateId) {
+  } else if (!hasError && selection.kind === "rollout" && proposeRunStateId) {
     const epId = selection.epId
     bound.push({
       id: "escape",
@@ -280,21 +292,27 @@ export function useReaderKeyboard({
   })
 
   useEffect(() => {
-    // Capture whether an overlay was open when Escape started, before Radix's document-level
-    // DismissableLayer closes and unmounts it in the bubble phase.
+    // Capture whether an overlay (or only a passive tooltip) was open when Escape started,
+    // before Radix's document-level DismissableLayer closes it in the bubble phase.
+    // Radix Tooltip's DismissableLayer calls preventDefault() on Escape, which would otherwise
+    // eat the Escape press after focus returns to a tooltipped trigger button.
     let escapeConsumedByOverlay = false
+    let escapeHadTooltipOnly = false
 
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         escapeConsumedByOverlay = hasOpenOverlay()
+        escapeHadTooltipOnly = !escapeConsumedByOverlay && hasOpenTooltip()
       }
     }
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         const wasOverlay = escapeConsumedByOverlay
+        const wasTooltipOnly = escapeHadTooltipOnly
         escapeConsumedByOverlay = false
-        if (wasOverlay || e.defaultPrevented || hasOpenOverlay() || isTypingTarget(e.target)) return
+        escapeHadTooltipOnly = false
+        if (wasOverlay || (e.defaultPrevented && !wasTooltipOnly) || hasOpenOverlay() || isTypingTarget(e.target)) return
         const esc = boundRef.current.find((s) => s.isEscape && s.match(e))
         if (!esc) return
         e.preventDefault()

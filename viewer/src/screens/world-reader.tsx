@@ -410,6 +410,15 @@ export function WorldReader({
     [turnCount],
   )
 
+  const selectionError =
+    selection.kind === "state" && world && timeline && !activeStateSection
+      ? { title: "State not found", detail: selection.stateId }
+      : selection.kind === "rollout" && rolloutQ.error
+        ? { title: "Rollout not found", detail: rolloutQ.error.message }
+        : worldError
+          ? { title: "Could not load world", detail: worldError.message }
+          : null
+
   const shortcuts = useReaderKeyboard({
     timeline,
     selection,
@@ -429,6 +438,7 @@ export function WorldReader({
     onToggleFullscreen: handleToggleFullscreen,
     turnCount,
     onStepTurn: handleStepTurn,
+    hasError: Boolean(selectionError),
   })
 
   const handleSelectFile = useCallback(
@@ -562,15 +572,6 @@ export function WorldReader({
       st.ep_id === world.build_rollout && world.gate ? (world.gate.passed ? "Gate passed" : "Gate failed") : null,
     ].filter((v): v is string => Boolean(v))
   })()
-
-  const selectionError =
-    selection.kind === "state" && world && timeline && !activeStateSection
-      ? { title: "State not found", detail: selection.stateId }
-      : selection.kind === "rollout" && rolloutQ.error
-        ? { title: "Rollout not found", detail: rolloutQ.error.message }
-        : worldError
-          ? { title: "Could not load world", detail: worldError.message }
-          : null
 
   // Primary left pane (62%)
   const writingPane = selectionError ? null :
