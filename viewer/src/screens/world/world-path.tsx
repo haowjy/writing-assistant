@@ -73,7 +73,7 @@ export function WorldPath({
   const nextState = current?.makesStateId ? model.sections.find((s) => s.state.ep_id === current.makesStateId) : undefined
 
   return (
-    <nav aria-label="Where you are in the world" className="flex min-w-0 items-center gap-0.5 overflow-hidden">
+    <nav aria-label="Where you are in the world" className="flex min-w-0 flex-wrap items-center gap-0.5">
       <DropdownMenu>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -105,15 +105,34 @@ export function WorldPath({
           <span aria-hidden="true" className="text-muted-foreground">
             ›
           </span>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button type="button" className={`${segment} font-semibold`} onClick={() => onSelectState(runState.state.ep_id, runId)}>
-                <WandSparkles className="size-3.5" aria-hidden="true" />
-                Task Maker run
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>Open the run in Placed here</TooltipContent>
-          </Tooltip>
+          {selection.kind === "rollout" ? (
+            <>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    className={`${segment} text-muted-foreground hover:text-foreground`}
+                    onClick={() => onSelectState(runState.state.ep_id, runId)}
+                  >
+                    <WandSparkles className="size-3.5" aria-hidden="true" />
+                    Task Maker run
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Back to run summary in Placed here</TooltipContent>
+              </Tooltip>
+              <span aria-hidden="true" className="text-muted-foreground">
+                ›
+              </span>
+              <span className="inline-flex h-7 shrink-0 items-center px-1.5 text-xs font-semibold whitespace-nowrap">
+                Full trace
+              </span>
+            </>
+          ) : (
+            <span className="inline-flex h-7 shrink-0 items-center gap-1 px-1.5 text-xs font-semibold whitespace-nowrap">
+              <WandSparkles className="size-3.5" aria-hidden="true" />
+              Task Maker run
+            </span>
+          )}
         </>
       )}
 
@@ -163,7 +182,7 @@ export function WorldPath({
         </>
       )}
 
-      {entry && (
+      {entry && entry.rollouts.length > 0 && (
         <div className="ml-1 flex shrink-0 items-center gap-1">
           {entry.rollouts.map((r) => {
             const active = r === current

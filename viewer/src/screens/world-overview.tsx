@@ -319,11 +319,12 @@ export function WorldOverview({
                         key={run.ep_id}
                         type="button"
                         onClick={() => openState(sec.state.ep_id, run.ep_id)}
-                        className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                        className="mb-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
                       >
                         <WandSparkles className="size-3.5" aria-hidden="true" />
                         <span className="font-medium text-foreground">Task Maker</span>
-                        {run.model} · {run.kept} kept · {run.dropped} dropped
+                        {run.model ? `${run.model} · ` : ""}
+                        {run.kept} kept · {run.dropped} dropped
                         <ChevronRight className="size-3.5" aria-hidden="true" />
                       </button>
                     ))}
@@ -356,7 +357,7 @@ export function WorldOverview({
                                   {taskKindShort(sitEntry.situation.kind)}
                                 </span>
 
-                                <div className="relative z-10 flex min-w-28 shrink-0 items-center gap-1.5">
+                                <div className="flex min-w-28 shrink-0 items-center gap-1.5">
                                   {sitEntry.rollouts.length === 0 ? (
                                     sitEntry.buildError ? (
                                       <Tooltip>
@@ -399,7 +400,7 @@ export function WorldOverview({
                                               type="button"
                                               aria-label={tip}
                                               onClick={() => openRollout(r.rollout.ep_id)}
-                                              className={`inline-flex size-4 cursor-pointer items-center justify-center rounded-full font-mono text-[10px] leading-none transition-colors ${
+                                              className={`relative z-10 inline-flex size-4 cursor-pointer items-center justify-center rounded-full font-mono text-[10px] leading-none transition-colors ${
                                                 r.flagged
                                                   ? "border-[1.5px] border-destructive bg-destructive/10 font-bold text-destructive hover:bg-destructive/20"
                                                   : "border border-muted-foreground/60 bg-background hover:border-foreground hover:bg-foreground hover:text-background"

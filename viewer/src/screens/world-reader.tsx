@@ -668,10 +668,10 @@ export function WorldReader({
               </Tooltip>
             </div>
 
-            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               {world && timeline && (
                 <WorldPath
-                  open={search.open}
+                  open={stateTab === "situations" ? search.open : undefined}
                   world={world}
                   model={timeline}
                   selection={selection}
