@@ -611,7 +611,7 @@ function ActorTurnMessage({
 
       {fallbackReply && <MarkdownView content={fallbackReply} variant="chat" />}
 
-      {publicSays.length === 0 && privateSays.length === 0 && !fallbackReply && summary.callAlerts.length === 0 && (
+      {publicSays.length === 0 && privateSays.length === 0 && !fallbackReply && summary.callAlerts.length === 0 && !footer && (
         <p className="text-xs text-muted-foreground italic">
           {summary.editedPaths.length > 0 ? "Updated files with no spoken reply." : "No reply recorded."}
         </p>

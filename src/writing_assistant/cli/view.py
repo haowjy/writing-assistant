@@ -103,16 +103,32 @@ def _tool_result(content: Any) -> dict[str, Any] | None:
             "summary": json.dumps(data, ensure_ascii=False, indent=2), "text": body if isinstance(body, str) else ""}
 
 
+def _retry_text(content: Any) -> str:
+    """A retry's feedback as lines: a schema failure is a list of pydantic errors."""
+    if isinstance(content, list):
+        return "\n".join(f"{'.'.join(map(str, e.get('loc', ())))}: {e.get('msg')}" if isinstance(e, dict) else str(e)
+                         for e in content)
+    return str(content)
+
+
 def _call_view(ep: Episode, idx: int) -> dict[str, Any]:
     c = ep.calls[idx]
     end = ep.calls[idx + 1].at_event if idx + 1 < len(ep.calls) else len(ep.events)
     events = [e for e in ep.events[c.at_event:end] if e.kind == "tool" and e.actor == c.actor]
+    # An output tool (final_result) logs no tool event; the validator's rejection reaches the
+    # model as a retried tool return in the next call's request.
+    retries = {p.get("tool_call_id"): _retry_text(p.get("content"))
+               for m in (ep.calls[idx + 1].request if idx + 1 < len(ep.calls) else ())
+               for p in m.get("parts", ())
+               if p.get("outcome") == "retried" or p.get("part_kind") == "retry-prompt"}
     tools = []
     for t in c.tool_calls:
         name, args = t.get("name"), t.get("arguments")
         matched = next((i for i, e in enumerate(events)
                         if e.data.get("name") == name and e.data.get("args") == args), None)
         result = _tool_result(events.pop(matched).data.get("result")) if matched is not None else None
+        if result is None and (feedback := retries.get(t.get("id"))):
+            result = {"ok": False, "error": feedback, "summary": "", "text": ""}
         tools.append(t | {"args": args, "result": result})
     return {"call_idx": idx, "at_event": c.at_event, "actor": c.actor, "endpoint": c.endpoint,
             "finish_reason": c.finish_reason, "usage": c.usage, "reasoning": c.reasoning,

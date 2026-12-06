@@ -479,7 +479,7 @@ export function InlineToolRow({
                 <div className="space-y-1">
                   <div className="text-xs font-medium text-muted-foreground">Result</div>
                   {tool.result?.error && (
-                    <p className="font-mono text-xs text-destructive wrap-anywhere">{tool.result.error}</p>
+                    <p className="font-mono text-xs whitespace-pre-wrap text-destructive wrap-anywhere">{tool.result.error}</p>
                   )}
                   {tool.result?.summary && (
                     <pre className="max-h-48 overflow-auto rounded border bg-background/70 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
