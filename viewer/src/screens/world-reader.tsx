@@ -671,6 +671,7 @@ export function WorldReader({
             <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
               {world && timeline && (
                 <WorldPath
+                  open={search.open}
                   world={world}
                   model={timeline}
                   selection={selection}

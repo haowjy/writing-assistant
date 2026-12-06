@@ -2,7 +2,7 @@
 // one scannable line per situation with rollout dots and a one-line summary.
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { AlertCircle, ArrowLeft, Columns2, FolderOpen } from "lucide-react"
+import { AlertCircle, ArrowLeft, ChevronRight, Columns2, FolderOpen, WandSparkles } from "lucide-react"
 import { useMemo } from "react"
 
 import { Badge } from "@/components/ui/badge"
@@ -20,7 +20,6 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { errorsQuery, latestErrors, worldQuery, worldsQuery } from "@/lib/api"
 import { situationSummaryParts } from "@/screens/world/capability-scores"
-import { KeysDialog } from "@/screens/world/keys-dialog"
 import { buildWorldTimeline } from "@/screens/world/timeline-model"
 import { taskKindShort } from "@/screens/world/utils"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
@@ -60,11 +59,12 @@ export function WorldOverview({
     })
   }
 
-  const openState = (stateId: string) => {
+  /** a state, optionally with a situation or Task Maker run open in its Placed here pane */
+  const openState = (stateId: string, open?: string) => {
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, state: stateId }),
+      search: (prev) => ({ judges: prev.judges, state: stateId, ...(open && { tab: "situations" as const, open }) }),
     })
   }
 
@@ -201,7 +201,6 @@ export function WorldOverview({
               </DropdownMenu>
             )}
 
-            <KeysDialog />
           </>
         }
       />
@@ -279,7 +278,6 @@ export function WorldOverview({
                   <li
                     key={sec.state.ep_id}
                     className="relative"
-                    style={sec.state.depth > 0 ? { marginLeft: `${Math.min(sec.state.depth, 3) * 1.25}rem` } : undefined}
                   >
                     <span
                       aria-hidden="true"
@@ -316,6 +314,20 @@ export function WorldOverview({
                       )}
                     </div>
 
+                    {sec.state.proposals.map((run) => (
+                      <button
+                        key={run.ep_id}
+                        type="button"
+                        onClick={() => openState(sec.state.ep_id, run.ep_id)}
+                        className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                      >
+                        <WandSparkles className="size-3.5" aria-hidden="true" />
+                        <span className="font-medium text-foreground">Task Maker</span>
+                        {run.model} · {run.kept} kept · {run.dropped} dropped
+                        <ChevronRight className="size-3.5" aria-hidden="true" />
+                      </button>
+                    ))}
+
                     {sec.situations.length === 0 ? (
                       <p className="text-xs text-muted-foreground">No situations placed on this state.</p>
                     ) : (
@@ -329,23 +341,17 @@ export function WorldOverview({
                           return (
                             <li key={sitEntry.situation.name}>
                               <div
-                                className={`relative flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 text-xs transition-colors sm:flex-nowrap ${
-                                  firstEp ? "hover:border-foreground/35 hover:bg-muted/35" : ""
-                                }`}
+                                className="relative flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 text-xs transition-colors hover:border-foreground/35 hover:bg-muted/35 sm:flex-nowrap"
                               >
-                                {firstEp ? (
-                                  <button
+                                <button
                                     type="button"
-                                    onClick={() => openRollout(firstEp)}
+                                    onClick={() =>
+                                      firstEp ? openRollout(firstEp) : openState(sec.state.ep_id, sitEntry.situation.name)
+                                    }
                                     className="w-24 shrink-0 cursor-pointer text-left font-semibold text-foreground after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-ring"
                                   >
                                     {sitEntry.label}
                                   </button>
-                                ) : (
-                                  <span className="w-24 shrink-0 font-semibold text-foreground">
-                                    {sitEntry.label}
-                                  </span>
-                                )}
                                 <span className="w-28 shrink-0 text-muted-foreground">
                                   {taskKindShort(sitEntry.situation.kind)}
                                 </span>

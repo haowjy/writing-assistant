@@ -38,6 +38,7 @@ export function WorldPath({
   selection,
   onSelectRollout,
   onSelectState,
+  open,
 }: {
   world: World
   model: WorldTimelineModel
@@ -45,6 +46,8 @@ export function WorldPath({
   onSelectRollout: (epId: string) => void
   /** a state, optionally with an item open in its Placed here pane */
   onSelectState: (stateId: string, open?: string) => void
+  /** what the state's Placed here pane has open (`?open=`) */
+  open?: string
 }) {
   let section: TimelineStateSection | undefined
   let entry: TimelineSituationEntry | undefined
@@ -62,6 +65,11 @@ export function WorldPath({
       ? model.sections.find((s) => s.state.proposals.some((p) => p.ep_id === selection.epId))
       : undefined
   if (run) section = run
+  // On a state, the situation or run open in Placed here is where you are.
+  if (selection.kind === "state" && section && open) entry = section.situations.find((s) => s.situation.name === open)
+  const openRunHere = selection.kind === "state" && section?.state.proposals.some((p) => p.ep_id === open)
+  const runId = run && selection.kind === "rollout" ? selection.epId : openRunHere ? open : undefined
+  const runState = run ?? (openRunHere ? section : undefined)
   const nextState = current?.makesStateId ? model.sections.find((s) => s.state.ep_id === current.makesStateId) : undefined
 
   return (
@@ -92,19 +100,24 @@ export function WorldPath({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {run && selection.kind === "rollout" && (
+      {runState && runId && (
         <>
           <span aria-hidden="true" className="text-muted-foreground">
             ›
           </span>
-          <button type="button" className={`${segment} font-semibold`} onClick={() => onSelectState(run.state.ep_id, selection.epId)}>
-            <WandSparkles className="size-3.5" aria-hidden="true" />
-            Task Maker run
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button type="button" className={`${segment} font-semibold`} onClick={() => onSelectState(runState.state.ep_id, runId)}>
+                <WandSparkles className="size-3.5" aria-hidden="true" />
+                Task Maker run
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Open the run in Placed here</TooltipContent>
+          </Tooltip>
         </>
       )}
 
-      {!run && section && section.situations.length > 0 && (
+      {!runState && section && section.situations.length > 0 && (
         <>
           <span aria-hidden="true" className="text-muted-foreground">
             ›
@@ -125,8 +138,7 @@ export function WorldPath({
                 return (
                   <DropdownMenuItem
                     key={sit.situation.name}
-                    disabled={!first}
-                    onClick={() => first && onSelectRollout(first)}
+                    onClick={() => (first ? onSelectRollout(first) : onSelectState(section.state.ep_id, sit.situation.name))}
                     className="items-start gap-2 text-xs"
                   >
                     <span className="w-6 shrink-0 font-semibold">{situationShortName(sit.situation, world)}</span>
