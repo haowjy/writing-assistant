@@ -20,7 +20,9 @@ class _Check(BaseModel):
     @field_validator("issue", mode="before")
     @classmethod
     def _clean_issue(cls, value: object) -> object:
-        return value.strip().strip(".,;:'\"").casefold() if isinstance(value, str) else value
+        if not isinstance(value, str):
+            return value
+        return re.sub(r"[\u200b-\u200f\ufeff]", "", value).strip().strip(".,;:'\"").casefold()
 
     @model_validator(mode="after")
     def _check_reason(self) -> "_Check":
@@ -62,7 +64,7 @@ async def assess(client: LLMClient, endpoint: str, at: Episode, row: Task, conte
                 "recent_lines": [e.data["text"][:350] for e in at.events if e.kind == "say"][-4:]}
     model = build_model(client, endpoint, seed=seed)
     agent = Agent(model, output_type=PromptedOutput(_Check), retries=2,
-                  model_settings=agent_settings(client, endpoint, max_tokens=16384, temperature=0.2))
+                  model_settings=agent_settings(client, endpoint, max_tokens=6144, temperature=0.2))
     result = await agent.run(
         "Check whether this task can happen at the checkpoint. Reject only on a concrete blocker: "
         "a false fact or unintroduced reference (canon), an already settled or contradicted state (state), "
