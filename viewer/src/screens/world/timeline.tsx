@@ -17,7 +17,6 @@ import {
   findingResultText,
   findingScoreBadgeClass,
   formatErrorValue,
-  formatTokens,
   normalizeRecipients,
   statusLabel,
 } from "@/screens/world/utils"
@@ -169,9 +168,6 @@ export function TrajectoryTimeline({
     [family.propose],
   )
 
-  const allCalls = episode.turns.flatMap((t) => t.calls)
-  const inTok = allCalls.reduce((n, c) => n + (c.usage?.input_tokens ?? 0), 0)
-  const outTok = allCalls.reduce((n, c) => n + (c.usage?.output_tokens ?? 0), 0)
   const situationGoal = family.description && !compact ? family.description : null
 
   return (
@@ -202,16 +198,6 @@ export function TrajectoryTimeline({
       {/* Quiet 1-line situation goal if present and distinct from the opening message */}
       {situationGoal && (
         <p className="text-sm leading-relaxed text-muted-foreground">{situationGoal}</p>
-      )}
-      {!compact && (
-        <p className="text-xs text-muted-foreground tabular-nums">
-          {[
-            family.world_meta?.endpoint &&
-              `${family.propose ? "Model" : "Model under test"}: ${family.world_meta.endpoint}`,
-            `${allCalls.length} calls`, `${formatTokens(inTok)} in / ${formatTokens(outTok)} out tokens`]
-            .filter(Boolean)
-            .join(" · ")}
-        </p>
       )}
 
       {items.length === 0 ? (
@@ -509,7 +495,7 @@ function ActorTurnMessage({
             <span className="font-medium">
               {toolLabel(tool.name)} {target} failed:
             </span>
-            <span className="min-w-0 flex-1 break-words">{tool.result?.error || "error"}</span>
+            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{tool.result?.error || "error"}</span>
             {onInspectCall && (
               <button
                 type="button"
@@ -626,10 +612,11 @@ function DraftVerdict({ draft }: { draft: ProposeDraft }) {
   const check = draft.plausibility
   return (
     <p className={`text-sm ${kept ? "text-foreground" : "text-destructive"}`}>
-      <span className="font-medium">{kept ? `Kept as ${draft.task_id}` : "Dropped"}</span>
+      <span className="font-medium">{kept ? "Kept" : "Dropped"}</span>
+      {draft.title && ` · ${draft.title}`}
       {!kept && draft.reason && `: ${draft.reason}`}
       {kept && check && check.issue === "none" && (
-        <span className="text-muted-foreground"> · plausibility check: {check.reason}</span>
+        <span className="text-muted-foreground"> · {check.reason}</span>
       )}
       {!kept && check && check.issue !== "none" && (
         <span className="text-muted-foreground"> ({check.issue})</span>

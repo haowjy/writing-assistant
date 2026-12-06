@@ -1,6 +1,7 @@
 import { Keyboard } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   Dialog,
   DialogContent,
@@ -18,20 +19,24 @@ const SHORTCUTS: { move: string; keys: string[]; click: string }[] = [
   { move: "Writing full screen, and back", keys: ["W"], click: "⤢ on writing pane" },
   { move: "Side pane full screen, and back", keys: ["C"], click: "⤢ on side pane" },
   { move: "Switch side tab (Conversation ↔ Findings)", keys: ["Tab"], click: "Side tab" },
-  { move: "Step files through turns", keys: ["[", "]"], click: "“after turn” buttons" },
+  { move: "Step files through turns", keys: ["[", "]"], click: "Turn buttons above the file" },
   { move: "Hide / show horizontal timeline", keys: ["T"], click: "▴ on timeline" },
-  { move: "Back to overview", keys: ["Esc"], click: "☰ Overview" },
+  { move: "Back to overview", keys: ["Esc"], click: "Overview button" },
 ]
 
 export function KeysDialog() {
   return (
     <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs">
-          <Keyboard className="size-3.5" aria-hidden="true" />
-          <span>Keys</span>
-        </Button>
-      </DialogTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DialogTrigger asChild>
+            <Button variant="outline" size="icon-xs" className="size-7" aria-label="Keyboard shortcuts">
+              <Keyboard className="size-3.5" aria-hidden="true" />
+            </Button>
+          </DialogTrigger>
+        </TooltipTrigger>
+        <TooltipContent>Keyboard shortcuts</TooltipContent>
+      </Tooltip>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Keyboard shortcuts</DialogTitle>

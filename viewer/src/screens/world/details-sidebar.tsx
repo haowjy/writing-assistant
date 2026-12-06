@@ -8,7 +8,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, World, WorldFamily } from "@/lib/api"
 import { InspectorCall } from "@/screens/world/inspector-call"
-import { actorWithRole, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
+import { actorWithRole, formatTokens, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
 export type DetailsTab = "run" | "calls"
 
@@ -142,6 +142,9 @@ function DetailsBody({
 function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: Episode }) {
   const wm = family.world_meta
   const briefs = Object.entries(episode.system ?? {})
+  const calls = episode.turns.flatMap((t) => t.calls)
+  const inTok = calls.reduce((n, c) => n + (c.usage?.input_tokens ?? 0), 0)
+  const outTok = calls.reduce((n, c) => n + (c.usage?.output_tokens ?? 0), 0)
   const extraCastEntries = Object.entries(wm?.cast ?? {}).filter(([role, entry]) => {
     if (role === "scripted" && entry === "scripted") return false
     if (role === "subject" && (wm?.endpoint || wm?.model)) {
@@ -192,6 +195,14 @@ function RunAndBriefsPanel({ family, episode }: { family: WorldFamily; episode: 
             <>
               <dt className="text-muted-foreground">Output limit</dt>
               <dd className="font-mono text-foreground">{wm.max_tokens.toLocaleString()} tokens</dd>
+            </>
+          )}
+          {calls.length > 0 && (
+            <>
+              <dt className="text-muted-foreground">Tokens</dt>
+              <dd className="font-mono text-foreground">
+                {formatTokens(inTok)} in / {formatTokens(outTok)} out
+              </dd>
             </>
           )}
           {wm?.temperature !== null && wm?.temperature !== undefined && (

@@ -59,14 +59,15 @@ export function situationActorName(sit: Pick<WorldSituation, "actors_info" | "ac
   return sit.actors_info.find((a) => a.id === id)?.name || actorName(id, sit.actor_names)
 }
 
-/** Who speaks first and who the model plays: "Dr. Soria → Mara Venn (model)". */
+/** Who speaks first and who the model plays: "Tom Rook → Mara Sen, Iona Vale (model)". */
 export function situationCastLine(
   sit: Pick<WorldSituation, "actors_info" | "actor_names" | "opening">,
 ): string | null {
-  const subject = sit.actors_info.find((a) => a.cast === "subject")
+  const subjects = sit.actors_info.filter((a) => a.cast === "subject")
   const opener = sit.opening ?? sit.actors_info.find((a) => a.cast !== "subject")?.id
-  if (!subject || !opener || opener === subject.id) return null
-  return `${situationActorName(sit, opener)} → ${situationActorName(sit, subject.id)} (model)`
+  if (!subjects.length || !opener || subjects.some((a) => a.id === opener)) return null
+  const played = subjects.map((a) => situationActorName(sit, a.id)).join(", ")
+  return `${situationActorName(sit, opener)} → ${played} (model)`
 }
 
 export type IndexedRollout = {

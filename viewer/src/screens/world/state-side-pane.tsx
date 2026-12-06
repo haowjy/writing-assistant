@@ -25,12 +25,13 @@ function SituationCard({ entry, onOpen }: { entry: TimelineSituationEntry; onOpe
       className="block w-full cursor-pointer space-y-1 rounded-md border bg-card px-3 py-2.5 text-left text-xs transition-colors hover:border-foreground/35 hover:bg-muted/35"
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="font-semibold text-foreground">{entry.label}</span>
+        <span className="whitespace-nowrap font-semibold text-foreground">{entry.label}</span>
         {entry.buildError ? (
           <span className="font-medium text-destructive">build error</span>
         ) : (
-          <span className="text-muted-foreground">
-            {taskKindShort(sit.kind)} · {n === 0 ? "not run yet" : `${n} ${n === 1 ? "rollout" : "rollouts"}`}
+          <span className="whitespace-nowrap text-muted-foreground">
+            {taskKindShort(sit.kind)}
+            {n > 0 && ` · ${n} ${n === 1 ? "rollout" : "rollouts"}`}
           </span>
         )}
       </div>
@@ -152,7 +153,7 @@ export function StateSidePane({
                 <span>
                   Made by <strong className="font-semibold text-foreground">{section.madeBy.label}</strong>
                 </span>
-                <span className="text-muted-foreground">Open rollout →</span>
+                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               </button>
             )}
           </div>
@@ -176,7 +177,7 @@ export function StateSidePane({
             onOpenSituation={(id) => setOpen({ kind: "situation", id })}
             onOpenTrace={() => onSelectRollout(openRun.ep_id)}
           />
-        ) : !section || section.situations.length === 0 ? (
+        ) : !section || (section.situations.length === 0 && runs.length === 0) ? (
           <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
         ) : (
           <div className="space-y-4">
@@ -189,8 +190,8 @@ export function StateSidePane({
                     className="flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs hover:bg-muted"
                   >
                     <WandSparkles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="font-semibold text-foreground">Task Maker</span>
-                    <span className="text-muted-foreground">
+                    <span className="whitespace-nowrap font-semibold text-foreground">Task Maker</span>
+                    <span className="min-w-0 text-muted-foreground">
                       {g.run.model} · {g.run.kept} kept · {g.run.dropped} dropped
                     </span>
                     <ChevronRight className="ml-auto size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -219,7 +220,7 @@ export function StateSidePane({
                 <span>
                   Made by <strong className="font-semibold text-foreground">{section.madeBy.label}</strong>
                 </span>
-                <span className="text-muted-foreground">Open rollout →</span>
+                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               </button>
             )}
           </div>

@@ -141,14 +141,13 @@ export function HorizontalTimeline({
                               className="mr-0.5 text-[11px] font-semibold whitespace-nowrap text-foreground hover:underline"
                             >
                               {shortName}
-                              {tinyKind && (
-                                <span className="ml-1 font-normal text-muted-foreground">{tinyKind}</span>
-                              )}
                             </button>
                           ) : (
-                            <span className="mr-0.5 text-[11px] font-semibold whitespace-nowrap text-muted-foreground">
+                            <span
+                              title={`${sitEntry.label}${tinyKind ? ` · ${tinyKind}` : ""}`}
+                              className="mr-0.5 text-[11px] font-semibold whitespace-nowrap text-muted-foreground"
+                            >
                               {shortName}
-                              {tinyKind && <span className="ml-1 font-normal">{tinyKind}</span>}
                             </span>
                           )}
 
@@ -240,12 +239,6 @@ export function HorizontalTimeline({
         )}
       </div>
 
-      {(canScrollRight || foldCount > 0 || model.sections.length > 2) && (
-        <span className="shrink-0 font-mono text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
-          {model.sections.length} {model.sections.length === 1 ? "state" : "states"} · {model.totalRollouts}{" "}
-          {model.totalRollouts === 1 ? "rollout" : "rollouts"}
-        </span>
-      )}
     </div>
   )
 }

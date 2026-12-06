@@ -398,27 +398,7 @@ function FindingCard({
       }`}
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 space-y-0.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-medium text-foreground">
-              {readable(finding.criterion ?? finding.metric)}
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            {finding.dimension && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="cursor-help">from the {finding.dimension.replace(/_/g, " ")}</span>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {finding.dimension === "thinking"
-                    ? "Graded on the model's hidden reasoning."
-                    : "Graded on the model's visible dialogue or saved prose."}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-        </div>
+        <span className="min-w-0 font-medium text-foreground">{readable(finding.criterion ?? finding.metric)}</span>
 
         <div className="flex shrink-0 items-center gap-1">
           {finding.unscored ? (

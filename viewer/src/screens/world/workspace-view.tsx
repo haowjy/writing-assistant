@@ -181,7 +181,7 @@ export function WorkspaceView({
     <section aria-label={title} className="flex h-full min-h-0 flex-col bg-background">
       {/* Pane header */}
       <div className="flex h-9 shrink-0 items-center gap-2 border-b bg-muted/25 px-3 text-xs">
-        <span className="shrink-0 text-sm font-semibold text-foreground">{title}</span>
+        {!compact && <span className="shrink-0 text-sm font-semibold text-foreground">{title}</span>}
         {activeFile && (
           <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={activeFile.path}>
             {activeFile.path}
@@ -189,7 +189,7 @@ export function WorkspaceView({
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          {activeFile && (
+          {activeFile && activeFile.status !== "unchanged" && (
             <ToggleGroup
               type="single"
               variant="outline"
@@ -202,11 +202,7 @@ export function WorkspaceView({
               <ToggleGroupItem value="read" disabled={activeFile.status === "deleted"} className="h-6 px-2 text-xs">
                 Read
               </ToggleGroupItem>
-              <ToggleGroupItem
-                value="diff"
-                disabled={activeFile.status === "unchanged"}
-                className="h-6 px-2 text-xs"
-              >
+              <ToggleGroupItem value="diff" className="h-6 px-2 text-xs">
                 Diff
               </ToggleGroupItem>
             </ToggleGroup>
@@ -214,7 +210,7 @@ export function WorkspaceView({
 
           {showStepper && onTurnStepChange && (
             <div className="flex items-center gap-1" role="group" aria-label="Workspace after turn">
-              <span className="hidden text-muted-foreground sm:inline">after turn</span>
+              <span className="hidden text-muted-foreground sm:inline">Turn</span>
               {turnCount <= 8 ? (
                 <div className="flex items-center gap-0.5">
                   {Array.from({ length: turnCount }, (_, idx) => {
@@ -240,7 +236,7 @@ export function WorkspaceView({
                             : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
                         }`}
                       >
-                        {isEnd ? `${idx + 1} · end` : `${idx + 1}`}
+                        {idx + 1}
                         {wrote && !selected && (
                           <span className="size-1 rounded-full bg-amber-500" aria-hidden="true" />
                         )}

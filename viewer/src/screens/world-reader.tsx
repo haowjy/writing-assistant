@@ -3,8 +3,8 @@
 // Rollouts that changed files show "What it wrote" on the left and Conversation/Findings on the right.
 // Rollouts that changed no files (e.g. roleplay) show Conversation on the left and Files/Findings on the right.
 import { useQuery } from "@tanstack/react-query"
-import { Link, useNavigate } from "@tanstack/react-router"
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Columns2, Menu } from "lucide-react"
+import { useNavigate } from "@tanstack/react-router"
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Columns2, LayoutList } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
 
@@ -454,7 +454,6 @@ export function WorldReader({
       const r = activeRolloutItem.rollout
       return [
         activeRolloutItem.modelLabel,
-        r.turns > 0 ? `${r.turns} ${r.turns === 1 ? "turn" : "turns"}` : null,
         r.words > 0 ? `${r.words.toLocaleString()} words` : null,
         r.status !== "completed" ? statusLabel(r.status).toLowerCase() : null,
       ]
@@ -464,13 +463,7 @@ export function WorldReader({
     if (selection.kind === "state" && activeStateSection && world) {
       const st = activeStateSection.state
       const isBuilt = st.ep_id === world.build_rollout
-      return [
-        activeStateSection.madeBy ? `the end of ${activeStateSection.madeBy.label}` : null,
-        `${st.files_count} ${st.files_count === 1 ? "file" : "files"}`,
-        isBuilt && world.gate && world.gate.passed ? "gate passed" : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
+      return isBuilt && world.gate?.passed ? "gate passed" : ""
     }
     return ""
   })()
@@ -623,13 +616,6 @@ export function WorldReader({
       <WorldTopBar
         left={
           <>
-            <Button variant="outline" size="xs" className="h-7 shrink-0 gap-1 px-2 text-xs" asChild>
-              <Link to="/worlds">
-                <ArrowLeft className="size-3.5" aria-hidden="true" />
-                <span>Worlds</span>
-              </Link>
-            </Button>
-
             {worlds.length > 1 && worlds.some((w) => w.name === worldName) ? (
               <WorldSwitcher
                 worlds={worlds}
@@ -645,9 +631,14 @@ export function WorldReader({
             <div className="flex shrink-0 items-center gap-1">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" onClick={goOverview}>
-                    <Menu className="size-3.5" aria-hidden="true" />
-                    <span>Overview</span>
+                  <Button
+                    variant="outline"
+                    size="icon-xs"
+                    className="size-7"
+                    onClick={goOverview}
+                    aria-label="World overview"
+                  >
+                    <LayoutList className="size-3.5" aria-hidden="true" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>World overview (Esc)</TooltipContent>
@@ -747,12 +738,16 @@ export function WorldReader({
 
             {selection.kind === "rollout" && activeRolloutItem && siblings.length > 0 && (
               <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs">
-                    <Columns2 className="size-3.5" aria-hidden="true" />
-                    <span>Compare</span>
-                  </Button>
-                </DropdownMenuTrigger>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="outline" size="icon-xs" className="size-7" aria-label="Compare rollouts">
+                        <Columns2 className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>Compare rollouts</TooltipContent>
+                </Tooltip>
                 <DropdownMenuContent align="end" className="w-64">
                   <DropdownMenuLabel className="text-xs">Compare with</DropdownMenuLabel>
                   <DropdownMenuSeparator />

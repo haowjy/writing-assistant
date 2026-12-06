@@ -1,7 +1,7 @@
 // What a situation sets up, before any rollout: who opens and who the model plays, the opening
 // message and follow-ups, what the request_met judge asks, the edit scope, and the Task Maker's notes.
-import { ArrowLeft } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { ArrowLeft, ChevronRight } from "lucide-react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
 import type { WorldSituation } from "@/lib/api"
 import { readable } from "@/lib/view"
@@ -19,11 +19,22 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 function Clamped({ text, lines }: { text: string; lines: 3 | 6 }) {
   const [open, setOpen] = useState(false)
-  const long = text.length > lines * 70 || text.split("\n").length > lines
+  const [cut, setCut] = useState(false)
+  const ref = useRef<HTMLParagraphElement>(null)
+  // Whether the clamp hides anything depends on the pane's width, so measure it, and again on resize.
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el || open) return
+    const measure = () => setCut(el.scrollHeight > el.clientHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [open, text])
   return (
     <div className="space-y-1">
-      <p className={`whitespace-pre-wrap ${open || !long ? "" : lines === 3 ? "line-clamp-3" : "line-clamp-6"}`}>{text}</p>
-      {long && (
+      <p ref={ref} className={`whitespace-pre-wrap ${open ? "" : lines === 3 ? "line-clamp-3" : "line-clamp-6"}`}>{text}</p>
+      {(cut || open) && (
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
@@ -77,7 +88,7 @@ export function SituationSetup({
 
       <header className="space-y-1">
         <div className="flex items-baseline justify-between gap-2">
-          <span className="font-semibold text-foreground">{entry.label}</span>
+          <span className="whitespace-nowrap font-semibold text-foreground">{entry.label}</span>
           <span className="text-muted-foreground">
             {taskKindShort(sit.kind)}
             {sit.max_turns ? ` · up to ${sit.max_turns} turns` : ""}
@@ -89,26 +100,31 @@ export function SituationSetup({
           <button
             type="button"
             onClick={() => onOpenRun(sit.proposed_by!)}
-            className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            className="flex items-center gap-0.5 text-muted-foreground hover:text-foreground"
           >
-            Proposed by the Task Maker · open its run →
+            Task Maker run
+            <ChevronRight className="size-3.5" aria-hidden="true" />
           </button>
         )}
-        {entry.rollouts.length > 0 ? (
+        {entry.rollouts.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-1">
             {entry.rollouts.map((r) => (
               <button
                 key={r.rollout.ep_id}
                 type="button"
                 onClick={() => onSelectRollout(r.rollout.ep_id)}
-                className="rounded border px-2 py-0.5 hover:border-foreground/35 hover:bg-muted"
+                title={r.flagged ? r.problems.join("; ") : undefined}
+                aria-label={[`Rollout ${r.index}`, r.modelLabel, ...r.problems].filter(Boolean).join(" · ")}
+                className={`rounded border px-2 py-0.5 hover:bg-muted ${
+                  r.flagged ? "border-destructive/50 text-destructive" : "hover:border-foreground/35"
+                }`}
               >
-                Rollout {r.index}
+                {r.flagged && "! "}
+                {r.index}
+                {r.modelLabel && <span className="text-muted-foreground"> · {r.modelLabel}</span>}
               </button>
             ))}
           </div>
-        ) : (
-          <p className="text-muted-foreground">Not run yet</p>
         )}
       </header>
 
@@ -171,7 +187,7 @@ export function SituationSetup({
                   <p className="font-medium text-foreground">
                     {nameOf(sit, a.id)}{" "}
                     <span className="font-normal text-muted-foreground">
-                      {a.cast === "subject" ? "played by the model" : a.cast}
+                      {a.cast === "subject" ? "model" : a.cast}
                     </span>
                   </p>
                   <div className="text-muted-foreground">

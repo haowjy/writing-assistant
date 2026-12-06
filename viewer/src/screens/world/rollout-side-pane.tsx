@@ -76,13 +76,12 @@ function ConversationToolbar({
             <Toggle
               variant="outline"
               size="sm"
-              className="h-6 gap-1 px-1.5 text-xs"
+              className="h-6 px-1.5"
               pressed={showThinking}
               onPressedChange={onShowThinkingChange}
               aria-label="Show thinking inline"
             >
               <Brain className="size-3" aria-hidden="true" />
-              <span className="hidden xl:inline">Thinking</span>
             </Toggle>
           </TooltipTrigger>
           <TooltipContent>Show thinking inline</TooltipContent>
@@ -275,10 +274,13 @@ export function RolloutSidePane({
 }) {
   const findingCount = episode.judgments.length
   const judgeErrorCount = Object.values(family.rubric_scores ?? {}).filter((sc) => sc.error).length
+  // A Task Maker run is never judged, so it has no Findings tab.
+  const judged = !family.propose
+  const tab = judged ? activeTab : "primary"
 
   return (
     <Tabs
-      value={activeTab}
+      value={tab}
       onValueChange={(v) => onTabChange(v as "primary" | "findings")}
       className="flex h-full min-h-0 flex-col gap-0 bg-background"
     >
@@ -301,6 +303,7 @@ export function RolloutSidePane({
               </span>
             </TabsTrigger>
           )}
+          {judged && (
           <TabsTrigger value="findings" className="h-9 gap-1.5 px-2.5 text-xs">
             <Scale className="size-3.5" aria-hidden="true" />
             <span>Findings</span>
@@ -314,10 +317,11 @@ export function RolloutSidePane({
               </span>
             )}
           </TabsTrigger>
+          )}
         </TabsList>
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {!conversationPrimary && activeTab === "primary" && (
+          {!conversationPrimary && tab === "primary" && (
             <ConversationToolbar
               episode={episode}
               allActors={allActors}
@@ -332,7 +336,7 @@ export function RolloutSidePane({
             />
           )}
 
-          {!conversationPrimary && activeTab === "findings" && (
+          {!conversationPrimary && tab === "findings" && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
