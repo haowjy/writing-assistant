@@ -328,9 +328,9 @@ export function WorldCompare({
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="shrink-0 text-xs text-muted-foreground">Compare</span>
 
-            <div className="ml-2 flex items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               <Select value={epA} onValueChange={(next) => setPair(next, epB)}>
-                <SelectTrigger size="sm" className="h-7 w-auto min-w-44 font-mono text-xs" aria-label="Left rollout A">
+                <SelectTrigger size="sm" className="h-7 w-auto max-w-full font-mono text-xs" aria-label="Left rollout A">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -357,7 +357,7 @@ export function WorldCompare({
               </Button>
 
               <Select value={epB} onValueChange={(next) => setPair(epA, next)}>
-                <SelectTrigger size="sm" className="h-7 w-auto min-w-44 font-mono text-xs" aria-label="Right rollout B">
+                <SelectTrigger size="sm" className="h-7 w-auto max-w-full font-mono text-xs" aria-label="Right rollout B">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
