@@ -50,7 +50,7 @@ async def test_build_world_plays_from_idea_and_leaves_notes_open(fake_turn):
     assert root.meta["prime"]["seed"] == 37 and task.payload["initial_state"] == "idea"
     suite = Situations()
     ep, = suite.setup(task, None, root)
-    turn = fake_turn([{"tool_calls": [_write(p, text) for p, text in _FILES.items()] + [_end()]}, "Done."],
+    turn = fake_turn([{"tool_calls": [_write(p, text) for p, text in _FILES.items()]}, "Done."],
                      suite.tools)
     await play(suite, [ep], turn)
     ep.complete()

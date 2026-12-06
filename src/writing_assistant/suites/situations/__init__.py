@@ -138,7 +138,7 @@ class Situations:
         actors = p["actors"]
         ep.actors = {actor: s["cast"] for actor, s in actors.items()}
         models = {actor: s for actor, s in actors.items() if s["cast"] != "scripted"}
-        scene_tools = converse.SCENE_TOOLS if len(models) > 1 else ("conversation_end",)
+        scene_tools = converse.SCENE_TOOLS if len(models) > 1 else (() if task.kind == "build_world" else ("conversation_end",))
         ep.actor_tools = {actor: s.get("tools", [*WORKSPACE_TOOLS, *scene_tools]) for actor, s in models.items()}
         names = {}
         if any(s.get("name") for s in actors.values()):
@@ -252,9 +252,9 @@ def build_world_gate(ep: Episode) -> WorldGate:
     initial = {path: text for path, (text, _) in files_at(ep, 0).items()
                if any(ep.readable(actor, path) for actor, cast in ep.actors.items() if cast == SUBJECT)}
     conv = ep.state["converse"]
-    # A co-writer that answers without ending the conversation finished cleanly too.
+    # The author/nudger ends a build_world session; a clean turn completion is finished too.
     finished = ep.status not in {"failed", "truncated"} and (
-        conv["ended"] in {"turn_budget", "script"} or ep.actors.get(conv["ended"]) == SUBJECT)
+        conv["ended"] in {"author", "turn_budget", "script"} or ep.actors.get(conv["ended"]) == SUBJECT)
     return world_gate(ep, start_texts=(conv["opening"]["text"],), finished=finished, depth=depth, initial_files=initial)
 
 

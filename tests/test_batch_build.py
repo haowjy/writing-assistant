@@ -27,7 +27,7 @@ def build_reply(premise):
     }
     return {"text": "<think>Build the project notes first.</think>", "tool_calls": [
         {"name": "write", "arguments": {"path": path, "text": text}} for path, text in files.items()
-    ] + [{"name": "conversation_end", "arguments": {"reason": "Project saved."}}]}
+    ]}
 
 
 def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fake_llm, monkeypatch):
@@ -80,7 +80,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     assert "conversation_end" not in opening and "at least 300 words" not in opening
     assert {t["name"] for t in llm.requests[0]["tools"]} == {
         "ls", "read", "write", "edit", "move", "delete", "grep", "history_lookup",
-        "conversation_end", "roll_inspiration",
+        "roll_inspiration",
     }
 
     new_opening = llm.requests[2]["messages"]
@@ -139,7 +139,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     def nudge_in_session(messages, tools, endpoint):
         assert messages[-2] == {"role": "assistant", "content": "Saved."}
         assert "Break out more distinct project notes" in messages[-1]["content"]
-        return {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
+        return "Still saved."
 
     def task_maker(messages, tools, endpoint):
         with library.open("pilot-000") as store:
@@ -188,7 +188,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
             "request_met": ["Does the draft set up the moment Ren calls for help?"],
         })
 
-    llm = fake_llm([build, "Saved.", nudge_in_session, "Still saved.", *([task_maker] * 35)])
+    llm = fake_llm([build, "Saved.", nudge_in_session, *([task_maker] * 35)])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
     for module in (propose, plausibility):
         monkeypatch.setattr(module, "build_model", lambda client, endpoint, seed: client.model(endpoint))
@@ -222,7 +222,7 @@ def test_build_worlds_adds_and_reuses_proposal_slots(tmp_path, fake_llm, monkeyp
     with library.open("pilot-000") as store:
         rollout, = store.rollouts("pilot-000/build_world")
         ep = store.load(rollout)
-        assert len(ep.calls) == 4 and sum(e.kind == "deliver" for e in ep.events) == 2
+        assert len(ep.calls) == 3 and sum(e.kind == "deliver" for e in ep.events) == 2
         for row in rows[1:]:
             assert store.chain(row["task_id"])[-2] == ep.seg
             saved = store.load(row["task_id"])
@@ -281,8 +281,7 @@ def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake
 def test_build_worlds_saves_chat_when_no_project_file_was_written(tmp_path, fake_llm, monkeypatch):
     endpoint = "or-gemma-4-31b"
     brainstorm = "A freight clerk finds an unsent letter in a raincoat borrowed from the station's lost property office. " * 32
-    end = {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
-    llm = fake_llm([brainstorm, end, "The material's in place."])
+    llm = fake_llm([brainstorm, "The material's in place."])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)
     assert main(["build-worlds", "--count", "1", "--endpoints", endpoint, "--prefix", "chat",
                  "--library", str(tmp_path), "--depth", "minimal", "--no-web-search"]) == 0

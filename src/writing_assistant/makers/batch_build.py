@@ -23,7 +23,7 @@ from writing_assistant.episode.tools import path_blocked
 from writing_assistant.llm.client import AccountError
 from writing_assistant.makers.initial_states import idea_start
 from writing_assistant.makers.prompt_rewrite import (
-    GATE_FIXES, MeldScorer, embed_prompt, fallback_request, gate_fixes, prompt_is_diverse, review_and_nudge, rewrite_author_prompt,
+    MeldScorer, embed_prompt, fallback_request, gate_fixes, prompt_is_diverse, review_and_nudge, rewrite_author_prompt,
 )
 from writing_assistant.makers.propose import _load_task_maker_skills, propose
 from writing_assistant.makers.taxonomy import MODES, WORLD_POOLS, roll_inspiration
@@ -178,6 +178,9 @@ async def build_worlds(
                  "reason": f"review failed: {type(exc).__name__}: {exc}", "meld_score": None, "message": message or ""})
             return message
         ep.state.setdefault("nudges", []).append({"round": nudge_round, "gate_passed": gate["passed"], **verdict})
+        if verdict["done"]:
+            ep.log("author", "end", {"reason": verdict["reason"] or "done"}, {a: "full" for a in ep.actors})
+            ep.state["converse"]["ended"] = "author"
         return None if verdict["done"] else verdict["message"]
 
     async def finish(ep: Episode, binding: Binding) -> None:
@@ -508,8 +511,8 @@ def _canned_nudge(ep: Episode, gate: WorldGate) -> str | None:
     if ep.status == "completed" and gate["passed"]:
         return None
     fixes = gate_fixes(ep, gate)
-    if GATE_FIXES["finished"] not in fixes:
-        fixes.append(GATE_FIXES["finished"])
+    if not fixes:
+        return None
     return f"One more pass, please. {'. '.join(f[0].upper() + f[1:] for f in fixes)}."
 
 
