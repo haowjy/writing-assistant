@@ -2,9 +2,9 @@
 
 import json
 import re
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, field_validator, model_validator
 from pydantic_ai import Agent, PromptedOutput
 
 from writing_assistant.episode import Episode
@@ -15,7 +15,19 @@ from writing_assistant.llm.models import agent_settings, build_model
 
 class _Check(BaseModel):
     issue: Literal["none", "canon", "state", "setup", "duplicate"]
-    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    reason: str = ""
+
+    @field_validator("issue", mode="before")
+    @classmethod
+    def _clean_issue(cls, value: object) -> object:
+        return value.strip().strip(".,;:'\"").casefold() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _check_reason(self) -> "_Check":
+        self.reason = " ".join(self.reason.split())[:300]
+        if self.issue != "none" and not self.reason:
+            raise ValueError("reason is required when issue is not 'none'")
+        return self
 
 
 def _words(text: str) -> set[str]:
