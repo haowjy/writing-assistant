@@ -7,6 +7,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { Episode, World, WorldFamily } from "@/lib/api"
+import { GateCheckCount, GateChecksList } from "@/screens/world/gate-checks"
 import { InspectorCall } from "@/screens/world/inspector-call"
 import { actorWithRole, formatTokens, humanEndedBy, statusBadgeClass, statusLabel } from "@/screens/world/utils"
 
@@ -110,16 +111,14 @@ function DetailsBody({
 
         <TabsContent value="run" className="mt-0 min-h-0 flex-1 overflow-y-auto p-3.5">
           {gate && (
-            <section className="mb-4 space-y-2 rounded-md border p-3 text-sm">
-              <h3 className="font-medium">Gate checks</h3>
-              <ul className="divide-y">
-                {Object.entries(gate.checks).map(([check, passed]) => (
-                  <li key={check} className="flex items-center justify-between gap-2 py-1.5">
-                    <span className="min-w-0 wrap-anywhere font-mono">{check}</span>
-                    <span className={passed ? "text-muted-foreground" : "text-destructive"}>{passed ? "pass" : "fail"}</span>
-                  </li>
-                ))}
-              </ul>
+            <section className="mb-4 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Gate checks</h3>
+                <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                  <GateCheckCount gate={gate} />
+                </span>
+              </div>
+              <GateChecksList gate={gate} />
             </section>
           )}
           <RunAndBriefsPanel family={family} episode={episode} />

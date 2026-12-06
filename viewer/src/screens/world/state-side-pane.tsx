@@ -1,12 +1,12 @@
 // Side pane for a world state in the reader: Gate checks (failed first) and Placed here situations.
-import { Check, ChevronRight, Maximize2, Minimize2, ShieldCheck, WandSparkles, X } from "lucide-react"
+import { ChevronRight, Maximize2, Minimize2, ShieldCheck, WandSparkles } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { World } from "@/lib/api"
-import { readable } from "@/lib/view"
 import type { WorldSideTab } from "@/router"
+import { GateCheckCount, GateChecksList } from "@/screens/world/gate-checks"
 import type { TimelineSituationEntry, TimelineStateSection } from "@/screens/world/timeline-model"
 import { ProposeRunView } from "@/screens/world/propose-run"
 import { SituationSetup } from "@/screens/world/situation-setup"
@@ -91,9 +91,7 @@ export function StateSidePane({
             <TabsTrigger value="gate" className="h-9 gap-1.5 px-2.5 text-xs">
               <ShieldCheck className="size-3.5" aria-hidden="true" />
               <span>
-                Gate{" "}
-                {Object.values(world.gate.checks).filter(Boolean).length}/
-                {Object.keys(world.gate.checks).length}
+                Gate <GateCheckCount gate={world.gate} />
               </span>
             </TabsTrigger>
           )}
@@ -127,25 +125,7 @@ export function StateSidePane({
       {hasStateGate && world?.gate && (
         <TabsContent value="gate" className="mt-0 min-h-0 flex-1 overflow-y-auto p-4">
           <div className="space-y-2">
-            {Object.entries(world.gate.checks)
-              .sort(([, a], [, b]) => Number(a) - Number(b))
-              .map(([name, ok]) => (
-                <div
-                  key={name}
-                  className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs ${
-                    ok
-                      ? "border-border bg-card text-foreground"
-                      : "border-destructive/35 bg-destructive/8 text-destructive"
-                  }`}
-                >
-                  {ok ? (
-                    <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                  ) : (
-                    <X className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                  )}
-                  <span className="font-medium">{readable(name)}</span>
-                </div>
-              ))}
+            <GateChecksList gate={world.gate} />
 
             {section?.madeBy && (
               <button
