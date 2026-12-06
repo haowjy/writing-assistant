@@ -17,6 +17,7 @@ from writing_assistant.run.calibration import CalibrationClient, save_json, save
 from writing_assistant.run.check_ladder import check_ladder
 from writing_assistant.run.rebuild_probe import Excerpt, rebuild_probe
 from writing_assistant.run.world_ladder import HumanWorld, WorldCase, human_agreement, human_pairs, world_ladder
+from writing_assistant.suites.situations.world import DEFAULT_MIN_WORDS
 
 
 class _Input(BaseModel):
@@ -42,7 +43,7 @@ class _World(_Input):
     source_names: tuple[str, ...] = ()
     source_text: str = ""
     source_summary: str = ""
-    min_words: int = 550
+    min_words: int = DEFAULT_MIN_WORDS
 
 
 class _Candidate(_Input):

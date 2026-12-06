@@ -21,7 +21,7 @@ from writing_assistant.llm.client import LLMClient
 from writing_assistant.run.calibration import ask_json, selection_split
 from writing_assistant.suites.situations.opening_pack import OpeningPack, opening_pack, opening_pack_prompt, paired_openings
 from writing_assistant.suites.situations.world import (
-    opening_path, private_files, project_files, public_files, scene_paths, world_gate,
+    DEFAULT_MIN_WORDS, opening_path, private_files, project_files, public_files, scene_paths, world_gate,
 )
 
 GATE_COPIES = {"too_short": "word_budget", "no_scene": "opening_scene", "no_private": "private_notes",
@@ -44,7 +44,7 @@ class WorldCase:
     source_names: tuple[str, ...] = ()
     source_text: str = ""
     source_summary: str = ""
-    min_words: int = 550
+    min_words: int = DEFAULT_MIN_WORDS
 
     def gate(self, copy: Episode) -> dict:
         return world_gate(copy, start_texts=self.start_texts, finished=copy.status == "completed",

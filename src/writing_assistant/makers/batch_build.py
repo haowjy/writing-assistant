@@ -37,6 +37,12 @@ if TYPE_CHECKING:
     from writing_assistant.makers.prompt_rewrite import MeldScorer
 
 _ROUND = "build-worlds-"
+RESEARCH_LEVELS = ("none", "light", "deep")
+# `mixed` research: 20% none, 30% light, 50% deep, spread so a batch of three or four meets all three.
+_RESEARCH_MIX = ("deep", "light", "deep", "none", "deep", "light", "deep", "light", "deep", "none")
+# Pre-fetched reference pages per research level, each cut to _RESEARCH_CHARS.
+_RESEARCH_PAGES = {"none": 0, "light": 2, "deep": 3}
+_RESEARCH_CHARS = 2500
 _MAX_TOKENS = 65536
 # Model families approved for this dataset, independent of the serving provider.
 _OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
@@ -67,7 +73,7 @@ async def build_worlds(
     skills: Sequence[Path] = (), mode: str = "original", inspirations: Sequence[ReferenceWork] = (),
     web_search: bool = True, propose_situations: bool = False, propose_endpoint: str | None = None,
     propose_count: int = 4, propose_skills: Sequence[Path] = (), export_jsonl: Path | None = None,
-    depth: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
+    depth: str = "mixed", research_level: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
@@ -79,6 +85,10 @@ async def build_worlds(
         raise Refused(f"unknown build mode {mode!r}")
     if depth not in (*DEPTHS, "mixed"):
         raise Refused(f"unknown build depth {depth!r}")
+    if research_level not in (*RESEARCH_LEVELS, "mixed"):
+        raise Refused(f"unknown research level {research_level!r}")
+    if not web_search and research_level not in {"none", "mixed"}:
+        raise Refused("--research-level light or deep needs web search")
     if meld_best_of < 1:
         raise Refused("--meld-best-of must be positive")
     if meld_best_of > 1 and not rewrite_endpoints:
@@ -116,7 +126,7 @@ async def build_worlds(
         log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
             endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
             skills=ep.meta["skills"], mode=(ep.meta.get("prime") or {}).get("mode"),
-            depth=ep.meta.get("init_depth", "rich"), nudged=ep.state.get("nudged", False),
+            depth=ep.meta.get("init_depth", "rich"), research_level=ep.meta.get("research_level"), nudged=ep.state.get("nudged", False),
             title=opening_title(public_files(ep)), seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
@@ -142,7 +152,7 @@ async def build_worlds(
         except BlockingIOError:
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
-            mode=mode, depth=depth, skills=skill_names, web_search=web_search,
+            mode=mode, depth=depth, research_level=research_level, skills=skill_names, web_search=web_search,
             rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
             propose=propose_situations, propose_endpoint=propose_endpoint, propose_count=propose_count,
             propose_skills=[str(path) for path in propose_skills])
@@ -196,7 +206,13 @@ async def build_worlds(
             model = configured[endpoint]["model"]
             world_seed = seed + i
             world_mode = MODES[(i // len(endpoints)) % len(MODES)] if mode == "mixed" else mode
-            world_depth = DEPTHS[i % len(DEPTHS)] if depth == "mixed" else depth
+            world_depth = ("rich", "minimal")[i % 2] if depth == "mixed" else depth
+            if not web_search:
+                world_research = "none"
+            elif research_level != "mixed":
+                world_research = research_level
+            else:
+                world_research = "deep" if world_depth == "research" else _RESEARCH_MIX[i % len(_RESEARCH_MIX)]
             provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names,
                                      open_weight=configured[endpoint].get("open_weight", _open_model(model)))
             async with slots:
@@ -206,13 +222,13 @@ async def build_worlds(
                 try:
                     if world not in completed:
                         legacy_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else None
-                        actual_mode, actual_depth = await _start(
-                            lib, services, world, source, split, world_seed, world_mode, world_depth, inspirations,
-                            provenance, legacy_mode=legacy_mode, search=search if web_search else None,
+                        actual_mode, actual_depth, actual_research = await _start(
+                            lib, services, world, source, split, world_seed, world_mode, world_depth, world_research,
+                            inspirations, provenance, legacy_mode=legacy_mode, search=search,
                             rewrite=lambda prime, depth, files, request: rewrite(i, prime, depth, files, request),
                         )
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
-                            mode=actual_mode, depth=actual_depth, skills=skill_names)
+                            mode=actual_mode, depth=actual_depth, research_level=actual_research, skills=skill_names)
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
@@ -299,13 +315,13 @@ def _saved_request(lib: Library, world: str) -> str | None:
     return None
 
 
-def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
+def _research_notes(search: SearchCache, prime: dict, level: str) -> dict[str, str]:
     term = next((item["term"] for item in prime["facets"] if item["facet"] in WORLD_POOLS), "")
-    if not term:
+    if not term or not _RESEARCH_PAGES[level]:
         return {}
     files = {}
-    for hit in search.search_web(f"{term} history and culture", num_results=2)["results"]:
-        page = search.fetch_page(hit["url"], max_chars=1_200)
+    for hit in search.search_web(f"{term} history and culture", num_results=_RESEARCH_PAGES[level])["results"]:
+        page = search.fetch_page(hit["url"], max_chars=_RESEARCH_CHARS)
         if page["ok"]:
             path = f"research/reference-{len(files) + 1}.md"
             files[path] = f"# {hit['title']}\n\nSource: {page['url']}\n\n{page['text'].strip()}\n"
@@ -313,9 +329,9 @@ def _research_notes(search: SearchCache, prime: dict) -> dict[str, str]:
 
 
 async def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
-                 depth: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, *,
-                 legacy_mode: str | None, search: SearchCache | None,
-                 rewrite: Callable[[dict, str, dict[str, str], str], Awaitable[tuple[str, dict]]]) -> tuple[str, str]:
+                 depth: str, research_level: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, *,
+                 legacy_mode: str | None, search: SearchCache,
+                 rewrite: Callable[[dict, str, dict[str, str], str], Awaitable[tuple[str, dict]]]) -> tuple[str, str, str]:
     saved = None
     if lib.path(world).exists():
         with lib.open(world) as store:
@@ -329,33 +345,37 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
                 or (prime["seed"], prime["mode"]) != (seed, mode)):
             raise Refused(f"{world}: resume with its original endpoint, model, skills, seed and mode")
         depth = saved.meta.get("init_depth", "rich")
+        # Worlds from before research levels: only research starts mounted references.
+        research_level = saved.meta.get("research_level", "deep" if depth == "research" else "none")
         if closed:
-            return mode, depth
+            return mode, depth, research_level
 
     root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations, depth=depth)
     if saved is None:
         prime = root.meta["prime"]
         request = task.payload["request"]
-        if depth == "research" and search is not None:
-            root.files = await asyncio.to_thread(_research_notes, search, prime)
-            root.file_revs = dict.fromkeys(root.files, 1)
-            if root.files:
-                request += " I've saved a few research notes in the project already."
-        if depth == "research" and not root.files:
+        # With nothing pre-fetched the World Maker still has its own search tools; only a research
+        # start, which asks about mounted notes, needs another request.
+        root.files = await asyncio.to_thread(_research_notes, search, prime, research_level)
+        root.file_revs = dict.fromkeys(root.files, 1)
+        if root.files:
+            request += " I've saved a few research notes in the project already."
+        elif depth == "research":
             from writing_assistant.makers.prompt_rewrite import fallback_request
 
-            request = fallback_request(prime, "minimal")
-            depth = "minimal"
-            root.meta["init_depth"] = "minimal"
+            depth = "rich"
+            request = fallback_request(prime, depth)
+            root.meta["init_depth"] = depth
         request, rewrite_stamp = await rewrite(prime, depth, root.files, request)
-        root.meta.update(provenance, batch_schedule="endpoint_pass", build_request=request)
+        root.meta.update(provenance, batch_schedule="endpoint_pass", build_request=request,
+                         research_level=research_level)
         if rewrite_stamp:
             root.meta["prompt_rewrite"] = rewrite_stamp
         lib.create(root)
     else:
         root = saved
 
-    task.payload.update(provenance, init_depth=depth, prime=root.meta["prime"],
+    task.payload.update(provenance, init_depth=depth, research_level=research_level, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
 
     def save() -> None:
@@ -363,7 +383,7 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
             situate(store, services, task.suite, task.kind, task.payload, world, name=source)
 
     await asyncio.to_thread(save)  # the world's write lock can be held elsewhere for up to 60 s
-    return mode, depth
+    return mode, depth, research_level
 
 
 def _save_chat_draft(ep: Episode) -> None:

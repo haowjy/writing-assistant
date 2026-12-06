@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import append_jsonl
-from writing_assistant.makers.batch_build import build_worlds
+from writing_assistant.makers.batch_build import RESEARCH_LEVELS, build_worlds
 from writing_assistant.makers.grow import grow
 from writing_assistant.makers.propose import propose
 from writing_assistant.makers.seed import SEED_SPLITS, seed_world
@@ -53,7 +53,10 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--mode", choices=(*MODES, "mixed"), default="original",
                    help="mixed alternates original and real-world by seed")
     b.add_argument("--depth", choices=(*DEPTHS, "mixed"), default="mixed",
-                   help="mixed cycles rich, minimal, and research starts")
+                   help="mixed alternates rich and minimal starts")
+    b.add_argument("--research-level", choices=(*RESEARCH_LEVELS, "mixed"), default="mixed",
+                   help="references fetched into the project before the build: none, light (2 pages), deep (3); "
+                        "mixed is 20%% none, 30%% light, 50%% deep (none with --no-web-search)")
     b.add_argument("--rewrite-endpoints", nargs="+", metavar="ENDPOINT", default=[],
                    help="rotate author prompt rewrites across these chat endpoints")
     b.add_argument("--meld-best-of", type=int, default=1, metavar="N",
@@ -108,7 +111,7 @@ async def cmd_makers(args: argparse.Namespace) -> int:
             failures = await build_worlds(
                 lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
-                mode=args.mode, inspirations=references, depth=args.depth,
+                mode=args.mode, inspirations=references, depth=args.depth, research_level=args.research_level,
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
                 meld_best_of=args.meld_best_of,
                 web_search=args.web_search, propose_situations=args.propose, propose_endpoint=args.propose_endpoint,

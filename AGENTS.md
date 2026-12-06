@@ -294,7 +294,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--propose-endpoint ENDPOINT] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--research-level mixed] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--propose-endpoint ENDPOINT] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -336,10 +336,17 @@ uv run wa-bench view --world alder-quay                                        #
   after each pass over the endpoints. `--inspire-file` uses the same JSONL as `seed-world`.
   Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
   order with each directory's Markdown files sorted by relative path (including subdirectories).
-  `--depth` defaults to `mixed`, cycling `rich`, `minimal`, and `research`. Rich starts ask
-  for prose and project notes, from early or late fiction scenes to essays and nonfiction.
-  Research starts can mount cached excerpts up front if search is enabled; the gate counts new
-  material, not the seed notes. `--rewrite-endpoints` rotates author prompt rewrites across
+  `--depth` defaults to `mixed`, alternating `rich` and `minimal`; `research` (a start that
+  asks about mounted references) is only explicit. Rich starts ask for prose and project
+  notes, from early or late fiction scenes to essays and nonfiction. `--research-level`
+  (`none`, `light`, `deep`; default `mixed`: 20/30/50 by world index, `none` without web
+  search) is independent of depth: `light` and `deep` mount two or three cached reference
+  excerpts before the build. When nothing is fetched the world keeps its depth and the
+  World Maker searches live; an explicit `research` start with nothing fetched becomes `rich`.
+  The gate (`suites/situations/world.py`) counts new material, not the starting files:
+  `minimal` needs 500 words in all, `research` 1200 and two 100-word files, `rich` 2000
+  words, a 500-word scene or script and three 100-word note files (or headed notes in two
+  or more files totalling 250 words). `--rewrite-endpoints` rotates author prompt rewrites across
   chat endpoints and favors rough notes or rambling messages over polished paragraphs.
   Authors and builders can keep, drop or mix the hints; they're not requirements.
   `--embed-endpoint` checks new author requests against others in the batch.

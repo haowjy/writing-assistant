@@ -168,7 +168,8 @@ class Situations:
         if task.kind == "build_world":
             if at and "init_depth" in at.meta:
                 ep.meta["init_depth"] = at.meta["init_depth"]
-            for key in ("generator_endpoint", "generator_model", "skills", "prime", "init_depth", "open_weight"):
+            for key in ("generator_endpoint", "generator_model", "skills", "prime", "init_depth", "research_level",
+                        "open_weight"):
                 if key in p:
                     ep.meta[key] = p[key]
         ep.state["script"] = script.script(p.get("script", []))

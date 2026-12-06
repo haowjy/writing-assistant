@@ -19,10 +19,10 @@ _SECTIONS = ("kb/world.md", "cast.md", "chronology.md", "themes.md", "plot/threa
 
 
 def build_reply(premise):
-    section = "Every finch in the estuary travels to the birch grove before the equinox." * 3
+    section = "Every finch in the estuary travels to the birch grove before the equinox." * 12
     files = dict.fromkeys(_SECTIONS, section) | {
         "kb/world.md": f"# Premise\n\n{premise}\n\n{section}",
-        OPENING_SCENE: "“It's freezing,” said Ren, lifting the trapdoor with a hand that would not close. " * 24,
+        OPENING_SCENE: "“It's freezing,” said Ren, lifting the trapdoor with a hand that would not close. " * 80,
         PRIVATE_NOTES: "Tam secretly pawned her father's violin.",
     }
     return {"text": "<think>Build the project notes first.</think>", "tool_calls": [
@@ -108,8 +108,8 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
             assert ep.file_readers(PRIVATE_NOTES) is None
     gates = [e for e in read_jsonl(log) if e["event"] == "world_gate" and not e["skipped"]]
     assert all(e["skills"] == skill_names for e in gates)
-    assert len(gates) == 4 and all(e["passed"] and e["words"] >= 550 and e["seconds"] >= 0 for e in gates)
-    # With --no-web-search, research starts have no files and fall back to minimal.
+    assert len(gates) == 4 and all(e["passed"] and e["words"] >= 2000 and e["seconds"] >= 0 for e in gates)
+    # Mixed depth alternates rich and minimal.
     assert {e["depth"] for e in gates} == {"rich", "minimal"}
     traces = read_jsonl(sft)
     assert len(traces) == 4
@@ -274,12 +274,13 @@ def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake
     llm.requests.clear()
     assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
     assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
-    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/v2/scrape"]
+    # The first world's mixed research level is deep: one search and its fetches before the build.
+    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/searx", "/v2/scrape", "/v2/scrape"]
 
 
 def test_build_worlds_saves_chat_when_no_project_file_was_written(tmp_path, fake_llm, monkeypatch):
     endpoint = "or-gemma-4-31b"
-    brainstorm = "A freight clerk finds an unsent letter in a raincoat borrowed from the station's lost property office. " * 4
+    brainstorm = "A freight clerk finds an unsent letter in a raincoat borrowed from the station's lost property office. " * 32
     end = {"tool_calls": [{"name": "conversation_end", "arguments": {"reason": "Done."}}]}
     llm = fake_llm([brainstorm, end, "The material's in place."])
     monkeypatch.setattr(directory, "LLMClient", lambda _: llm)

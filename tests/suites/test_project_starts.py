@@ -14,8 +14,8 @@ from writing_assistant.suites.situations.initial_states import story_start
 from writing_assistant.suites.situations.opening_pack import opening_pack, opening_pack_prompt, paired_openings
 from writing_assistant.suites.situations.world import world_gate
 
-_SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 4
-_SCENE = '“It is too late,” said Lena as the tide dropped below the stairs. ' * 30
+_SECTION = "In the old harbour the fishers keep their boats at the south pier after the noon bell. " * 25
+_SCENE = '“It is too late,” said Lena as the tide dropped below the stairs. ' * 60
 _SECRET = "The mayor paid the ferryman to abandon the red boats."
 OPENING_SCENE = "chapter-one.md"
 PRIVATE_NOTES = "private/the-mayor.md"
@@ -124,11 +124,11 @@ def test_world_gate_rejects_damaged_worlds_and_reference_copies():
     assert not world_gate(leaked, start_texts=[], finished=True, require_private=True)["checks"]["private_notes"]
     rich = world_gate(leaked, start_texts=[], finished=True)
     assert rich["passed"] and "private_notes" not in rich["checks"]
-    sketch = replace(ep, files={"sketch.md": _SECTION})
+    sketch = replace(ep, files={"sketch.md": _SECTION * 2})
     assert world_gate(sketch, start_texts=[], finished=True, depth="minimal")["passed"]
     assert not world_gate(sketch, start_texts=[_SECTION], finished=True, depth="minimal")["checks"]["context_copy"]
     seeds = {"research/reference.md": "Ships waited at low tide. " * 60}
-    novel = {"notes.md": _SECTION * 2, "cast.md": "A clerk forges the harbor papers while the city sleeps. " * 11}
+    novel = {"notes.md": _SECTION * 2, "cast.md": "A clerk forges the harbor papers while the city sleeps. " * 40}
     research = replace(ep, files=seeds | novel)
     gate = world_gate(research, start_texts=[], finished=True, depth="research", initial_files=seeds)
     assert gate["passed"] and gate["words"] == sum(len(text.split()) for text in novel.values())

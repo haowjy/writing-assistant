@@ -35,11 +35,11 @@ _SECTIONS = ("world/people.md", "world/rules.md", "story/timeline.md", "story/pl
 
 
 def world(i=0):
-    files = {p: " ".join(f"note{j}" for j in range(120)) for p in _SECTIONS}
+    files = {p: " ".join(f"note{j}" for j in range(400)) for p in _SECTIONS}
     files[_SECTIONS[0]] += " The gate closes at night."
     files[_SECTIONS[1]] += " The gate closes at night."
     files |= {PRIVATE_NOTES: "An old betrayal prevents the next captain from leaving town quietly.",
-              OPENING_SCENE: f'"My gate {i}," said Mera.\n\n' + " ".join(["Night had fallen over the old quay."] * 65)}
+              OPENING_SCENE: f'"My gate {i}," said Mera.\n\n' + " ".join(["Night had fallen over the old quay."] * 130)}
     return Episode(f"world-{i}", "build", "situations", "dev", files=files, status="completed",
                    state={"file_acl": {PRIVATE_NOTES: []}}, meta={"held_files": {"questions.json": "hidden"}})
 

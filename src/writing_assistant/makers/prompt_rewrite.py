@@ -194,7 +194,7 @@ async def _rewrite(
     notes: dict[str, str | list[str]] = {"request": request}
     has_ideas = any(prime[key] for key in ("facets", "culture", "inspirations"))
     preserve_opening = ""
-    if depth == "research" and research_files:
+    if research_files:
         notes["research files"] = list(research_files)
     elif not has_ideas:
         preserve_opening = (
@@ -202,11 +202,7 @@ async def _rewrite(
             "Leave the material for the co-writer to develop. Don't suggest any characters, events "
             "or settings, even as examples or maybes."
         )
-    file_rule = (
-        "Mention the research files listed in the notes by name. "
-        if depth == "research" and research_files
-        else ""
-    )
+    file_rule = "Mention the research files listed in the notes by name. " if research_files else ""
     idea_rule = (
         "Keep the ideas from the notes, dropping only ones that clearly clash or make no sense together. "
         if has_ideas

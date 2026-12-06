@@ -10,6 +10,13 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.model import files_at
 
 DEPTHS = ("rich", "minimal", "research")
+# Floors in new words (normalized, after subtracting overlap with the starting files).
+DEFAULT_MIN_WORDS = 2000
+MINIMAL_WORDS = 500
+RESEARCH_WORDS = 1200
+SCENE_WORDS = 500
+NOTE_WORDS = 100
+NOTES_TOTAL_WORDS = 250
 PRIVATE_NOTES = "kb/private-notes.md"
 OPENING_SCENE = "scenes/scene-01.md"
 _DIALOGUE = re.compile(r'“[^”\n]+”|"[^"\n]+"|(?m:^\s*[—–]\s*\w)')
@@ -46,14 +53,13 @@ def scene_paths(public: dict[str, str]) -> list[str]:
         prose = [part for part in re.split(r"\n[ \t]*\n", section.strip())
                  if part and not _MARKUP.match(part)]
         words = [len(norm_words(part)) for part in prose]
-        if sum(words) >= 300 and any(_DIALOGUE.search(part) for part in prose):
-            return True
-        return sum(words) >= 250 and sum(n >= 20 for n in words) >= 2
+        return sum(words) >= SCENE_WORDS and (any(_DIALOGUE.search(part) for part in prose)
+                                              or sum(n >= 20 for n in words) >= 2)
 
     def is_script(text: str) -> bool:
         speakers = _CUE.findall(text)
         marks = len(_SLUGLINE.findall(text)) + len(speakers) - len(set(speakers))
-        return marks >= 3 and len(norm_words(text)) >= 250
+        return marks >= 3 and len(norm_words(text)) >= SCENE_WORDS
 
     def is_planning(path: str) -> bool:
         *folders, name = path.casefold().split("/")
@@ -86,7 +92,7 @@ class WorldGate(TypedDict):
 
 
 def world_gate(
-    ep: Episode, *, start_texts: Iterable[str], finished: bool, min_words: int = 550,
+    ep: Episode, *, start_texts: Iterable[str], finished: bool, min_words: int = DEFAULT_MIN_WORDS,
     max_context_run: int = FLAG_RUN - 1,
     source_names: Collection[str] = (), source_shingles: Collection[int] = (),
     max_memorization_run: int = FLAG_RUN - 1,
@@ -106,7 +112,7 @@ def world_gate(
     project = {p: text for p, text in project_files(ep).items() if initial_files.get(p) != text}
     counts = {p: len(norm_words(text)) for p, text in project.items()}
     seeds = frozenset().union(*map(shingles, initial_files.values()))
-    if depth == "research" and seeds:
+    if seeds:
         counts = {p: n - round(n * shared_runs(project[p], seeds)[1]) for p, n in counts.items()}
     words = sum(counts.values())
     context = seeds.union(*map(shingles, start_texts))
@@ -125,18 +131,20 @@ def world_gate(
         "memorization": memorization <= max_memorization_run,
     }
     if depth == "minimal":
-        checks["word_budget"] = max(counts.values(), default=0) >= 40
+        checks["word_budget"] = words >= MINIMAL_WORDS
     elif depth == "research":
-        checks.update(word_budget=words >= 200, sections=sum(n >= 25 for n in counts.values()) >= 2)
+        checks.update(word_budget=words >= RESEARCH_WORDS,
+                      sections=sum(n >= NOTE_WORDS for n in counts.values()) >= 2)
     else:
         public, private = public_files(ep), private_files(ep)
         authored = {p: text for p, text in public.items() if p in project}
         scenes = scene_paths(authored)
-        substantive = {p for p in authored if counts[p] >= 25}
-        notes = substantive.difference(scenes)
+        notes = {p for p in authored if counts[p] >= NOTE_WORDS}.difference(scenes)
         headings = {heading.casefold() for p in notes for heading in _HEADING.findall(authored[p])}
+        # Three headings in one stub file are no notes: the noted files must carry words too.
         checks.update(word_budget=words >= min_words, opening_scene=bool(scenes),
-                      sections=len(notes) >= 3 or (len(authored) >= 2 and len(headings) >= 3))
+                      sections=len(notes) >= 3 or (len(authored) >= 2 and len(headings) >= 3
+                                                   and sum(counts[p] for p in notes) >= NOTES_TOTAL_WORDS))
         if private or require_private:
             secret_grams = frozenset().union(*map(shingles, private.values()))
             checks.update(private_notes=any(text.strip() for text in private.values()),
