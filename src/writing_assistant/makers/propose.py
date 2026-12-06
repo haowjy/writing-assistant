@@ -15,14 +15,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.exceptions import (
-    ModelAPIError,
-    ModelAuthenticationError,
-    ModelQuotaExceededError,
-    ModelRequestTimeout,
-    ModelTimeoutError,
-    UnexpectedModelBehavior,
-)
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
@@ -51,7 +44,9 @@ from writing_assistant.makers.task_seed import (
     seed_task_kind,
 )
 from writing_assistant.makers.taxonomy import roll_inspiration
-from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
+from writing_assistant.llm.agent import (
+    FATAL_MODEL_ERRORS, MODEL_ERRORS, DeliveryCutoff, error_line, model_timeout, traced_compaction,
+)
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log, situate
@@ -91,9 +86,8 @@ _HARNESS_TALK = re.compile(
     re.IGNORECASE,
 )
 # A failed model call drops one attempt; the next may succeed. A refused key or account
-# (AccountError from llm.models, or these two) fails every later call, so it stops the run.
-_ATTEMPT_ERRORS = (UnexpectedModelBehavior, DeliveryCutoff, ModelAPIError, TimeoutError)
-_FATAL_ERRORS = (ModelAuthenticationError, ModelQuotaExceededError)
+# (AccountError from llm.models, or FATAL_MODEL_ERRORS) fails every later call, so it stops the run.
+_ATTEMPT_ERRORS = (UnexpectedModelBehavior, DeliveryCutoff, *MODEL_ERRORS)
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
 
@@ -580,7 +574,7 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                         recorder=run_ep,
                     )
                 except _ATTEMPT_ERRORS as exc:
-                    if isinstance(exc, _FATAL_ERRORS):
+                    if isinstance(exc, FATAL_MODEL_ERRORS):
                         raise
                     reason = f"Draft {_failure(exc)}"
                     _dropped(log, at, kind, "Draft", reason)
@@ -680,23 +674,22 @@ async def _assess(services: Services, endpoint: str, at: Episode, row: Task, con
     try:
         return await assess(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
     except _ATTEMPT_ERRORS as exc:
-        if isinstance(exc, _FATAL_ERRORS):
+        if isinstance(exc, FATAL_MODEL_ERRORS):
             raise
         return "error", f"Plausibility check {_failure(exc)}"
 
 
 def _failure(exc: Exception) -> str:
     """One line on why a model call failed, e.g. 'timed out: ...'."""
-    if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError)):
+    if model_timeout(exc):
         label = "timed out"
     elif isinstance(exc, DeliveryCutoff):
         label = "cut off"
-    elif isinstance(exc, ModelAPIError):
+    elif isinstance(exc, MODEL_ERRORS):
         label = "model API error"
     else:
         label = "retries exhausted"
-    problem = " ".join(str(exc.__cause__ or exc).split())[:240]
-    return f"{label}: {problem}" if problem else label
+    return error_line(label, exc)
 
 
 def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:

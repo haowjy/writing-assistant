@@ -25,6 +25,9 @@ def replay(calls: Sequence[CallRecord], actor: str, *, at_call: int | None = Non
         call = calls[i]
         if call.actor != actor or call.ext.get("purpose") == "compaction":
             continue
+        # A failed request's diagnostic record repeats the request its retry saved again.
+        if call.model_response is None and "error" in call.ext:
+            continue
         same_turn = at_call is not None and call.turn_idx == turn
         # A cutoff response can end in an incomplete tool call that never ran. Keep
         # the request delta (it may hold earlier tool results), not the broken response.

@@ -53,8 +53,6 @@ USER_STYLES = (
     ),
 )
 
-_WEIGHTS = tuple(style.weight for style in USER_STYLES)
-
 
 def pick_user_style(seed: int, *, depth: str | None = None) -> UserStyle:
     pool = USER_STYLES if depth in {None, "research"} else tuple(s for s in USER_STYLES if s.name != "research handoff")

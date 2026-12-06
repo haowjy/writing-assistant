@@ -21,22 +21,29 @@ NOTES_TOTAL_WORDS = 250
 PRIVATE_NOTES = "kb/private-notes.md"
 OPENING_SCENE = "scenes/scene-01.md"
 _DIALOGUE = re.compile(r'“[^”\n]+”|"[^"\n]+"|(?m:^\s*[—–]\s*\w)')
-_MARKUP = re.compile(r"^\s*(?:[#>*+\-`~]|\d+[.)]\s)")
+# A paragraph that opens a heading, fence, list item, numbered item or bold field label
+# (`**Motivation:**`); one that opens in `*italics*` is prose.
+_MARKUP = re.compile(r"^\s*(?:[#`~]|[-+*]\s|\*\*|__|\d+[.)]\s)")
+_QUOTE_MARK = re.compile(r"(?m)^[ \t]*>[ \t]?")
 _HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 # A synopsis or treatment is sustained prose too; only its name says it is planning: a word
-# of the file's name, or a whole folder name (`one-frame-before-dawn/` is a project, not a plan).
+# of the file's name, or a whole folder name (`one-frame-before-dawn/` is a project, not a plan;
+# `10-cast/` is `cast`). In a story folder only the folder names count: `scenes/the-plan.md` is a scene.
 _PLANNING = frozenset({"overview", "treatment", "bible", "note", "notes", "outline", "index", "readme",
                        "synopsis", "plan", "pitch", "research", "summary", "cast", "characters", "chronology",
-                       "timeline", "kb"})
+                       "timeline", "kb", "cut", "cut-scenes", "boneyard", "snippets", "locations", "solution",
+                       "maybes", "dumping"})
+_STORY_FOLDERS = frozenset({"scenes", "chapters", "manuscript"})
 # A script's lines are short, so it never reads as prose: count sluglines and speaker cues
 # (a name in capitals with the line under it). A speaker counts from their second cue, so a
-# cast list in capitals is no script.
+# cast list in capitals is no script. A bold cue counts only in a file with sluglines or a
+# `.fountain` one: elsewhere `**MOTIVATION**` is a note's field label.
 _SLUGLINE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:INT|EXT|I/E)[./ ]")
-_CUE = re.compile(r"(?m)^[ \t]*\**([A-Z][A-Z .'-]*[A-Z.])\**(?:[ \t]*\([^)\n]*\))?[ \t]*\n[ \t]*[^\s#]")
+_CUE = re.compile(r"(?m)^[ \t]*(\**)([A-Z][A-Z .'-]*[A-Z.])\**(?:[ \t]*\([^)\n]*\))?[ \t]*\n[ \t]*[^\s#]")
 # Other formats whose lines are no prose: a comic script's page and panel headers; a branching
 # script's knots, choices, options and diverts (Ink, ChoiceScript), but no Markdown checkbox; an in-world
 # record's headers (case file, log, transcript, memo).
-_COMIC = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:PAGE|Page|PANEL|Panel)[ \t]+(?:\d+|[A-Z][A-Z-]*\b)")
+_COMIC = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:PAGE|Page|PANEL|Panel)[ \t]+(?:\d+|[A-Za-z][A-Za-z-]*\b)")
 _BRANCH = re.compile(r"(?m)^(?:[ \t]*(?:={2,}[ \t]*\w|[*+][ \t]*\[(?![ xX]\])|\*(?:fake_)?choice\b|\*go(?:to|sub)\b"
                      r"|->[ \t]*\w)|[ \t]+#[^\s#])")
 _RECORD = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?[*_]*(?i:log|entry|interview|transcript|case|memo|file|incident"
@@ -57,24 +64,42 @@ def private_files(ep: Episode) -> dict[str, str]:
     return {p: text for p, text in project_files(ep).items() if ep.file_readers(p) == []}
 
 
+def has_authored_files(ep: Episode) -> bool:
+    """Whether a project file holds text it did not hold at the start."""
+    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
+    return any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items())
+
+
 def scene_paths(public: dict[str, str]) -> list[str]:
     """The story's scenes, opening scene first: prose, or a screenplay, comic, branching or
     in-world record script of SCENE_WORDS or more. Planning files are none."""
-    # A long notes file can contain dialogue quotes. Look for sustained prose within a section.
-    def is_prose(section: str) -> bool:
-        prose = [part for part in re.split(r"\n[ \t]*\n", section.strip())
-                 if part and not _MARKUP.match(part)]
+    # Prose paragraphs, read-aloud blockquotes included, summed over the file's sections. Needing
+    # dialogue or two long paragraphs keeps lists and field notes out.
+    def is_prose(text: str) -> bool:
+        body = _QUOTE_MARK.sub("", _HEADING.sub("", text))
+        prose = [part for part in re.split(r"\n[ \t]*\n", body.strip()) if part and not _MARKUP.match(part)]
         words = [len(norm_words(part)) for part in prose]
         return sum(words) >= SCENE_WORDS and (any(_DIALOGUE.search(part) for part in prose)
                                               or sum(n >= 20 for n in words) >= 2)
 
-    def is_script(text: str) -> bool:
-        speakers = _CUE.findall(text)
-        return len(_SLUGLINE.findall(text)) + len(speakers) - len(set(speakers)) >= 3
+    def is_script(path: str, text: str) -> bool:
+        sluglines = len(_SLUGLINE.findall(text))
+        bold_ok = bool(sluglines) or path.endswith(".fountain")
+        speakers = [name for bold, name in _CUE.findall(text) if bold_ok or not bold]
+        return sluglines + len(speakers) - len(set(speakers)) >= 3
+
+    def folders_and_words(path: str) -> tuple[list[str], list[str]]:
+        *folders, name = path.casefold().split("/")
+        words = re.findall(r"[a-z]+", name.rsplit(".", 1)[0])
+        return [re.sub(r"^\d+[-_. ]*", "", folder) for folder in folders], words
 
     def words_of(path: str) -> list[str]:
-        *folders, name = path.casefold().split("/")
-        return [*folders, *re.findall(r"[a-z]+", name.rsplit(".", 1)[0])]
+        folders, words = folders_and_words(path)
+        return [*folders, *words]
+
+    def is_planning(path: str) -> bool:
+        folders, words = folders_and_words(path)
+        return not _PLANNING.isdisjoint(folders if _STORY_FOLDERS.intersection(folders) else [*folders, *words])
 
     def is_record(path: str, text: str) -> bool:
         headers = len(_RECORD.findall(text))
@@ -90,11 +115,11 @@ def scene_paths(public: dict[str, str]) -> list[str]:
     def is_formatted(path: str, text: str) -> bool:
         if len(norm_words(text)) < SCENE_WORDS:
             return False
-        return (is_script(text) or len(_COMIC.findall(text)) >= 3 or len(_BRANCH.findall(text)) >= 3
+        return (is_script(path, text) or len(_COMIC.findall(text)) >= 3 or len(_BRANCH.findall(text)) >= 3
                 or is_record(path, text))
 
-    paths = [path for path, text in public.items() if _PLANNING.isdisjoint(words_of(path))
-             and (is_formatted(path, text) or any(is_prose(section) for section in _HEADING.split(text)[::2]))]
+    paths = [path for path, text in public.items()
+             if not is_planning(path) and (is_formatted(path, text) or is_prose(text))]
     return sorted(paths, key=lambda p: (p != OPENING_SCENE, p))
 
 
@@ -136,7 +161,7 @@ def world_gate(
     if depth not in DEPTHS:
         raise ValueError(f"unknown build depth {depth!r}")
     if initial_files is None:
-        initial_files = {path: text for path, (text, _) in files_at(ep, 0).items()} if depth == "research" and ep.events else {}
+        initial_files = {path: text for path, (text, _) in files_at(ep, 0).items()} if ep.events else {}
     project = {p: text for p, text in project_files(ep).items() if initial_files.get(p) != text}
     counts = {p: len(norm_words(text)) for p, text in project.items()}
     seeds = frozenset().union(*map(shingles, initial_files.values()))

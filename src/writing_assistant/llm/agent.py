@@ -72,6 +72,25 @@ class DeliveryCutoff(RuntimeError):
     """A provider error or an incomplete tool call stopped this delivery."""
 
 
+# A refused key or account fails every later call; any other API error or timeout may pass on retry.
+FATAL_MODEL_ERRORS = (ModelAuthenticationError, ModelQuotaExceededError)
+MODEL_ERRORS = (ModelAPIError, TimeoutError)
+
+
+def transient_model_error(error: BaseException) -> bool:
+    return isinstance(error, MODEL_ERRORS) and not isinstance(error, FATAL_MODEL_ERRORS)
+
+
+def model_timeout(error: BaseException) -> bool:
+    return isinstance(error, (ModelTimeoutError, ModelRequestTimeout, TimeoutError))
+
+
+def error_line(label: str, error: BaseException) -> str:
+    """`label: <the error on one line>`, or the label alone when the error has no text."""
+    problem = " ".join(str(error.__cause__ or error).split())[:240]
+    return f"{label}: {problem}" if problem else label
+
+
 @dataclass(kw_only=True)
 class _TracedCompaction(TieredCompaction):
     endpoint: str
@@ -121,13 +140,9 @@ class _TracedCompaction(TieredCompaction):
             "Failed to parse tool call arguments" in str(error.body)
         ):
             finish, reason, cutoff = "unparseable_tool_call", "made a tool call whose arguments were not valid JSON", True
-        elif isinstance(error, (ModelAPIError, TimeoutError)) and not isinstance(
-            error, (ModelAuthenticationError, ModelQuotaExceededError),
-        ):
-            finish = "timeout" if isinstance(error, (ModelTimeoutError, ModelRequestTimeout, TimeoutError)) else "error"
-            problem = " ".join(str(error.__cause__ or error).split())[:240]
-            reason = f"{type(error).__name__}: {problem}" if problem else type(error).__name__
-            cutoff = False
+        elif transient_model_error(error):
+            finish = "timeout" if model_timeout(error) else "error"
+            reason, cutoff = error_line(type(error).__name__, error), False
         else:
             raise error
         messages = ctx.messages

@@ -326,6 +326,9 @@ uv run wa-bench view --world alder-quay                                        #
   It assigns endpoints round-robin.
   The builder can use `roll_inspiration`, even with `--no-web-search`, which removes
   `search_web` and `fetch_page`. Replays and RL/eval sessions never get these tools.
+  The build session's system prompt adds a note to save work to files rather than chat
+  (and, with web search, to look real details up rather than invent them); the saved
+  rollout keeps the bare brief.
   On a cache miss, `SEARCH_PROVIDERS` defaults to
   `tavily,searxng,firecrawl`; `FETCH_PROVIDERS` defaults to `firecrawl,tavily`. Both accept a
   comma-separated order. Hosted providers need their API keys (`TAVILY_API_KEY`,
@@ -344,15 +347,23 @@ uv run wa-bench view --world alder-quay                                        #
   binders, a web serial, tabletop prep, TV, screenplay, interactive fiction, comics, in-world
   archives). The gate's scene check (`scene_paths`) takes prose, screenplays, comic page and
   panel scripts, Ink or ChoiceScript branching, and in-world records (case, log, interview,
-  memo headers or transcript turns), never in a planning-named file.
-  `--depth` defaults to `mixed`, alternating `rich` and `minimal`; `research` (a start that
-  asks about mounted references) is only explicit. Rich starts ask for prose and project
+  memo headers or transcript turns), never in a planning-named file (a planning word in a
+  folder name, numeric prefix stripped, or, outside `scenes/`, `chapters/` and `manuscript/`,
+  in the file name). Prose is summed over a file's sections, read-aloud `>` blockquotes
+  included; bold-led paragraphs and bold capitals cues count only in a script with sluglines
+  or a `.fountain` file, since in notes they are field labels.
+  `--depth` defaults to `mixed`: `rich` and `minimal`, balanced against the endpoint, the
+  mode and the pool pack (`_mixed_schedule`); `research` (a start that asks about mounted
+  references) is only explicit. Rich starts ask for prose and project
   notes, from early or late fiction scenes to essays and nonfiction. `--research-level`
-  (`none`, `light`, `deep`; default `mixed`: 20/30/50 by world index, `none` without web
-  search) is independent of depth: `light` and `deep` mount two or three cached reference
+  (`none`, `light`, `deep`; default `mixed`: 20/30/50 within each depth and endpoint, `none`
+  without web search) is independent of depth: `light` and `deep` mount two or three cached reference
   excerpts before the build. When nothing is fetched the world keeps its depth and the
   World Maker searches live; an explicit `research` start with nothing fetched becomes `rich`.
-  The gate (`suites/situations/world.py`) counts new material, not the starting files:
+  The gate (`suites/situations/world.py`) counts new material, not the starting files. Its
+  `finished` check takes any clean end: the co-writer ending it, or the turn budget or script
+  running out (a co-writer often answers without calling `conversation_end`); a failed or
+  truncated build is unfinished. `rebuild_kb_delivered` still needs the co-writer's own end.
   `minimal` needs 500 words in all, `research` 1200 and two 100-word files, `rich` 2000
   words, a 500-word scene or script and three 100-word note files (or headed notes in two
   or more files totalling 250 words). `--rewrite-endpoints` rotates author prompt rewrites across
@@ -364,8 +375,8 @@ uv run wa-bench view --world alder-quay                                        #
   models.toml caps requests in flight across the whole batch. Builds hold an endpoint
   slot for their whole conversation (at most `concurrency` builds per endpoint, so they
   don't evict each other's prompt cache); rewrites, MELD scoring and proposals hold none.
-  With `--rewrite-endpoints`, `--meld-best-of N` (N > 1) keeps the lowest-scoring
-  local MELD rewrite out of N candidates. Saved starts record the score and candidate
+  With `--rewrite-endpoints` or `--nudge-endpoint`, `--meld-best-of N` (N > 1) keeps the
+  lowest-scoring local MELD rewrite of the opening or follow-up out of N candidates. Saved starts record the score and candidate
   count in `meta["prompt_rewrite"]`. Cache the model with
   `uvx --from huggingface-hub hf download odeveloper/meld`, then run
   `uv run --with torch --with transformers --with safetensors --with huggingface-hub wa-bench build-worlds ...`.
@@ -376,7 +387,7 @@ uv run wa-bench view --world alder-quay                                        #
   Before sealing the rollout the batch asks for more in the same session. With
   `--rewrite-endpoints` or `--nudge-endpoint`, a judge (`makers/prompt_rewrite.py`
   `review_and_nudge`) reads the files as the author after each build turn, up to
-  `--max-nudges` (default 3) times: a failed gate is never done; a passing one is done when
+  `--max-nudges` (default 3) times: a failed or truncated build gets none; a failed gate is never done; a passing one is done when
   the work meets the depth's bar (and, for `deep` research, uses real specifics). Each
   follow-up goes through the same MELD revision and `_finalize` as the opening, and each
   round's verdict is in `state["nudges"]`. A judge error falls back to the canned follow-up

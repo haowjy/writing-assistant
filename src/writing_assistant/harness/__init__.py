@@ -121,9 +121,12 @@ class Harness:
         try:
             with session.agent.parallel_tool_call_execution_mode("sequential"):
                 async for attempt in _stream_retries(session):
+                    # The last completed model response of this turn; a failed request saved
+                    # only a diagnostic record, with no response to resume from.
                     last = next((
                         i for i in range(len(calls) - 1, first_call - 1, -1)
                         if calls[i].actor == session.actor and calls[i].ext.get("purpose") != "compaction"
+                        and calls[i].model_response is not None and "error" not in calls[i].ext
                     ), None)
                     if last is None:
                         prompt = message

@@ -74,7 +74,7 @@ def test_build_worlds_mixes_models_and_recovers_from_partial_batch(tmp_path, fak
     messages = llm.requests[0]["messages"]
     assert not any(premise in m["content"] for m in messages if m["role"] == "user")
     system, = [m["content"] for m in messages if m["role"] == "system"]
-    assert system.endswith("\n\n".join(p.read_text() for p in [skills, pack / "stakes.md", pack / "tension/SKILL.md"]))
+    assert "\n\n".join(p.read_text() for p in [skills, pack / "stakes.md", pack / "tension/SKILL.md"]) in system
     opening, = [m["content"] for m in messages if m["role"] == "user"]
     assert "rough sketch" in opening
     assert "conversation_end" not in opening and "at least 300 words" not in opening
@@ -274,8 +274,8 @@ def test_build_worlds_research_is_available_only_in_enabled_batch(tmp_path, fake
     llm.requests.clear()
     assert main(["run", "--world", "researched-000", "--endpoint", endpoint, "--out", str(tmp_path / "replays")]) == 0
     assert not {"search_web", "fetch_page"} & {t["name"] for t in llm.requests[0]["tools"]}
-    # The first world's mixed research level is deep: one search and its fetches before the build.
-    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/searx", "/v2/scrape", "/v2/scrape"]
+    # The first world's mixed research level is light: one search and its fetches before the build.
+    assert sorted(path for path, _, _ in search_server[0]) == ["/searx", "/searx", "/v2/scrape"]
 
 
 def test_build_worlds_saves_chat_when_no_project_file_was_written(tmp_path, fake_llm, monkeypatch):

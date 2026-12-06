@@ -12,9 +12,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from writing_assistant.episode import Episode
-from writing_assistant.episode.model import files_at
 from writing_assistant.makers.user_styles import UserStyle, pick_user_style
-from writing_assistant.suites.situations.world import WorldGate, project_files
+from writing_assistant.suites.situations.world import WorldGate, has_authored_files, project_files
 
 if TYPE_CHECKING:
     import numpy as np
@@ -279,8 +278,7 @@ GATE_FIXES = {
 def gate_fixes(ep: Episode, gate: WorldGate) -> list[str]:
     """The asks that would fix the failed checks; none when the gate passed."""
     fixes = [GATE_FIXES[check] for check, ok in gate["checks"].items() if not ok]
-    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
-    if fixes and not any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items()):
+    if fixes and not has_authored_files(ep):
         fixes.insert(0, "save the project into files so we have them to work from")
     return fixes
 

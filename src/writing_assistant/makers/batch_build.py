@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import math
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from itertools import count as count_from
 from pathlib import Path
@@ -16,7 +18,6 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, RetryPromptPart, Tool
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
-from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.episode.tools import path_blocked
 from writing_assistant.llm.client import AccountError
@@ -35,7 +36,7 @@ from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate, suite
 from writing_assistant.suites.situations.initial_states import pick_brief
-from writing_assistant.suites.situations.world import DEPTHS, WorldGate, opening_title, project_files, public_files
+from writing_assistant.suites.situations.world import DEPTHS, WorldGate, has_authored_files, opening_title, public_files
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -43,12 +44,17 @@ if TYPE_CHECKING:
 _ROUND = "build-worlds-"
 _AUTHOR_HINT = re.compile(r"<!--\s*author-hint:\s*(.+?)\s*-->\n?")
 RESEARCH_LEVELS = ("none", "light", "deep")
-# `mixed` research: 20% none, 30% light, 50% deep, spread so a batch of three or four meets all three.
-_RESEARCH_MIX = ("deep", "light", "deep", "none", "deep", "light", "deep", "light", "deep", "none")
+# `mixed` research: 50% deep, 30% light, 20% none, ordered so the cells' offsets
+# (`_mixed_schedule`) meet all three levels in a batch of four.
+_RESEARCH_MIX = ("light", "deep", "deep", "deep", "light", "none", "deep", "none", "light", "deep")
 # Pre-fetched reference pages per research level, each cut to _RESEARCH_CHARS.
 _RESEARCH_PAGES = {"none": 0, "light": 2, "deep": 3}
 _RESEARCH_CHARS = 2500
 _MAX_TOKENS = 65536
+_SAVE_NOTE = ("Save all workspace additions and revisions to project files before replying — do not leave new "
+              "story material only in chat.")
+_SEARCH_NOTE = ("When real-world craft, history, places, or procedures matter, call search_web and fetch_page "
+                "rather than inventing reference notes from memory.")
 # Model families approved for this dataset, independent of the serving provider.
 _OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
                 "glm-5.3", "glm-5.4", "kimi-k3.1-pro", "hy4")
@@ -86,8 +92,8 @@ async def build_worlds(
         raise Refused("--research-level light or deep needs web search")
     if meld_best_of < 1:
         raise Refused("--meld-best-of must be positive")
-    if meld_best_of > 1 and not rewrite_endpoints:
-        raise Refused("--meld-best-of needs --rewrite-endpoints")
+    if meld_best_of > 1 and not (rewrite_endpoints or nudge_endpoint):
+        raise Refused("--meld-best-of needs --rewrite-endpoints or --nudge-endpoint")
     if max_nudges < 0:
         raise Refused("--max-nudges must not be negative")
     nudge_endpoints = [nudge_endpoint] if nudge_endpoint else list(rewrite_endpoints)
@@ -143,9 +149,11 @@ async def build_worlds(
     def builder_tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
         if ep.meta.get("task_kind") != "build_world" or actor != "writer":
             return ()
-        # This hook opens a session for the offline rollout, not the library start.
+        # This hook opens a session for the offline rollout, not the library start; `finish`
+        # restores the bare brief before the rollout is saved.
+        notes = (_SAVE_NOTE, _SEARCH_NOTE) if web_search else (_SAVE_NOTE,)
         ep.state["system_prompts"]["writer"] = "\n\n".join(
-            text for name in ep.meta["skills"] if (text := skill_texts[name]))
+            [*(text for name in ep.meta["skills"] if (text := skill_texts[name])), " ".join(notes)])
         return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
 
     async def review(ep: Episode, gate: WorldGate, nudge_round: int) -> str | None:
@@ -167,7 +175,7 @@ async def build_worlds(
             message = None if gate["passed"] else _canned_nudge(ep, gate)
             ep.state.setdefault("nudges", []).append(
                 {"round": nudge_round, "gate_passed": gate["passed"], "done": message is None,
-                 "reason": f"review failed: {type(exc).__name__}: {exc}", "meld_score": None, "message": message})
+                 "reason": f"review failed: {type(exc).__name__}: {exc}", "meld_score": None, "message": message or ""})
             return message
         ep.state.setdefault("nudges", []).append({"round": nudge_round, "gate_passed": gate["passed"], **verdict})
         return None if verdict["done"] else verdict["message"]
@@ -208,6 +216,7 @@ async def build_worlds(
                 log("failed", world=world, phase="resume", error=f"{type(exc).__name__}: {exc}")
                 failures += 1
 
+        schedule = _mixed_schedule(count, len(endpoints), len(MODES) if mode == "mixed" else 1, len(pool) or 1)
         vectors: list[ndarray] = []
         if embed_endpoint and saved_requests:
             vectors.extend(await services.llm.embed(saved_requests, endpoint=embed_endpoint))
@@ -238,15 +247,15 @@ async def build_worlds(
             model = configured[endpoint]["model"]
             world_seed = seed + i
             world_mode = MODES[(i // len(endpoints)) % len(MODES)] if mode == "mixed" else mode
-            world_depth = ("rich", "minimal")[i % 2] if depth == "mixed" else depth
+            world_depth = schedule[i][0] if depth == "mixed" else depth
             if not web_search:
                 world_research = "none"
             elif research_level != "mixed":
                 world_research = research_level
             else:
-                world_research = "deep" if world_depth == "research" else _RESEARCH_MIX[i % len(_RESEARCH_MIX)]
+                world_research = "deep" if world_depth == "research" else schedule[i][1]
             pack = pool[i % len(pool)] if pool else _Pack([], None)
-            world_skills = [*skill_names, *(name for name, _ in pack.skills)]
+            world_skills = list(dict.fromkeys([*skill_names, *(name for name, _ in pack.skills)]))
             provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=world_skills,
                                      open_weight=configured[endpoint].get("open_weight", _open_model(model)))
             async with slots:
@@ -300,6 +309,29 @@ async def build_worlds(
         log.finished(completed=len(completed), failed=failures)
     print(f"{len(completed)}/{count} worlds completed; {failures} with failed work ({batch_dir / LOG_FILE})")
     return failures
+
+
+def _mixed_schedule(count: int, endpoints: int, modes: int, packs: int) -> list[tuple[str, str]]:
+    """Each world's depth and research level under `mixed`, independent of its endpoint
+    (`i % endpoints`), mode (`i // endpoints % modes`) and pack (`i % packs`), which keep their
+    schedules so saved batches resume.
+
+    Depth is the parity of the endpoint and mode digits and the endpoint × mode block, so any
+    two endpoints or modes split the depths within a block or two (a half-fraction design), and
+    it flips once each time those cycles and the pack's line up, so every pack meets both depths.
+    Each endpoint × mode × depth cell walks `_RESEARCH_MIX` from its own offset, so each depth
+    and endpoint gets the mix."""
+    cells = endpoints * modes
+    flip = math.lcm(2 * cells, packs)
+    walked: Counter[int] = Counter()
+    schedule = []
+    for i in range(count):
+        depth = (i % endpoints + i // endpoints % modes + i // cells + i // flip) % 2
+        cell = i % cells + cells * depth
+        offset = cell * len(_RESEARCH_MIX) // (2 * cells)
+        schedule.append((("rich", "minimal")[depth], _RESEARCH_MIX[(walked[cell] + offset) % len(_RESEARCH_MIX)]))
+        walked[cell] += 1
+    return schedule
 
 
 def _progress(lib: Library, world: str, source: str, split: str) -> tuple[int, Episode | None]:
@@ -441,10 +473,7 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
 
 def _save_chat_draft(ep: Episode) -> None:
     """Save the writer's public draft before sealing a chat-only build."""
-    if ep.status != "completed":
-        return
-    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
-    if any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items()):
+    if ep.status != "completed" or has_authored_files(ep):
         return
     replies = [event.data["text"].strip() for event in ep.events
                if event.kind == "say" and event.actor == "writer" and "to" not in event.data
@@ -465,6 +494,8 @@ async def _finish_build(ep: Episode, binding: Binding,
     with no judge, one canned follow-up naming what the gate found missing."""
     for nudge_round in range(1, (max_nudges if review else min(max_nudges, 1)) + 1):
         ep.complete()
+        if ep.status in {"failed", "truncated"}:
+            return
         gate = build_world_gate(ep)
         message = await review(ep, gate, nudge_round) if review else _canned_nudge(ep, gate)
         if message is None:
@@ -516,7 +547,8 @@ def _export(lib: Library, worlds: list[str], completed: dict[str, str], path: Pa
 def _chat_trace(ep: Episode, bare_system_prompt: str) -> list[dict]:
     messages = [{"role": "system", "content": bare_system_prompt}]
     for call in ep.calls:
-        if call.actor != "writer" or call.ext.get("purpose") == "compaction":
+        if (call.actor != "writer" or call.ext.get("purpose") == "compaction"
+                or call.model_response is None or "error" in call.ext):
             continue
         for request in ModelMessagesTypeAdapter.validate_python(call.request):
             for part in request.parts:
@@ -528,20 +560,19 @@ def _chat_trace(ep: Episode, bare_system_prompt: str) -> list[dict]:
                 elif isinstance(part, RetryPromptPart) and part.tool_name:
                     messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "name": part.tool_name,
                                      "content": part.model_response()})
-        if call.model_response is not None and "error" not in call.ext:
-            reply = {"role": "assistant", "content": call.response}
-            if call.reasoning:
-                reply["reasoning_content"] = call.reasoning
-            if call.tool_calls:
-                reply["tool_calls"] = [
-                    {"id": tool["id"], "type": "function",
-                     "function": {"name": tool["name"], "arguments": (
-                         tool["arguments"] if isinstance(tool["arguments"], str) else
-                         json.dumps(tool["arguments"], ensure_ascii=False)
-                     )}}
-                    for tool in call.tool_calls
-                ]
-            messages.append(reply)
+        reply = {"role": "assistant", "content": call.response}
+        if call.reasoning:
+            reply["reasoning_content"] = call.reasoning
+        if call.tool_calls:
+            reply["tool_calls"] = [
+                {"id": tool["id"], "type": "function",
+                 "function": {"name": tool["name"], "arguments": (
+                     tool["arguments"] if isinstance(tool["arguments"], str) else
+                     json.dumps(tool["arguments"], ensure_ascii=False)
+                 )}}
+                for tool in call.tool_calls
+            ]
+        messages.append(reply)
     return messages
 
 

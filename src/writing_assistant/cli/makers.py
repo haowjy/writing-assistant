@@ -51,9 +51,9 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--library", type=Path, help="default: WA_LIBRARY")
     b.add_argument("--models", type=Path, default=argparse.SUPPRESS)
     b.add_argument("--mode", choices=(*MODES, "mixed"), default="original",
-                   help="mixed alternates original and real-world by seed")
+                   help="mixed alternates original and real-world across passes")
     b.add_argument("--depth", choices=(*DEPTHS, "mixed"), default="mixed",
-                   help="mixed alternates rich and minimal starts")
+                   help="mixed balances rich and minimal starts across endpoints, modes and pool packs")
     b.add_argument("--research-level", choices=(*RESEARCH_LEVELS, "mixed"), default="mixed",
                    help="references fetched into the project before the build: none, light (2 pages), deep (3); "
                         "mixed is 20%% none, 30%% light, 50%% deep (none with --no-web-search)")

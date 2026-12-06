@@ -90,7 +90,7 @@ model = "qwen3-14b"
 context_window = 24576
 api_key_env = ""
 local = true
-concurrency = 1
+concurrency = 2
 params = { chat_template_kwargs = { enable_thinking = false } }
 
 [endpoints.qwen3-embed-mini]
