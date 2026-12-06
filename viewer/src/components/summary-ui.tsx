@@ -40,7 +40,7 @@ export function SummaryPage({ title, children }: { title: string; children: (dat
 
 export function ErrorTarget({ error, children, className }: { error: SummaryError; children: ReactNode; className?: string }) {
   if (error.world) {
-    return <Link to="/worlds/$world" params={{ world: error.world }} search={{ ep: error.ep_id ?? undefined }} className={className}>{children}</Link>
+    return <Link to="/worlds/$world" params={{ world: error.world }} search={error.ep_id ? { ep: error.ep_id } : {}} className={className}>{children}</Link>
   }
   if (error.run) return <Link to="/training" search={{ run: error.run }} className={className}>{children}</Link>
   return <span className={className}>{children}</span>

@@ -2,24 +2,18 @@
 // one scannable line per situation with rollout dots and a one-line summary.
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { AlertCircle, ArrowLeft, ChevronRight, Columns2, FolderOpen, WandSparkles } from "lucide-react"
+import { AlertCircle, ArrowLeft, ChevronRight, FolderOpen, WandSparkles } from "lucide-react"
 import { useMemo } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { errorsQuery, latestErrors, worldQuery, worldsQuery } from "@/lib/api"
+import { compareSearch, overviewSearch, rolloutSearch, stateSearch } from "@/router"
 import { situationSummaryParts } from "@/screens/world/capability-scores"
+import { ComparePickerPopover } from "@/screens/world/compare-picker"
 import { buildWorldTimeline } from "@/screens/world/timeline-model"
 import { taskKindShort } from "@/screens/world/utils"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
@@ -55,7 +49,7 @@ export function WorldOverview({
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ep: epId }),
+      search: rolloutSearch({ ep: epId, judges }),
     })
   }
 
@@ -64,7 +58,12 @@ export function WorldOverview({
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, state: stateId, ...(open && { tab: "situations" as const, open }) }),
+      search: stateSearch({
+        state: stateId,
+        tab: open ? "situations" : undefined,
+        open,
+        judges,
+      }),
     })
   }
 
@@ -72,7 +71,7 @@ export function WorldOverview({
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ep: a, compare: b }),
+      search: compareSearch({ ep: a, compare: b, judges }),
     })
   }
 
@@ -157,7 +156,7 @@ export function WorldOverview({
                   void navigate({
                     to: FROM,
                     params: { world: worldName },
-                    search: (prev) => ({ ...prev, judges: p }),
+                    search: overviewSearch(p),
                   })
                 }
               >
@@ -174,32 +173,7 @@ export function WorldOverview({
               </Select>
             )}
 
-            {comparableSituations.length > 0 && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs">
-                    <Columns2 className="size-3.5" aria-hidden="true" />
-                    <span>Compare</span>
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-60">
-                  <DropdownMenuLabel className="text-xs">Compare rollouts in</DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  {comparableSituations.map((s) => (
-                    <DropdownMenuItem
-                      key={s.situation.name}
-                      onClick={() => openCompare(s.rollouts[0].rollout.ep_id, s.rollouts[1].rollout.ep_id)}
-                      className="flex items-center justify-between gap-2 text-xs"
-                    >
-                      <span className="font-medium">{s.label}</span>
-                      <span className="text-muted-foreground">
-                        {taskKindShort(s.situation.kind)} · {s.rollouts.length}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            )}
+            <ComparePickerPopover situations={comparableSituations} onCompare={openCompare} />
 
           </>
         }

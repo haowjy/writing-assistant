@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Link, useNavigate } from "@tanstack/react-router"
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router"
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -10,7 +10,7 @@ import {
   MessageSquare,
   Scale,
 } from "lucide-react"
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -28,6 +28,14 @@ import {
   type WorldRollout,
 } from "@/lib/api"
 import { fmt } from "@/lib/view"
+import {
+  compareSearch,
+  overviewSearch,
+  rolloutSearch,
+  type CompareFileMode,
+  type CompareTab,
+  type WorldCompareSearch,
+} from "@/router"
 import { WorkspaceFilePicker } from "@/screens/world/file-tree"
 import { DiffView } from "@/screens/world/diff-view"
 import { MarkdownView } from "@/screens/world/markdown-view"
@@ -38,6 +46,7 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
+  isTypingTarget,
   metricLabel,
   rolloutName,
   situationName,
@@ -45,11 +54,21 @@ import {
   statusDotClass,
   statusLabel,
 } from "@/screens/world/utils"
-import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
+import { BackToWorld, SelectionError, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 
-type FileMode = "read" | "diff"
+const OPEN_OVERLAY_SELECTOR = [
+  '[role="dialog"][data-state="open"]',
+  '[role="alertdialog"][data-state="open"]',
+  '[role="menu"][data-state="open"]',
+  '[role="listbox"][data-state="open"]',
+  '[data-slot="dialog-content"][data-state="open"]',
+  '[data-slot="sheet-content"][data-state="open"]',
+  '[data-slot="popover-content"][data-state="open"]',
+  '[data-slot="select-content"][data-state="open"]',
+  '[data-slot="dropdown-menu-content"][data-state="open"]',
+].join(", ")
 
 type RolloutStats = { turns: number; changed: number; judgeErr: number }
 
@@ -224,17 +243,21 @@ function CompareColumnHeader({
 export function WorldCompare({
   worldName,
   world,
-  epA,
-  epB,
+  search,
   judges,
 }: {
   worldName: string
   world?: World
-  epA: string
-  epB: string
+  search: WorldCompareSearch
   judges?: string
 }) {
   const navigate = useNavigate({ from: FROM })
+  const epA = search.ep
+  const epB = search.compare
+  const compareFrom = useRouterState({ select: (s) => s.location.state.compareFrom })
+  const [initialEpA] = useState(epA)
+  const backEp = compareFrom ?? initialEpA
+
   const qA = useQuery(rolloutQuery(worldName, epA, judges))
   const qB = useQuery(rolloutQuery(worldName, epB, judges))
 
@@ -247,27 +270,90 @@ export function WorldCompare({
   }, [world, epA, epB])
 
   const roleplaySituation = (situation?.kind ?? qA.data?.kind) === "roleplay"
-  const defaultTab: "kb" | "conversation" | "judging" =
-    roleplaySituation ? "conversation" : "kb"
-  const [userTab, setUserTab] = useState<"kb" | "conversation" | "judging" | null>(null)
-  const tab = userTab ?? defaultTab
-  const [userFileMode, setUserFileMode] = useState<FileMode | null>(null)
-  const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  const defaultTab: CompareTab = roleplaySituation ? "conversation" : "kb"
+  const tab: CompareTab = search.tab ?? defaultTab
   const [showThinking, setShowThinking] = useState(false)
-  const [actorLens, setActorLens] = useState<string | undefined>(undefined)
   const [highlightedRubric, setHighlightedRubric] = useState<string | null>(null)
 
   const labelA = rolloutName(situation, epA, { withModel: true })
   const labelB = rolloutName(situation, epB, { withModel: true })
+  const backLabel = rolloutName(situation, backEp, { withModel: true })
   const title = situation ? situationName(situation, world) : "Compare"
 
-  const setPair = (nextA: string, nextB: string) => {
+  const updateCompare = useCallback(
+    (
+      patch: Partial<{
+        ep: string
+        compare: string
+        tab: CompareTab | undefined
+        file: string | undefined
+        mode: CompareFileMode | undefined
+        actor: string | undefined
+        judges: string | undefined
+      }>,
+      opts?: { replace?: boolean },
+    ) => {
+      const nextA = patch.ep ?? epA
+      const nextB = patch.compare ?? epB
+      if (nextA === nextB) return
+      const nextSearch = compareSearch({
+        ep: nextA,
+        compare: nextB,
+        tab: "tab" in patch ? patch.tab : search.tab,
+        file: "file" in patch ? patch.file : search.file,
+        mode: "mode" in patch ? patch.mode : search.mode,
+        actor: "actor" in patch ? patch.actor : search.actor,
+        judges: "judges" in patch ? patch.judges : judges,
+      })
+      void navigate({
+        to: FROM,
+        params: { world: worldName },
+        search: nextSearch,
+        state: compareFrom ? { compareFrom } : undefined,
+        replace: opts?.replace,
+      })
+    },
+    [navigate, worldName, epA, epB, search.tab, search.file, search.mode, search.actor, judges, compareFrom],
+  )
+
+  const goBackToRollout = useCallback(() => {
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ep: nextA, compare: nextB }),
+      search: rolloutSearch({ ep: backEp, judges }),
     })
-  }
+  }, [navigate, worldName, backEp, judges])
+
+  // Esc in Compare returns to the rollout you came from (unless an overlay or input handles it).
+  useEffect(() => {
+    let escapeConsumedByOverlay = false
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        escapeConsumedByOverlay = Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR))
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return
+      const wasOverlay = escapeConsumedByOverlay
+      escapeConsumedByOverlay = false
+      if (
+        wasOverlay ||
+        e.defaultPrevented ||
+        Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR)) ||
+        isTypingTarget(e.target)
+      ) {
+        return
+      }
+      e.preventDefault()
+      goBackToRollout()
+    }
+    window.addEventListener("keydown", onKeyCapture, true)
+    window.addEventListener("keydown", onKey)
+    return () => {
+      window.removeEventListener("keydown", onKeyCapture, true)
+      window.removeEventListener("keydown", onKey)
+    }
+  }, [goBackToRollout])
 
   const famA = qA.data
   const famB = qB.data
@@ -286,15 +372,15 @@ export function WorldCompare({
     return [...new Set([...Object.keys(famA.workspace.final_files), ...Object.keys(famB.workspace.final_files)])].sort()
   }, [famA, famB])
 
-  const activePath = selectedPath && allPaths.includes(selectedPath) ? selectedPath : (allPaths[0] ?? null)
+  const activePath = search.file && allPaths.includes(search.file) ? search.file : (allPaths[0] ?? null)
   // Default to readable prose when comparing new files or manuscript drafts; diff for edited notes/outlines.
-  const defaultFileMode: FileMode =
+  const defaultFileMode: CompareFileMode =
     activePath &&
     (activePath.startsWith("manuscript/") ||
       (!famA?.workspace?.initial_files[activePath] && !famB?.workspace?.initial_files[activePath]))
       ? "read"
       : "diff"
-  const fileMode = userFileMode ?? defaultFileMode
+  const fileMode: CompareFileMode = search.mode ?? defaultFileMode
 
   const statsA = episodeA && famA ? compactRolloutChip(episodeA, famA) : null
   const statsB = episodeB && famB ? compactRolloutChip(episodeB, famB) : null
@@ -314,7 +400,7 @@ export function WorldCompare({
   )
 
   const showActorLens = roleplaySituation && allActors.length > 1
-  const activeActorLens = actorLens && allActors.includes(actorLens) ? actorLens : undefined
+  const activeActorLens = search.actor && allActors.includes(search.actor) ? search.actor : undefined
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-hidden bg-background">
@@ -329,13 +415,18 @@ export function WorldCompare({
             <span className="shrink-0 text-xs text-muted-foreground">Compare</span>
 
             <div className="flex min-w-0 flex-wrap items-center gap-1">
-              <Select value={epA} onValueChange={(next) => setPair(next, epB)}>
+              <Select value={epA} onValueChange={(next) => updateCompare({ ep: next })}>
                 <SelectTrigger size="sm" className="h-7 w-auto max-w-full font-mono text-xs" aria-label="Left rollout A">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {siblings.map((r) => (
-                    <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
+                    <SelectItem
+                      key={r.ep_id}
+                      value={r.ep_id}
+                      disabled={r.ep_id === epB}
+                      className="font-mono text-xs"
+                    >
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
                         <span>A: {rolloutName(situation, r.ep_id, { withModel: true })}</span>
@@ -350,19 +441,24 @@ export function WorldCompare({
                 variant="ghost"
                 size="icon-xs"
                 className="size-7"
-                onClick={() => setPair(epB, epA)}
+                onClick={() => updateCompare({ ep: epB, compare: epA }, { replace: true })}
                 aria-label="Swap rollouts A and B"
               >
                 <ArrowLeftRight className="size-3.5" />
               </Button>
 
-              <Select value={epB} onValueChange={(next) => setPair(epA, next)}>
+              <Select value={epB} onValueChange={(next) => updateCompare({ compare: next })}>
                 <SelectTrigger size="sm" className="h-7 w-auto max-w-full font-mono text-xs" aria-label="Right rollout B">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {siblings.map((r) => (
-                    <SelectItem key={r.ep_id} value={r.ep_id} className="font-mono text-xs">
+                    <SelectItem
+                      key={r.ep_id}
+                      value={r.ep_id}
+                      disabled={r.ep_id === epA}
+                      className="font-mono text-xs"
+                    >
                       <span className="flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${statusDotClass(r.status)}`} />
                         <span>B: {rolloutName(situation, r.ep_id, { withModel: true })}</span>
@@ -380,19 +476,27 @@ export function WorldCompare({
             <Link
               to={FROM}
               params={{ world: worldName }}
-              search={(prev) => ({ judges: prev.judges, ep: epA })}
+              search={rolloutSearch({ ep: backEp, judges })}
             >
               <ArrowLeft className="size-3" />
-              Back to {labelA}
+              Back to {backLabel}
             </Link>
           </Button>
         }
       />
 
       {qA.error || qB.error ? (
-        <div className="p-6 text-sm text-destructive">
-          {String((qA.error ?? qB.error)?.message)}
-        </div>
+        <SelectionError
+          title="Rollout not found"
+          detail={String((qA.error ?? qB.error)?.message)}
+          onBack={() =>
+            void navigate({
+              to: FROM,
+              params: { world: worldName },
+              search: overviewSearch(judges),
+            })
+          }
+        />
       ) : qA.isPending || qB.isPending || !famA || !famB || !episodeA || !episodeB ? (
         <div className="grid flex-1 grid-cols-2 gap-4 p-5">
           <Skeleton className="h-full" />
@@ -401,7 +505,7 @@ export function WorldCompare({
       ) : (
         <Tabs
           value={tab}
-          onValueChange={(v) => setUserTab(v as "kb" | "conversation" | "judging")}
+          onValueChange={(v) => updateCompare({ tab: v as CompareTab })}
           className="flex min-h-0 flex-1 flex-col gap-0"
         >
           {/* Compact 1-line mode bar */}
@@ -428,7 +532,7 @@ export function WorldCompare({
                     label="Compare file"
                     files={allPaths.map((path) => ({ path }))}
                     activePath={activePath}
-                    onSelect={setSelectedPath}
+                    onSelect={(path) => updateCompare({ file: path })}
                     metadata={({ path }) => {
                       const left = famA.workspace?.final_files[path]
                       const right = famB.workspace?.final_files[path]
@@ -441,7 +545,7 @@ export function WorldCompare({
                     size="sm"
                     spacing={0}
                     value={fileMode}
-                    onValueChange={(v) => v && setUserFileMode(v as FileMode)}
+                    onValueChange={(v) => v && updateCompare({ mode: v as CompareFileMode })}
                     aria-label="Compare file view"
                   >
                     <ToggleGroupItem value="diff" className="h-7 px-2 text-xs">
@@ -469,7 +573,7 @@ export function WorldCompare({
                       </Tooltip>
                       <Select
                         value={activeActorLens ?? "__all__"}
-                        onValueChange={(v) => setActorLens(v === "__all__" ? undefined : v)}
+                        onValueChange={(v) => updateCompare({ actor: v === "__all__" ? undefined : v })}
                       >
                         <SelectTrigger
                           size="sm"
@@ -555,9 +659,7 @@ export function WorldCompare({
                   <JudgeProfilePicker
                     profile={famA.profile}
                     profiles={compareProfiles}
-                    onSelect={(p) =>
-                      void navigate({ to: FROM, params: { world: worldName }, search: (prev) => ({ ...prev, judges: p }) })
-                    }
+                    onSelect={(p) => updateCompare({ judges: p })}
                   />
                 </div>
               )}
@@ -594,11 +696,8 @@ export function WorldCompare({
                           episode={ep}
                           highlightedFindingId={null}
                           highlightedRubric={highlightedRubric}
-                          onJumpToTurn={() => setUserTab("conversation")}
-                          onSelectFile={(path) => {
-                            setSelectedPath(path)
-                            setUserTab("kb")
-                          }}
+                          onJumpToTurn={() => updateCompare({ tab: "conversation" })}
+                          onSelectFile={(path) => updateCompare({ tab: "kb", file: path })}
                         />
                       )}
                     </div>
