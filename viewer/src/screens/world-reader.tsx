@@ -60,18 +60,20 @@ import {
 import { WorkspacePanel } from "@/screens/world/workspace-panel"
 import { rolloutWorkspaceFiles, WorkspaceView, type WorkspaceViewMode } from "@/screens/world/workspace-view"
 import { WorldSwitcher } from "@/screens/world/world-switcher"
-import { WorldTopBar } from "@/screens/world/world-topbar"
+import { SelectionError, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 
 export function WorldReader({
   worldName,
   world,
+  worldError,
   search,
   judges,
 }: {
   worldName: string
   world?: World
+  worldError?: Error
   search: WorldStateSearch | WorldRolloutSearch
   judges?: string
 }) {
@@ -121,12 +123,13 @@ export function WorldReader({
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("run")
   const [selectedCallIdx, setSelectedCallIdx] = useState<number | null>(null)
 
-  // Reset per-rollout ephemeral state when switching rollouts.
+  // Reset per-selection ephemeral state when switching selection kind or rollout.
   useEffect(() => {
     setTurnStep(null)
     setSelectedCallIdx(null)
     setHighlightQuote(null)
-  }, [search.ep])
+    setDetailsOpen(false)
+  }, [selection.kind, search.ep])
 
   const split = useDefaultLayout({
     id: stacked ? "reader-split-stacked" : "reader-split",
@@ -553,12 +556,19 @@ export function WorldReader({
     ].filter((v): v is string => Boolean(v))
   })()
 
+  const selectionError =
+    selection.kind === "state" && world && timeline && !activeStateSection
+      ? { title: "State not found", detail: selection.stateId }
+      : selection.kind === "rollout" && rolloutQ.error
+        ? { title: "Rollout not found", detail: rolloutQ.error.message }
+        : worldError
+          ? { title: "Could not load world", detail: worldError.message }
+          : null
+
   // Primary left pane (62%)
-  const writingPane =
+  const writingPane = selectionError ? null :
     selection.kind === "rollout" ? (
-      rolloutQ.error ? (
-        <div className="p-6 text-sm text-destructive">{String(rolloutQ.error.message)}</div>
-      ) : rolloutQ.isPending || !family || !episode ? (
+      rolloutQ.isPending || !family || !episode ? (
         <div className="p-4">
           <Skeleton className="h-96 w-full" />
         </div>
@@ -620,11 +630,9 @@ export function WorldReader({
     )
 
   // Secondary right pane (38%)
-  const sidePane =
+  const sidePane = selectionError ? null :
     selection.kind === "rollout" ? (
-      rolloutQ.error ? (
-        <div className="p-6 text-sm text-destructive">{String(rolloutQ.error.message)}</div>
-      ) : rolloutQ.isPending || !family || !episode ? (
+      rolloutQ.isPending || !family || !episode ? (
         <div className="p-4">
           <Skeleton className="h-96 w-full" />
         </div>
@@ -843,7 +851,13 @@ export function WorldReader({
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {fullscreen === "writing" ? (
+        {selectionError ? (
+          <SelectionError
+            title={selectionError.title}
+            detail={selectionError.detail}
+            onBack={goOverview}
+          />
+        ) : fullscreen === "writing" ? (
           <>
             <div className="min-h-0 min-w-0 flex-1">{writingPane}</div>
             <button

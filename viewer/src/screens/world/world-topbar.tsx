@@ -1,7 +1,8 @@
 import { Link } from "@tanstack/react-router"
-import { ArrowLeft } from "lucide-react"
+import { AlertCircle, ArrowLeft } from "lucide-react"
 import type { ReactNode } from "react"
 
+import { Button } from "@/components/ui/button"
 import { overviewSearch } from "@/router"
 
 /** Breadcrumbs and controls scoped to the current world or rollout. */
@@ -24,5 +25,37 @@ export function BackToWorld({ world }: { world: string }) {
       <ArrowLeft className="size-3.5 text-muted-foreground" aria-hidden="true" />
       {world}
     </Link>
+  )
+}
+
+/** Full-width error card when a ?state= or ?ep= URL names nothing loadable. */
+export function SelectionError({
+  title,
+  detail,
+  onBack,
+}: {
+  title: string
+  detail: string
+  onBack: () => void
+}) {
+  return (
+    <div className="flex flex-1 items-start justify-center overflow-y-auto p-6">
+      <div
+        role="alert"
+        className="w-full max-w-lg space-y-3 rounded-lg border border-destructive/35 bg-card p-5"
+      >
+        <div className="flex items-start gap-2.5">
+          <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+          <div className="min-w-0 space-y-1">
+            <h1 className="text-sm font-semibold text-foreground">{title}</h1>
+            <p className="break-all font-mono text-xs text-muted-foreground">{detail}</p>
+          </div>
+        </div>
+        <Button variant="outline" size="sm" className="h-7 gap-1.5 px-2.5 text-xs" onClick={onBack}>
+          <ArrowLeft className="size-3.5" aria-hidden="true" />
+          Back to overview
+        </Button>
+      </div>
+    </div>
   )
 }

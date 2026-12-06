@@ -30,6 +30,7 @@ import {
 import { fmt } from "@/lib/view"
 import {
   compareSearch,
+  overviewSearch,
   rolloutSearch,
   type CompareFileMode,
   type CompareTab,
@@ -53,7 +54,7 @@ import {
   statusDotClass,
   statusLabel,
 } from "@/screens/world/utils"
-import { BackToWorld, WorldTopBar } from "@/screens/world/world-topbar"
+import { BackToWorld, SelectionError, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
 
@@ -485,9 +486,17 @@ export function WorldCompare({
       />
 
       {qA.error || qB.error ? (
-        <div className="p-6 text-sm text-destructive">
-          {String((qA.error ?? qB.error)?.message)}
-        </div>
+        <SelectionError
+          title="Rollout not found"
+          detail={String((qA.error ?? qB.error)?.message)}
+          onBack={() =>
+            void navigate({
+              to: FROM,
+              params: { world: worldName },
+              search: overviewSearch(judges),
+            })
+          }
+        />
       ) : qA.isPending || qB.isPending || !famA || !famB || !episodeA || !episodeB ? (
         <div className="grid flex-1 grid-cols-2 gap-4 p-5">
           <Skeleton className="h-full" />
