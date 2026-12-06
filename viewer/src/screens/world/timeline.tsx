@@ -4,12 +4,12 @@ import {
   FilePenLine,
   LockKeyhole,
 } from "lucide-react"
-import { useMemo } from "react"
+import { Fragment, useMemo, type ReactNode } from "react"
 
 import { ThinkingTrace } from "@/components/thinking-trace"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import type { Call, Episode, EventView, Judgment, ToolCall, Turn, WorldFamily } from "@/lib/api"
+import type { Call, Episode, EventView, Judgment, ProposeDraft, ToolCall, Turn, WorldFamily } from "@/lib/api"
 import { readable, toolLabel } from "@/lib/view"
 import { MarkdownView } from "@/screens/world/markdown-view"
 import {
@@ -163,6 +163,12 @@ export function TrajectoryTimeline({
     return map
   }, [episode.judgments])
 
+  // A Task Maker run: which draft each turn wrote, and what became of it.
+  const draftsByTurn = useMemo(
+    () => new Map((family.propose?.slots ?? []).flatMap((slot) => slot.attempts.map((a) => [a.turn_idx, a] as const))),
+    [family.propose],
+  )
+
   const allCalls = episode.turns.flatMap((t) => t.calls)
   const inTok = allCalls.reduce((n, c) => n + (c.usage?.input_tokens ?? 0), 0)
   const outTok = allCalls.reduce((n, c) => n + (c.usage?.output_tokens ?? 0), 0)
@@ -200,7 +206,8 @@ export function TrajectoryTimeline({
       {!compact && (
         <p className="text-xs text-muted-foreground tabular-nums">
           {[
-            family.world_meta?.endpoint && `Model under test: ${family.world_meta.endpoint}`,
+            family.world_meta?.endpoint &&
+              `${family.propose ? "Model" : "Model under test"}: ${family.world_meta.endpoint}`,
             `${allCalls.length} calls`, `${formatTokens(inTok)} in / ${formatTokens(outTok)} out tokens`]
             .filter(Boolean)
             .join(" · ")}
@@ -232,9 +239,18 @@ export function TrajectoryTimeline({
                     (f) => (f.actor ?? item.actor) === item.actor,
                   )
                 : []
+            const draft = item.turnIdx !== null ? draftsByTurn.get(item.turnIdx) : undefined
+            const brief = family.propose ? item.turn?.message?.trim() : undefined
             return (
+              <Fragment key={item.id}>
+              {brief && (
+                <li className="space-y-1.5 py-4">
+                  <p className="text-sm font-semibold text-foreground">Brief</p>
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap text-muted-foreground">{brief}</p>
+                </li>
+              )}
               <ActorTurnMessage
-                key={item.id}
+                footer={draft && <DraftVerdict draft={draft} />}
                 actor={item.actor}
                 turnIdx={item.turnIdx}
                 turn={item.turn}
@@ -248,6 +264,7 @@ export function TrajectoryTimeline({
                 onInspectCall={onInspectCall}
                 onSelectFinding={onSelectFinding}
               />
+              </Fragment>
             )
           })}
         </ol>
@@ -335,6 +352,7 @@ function ActorTurnMessage({
   actorLens,
   showThinking,
   findings,
+  footer,
   onSelectFile,
   onInspectCall,
   onSelectFinding,
@@ -348,6 +366,7 @@ function ActorTurnMessage({
   actorLens?: string
   showThinking: boolean
   findings: Judgment[]
+  footer?: ReactNode
   onSelectFile?: (path: string) => void
   onInspectCall?: (callIdx: number) => void
   onSelectFinding?: (findingId: string) => void
@@ -597,6 +616,24 @@ function ActorTurnMessage({
           {summary.editedPaths.length > 0 ? "Updated files with no spoken reply." : "No reply recorded."}
         </p>
       )}
+      {footer}
     </li>
+  )
+}
+
+function DraftVerdict({ draft }: { draft: ProposeDraft }) {
+  const kept = draft.verdict === "kept"
+  const check = draft.plausibility
+  return (
+    <p className={`text-sm ${kept ? "text-foreground" : "text-destructive"}`}>
+      <span className="font-medium">{kept ? `Kept as ${draft.task_id}` : "Dropped"}</span>
+      {!kept && draft.reason && `: ${draft.reason}`}
+      {kept && check && check.issue === "none" && (
+        <span className="text-muted-foreground"> · plausibility check: {check.reason}</span>
+      )}
+      {!kept && check && check.issue !== "none" && (
+        <span className="text-muted-foreground"> ({check.issue})</span>
+      )}
+    </p>
   )
 }

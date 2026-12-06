@@ -444,7 +444,9 @@ export function WorldReader({
         ? `${activeRolloutItem.situationLabel} · rollout ${activeRolloutItem.index}${
             timelineHidden ? ` of ${activeRolloutItem.total}` : ""
           }`
-        : "Rollout"
+        : family?.propose
+          ? (family.title ?? "Task Maker run")
+          : "Rollout"
       : (activeStateSection?.label ?? "State")
 
   const activeFacts = (() => {

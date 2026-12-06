@@ -83,6 +83,15 @@ export function SituationSetup({
         </div>
         {sit.title && <h3 className="text-sm font-semibold text-foreground">{sit.title}</h3>}
         {cast && <p className="text-muted-foreground">{cast}</p>}
+        {sit.proposed_by && (
+          <button
+            type="button"
+            onClick={() => onSelectRollout(sit.proposed_by!)}
+            className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          >
+            Proposed by the Task Maker · open its run →
+          </button>
+        )}
         {entry.rollouts.length > 0 ? (
           <div className="flex flex-wrap gap-1 pt-1">
             {entry.rollouts.map((r) => (

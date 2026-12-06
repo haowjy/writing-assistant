@@ -217,7 +217,8 @@ def _digest(ep: Episode) -> _Rollout:
     build = ep.meta.get("task_kind") == "build_world" and ep.status == "completed"
     return _Rollout(_rollout_summary(ep), ep.seg, ep.parent[0] if ep.parent else None,
                     ep.rollout_of[0] if ep.rollout_of else None, ep.group,
-                    {k: ep.meta.get(k) for k in ("group_size", "round", "endpoint", "model", "run", "cast")},
+                    {k: ep.meta.get(k) for k in ("group_size", "round", "endpoint", "model", "run", "cast",
+                                                  "task_kind", "kept", "dropped")},
                     len(ep.files), build, opening_title(public_files(ep)) if build else None)
 
 
@@ -624,7 +625,7 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             "rubrics": listed_rubrics(SUITES[sit.suite], sit) if sit.suite in SUITES else [],
             # What the Task Maker set up, under the payload's own names; hand-written situations have none.
             **{k: payload.get(k) for k in ("opening", "script", "request_met", "reference_notes", "pen_scope",
-                                           "deterministic_checks", "secret", "seed", "tags")},
+                                           "deterministic_checks", "secret", "seed", "tags", "proposed_by")},
             "files": sorted(sit.files),
             "groups": groups,
         })
@@ -662,6 +663,12 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             return seg_to_id[parent_seg[pid]]
         return pid if pid in seen_states else None
 
+    # Task Maker runs, by the state they proposed situations at.
+    proposals: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for name, r in rollouts.items():
+        if r.meta["task_kind"] == "propose" and (at := seg_to_id.get(r.parent)):
+            proposals[at].append({"ep_id": name, "kept": r.meta["kept"], "dropped": r.meta["dropped"],
+                                  "model": r.meta["model"] or r.meta["endpoint"]})
     states = []
     depth_of: dict[str, int] = {}
     for sid in state_ids:
@@ -676,6 +683,7 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             "depth": depth,
             "files_count": len(start.files) if start else rollout.files,
             "situations": sits_by_state.get(sid, []),
+            "proposals": proposals.get(sid, []),
             "endpoint": start.meta.get("endpoint") if start else rollout.meta["endpoint"],
             "status": rollout.summary["status"] if rollout else None,
             "rollout_of": (start.rollout_of[0] if start.rollout_of else None) if start else rollout.rollout_of,
@@ -796,6 +804,8 @@ def world_episode(world: World, ep_id: str, asked: str | None) -> dict[str, Any]
         "description": payload.get("description"),
         "request": payload.get("request"),
         "episodes": [_episode_view(ep, score, judgments)],
+        # A Task Maker run's drafts and their verdicts; absent on rollouts.
+        "propose": ep.state.get("propose"),
         "profile": profile,
         "profiles": world.profiles(),
         "rubrics": rubrics,

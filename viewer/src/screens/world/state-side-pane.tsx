@@ -155,6 +155,23 @@ export function StateSidePane({
           <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
         ) : (
           <div className="space-y-2">
+            {section.state.proposals.map((run) => (
+              <button
+                key={run.ep_id}
+                type="button"
+                onClick={() => onSelectRollout(run.ep_id)}
+                className="flex w-full items-center justify-between gap-2 rounded-md border bg-muted/35 px-3 py-2 text-left text-xs transition-colors hover:bg-muted"
+              >
+                <span>
+                  Proposed by <strong className="font-semibold text-foreground">Task Maker</strong>
+                  <span className="text-muted-foreground">
+                    {" "}
+                    · {run.kept} kept · {run.dropped} dropped
+                  </span>
+                </span>
+                <span className="text-muted-foreground">Open run →</span>
+              </button>
+            ))}
             {section.situations.map((s) => (
               <SituationCard key={s.situation.name} entry={s} onOpen={() => setOpenName(s.situation.name)} />
             ))}

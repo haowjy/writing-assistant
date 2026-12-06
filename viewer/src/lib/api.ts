@@ -207,6 +207,8 @@ export type WorldSituation = {
   secret?: { path: string; quote: string } | null
   seed?: Record<string, unknown> | null
   tags?: string[] | null
+  /** the Task Maker run that proposed it */
+  proposed_by?: string | null
   files: string[]
   groups: WorldGroup[]
 }
@@ -224,6 +226,8 @@ export type WorldState = {
   depth: number
   files_count: number
   situations: string[]
+  /** Task Maker runs that proposed situations at this state */
+  proposals: { ep_id: string; kept: number; dropped: number; model: string | null }[]
   endpoint: string | null
   status: string | null
   rollout_of: string | null
@@ -332,8 +336,28 @@ export type WorldEpisodeMeta = {
   temperature: number | null
 }
 
+export type ProposeDraft = {
+  attempt: number
+  turn_idx: number
+  verdict: "kept" | "dropped"
+  task_id: string | null
+  title: string | null
+  reason: string | null
+  plausibility: { issue: string; reason: string } | null
+}
+
+/** A Task Maker run: each slot it filled, with every draft it wrote for it. */
+export type ProposeRun = {
+  position: string
+  kept: number
+  dropped: number
+  slots: { slot_index: number; slot: string | null; reused: boolean; kind: string; seed: Record<string, unknown> | null; task_id: string | null; attempts: ProposeDraft[] }[]
+}
+
 export type WorldFamily = {
   task_id: string
+  /** set only on a Task Maker run */
+  propose?: ProposeRun | null
   kind: string
   title: string | null
   description: string | null
