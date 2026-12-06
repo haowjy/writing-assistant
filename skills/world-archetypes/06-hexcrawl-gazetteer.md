@@ -1,4 +1,4 @@
-<!-- author-hint: This is prep for a hexcrawl campaign: keyed hexes, a rumor table where some of it's true and some isn't, and factions on the move. -->
+<!-- author-hint: This is prep for a hexcrawl campaign: keyed hexes, a rumor table where some of it's true and some isn't, factions on the move, and the first session's opening written out in full. -->
 # Workspace: hexcrawl gazetteer
 
 A tabletop sandbox. Geography is the index: each entry is a map coordinate, and secrets are
@@ -29,4 +29,5 @@ sessions/
 
 A home hex and three or four neighbours keyed in full, a rumor table that mixes true and
 false, two factions with clocks, a short background, and the first session's opening
-written as prose (arrival, a person, a choice).
+written out in full as read-aloud prose of 500 words or more (arrival, a person, a choice),
+not a list of beats.

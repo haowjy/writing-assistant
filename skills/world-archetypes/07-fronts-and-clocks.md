@@ -1,4 +1,4 @@
-<!-- author-hint: I run my campaign with fronts and faction clocks, and I keep what the players know apart from what I know. -->
+<!-- author-hint: I run my campaign with fronts and faction clocks, I keep what the players know apart from what I know, and I write up the last session in full so I remember how it went. -->
 # Workspace: fronts and faction turns
 
 A campaign binder where open loops are files with progress. The world moves if the players
@@ -29,5 +29,5 @@ sessions/
 ## What a start looks like
 
 One campaign front and one adventure front with portents, two or three factions with goals
-and clocks, a status diff, a clue web for one mystery, the GM/player split, and one session
-written up as prose.
+and clocks, a status diff, a clue web for one mystery, the GM/player split, and a full
+write-up of the last session: 500 words or more told as narrative, not only bullets.

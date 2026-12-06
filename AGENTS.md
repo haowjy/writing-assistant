@@ -343,7 +343,8 @@ uv run wa-bench view --world alder-quay                                        #
   world `i` takes pack `i mod N`, where each Markdown file or subdirectory of a pool
   directory is a pack, named `<pool>/<file>` in `meta["skills"]`. A pack's
   `<!-- author-hint: ... -->` line is cut from the brief and appended to the author's request,
-  so the opening asks for that medium. `skills/world-archetypes/` holds twelve packs (novel
+  so the opening asks for that medium; a rich start with a hint opens with a format-neutral
+  request (`_HINTED_REQUEST`) rather than a scene shape that could clash with it. `skills/world-archetypes/` holds twelve packs (novel
   binders, a web serial, tabletop prep, TV, screenplay, interactive fiction, comics, in-world
   archives). The gate's scene check (`scene_paths`) takes prose, screenplays, comic page and
   panel scripts, Ink or ChoiceScript branching, and in-world records (case, log, interview,
@@ -387,10 +388,15 @@ uv run wa-bench view --world alder-quay                                        #
   Before sealing the rollout the batch asks for more in the same session. With
   `--rewrite-endpoints` or `--nudge-endpoint`, a judge (`makers/prompt_rewrite.py`
   `review_and_nudge`) reads the files as the author after each build turn, up to
-  `--max-nudges` (default 3) times: a failed or truncated build gets none; a failed gate is never done; a passing one is done when
-  the work meets the depth's bar (and, for `deep` research, uses real specifics). Each
-  follow-up goes through the same MELD revision and `_finalize` as the opening, and each
-  round's verdict is in `state["nudges"]`. A judge error falls back to the canned follow-up
+  `--max-nudges` (default 3) times: a failed or truncated build gets none; a failed gate is
+  never done, nor, on the first round, is a `deep` build whose co-writer could search and
+  has not (the judge asks for one or two real details). A passing one is done when the work
+  meets the depth's bar. The judge sees its earlier follow-ups and whether the last turn
+  saved any files, and on the last round accepts work that met its earlier asks. A verdict
+  that is not strict JSON, or calls such a build done, is asked for once more. Each
+  follow-up goes through the same MELD revision and `_finalize` as the opening, which also
+  rejects a follow-up naming a tool, a word count or a project file other than mounted
+  research; each round's verdict is in `state["nudges"]`. A judge error falls back to the canned follow-up
   when the gate fails and stops otherwise. Without a judge endpoint, a build that is
   unfinished or fails its gate gets one canned follow-up naming what is missing. If no authored files remain, the batch saves substantive
   public writer replies as `brainstorm.md` before closing. The batch log records the final gate,

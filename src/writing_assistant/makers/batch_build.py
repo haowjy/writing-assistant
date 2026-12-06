@@ -436,17 +436,16 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
     root, task = idea_start(world, seed=seed, split=split, mode=mode, inspirations=inspirations, depth=depth)
     if saved is None:
         prime = root.meta["prime"]
-        request = task.payload["request"]
         # With nothing pre-fetched the World Maker still has its own search tools; only a research
-        # start, which asks about mounted notes, needs another request.
+        # start, which asks about mounted notes, becomes rich.
         root.files = await asyncio.to_thread(_research_notes, search, prime, research_level)
         root.file_revs = dict.fromkeys(root.files, 1)
+        if depth == "research" and not root.files:
+            depth = "rich"
+            root.meta["init_depth"] = depth
+        request = fallback_request(prime, depth, hinted=bool(habit))
         if root.files:
             request += " I've saved a few research notes in the project already."
-        elif depth == "research":
-            depth = "rich"
-            request = fallback_request(prime, depth)
-            root.meta["init_depth"] = depth
         if habit:  # how the author works, for the rewrite to keep as source material
             request += f" {habit}"
         request, rewrite_stamp = await rewrite(prime, depth, root.files, request)

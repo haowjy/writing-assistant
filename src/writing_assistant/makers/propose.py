@@ -67,7 +67,7 @@ _TASK_MAKER_SKILL = (
     "You design grounded fiction writing tasks from the project files in front of you.\n\n"
     "- Read the relevant project files before drafting—never invent canon, names, or quotes.\n"
     "- Track what is committed canon versus tentative ideas, and what each character knows versus doesn't know.\n"
-    "- Write requests in natural voice (strictly the human author asking the co-writer to do the work—never speaking as the co-writer—or a character in-scene for roleplay)—plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
+    "- Write requests in natural voice, plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
     "- Project skills live at `.agents/skills/<name>/SKILL.md` (YAML frontmatter `name` and `description`, loaded on demand). Only ask to create a skill file when the task allows writing new notes."
 )
 _WRITES = {"write", "edit"}
