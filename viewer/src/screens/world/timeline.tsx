@@ -613,7 +613,6 @@ function DraftVerdict({ draft }: { draft: ProposeDraft }) {
   return (
     <p className={`text-sm ${kept ? "text-foreground" : "text-destructive"}`}>
       <span className="font-medium">{kept ? "Kept" : "Dropped"}</span>
-      {draft.title && ` · ${draft.title}`}
       {!kept && draft.reason && `: ${draft.reason}`}
       {kept && check && check.issue === "none" && (
         <span className="text-muted-foreground"> · {check.reason}</span>

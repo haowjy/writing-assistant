@@ -134,12 +134,11 @@ function Draft({
         <div className="min-w-0">
           {kept && onOpenSituation ? (
             <button type="button" onClick={onOpenSituation} className="text-left font-medium text-foreground hover:underline">
-              {keptLabel} · {draft.title}
+              {keptLabel}
             </button>
           ) : (
-            <span className="font-medium text-foreground">{draft.title}</span>
+            <span className="text-destructive">{draft.reason || "Dropped"}</span>
           )}
-          {!kept && draft.reason && <p className="text-destructive">{draft.reason}</p>}
         </div>
       </div>
       <div className="space-y-0.5 pl-5 text-muted-foreground">

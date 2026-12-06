@@ -59,6 +59,13 @@ export function situationActorName(sit: Pick<WorldSituation, "actors_info" | "ac
   return sit.actors_info.find((a) => a.id === id)?.name || actorName(id, sit.actor_names)
 }
 
+/** The file a situation asks the writer to change, when its payload names one. */
+export function situationTarget(sit: Pick<WorldSituation, "pen_scope" | "seed">): string | null {
+  const bind = sit.seed?.bind as { target_paths?: string[] } | undefined
+  const path = sit.pen_scope?.path ?? bind?.target_paths?.[0]
+  return path ? basename(path) : null
+}
+
 /** Who speaks first and who the model plays: "Tom Rook → Mara Sen, Iona Vale (model)". */
 export function situationCastLine(
   sit: Pick<WorldSituation, "actors_info" | "actor_names" | "opening">,

@@ -17,7 +17,7 @@ import type {
   TimelineStateSection,
   WorldTimelineModel,
 } from "@/screens/world/timeline-model"
-import { situationShortName, taskKindShort } from "@/screens/world/utils"
+import { situationShortName, situationTarget, taskKindShort } from "@/screens/world/utils"
 
 /** A state's short mark: its place in the world, 0 for the initial state. */
 function StateMark({ section }: { section: TimelineStateSection }) {
@@ -112,9 +112,12 @@ export function WorldPath({
                   >
                     <span className="w-6 shrink-0 font-semibold">{situationShortName(sit.situation, world)}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block">{taskKindShort(sit.situation.kind)}</span>
-                      {sit.situation.title && (
-                        <span className="block truncate text-muted-foreground">{sit.situation.title}</span>
+                      <span className="block">
+                        {taskKindShort(sit.situation.kind)}
+                        {situationTarget(sit.situation) && ` → ${situationTarget(sit.situation)}`}
+                      </span>
+                      {sit.situation.request && (
+                        <span className="block truncate text-muted-foreground">{sit.situation.request}</span>
                       )}
                     </span>
                     <span className="shrink-0 text-muted-foreground tabular-nums">

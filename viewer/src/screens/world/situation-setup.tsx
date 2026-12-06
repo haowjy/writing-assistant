@@ -6,7 +6,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { WorldSituation } from "@/lib/api"
 import { readable } from "@/lib/view"
 import type { TimelineSituationEntry } from "@/screens/world/timeline-model"
-import { situationActorName as nameOf, situationCastLine, taskKindShort } from "@/screens/world/utils"
+import { situationActorName as nameOf, situationCastLine, situationTarget, taskKindShort } from "@/screens/world/utils"
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -69,6 +69,7 @@ export function SituationSetup({
 }) {
   const sit = entry.situation
   const cast = situationCastLine(sit)
+  const target = situationTarget(sit)
   const checks = Object.entries(sit.deterministic_checks ?? {}).filter(([, v]) => v.length > 0)
   const seed = SEED_KEYS.flatMap((k) => {
     const v = sit.seed?.[k]
@@ -91,10 +92,10 @@ export function SituationSetup({
           <span className="whitespace-nowrap font-semibold text-foreground">{entry.label}</span>
           <span className="text-muted-foreground">
             {taskKindShort(sit.kind)}
+            {target && ` → ${target}`}
             {sit.max_turns ? ` · up to ${sit.max_turns} turns` : ""}
           </span>
         </div>
-        {sit.title && <h3 className="text-sm font-semibold text-foreground">{sit.title}</h3>}
         {cast && <p className="text-muted-foreground">{cast}</p>}
         {sit.proposed_by && (
           <button

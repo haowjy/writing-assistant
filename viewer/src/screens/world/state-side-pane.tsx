@@ -11,11 +11,12 @@ import type { WorldSideTab } from "@/router"
 import type { TimelineSituationEntry, TimelineStateSection } from "@/screens/world/timeline-model"
 import { ProposeRunView } from "@/screens/world/propose-run"
 import { SituationSetup } from "@/screens/world/situation-setup"
-import { situationBrief, situationCastLine, taskKindShort } from "@/screens/world/utils"
+import { situationBrief, situationCastLine, situationTarget, taskKindShort } from "@/screens/world/utils"
 
 function SituationCard({ entry, onOpen }: { entry: TimelineSituationEntry; onOpen: () => void }) {
   const sit = entry.situation
   const cast = situationCastLine(sit)
+  const target = situationTarget(sit)
   const brief = situationBrief(sit)
   const n = entry.rollouts.length
   return (
@@ -31,12 +32,12 @@ function SituationCard({ entry, onOpen }: { entry: TimelineSituationEntry; onOpe
         ) : (
           <span className="whitespace-nowrap text-muted-foreground">
             {taskKindShort(sit.kind)}
+            {target && ` → ${target}`}
             {n > 0 && ` · ${n} ${n === 1 ? "rollout" : "rollouts"}`}
           </span>
         )}
       </div>
       {entry.buildError && <p className="font-mono text-xs text-destructive">{entry.buildError}</p>}
-      {sit.title && <p className="font-medium text-foreground">{sit.title}</p>}
       {cast && <p className="text-muted-foreground">{cast}</p>}
       {brief && <p className="line-clamp-2 text-muted-foreground">{brief}</p>}
     </button>
