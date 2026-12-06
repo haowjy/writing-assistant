@@ -9,6 +9,7 @@ import math
 import random
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from writing_assistant.episode import Episode
@@ -340,6 +341,13 @@ def _parse_verdict(raw: str) -> tuple[bool, str, str]:
     return done, str(verdict.get("reason") or ""), message or ""
 
 
+def _repeats_prior(message: str, prior: Sequence[str]) -> bool:
+    norm = " ".join(message.casefold().split())
+    return bool(norm) and any(
+        SequenceMatcher(None, norm, " ".join(p.casefold().split())).ratio() >= 0.80 for p in prior
+    )
+
+
 async def review_and_nudge(
     client: LLMClient, endpoint: str, ep: Episode, gate: WorldGate, *, depth: str, research_level: str,
     style: UserStyle, nudge_round: int, max_nudges: int, meld_best_of: int = 1,
@@ -400,10 +408,18 @@ async def review_and_nudge(
         except (ValueError, KeyError):
             retry = "Reply with the JSON object only."
         else:
-            if not must_continue or (not done and message.strip()):
+            repeated = not done and _repeats_prior(message, asked)
+            if repeated and not must_continue:
+                done, reason, message = True, reason or "repeated earlier follow-up", ""
                 break
-            retry = ("The work is not done yet: set done to false and write your next message asking for "
-                     "what the bar says is missing.")
+            if (not must_continue or (not done and message.strip())) and not repeated:
+                break
+            retry = (
+                "That repeats an earlier follow-up. Ask from a different, more specific angle."
+                if repeated else
+                "The work is not done yet: set done to false and write your next message asking for "
+                "what the bar says is missing."
+            )
         if attempt:
             raise ValueError(f"{endpoint}: did not return a usable review verdict")
         messages = [*messages, {"role": "assistant", "content": raw}, {"role": "user", "content": retry}]

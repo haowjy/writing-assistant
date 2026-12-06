@@ -270,6 +270,7 @@ api_key_env = "NEBIUS_API_KEY"
 local = false
 concurrency = 4
 context_window = 131072
+params = { reasoning_effort = "medium" }
 
 [endpoints."nebius-glm-5.4"]
 kind = "openai"
