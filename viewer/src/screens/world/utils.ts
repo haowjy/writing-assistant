@@ -115,7 +115,7 @@ export function rolloutName(
   return opts?.withModel && hit.modelLabel ? `${base} · ${hit.modelLabel}` : base
 }
 
-/** Short situation label for the horizontal timeline ("Build", "S1", "S2", ...). */
+/** Short situation label for the world path ("Build", "S1", "S2", ...). */
 export function situationShortName(sit: Pick<WorldSituation, "name" | "kind">, world?: World): string {
   if (sit.kind === "build_world") return "Build"
   const full = situationName(sit, world)
@@ -129,15 +129,6 @@ export function taskKindShort(kind: string): string {
   if (kind === "advance_scene") return "advance scene"
   if (kind === "repair_story") return "repair story"
   if (kind === "build_world") return "build world"
-  return readable(kind).toLowerCase()
-}
-
-/** Ultra-compact task kind label for the horizontal timeline. */
-export function taskKindTiny(kind: string): string {
-  if (kind === "roleplay") return "roleplay"
-  if (kind === "advance_scene") return "advance"
-  if (kind === "repair_story") return "repair"
-  if (kind === "build_world") return ""
   return readable(kind).toLowerCase()
 }
 

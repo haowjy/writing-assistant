@@ -1,5 +1,5 @@
 // Shared ordered model of a world's states, situations, and rollouts.
-// Drives the vertical overview, the horizontal timeline, and keyboard flipping so all three
+// Drives the vertical overview, the world path, and keyboard flipping so all three
 // agree on order, numbering, and "!" flags.
 import type { World, WorldGroup, WorldRollout, WorldSituation, WorldState } from "@/lib/api"
 import {

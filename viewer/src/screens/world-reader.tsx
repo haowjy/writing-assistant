@@ -1,4 +1,4 @@
-// World Reader (frames 1–6): top bar, collapsible one-row horizontal timeline,
+// World Reader (frames 1–6): top bar with the world path (state › situation › rollouts),
 // primary writing pane (left, 62%) and side pane (right, 38%).
 // Rollouts that changed files show "What it wrote" on the left and Conversation/Findings on the right.
 // Rollouts that changed no files (e.g. roleplay) show Conversation on the left and Files/Findings on the right.
@@ -26,7 +26,7 @@ import { fmt } from "@/lib/view"
 import type { WorldSearch, WorldSideTab } from "@/router"
 import { rolloutCapabilityScores } from "@/screens/world/capability-scores"
 import { DetailsSidebar, type DetailsTab } from "@/screens/world/details-sidebar"
-import { HorizontalTimeline } from "@/screens/world/horizontal-timeline"
+import { WorldPath } from "@/screens/world/world-path"
 import { KeysDialog } from "@/screens/world/keys-dialog"
 import {
   ConversationPrimaryPane,
@@ -667,7 +667,7 @@ export function WorldReader({
 
             <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
               {world && timeline && (
-                <HorizontalTimeline
+                <WorldPath
                   world={world}
                   model={timeline}
                   selection={selection}
