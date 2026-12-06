@@ -184,6 +184,8 @@ def build_world_report(lib: Library, world: str, judges: str, keys: list[str], w
         played: dict[str, set[str]] = defaultdict(set)  # group -> who played it
         lists: dict[str, list[str]] = {}  # `<situation>@<n>` -> the rubrics its row lists
         for ep in store.episodes():
+            if ep.suite not in SUITES:
+                continue
             suites[ep.suite].add(ep.ep_id)
             if ep.group:
                 played[ep.group].add(f"{ep.meta.get('endpoint')} ({ep.meta.get('model')}), run {ep.meta.get('run')}")

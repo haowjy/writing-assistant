@@ -27,8 +27,9 @@ def inspectable(at: Episode, path: str) -> bool:
     return at.file_readers(path) != []
 
 
-async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, context: str,
-                    existing: dict[str, dict], batch: dict[str, dict], *, seed: int) -> str | None:
+async def assess(client: LLMClient, endpoint: str, at: Episode, row: Task, context: str,
+                 existing: dict[str, dict], batch: dict[str, dict], *, seed: int) -> tuple[str, str]:
+    """Return `(issue, reason)` from the plausibility check (`issue == 'none'` when accepted)."""
     request = row.payload["request"]
     words = _words(f"{row.payload['title']} {request}")
     nearby = []
@@ -63,4 +64,10 @@ async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, co
         f"\n\nOther situations (ID, kind, title, request):\n{json.dumps(related, ensure_ascii=False)}"
     )
     check = result.output
-    return " ".join(check.reason.split()) if check.issue != "none" else None
+    return check.issue, " ".join(check.reason.split())
+
+
+async def rejection(client: LLMClient, endpoint: str, at: Episode, row: Task, context: str,
+                    existing: dict[str, dict], batch: dict[str, dict], *, seed: int) -> str | None:
+    issue, reason = await assess(client, endpoint, at, row, context, existing, batch, seed=seed)
+    return reason if issue != "none" else None

@@ -56,7 +56,7 @@ def to_score(store: Store, profile: str, services: Services, *, rubric: str | No
     listed: dict[str, list[str]] = {}
     suites: set[str] = set()
     for ep_id, (name, source, has) in store.judged(profile).items():
-        if only is not None and ep_id not in only:
+        if name not in SUITES or (only is not None and ep_id not in only):
             continue
         suite = SUITES[name]
         suites.add(name)

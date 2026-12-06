@@ -7,8 +7,9 @@ import difflib
 import random
 import re
 import sys
+import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -16,14 +17,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
-from writing_assistant.episode import Episode, norm_path
+from writing_assistant.episode import CallRecord, Episode, norm_path
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import Task
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, path_blocked, tool_server
-from writing_assistant.gm.plausibility import rejection
+from writing_assistant.gm.plausibility import assess
 from writing_assistant.gm.task_seed import (
     ACTIONS,
     CRAFTS,
@@ -379,11 +380,13 @@ def _load_task_maker_skills(skills: Sequence[Path]) -> tuple[str, dict[str, str]
     return text, resources
 
 
-def _readonly_view(at: Episode) -> tuple[Episode, Callable[[], dict]]:
-    """Build a throwaway read-only view of `at` with ls/read/grep + checkpoint_summary + roll_inspiration."""
-    view = Episode(at.ep_id, at.task_id, at.suite, at.split,
-                   files=at.files.copy(), file_revs=at.file_revs.copy(),
-                   actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary", "roll_inspiration"]})
+def _readonly_view(at: Episode, *, target: Episode | None = None) -> tuple[Episode, Callable[[], dict]]:
+    """Build a read-only view of `at` (or bind to `target`) with ls/read/grep + checkpoint_summary + roll_inspiration."""
+    view = target if target is not None else Episode(
+        at.ep_id, at.task_id, at.suite, at.split,
+        files=at.files.copy(), file_revs=at.file_revs.copy(),
+        actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary", "roll_inspiration"]},
+    )
 
     def checkpoint_summary() -> dict:
         """List files and the last scene's turns and file changes."""
@@ -392,6 +395,67 @@ def _readonly_view(at: Episode) -> tuple[Episode, Callable[[], dict]]:
                 "diffs": diffs({p: v[0] for p, v in files_at(at, 0).items()}, view.files)}
 
     return view, checkpoint_summary
+
+
+def _propose_episode(
+    world: str, at: str, ep: Episode, endpoint: str, model: str, seed: int, count: int,
+    continuation: bool, grown: bool, target_bucket: ContextBucket | None,
+    skills: Sequence[Path], skill_text: str,
+) -> Episode:
+    run_id = f"{world}/propose@{uuid.uuid4().hex[:12]}"
+    return Episode(
+        ep_id=run_id,
+        task_id=run_id,
+        suite="gm",
+        split=ep.split,
+        parent=(ep.seg, 0, 0),
+        files=dict(ep.files),
+        file_revs=dict(ep.file_revs),
+        actors={"task_maker": "gm"},
+        actor_tools={"task_maker": [*READ_TOOLS, "checkpoint_summary", "roll_inspiration"]},
+        state={
+            "system_prompts": {"task_maker": skill_text},
+            "actor_names": {"task_maker": "Task Maker"},
+            "task": {
+                "task_id": run_id,
+                "suite": "gm",
+                "kind": "propose",
+                "split": ep.split,
+                "work_ids": list(ep.state.get("work_ids", [])),
+                "payload": {
+                    "title": f"Task Maker at {at}",
+                    "request": f"Propose {count} situations at {at}",
+                },
+            },
+        },
+        meta={
+            "task_kind": "propose",
+            "position": at,
+            "endpoint": endpoint,
+            "model": model,
+            "seed": seed,
+            "count": count,
+            "continuation": continuation,
+            "grown": grown,
+            "target_bucket": target_bucket,
+            "skills": [str(p) for p in skills],
+        },
+    )
+
+
+def _close_run(lib: Library, world: str, run_ep: Episode) -> None:
+    with lib.writing(world) as store:
+        store.close(run_ep)
+
+
+def _attempt_reads(ep: Episode, start_event: int) -> set[str]:
+    return {
+        result["path"]
+        for event in ep.events[start_event:]
+        if event.kind == "tool" and event.actor == "task_maker" and event.data.get("name") == "read"
+        and isinstance(result := event.data.get("result"), dict)
+        and result.get("ok") is True and "text" in result and isinstance(result.get("path"), str)
+    }
 
 
 async def propose(lib: Library, world: str, at: str, services: Services, endpoint: str, count: int, *,
@@ -429,61 +493,165 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
     log = Log(lib.path(world).with_suffix(".proposals.jsonl"))
     profile = profile_workspace(ep)
     is_manuscript_root = root.meta.get("initial_state") == "story"
+    model_name = services.llm.endpoints[endpoint]["model"]
+    run_ep = (
+        _propose_episode(world, at, ep, endpoint, model_name, seed, count, continuation, grown,
+                         target_bucket, skills, skill_text)
+        if save else None
+    )
     session_history: list[ModelMessage] = []
     read_paths: set[str] = set()
     rows = []
-    for i in range(count):
-        slot = slots[i] if slots else None
-        if slot in saved:
-            rows.append(saved[slot])
-            continue
-        # Each slot has its own RNG. Skipping a saved slot cannot reset the next slot's draws.
-        card = roll_seed(
-            ep, random.Random(f"{seed}:slot:{i}"), profile=profile, used_keys=used_seed_keys,
-            used_rare_cells=used_rare_cells, target_bucket=target_bucket, allowed_actions=actions,
-        )
-        kind = seed_task_kind(card, is_manuscript_root=is_manuscript_root)
-        retry_note = ""
-        for j in range(ATTEMPTS):
-            attempt = i * ATTEMPTS + j
-            try:
-                row, next_history, new_reads = await _generate(
-                    services.llm, endpoint, ep, world, kind, seed, attempt,
-                    used, slot, continuation, tags, card, skill_text,
-                    action_resources.get(card.action, ""), session_history, read_paths, retry_note,
-                )
-            except UnexpectedModelBehavior as exc:
-                problem = " ".join(str(exc.__cause__ or exc).split())[:240]
-                _dropped(log, at, kind, "Draft", f"Schema retries exhausted: {problem}")
+    slots_record: list[dict] = []
+    kept_count = 0
+    dropped_count = 0
+    attempted_any = False
+    fatal_error: BaseException | None = None
+    try:
+        for i in range(count):
+            slot = slots[i] if slots else None
+            if slot in saved:
+                reused_task = saved[slot]
+                rows.append(reused_task)
+                slots_record.append({
+                    "slot_index": i,
+                    "slot": slot,
+                    "reused": True,
+                    "kind": reused_task.kind,
+                    "seed": reused_task.payload.get("seed"),
+                    "task_id": reused_task.task_id,
+                    "attempts": [],
+                })
                 continue
-            check_seed = random.Random(f"{seed}:{attempt}:plausibility").randrange(2**31)
-            paths = dict.fromkeys((*card.bind.target_paths, *sorted(read_paths | new_reads)))
-            plaus_ctx = "\n\n".join(f"{p}:\n{ep.files[p][:2000]}" for p in paths)
-            if reason := await _blocker(services, endpoint, ep, row, plaus_ctx, existing, batch, check_seed):
-                _dropped(log, at, kind, row.payload["title"], reason, row)
-                retry_note = f"\nA draft titled {row.payload['title']!r} was rejected: {reason}. Write a different one."
-                continue
-            if save:
-                row = await asyncio.to_thread(_save, lib, world, services, ep, row)
-            session_history = next_history
-            read_paths.update(new_reads)
-            used.add(row.task_id)
-            used_seed_keys.add(card.key())
-            used_rare_cells.update(_RARE_CELLS.intersection((card.scope, card.epistemic, card.friction)))
-            batch[row.task_id] = _summary(row)
-            rows.append(row)
-            break
+            # Each slot has its own RNG. Skipping a saved slot cannot reset the next slot's draws.
+            card = roll_seed(
+                ep, random.Random(f"{seed}:slot:{i}"), profile=profile, used_keys=used_seed_keys,
+                used_rare_cells=used_rare_cells, target_bucket=target_bucket, allowed_actions=actions,
+            )
+            kind = seed_task_kind(card, is_manuscript_root=is_manuscript_root)
+            slot_entry: dict = {
+                "slot_index": i,
+                "slot": slot,
+                "reused": False,
+                "kind": kind,
+                "seed": card.to_dict(),
+                "task_id": None,
+                "attempts": [],
+            }
+            slots_record.append(slot_entry)
+            retry_note = ""
+            for j in range(ATTEMPTS):
+                attempt = i * ATTEMPTS + j
+                attempted_any = True
+                turn_idx = sum(1 for e in run_ep.events if e.kind == "deliver") if run_ep is not None else None
+                try:
+                    row, next_history, new_reads = await _generate(
+                        services.llm, endpoint, ep, world, kind, seed, attempt,
+                        used, slot, continuation, tags, card, skill_text,
+                        action_resources.get(card.action, ""), session_history, read_paths, retry_note,
+                        recorder=run_ep,
+                    )
+                except UnexpectedModelBehavior as exc:
+                    problem = " ".join(str(exc.__cause__ or exc).split())[:240]
+                    reason = f"Schema retries exhausted: {problem}"
+                    _dropped(log, at, kind, "Draft", reason)
+                    dropped_count += 1
+                    slot_entry["attempts"].append({
+                        "attempt": j,
+                        "turn_idx": turn_idx,
+                        "verdict": "dropped",
+                        "task_id": None,
+                        "title": "Draft",
+                        "reason": reason,
+                        "plausibility": None,
+                        "proposal": None,
+                    })
+                    continue
+                check_seed = random.Random(f"{seed}:{attempt}:plausibility").randrange(2**31)
+                paths = dict.fromkeys((*card.bind.target_paths, *sorted(read_paths | new_reads)))
+                plaus_ctx = "\n\n".join(f"{p}:\n{ep.files[p][:2000]}" for p in paths)
+                issue, plaus_reason = await _assess(services, endpoint, ep, row, plaus_ctx, existing, batch, check_seed)
+                plausibility_verdict = {"issue": issue, "reason": plaus_reason}
+                if issue != "none":
+                    _dropped(log, at, kind, row.payload["title"], plaus_reason, row)
+                    dropped_count += 1
+                    slot_entry["attempts"].append({
+                        "attempt": j,
+                        "turn_idx": turn_idx,
+                        "verdict": "dropped",
+                        "task_id": None,
+                        "title": row.payload["title"],
+                        "reason": plaus_reason,
+                        "plausibility": plausibility_verdict,
+                        "proposal": asdict(row),
+                    })
+                    retry_note = f"\nA draft titled {row.payload['title']!r} was rejected: {plaus_reason}. Write a different one."
+                    continue
+                if run_ep is not None:
+                    row = replace(row, payload=row.payload | {"proposed_by": run_ep.ep_id})
+                if save:
+                    row = await asyncio.to_thread(_save, lib, world, services, ep, row)
+                session_history = next_history
+                read_paths.update(new_reads)
+                used.add(row.task_id)
+                used_seed_keys.add(card.key())
+                used_rare_cells.update(_RARE_CELLS.intersection((card.scope, card.epistemic, card.friction)))
+                batch[row.task_id] = _summary(row)
+                rows.append(row)
+                kept_count += 1
+                slot_entry["task_id"] = row.task_id
+                slot_entry["attempts"].append({
+                    "attempt": j,
+                    "turn_idx": turn_idx,
+                    "verdict": "kept",
+                    "task_id": row.task_id,
+                    "title": row.payload["title"],
+                    "reason": None,
+                    "plausibility": plausibility_verdict,
+                    "proposal": None,
+                })
+                break
+    except BaseException as exc:
+        fatal_error = exc
+        raise
+    finally:
+        if run_ep is not None and attempted_any:
+            reused_count = sum(1 for entry in slots_record if entry["reused"])
+            run_ep.state["propose"] = {
+                "position": at,
+                "endpoint": endpoint,
+                "model": model_name,
+                "seed": seed,
+                "count": count,
+                "continuation": continuation,
+                "grown": grown,
+                "target_bucket": target_bucket,
+                "skills": [str(p) for p in skills],
+                "kept": kept_count,
+                "dropped": dropped_count,
+                "reused": reused_count,
+                "slots": slots_record,
+            }
+            run_ep.state["task"]["payload"]["title"] = f"Task Maker · {kept_count} kept · {dropped_count} dropped"
+            run_ep.meta["kept"] = kept_count
+            run_ep.meta["dropped"] = dropped_count
+            run_ep.meta["reused"] = reused_count
+            if fatal_error is not None:
+                run_ep.fail(f"{type(fatal_error).__name__}: {fatal_error}")
+            else:
+                run_ep.complete()
+            await asyncio.to_thread(_close_run, lib, world, run_ep)
     if len(rows) < count:
         print(f"{at}: accepted {len(rows)} of {count} after up to {ATTEMPTS} drafts per situation", file=sys.stderr)
     return rows
 
 
-async def _blocker(services: Services, endpoint: str, at: Episode, row: Task, context: str,
-                   existing: dict[str, dict], batch: dict[str, dict], seed: int) -> str | None:
+async def _assess(services: Services, endpoint: str, at: Episode, row: Task, context: str,
+                  existing: dict[str, dict], batch: dict[str, dict], seed: int) -> tuple[str, str]:
     try:
-        return await rejection(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
+        return await assess(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
     except UnexpectedModelBehavior as exc:
-        return f"Plausibility check retries exhausted: {exc}"
+        return "error", f"Plausibility check retries exhausted: {exc}"
 
 
 def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:
@@ -507,12 +675,48 @@ async def _generate(
     client: LLMClient, endpoint: str, ep: Episode, world: str, kind: str, seed: int, i: int, used: set[str], slot: str | None,
     continuation: bool, tags: list[str], seed_card: SeedCard, skill_text: str, action_resource: str,
     message_history: list[ModelMessage], read_paths: set[str], retry_note: str,
+    *, recorder: Episode | None = None,
 ) -> tuple[Task, list[ModelMessage], set[str]]:
-    view, summary_fn = _readonly_view(ep)
+    view, summary_fn = _readonly_view(ep, target=recorder)
+    res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
+    mode = (" Name the files the writer needs in requires and set save_to for the story consequence."
+            if continuation else "")
+    read_hint = (
+        "Use read to get the full text of the target files before writing the task. "
+        if seed_card.bind.target_paths
+        else "Use read to inspect the relevant workspace files before writing the task. "
+    )
+    tail = (
+        f"{format_seed_brief(seed_card)}{res_block}\n"
+        f"{read_hint}"
+        f"Explore other relevant files with ls/read/grep.{mode}{retry_note}"
+    )
+    turn_idx = recorder.deliver("task_maker", tail) if recorder is not None else None
+    start_event = len(view.events)
+    had_prior_calls = bool(recorder and recorder.calls)
+    first_call = True
+
+    def save_call(record: CallRecord) -> None:
+        nonlocal first_call
+        if recorder is None:
+            return
+        hist = record.history
+        if first_call and had_prior_calls and hist is None and record.ext.get("purpose") != "compaction":
+            hist = ModelMessagesTypeAdapter.dump_python(message_history, mode="json")
+        if record.ext.get("purpose") != "compaction":
+            first_call = False
+        recorder.calls.append(replace(
+            record,
+            actor="task_maker",
+            turn_idx=turn_idx,
+            at_event=len(recorder.events),
+            history=hist,
+        ))
+
     model = build_model(client, endpoint, seed=random.Random(f"{seed}:{i}").randrange(2**31))
     agent = Agent(model, system_prompt=skill_text, output_type=_Draft, retries=3,
                   toolsets=[MCPToolset(tool_server(view, "task_maker", lambda *_: (summary_fn, roll_inspiration)))],
-                  capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, lambda _: None,
+                  capabilities=[traced_compaction(client, endpoint, model, MAX_TOKENS, save_call,
                                                   summary_instructions=_TASK_MAKER_SUMMARY)],
                   model_settings=agent_settings(
                       client, endpoint, max_tokens=MAX_TOKENS, temperature=0.4,
@@ -524,7 +728,7 @@ async def _generate(
     @agent.output_validator
     def playable(output: _Draft) -> _Draft:
         nonlocal row
-        seen = read_paths | view.state.get("file_reads", {}).get("task_maker", {}).keys()
+        seen = read_paths | _attempt_reads(view, start_event)
         targets = set(seed_card.bind.target_paths) or (set(output.requires) & view.files.keys())
         if len(targets) <= 3:
             if missing := targets - seen:
@@ -542,18 +746,5 @@ async def _generate(
             raise ModelRetry(str(exc)) from exc
         return output
 
-    res_block = f"\nAction guidance:\n{action_resource}\n" if action_resource else ""
-    mode = (" Name the files the writer needs in requires and set save_to for the story consequence."
-            if continuation else "")
-    read_hint = (
-        "Use read to get the full text of the target files before writing the task. "
-        if seed_card.bind.target_paths
-        else "Use read to inspect the relevant workspace files before writing the task. "
-    )
-    tail = (
-        f"{format_seed_brief(seed_card)}{res_block}\n"
-        f"{read_hint}"
-        f"Explore other relevant files with ls/read/grep.{mode}{retry_note}"
-    )
     result = await agent.run(tail, message_history=message_history or None)
-    return row, result.all_messages(), set(view.state.get("file_reads", {}).get("task_maker", ()))
+    return row, result.all_messages(), _attempt_reads(view, start_event)
