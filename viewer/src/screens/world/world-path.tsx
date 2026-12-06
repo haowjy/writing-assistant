@@ -1,6 +1,6 @@
 // Where you are in a world, as a path: state ▾ › situation ▾ › that situation's rollouts.
 // The row stays the same length however far the world advances; the overview is the map.
-import { ChevronDown } from "lucide-react"
+import { ChevronDown, WandSparkles } from "lucide-react"
 
 import {
   DropdownMenu,
@@ -43,7 +43,8 @@ export function WorldPath({
   model: WorldTimelineModel
   selection: ActiveSelection
   onSelectRollout: (epId: string) => void
-  onSelectState: (stateId: string) => void
+  /** a state, optionally with an item open in its Placed here pane */
+  onSelectState: (stateId: string, open?: string) => void
 }) {
   let section: TimelineStateSection | undefined
   let entry: TimelineSituationEntry | undefined
@@ -55,6 +56,12 @@ export function WorldPath({
       if (hit) [section, entry, current] = [sec, sit, hit]
     }
   }
+  // A Task Maker run sits on a state but under no situation.
+  const run =
+    selection.kind === "rollout" && !current
+      ? model.sections.find((s) => s.state.proposals.some((p) => p.ep_id === selection.epId))
+      : undefined
+  if (run) section = run
   const nextState = current?.makesStateId ? model.sections.find((s) => s.state.ep_id === current.makesStateId) : undefined
 
   return (
@@ -85,7 +92,19 @@ export function WorldPath({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {section && section.situations.length > 0 && (
+      {run && selection.kind === "rollout" && (
+        <>
+          <span aria-hidden="true" className="text-muted-foreground">
+            ›
+          </span>
+          <button type="button" className={`${segment} font-semibold`} onClick={() => onSelectState(run.state.ep_id, selection.epId)}>
+            <WandSparkles className="size-3.5" aria-hidden="true" />
+            Task Maker run
+          </button>
+        </>
+      )}
+
+      {!run && section && section.situations.length > 0 && (
         <>
           <span aria-hidden="true" className="text-muted-foreground">
             ›

@@ -81,6 +81,7 @@ function worldSearch(s: Record<string, unknown>): WorldSearch {
     mode: s.mode === "diff" ? "diff" : undefined,
     actor: str(s.actor),
     verdict: str(s.verdict),
+    open: ep ? undefined : str(s.open),
   }
 }
 
@@ -101,6 +102,8 @@ export type WorldSearch = {
   mode?: "diff"
   actor?: string
   verdict?: string
+  /** what a state's Placed here pane has open: a situation's name or a Task Maker run's ep_id */
+  open?: string
 }
 
 export const worldRoute = createRoute({

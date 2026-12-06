@@ -1,6 +1,5 @@
 // Side pane for a world state in the reader: Gate checks (failed first) and Placed here situations.
 import { Check, ChevronRight, Maximize2, Minimize2, ShieldCheck, WandSparkles, X } from "lucide-react"
-import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -51,6 +50,8 @@ export function StateSidePane({
   activeTab,
   onTabChange,
   onSelectRollout,
+  open,
+  onOpen,
   fullscreen,
   onToggleFullscreen,
 }: {
@@ -60,15 +61,16 @@ export function StateSidePane({
   activeTab: "gate" | "situations"
   onTabChange: (tab: WorldSideTab) => void
   onSelectRollout: (epId: string) => void
+  open: string | undefined
+  onOpen: (id: string | undefined) => void
   fullscreen: boolean
   onToggleFullscreen: () => void
 }) {
-  // What the pane has open: a situation's setup or a Task Maker run. Stepping to a state
-  // without it shows the list again.
-  const [open, setOpen] = useState<{ kind: "situation" | "run"; id: string } | null>(null)
-  const openEntry = open?.kind === "situation" ? section?.situations.find((s) => s.situation.name === open.id) : undefined
-  const openRun = open?.kind === "run" ? section?.state.proposals.find((r) => r.ep_id === open.id) : undefined
-  const back = () => setOpen(null)
+  // What the pane has open, kept in the URL so the browser's back returns to it: a
+  // situation's setup (by name) or a Task Maker run (by ep_id).
+  const openEntry = open ? section?.situations.find((s) => s.situation.name === open) : undefined
+  const openRun = open ? section?.state.proposals.find((r) => r.ep_id === open) : undefined
+  const back = () => onOpen(undefined)
 
   // Each Task Maker run with the situations it made; the rest have no recorded run.
   const runs = section?.state.proposals ?? []
@@ -167,7 +169,7 @@ export function StateSidePane({
             entry={openEntry}
             onBack={back}
             onSelectRollout={onSelectRollout}
-            onOpenRun={(id) => setOpen({ kind: "run", id })}
+            onOpenRun={(id) => onOpen(id)}
           />
         ) : openRun && world ? (
           <ProposeRunView
@@ -175,7 +177,7 @@ export function StateSidePane({
             runId={openRun.ep_id}
             situations={section!.situations}
             onBack={back}
-            onOpenSituation={(id) => setOpen({ kind: "situation", id })}
+            onOpenSituation={(id) => onOpen(id)}
             onOpenTrace={() => onSelectRollout(openRun.ep_id)}
           />
         ) : !section || (section.situations.length === 0 && runs.length === 0) ? (
@@ -187,7 +189,7 @@ export function StateSidePane({
                 {g.run ? (
                   <button
                     type="button"
-                    onClick={() => setOpen({ kind: "run", id: g.run!.ep_id })}
+                    onClick={() => onOpen(g.run!.ep_id)}
                     className="flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs hover:bg-muted"
                   >
                     <WandSparkles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -205,7 +207,7 @@ export function StateSidePane({
                     <SituationCard
                       key={s.situation.name}
                       entry={s}
-                      onOpen={() => setOpen({ kind: "situation", id: s.situation.name })}
+                      onOpen={() => onOpen(s.situation.name)}
                     />
                   ))}
                 </div>

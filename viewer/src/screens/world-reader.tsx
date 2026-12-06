@@ -163,7 +163,7 @@ export function WorldReader({
 
   // Preserve Findings tab preference across state boundaries so flipping rollout -> state -> rollout stays on Findings.
   const goState = useCallback(
-    (stateId: string) => {
+    (stateId: string, open?: string) => {
       void navigate({
         to: FROM,
         params: { world: worldName },
@@ -172,7 +172,8 @@ export function WorldReader({
           state: stateId,
           file: prev.file,
           mode: prev.mode,
-          tab: prev.tab === "findings" ? "findings" : undefined,
+          tab: open ? "situations" : prev.tab === "findings" ? "findings" : undefined,
+          open,
         }),
       })
     },
@@ -591,6 +592,8 @@ export function WorldReader({
         activeTab={stateTab}
         onTabChange={(tab) => updateSearch({ tab })}
         onSelectRollout={goRollout}
+        open={search.open}
+        onOpen={(open) => updateSearch({ open, tab: "situations" })}
         fullscreen={fullscreen === "side"}
         onToggleFullscreen={() => handleToggleFullscreen("side")}
       />
