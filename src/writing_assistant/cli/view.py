@@ -103,11 +103,15 @@ def _tool_result(content: Any) -> dict[str, Any] | None:
             "summary": json.dumps(data, ensure_ascii=False, indent=2), "text": body if isinstance(body, str) else ""}
 
 
+def _retry_line(error: dict[str, Any]) -> str:
+    loc = ".".join(map(str, error.get("loc", ())))
+    return f"{loc}: {error.get('msg')}" if loc else str(error.get("msg"))
+
+
 def _retry_text(content: Any) -> str:
     """A retry's feedback as lines: a schema failure is a list of pydantic errors."""
     if isinstance(content, list):
-        return "\n".join(f"{'.'.join(map(str, e.get('loc', ())))}: {e.get('msg')}" if isinstance(e, dict) else str(e)
-                         for e in content)
+        return "\n".join(_retry_line(e) if isinstance(e, dict) else str(e) for e in content)
     return str(content)
 
 
@@ -120,7 +124,7 @@ def _call_view(ep: Episode, idx: int) -> dict[str, Any]:
     retries = {p.get("tool_call_id"): _retry_text(p.get("content"))
                for m in (ep.calls[idx + 1].request if idx + 1 < len(ep.calls) else ())
                for p in m.get("parts", ())
-               if p.get("outcome") == "retried" or p.get("part_kind") == "retry-prompt"}
+               if p.get("tool_call_id") and (p.get("outcome") == "retried" or p.get("part_kind") == "retry-prompt")}
     tools = []
     for t in c.tool_calls:
         name, args = t.get("name"), t.get("arguments")
@@ -650,6 +654,12 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     for s in out:
         if s["parent_ep"]:
             sits_by_state[s["parent_ep"]].append(s["name"])
+    # Task Maker runs, by the state they proposed situations at. A crashed run has no counts.
+    proposals: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for name, r in rollouts.items():
+        if r.meta["task_kind"] == "propose" and (at := seg_to_id.get(r.parent)):
+            proposals[at].append({"ep_id": name, "kept": r.meta["kept"] or 0, "dropped": r.meta["dropped"] or 0,
+                                  "model": r.meta["endpoint"] or r.meta["model"]})
     state_ids: list[str] = []
     seen_states: set[str] = set()
 
@@ -670,6 +680,9 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
     _add_state(summary["build_rollout"] if summary["build_rollout"] in rollouts else None)
     for pid in sits_by_state:
         _add_state(pid if pid in starts or pid in rollouts else None)
+    # A state where a Task Maker run kept nothing still shows, so the run can be opened.
+    for pid in proposals:
+        _add_state(pid if pid in starts or pid in rollouts else None)
 
     def _parent_state_of(ep_id: str) -> str | None:
         pid = seg_to_id.get(parent_seg[ep_id])
@@ -679,12 +692,6 @@ def world_view(world: World, asked: str | None, logs: Logs) -> dict[str, Any]:
             return seg_to_id[parent_seg[pid]]
         return pid if pid in seen_states else None
 
-    # Task Maker runs, by the state they proposed situations at.
-    proposals: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for name, r in rollouts.items():
-        if r.meta["task_kind"] == "propose" and (at := seg_to_id.get(r.parent)):
-            proposals[at].append({"ep_id": name, "kept": r.meta["kept"], "dropped": r.meta["dropped"],
-                                  "model": r.meta["endpoint"] or r.meta["model"]})
     states = []
     depth_of: dict[str, int] = {}
     for sid in state_ids:
