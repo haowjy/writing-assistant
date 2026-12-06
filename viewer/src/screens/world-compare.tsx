@@ -46,7 +46,6 @@ import {
   actorName,
   basename,
   computeUnifiedDiff,
-  isTypingTarget,
   metricLabel,
   rolloutName,
   situationName,
@@ -54,21 +53,10 @@ import {
   statusDotClass,
   statusLabel,
 } from "@/screens/world/utils"
+import { listenForEscape } from "@/screens/world/escape"
 import { BackToWorld, SelectionError, WorldTopBar } from "@/screens/world/world-topbar"
 
 const FROM = "/worlds/$world" as const
-
-const OPEN_OVERLAY_SELECTOR = [
-  '[role="dialog"][data-state="open"]',
-  '[role="alertdialog"][data-state="open"]',
-  '[role="menu"][data-state="open"]',
-  '[role="listbox"][data-state="open"]',
-  '[data-slot="dialog-content"][data-state="open"]',
-  '[data-slot="sheet-content"][data-state="open"]',
-  '[data-slot="popover-content"][data-state="open"]',
-  '[data-slot="select-content"][data-state="open"]',
-  '[data-slot="dropdown-menu-content"][data-state="open"]',
-].join(", ")
 
 type RolloutStats = { turns: number; changed: number; judgeErr: number }
 
@@ -339,35 +327,14 @@ export function WorldCompare({
   }, [backEpFailed, goOverview, navigate, worldName, backEp, judges])
 
   // Esc in Compare returns to the rollout you came from (unless an overlay or input handles it).
-  useEffect(() => {
-    let escapeConsumedByOverlay = false
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        escapeConsumedByOverlay = Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR))
-      }
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return
-      const wasOverlay = escapeConsumedByOverlay
-      escapeConsumedByOverlay = false
-      if (
-        wasOverlay ||
-        e.defaultPrevented ||
-        Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR)) ||
-        isTypingTarget(e.target)
-      ) {
-        return
-      }
-      e.preventDefault()
-      goBackToRollout()
-    }
-    window.addEventListener("keydown", onKeyCapture, true)
-    window.addEventListener("keydown", onKey)
-    return () => {
-      window.removeEventListener("keydown", onKeyCapture, true)
-      window.removeEventListener("keydown", onKey)
-    }
-  }, [goBackToRollout])
+  useEffect(
+    () =>
+      listenForEscape((e) => {
+        e.preventDefault()
+        goBackToRollout()
+      }),
+    [goBackToRollout],
+  )
 
   const famA = qA.data
   const famB = qB.data

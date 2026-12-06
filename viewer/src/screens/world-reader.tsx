@@ -765,7 +765,7 @@ export function WorldReader({
                     <LayoutList className="size-3.5" aria-hidden="true" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>World overview (Esc)</TooltipContent>
+                <TooltipContent>World overview</TooltipContent>
               </Tooltip>
             </div>
 

@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useTheme } from "@/lib/theme"
 import { countsQuery, errorsQuery, latestErrors, summaryQuery, worldQuery, worldsQuery } from "@/lib/api"
+import { overviewSearch, rolloutSearch, stateSearch } from "@/router"
 import { rolloutName, situationName, situationHealth, stateLabel, statusDotClass } from "@/screens/world/utils"
 
 export function Frame() {
@@ -279,8 +280,10 @@ function WorldJump({
                           to: "/worlds/$world",
                           params: { world: worldName },
                           search: firstEp
-                            ? { judges: search.judges, ep: firstEp }
-                            : { judges: search.judges },
+                            ? rolloutSearch({ ep: firstEp, judges: search.judges })
+                            : s.parent_ep
+                              ? stateSearch({ state: s.parent_ep, tab: "situations", open: s.name, judges: search.judges })
+                              : overviewSearch(search.judges),
                         }),
                       )
                     }

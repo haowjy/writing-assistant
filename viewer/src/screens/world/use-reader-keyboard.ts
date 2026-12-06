@@ -12,29 +12,8 @@ import {
   type TimelineNavItem,
   type WorldTimelineModel,
 } from "@/screens/world/timeline-model"
+import { hasOpenOverlay, listenForEscape } from "@/screens/world/escape"
 import { isTypingTarget } from "@/screens/world/utils"
-
-const OPEN_OVERLAY_SELECTOR = [
-  '[role="dialog"][data-state="open"]',
-  '[role="alertdialog"][data-state="open"]',
-  '[role="menu"][data-state="open"]',
-  '[role="listbox"][data-state="open"]',
-  '[data-slot="dialog-content"][data-state="open"]',
-  '[data-slot="sheet-content"][data-state="open"]',
-  '[data-slot="popover-content"][data-state="open"]',
-  '[data-slot="select-content"][data-state="open"]',
-  '[data-slot="dropdown-menu-content"][data-state="open"]',
-].join(", ")
-
-const OPEN_TOOLTIP_SELECTOR = '[data-slot="tooltip-content"]:not([data-state="closed"])'
-
-function hasOpenOverlay(): boolean {
-  return Boolean(document.querySelector(OPEN_OVERLAY_SELECTOR))
-}
-
-function hasOpenTooltip(): boolean {
-  return Boolean(document.querySelector(OPEN_TOOLTIP_SELECTOR))
-}
 
 function isArrowControlTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -292,38 +271,17 @@ export function useReaderKeyboard({
   })
 
   useEffect(() => {
-    // Capture whether an overlay (or only a passive tooltip) was open when Escape started,
-    // before Radix's document-level DismissableLayer closes it in the bubble phase.
-    // Radix Tooltip's DismissableLayer calls preventDefault() on Escape, which would otherwise
-    // eat the Escape press after focus returns to a tooltipped trigger button.
-    let escapeConsumedByOverlay = false
-    let escapeHadTooltipOnly = false
-
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        escapeConsumedByOverlay = hasOpenOverlay()
-        escapeHadTooltipOnly = !escapeConsumedByOverlay && hasOpenTooltip()
-      }
-    }
-
+    const stopEscape = listenForEscape((e) => {
+      const esc = boundRef.current.find((s) => s.isEscape && s.match(e))
+      if (!esc) return
+      e.preventDefault()
+      esc.run(e)
+    })
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        const wasOverlay = escapeConsumedByOverlay
-        const wasTooltipOnly = escapeHadTooltipOnly
-        escapeConsumedByOverlay = false
-        escapeHadTooltipOnly = false
-        if (wasOverlay || (e.defaultPrevented && !wasTooltipOnly) || hasOpenOverlay() || isTypingTarget(e.target)) return
-        const esc = boundRef.current.find((s) => s.isEscape && s.match(e))
-        if (!esc) return
-        e.preventDefault()
-        esc.run(e)
-        return
-      }
-
+      if (e.key === "Escape") return
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || hasOpenOverlay()) {
         return
       }
-
       for (const s of boundRef.current) {
         if (s.isEscape || !s.match(e)) continue
         if (s.skipInArrowControl && isArrowControlTarget(e.target)) return
@@ -332,11 +290,9 @@ export function useReaderKeyboard({
         return
       }
     }
-
-    window.addEventListener("keydown", onKeyCapture, true)
     window.addEventListener("keydown", onKey)
     return () => {
-      window.removeEventListener("keydown", onKeyCapture, true)
+      stopEscape()
       window.removeEventListener("keydown", onKey)
     }
   }, [])
