@@ -400,6 +400,8 @@ def roll_seed(
         bind = _bind_card(ep, prof, action, scope, rng)
         if bind is None:
             continue
+        if epistemic == "dont_know" and not (set(prof.all_files) - set(bind.target_paths)):
+            continue
         return SeedCard(action, scope, epistemic, friction, craft, _derive_deliverable(action, scope), bind)
 
     if allowed_actions:
@@ -559,7 +561,13 @@ def format_seed_brief(seed: SeedCard) -> str:
         )
     if seed.bind.quoted_fact:
         lines.append(f"Quoted fact to retcon: {seed.bind.quoted_fact!r}.")
-    if seed.epistemic in SECRET_EPISTEMICS:
+    if seed.epistemic == "dont_know":
+        lines.append(
+            "Bind secret to an existing file that is NOT in Target path(s), requires, or save_to "
+            "(the writer will be blocked from reading that file), with an exact quote from it. "
+            "Do not put the fact in the request, script, actor briefs, or author profile."
+        )
+    elif seed.epistemic in SECRET_EPISTEMICS:
         lines.append("Bind secret to an existing path and an exact quote. "
                      "Do not put the fact in the request, script, actor briefs, or author profile.")
     if seed.action in {"query_kb", "repair", "critique", "distill"}:

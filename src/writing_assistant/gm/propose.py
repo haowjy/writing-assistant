@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError, UnexpectedModelBehavior
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
@@ -44,7 +44,7 @@ from writing_assistant.gm.task_seed import (
     seed_task_kind,
 )
 from writing_assistant.gm.taxonomy import roll_inspiration
-from writing_assistant.llm.agent import traced_compaction
+from writing_assistant.llm.agent import DeliveryCutoff, traced_compaction
 from writing_assistant.llm.client import LLMClient
 from writing_assistant.llm.models import agent_settings, build_model
 from writing_assistant.run import Log, situate
@@ -551,9 +551,16 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                         action_resources.get(card.action, ""), session_history, read_paths, retry_note,
                         recorder=run_ep,
                     )
-                except UnexpectedModelBehavior as exc:
+                except (UnexpectedModelBehavior, DeliveryCutoff, ModelTimeoutError, ModelRequestTimeout, TimeoutError) as exc:
                     problem = " ".join(str(exc.__cause__ or exc).split())[:240]
-                    reason = f"Schema retries exhausted: {problem}"
+                    label = (
+                        "Model call timed out"
+                        if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError))
+                        else "Delivery cut off"
+                        if isinstance(exc, DeliveryCutoff)
+                        else "Schema retries exhausted"
+                    )
+                    reason = f"{label}: {problem}" if problem else label
                     _dropped(log, at, kind, "Draft", reason)
                     dropped_count += 1
                     slot_entry["attempts"].append({
@@ -650,8 +657,13 @@ async def _assess(services: Services, endpoint: str, at: Episode, row: Task, con
                   existing: dict[str, dict], batch: dict[str, dict], seed: int) -> tuple[str, str]:
     try:
         return await assess(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
-    except UnexpectedModelBehavior as exc:
-        return "error", f"Plausibility check retries exhausted: {exc}"
+    except (UnexpectedModelBehavior, ModelTimeoutError, ModelRequestTimeout, TimeoutError) as exc:
+        label = (
+            "Plausibility check timed out"
+            if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError))
+            else "Plausibility check retries exhausted"
+        )
+        return "error", f"{label}: {exc}"
 
 
 def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:
