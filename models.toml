@@ -265,7 +265,7 @@ params = { reasoning_effort = "medium" }
 [endpoints."nebius-deepseek-v4.1-flash"]
 kind = "openai"
 base_url = "https://api.tokenfactory.nebius.com/v1/"
-model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast"
 api_key_env = "NEBIUS_API_KEY"
 local = false
 concurrency = 4
