@@ -343,7 +343,7 @@ def _parse_verdict(raw: str) -> tuple[bool, str, str]:
 async def review_and_nudge(
     client: LLMClient, endpoint: str, ep: Episode, gate: WorldGate, *, depth: str, research_level: str,
     style: UserStyle, nudge_round: int, max_nudges: int, meld_best_of: int = 1,
-    meld_scorer: MeldScorer | None = None, seed: int = 0,
+    meld_scorer: MeldScorer | None = None, seed: int = 0, extra_note: str = "",
 ) -> Verdict:
     """Judge the build as its author and, unless it is done, write the author's next message.
 
@@ -365,11 +365,14 @@ async def review_and_nudge(
     elif nudge_round == max_nudges and not need_search:
         bar.append("This is your last follow-up: if they did what you asked before, accept the work rather than "
                    "asking for more polish.")
+    if extra_note.strip():
+        bar.append(extra_note.strip())
     asked = [n["message"] for n in ep.state.get("nudges", ()) if n.get("message")]
     since = max((i for i, e in enumerate(ep.events) if e.actor == "author" and e.kind == "say"), default=0)
     context = [f"What you asked for: {ep.state['converse']['opening']['text']}"]
     if asked:
         context.append("Your follow-ups so far: " + " | ".join(" ".join(m.split())[:300] for m in asked))
+        context.append("Do not repeat an earlier follow-up verbatim; take a sharper or different angle if they missed it.")
     if not any(e.kind == "file_write" and e.actor == "writer" for e in ep.events[since:]):
         context.append("Their last turn did not update any files; ask them to save their updates to the project.")
     messages = [

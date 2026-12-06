@@ -83,6 +83,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--propose-skills", type=Path, action="append", default=[],
                    help="Markdown file or directory for the Task Maker (repeatable)")
     b.add_argument("--export-jsonl", type=Path, help="replace this file with completed starts and saved proposals")
+    b.add_argument("--notify-chat", metavar="CHAT_ID",
+                   help="send Meridian notifications on failures, gate fails, and completion")
     p = sub.add_parser("propose", help="generate situations at a closed checkpoint")
     g = sub.add_parser("grow", help="play candidate continuations and follow the story across checkpoints")
     for parser in (p, g):
@@ -123,6 +125,7 @@ async def cmd_makers(args: argparse.Namespace) -> int:
                 meld_best_of=args.meld_best_of, nudge_endpoint=args.nudge_endpoint, max_nudges=args.max_nudges,
                 web_search=args.web_search, propose_situations=args.propose, propose_endpoint=args.propose_endpoint,
                 propose_count=args.propose_count, propose_skills=args.propose_skills, export_jsonl=args.export_jsonl,
+                notify_chat=args.notify_chat,
             )
             return int(bool(failures))
         if args.cmd == "seed-world":

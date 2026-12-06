@@ -7,6 +7,7 @@ import fcntl
 import json
 import math
 import re
+import subprocess
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -76,6 +77,7 @@ async def build_worlds(
     depth: str = "mixed", research_level: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
     nudge_endpoint: str | None = None, max_nudges: int = 3, skills_pool: Sequence[Path] = (),
+    notify_chat: str | None = None,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -117,15 +119,22 @@ async def build_worlds(
     if embed_endpoint and configured.get(embed_endpoint, {}).get("kind") != "openai-embeddings":
         raise Refused(f"{embed_endpoint!r}: no embedding endpoint with that name in {models}")
     lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
-    base_skills = _load_skills(skills)
+    base_skills = [(name, text) for name, text, _ in _load_skills(skills)]
     skill_names = [name for name, _ in base_skills]
     pool = _load_pool(skills_pool)
     if skills_pool and not pool:
         raise Refused("--skills-pool: no Markdown files found")
     skill_texts: dict[str, str] = {}
-    for name, text in [*base_skills, *(skill for pack in pool for skill in pack.skills)]:
+    skill_paths: dict[str, tuple[Path, bool]] = {}
+    for name, text, file in _load_skills(skills):
         if skill_texts.setdefault(name, text) != text:
             raise Refused(f"two different skill files are both named {name!r}")
+        skill_paths[name] = (file, False)
+    for pack in pool:
+        for name, text, file in pack.skills:
+            if skill_texts.setdefault(name, text) != text:
+                raise Refused(f"two different skill files are both named {name!r}")
+            skill_paths[name] = (file, True)
     batch_dir = lib.root / "build-worlds" / prefix
     batch_dir.mkdir(parents=True, exist_ok=True)
     log = Log(batch_dir / LOG_FILE)
@@ -143,8 +152,23 @@ async def build_worlds(
             title=opening_title(public_files(ep)), seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
+        if not skipped and not gate["passed"]:
+            failed = [k for k, ok in gate["checks"].items() if not ok]
+            _notify(notify_chat, f"build-worlds {prefix}: {world} failed world_gate ({', '.join(failed)}) "
+                                 f"[{ep.meta['generator_endpoint']}, log: {batch_dir / LOG_FILE}]")
 
     search = SearchCache(library=lib.root)
+
+    def _current_skill(name: str) -> str:
+        entry = skill_paths.get(name)
+        if entry is None:
+            return skill_texts.get(name, "")
+        file, strip_hint = entry
+        try:
+            text = file.read_text(encoding="utf-8").strip()
+            return _AUTHOR_HINT.sub("", text).strip() if strip_hint else text
+        except OSError:
+            return skill_texts.get(name, "")
 
     def builder_tools(ep: Episode, actor: str) -> tuple[Callable, ...]:
         if ep.meta.get("task_kind") != "build_world" or actor != "writer":
@@ -153,7 +177,7 @@ async def build_worlds(
         # restores the bare brief before the rollout is saved.
         notes = (_SAVE_NOTE, _SEARCH_NOTE) if web_search else (_SAVE_NOTE,)
         ep.state["system_prompts"]["writer"] = "\n\n".join(
-            [*(text for name in ep.meta["skills"] if (text := skill_texts[name])), " ".join(notes)])
+            [*(text for name in ep.meta["skills"] if (text := _current_skill(name))), " ".join(notes)])
         return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
 
     async def review(ep: Episode, gate: WorldGate, nudge_round: int) -> str | None:
@@ -163,11 +187,13 @@ async def build_worlds(
         style = next((s for s in USER_STYLES if s.name == payload.get("author_style")), None) \
             or pick_user_style(prime["seed"], depth=depth)
         endpoint = nudge_endpoints[(prime["seed"] + nudge_round - 1) % len(nudge_endpoints)]
+        steer_file = batch_dir / "steer.txt"
+        extra_note = steer_file.read_text(encoding="utf-8").strip() if steer_file.is_file() else ""
         try:
             verdict = await review_and_nudge(
                 services.llm, endpoint, ep, gate, depth=depth, research_level=ep.meta.get("research_level", "none"),
                 style=style, nudge_round=nudge_round, max_nudges=max_nudges, meld_best_of=meld_best_of,
-                meld_scorer=meld_scorer, seed=prime["seed"] * 101 + nudge_round,
+                meld_scorer=meld_scorer, seed=prime["seed"] * 101 + nudge_round, extra_note=extra_note,
             )
         except AccountError:
             raise
@@ -196,7 +222,7 @@ async def build_worlds(
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
             mode=mode, depth=depth, research_level=research_level, skills=skill_names,
-            skills_pool=[[name for name, _ in pack.skills] for pack in pool], web_search=web_search,
+            skills_pool=[[name for name, _, _ in pack.skills] for pack in pool], web_search=web_search,
             rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
             nudge_endpoints=nudge_endpoints, max_nudges=max_nudges,
             propose=propose_situations, propose_endpoint=propose_endpoint, propose_count=propose_count,
@@ -258,7 +284,7 @@ async def build_worlds(
             else:
                 world_research = "deep" if world_depth == "research" else schedule[i][1]
             pack = pool[i % len(pool)] if pool else _Pack([], None)
-            world_skills = list(dict.fromkeys([*skill_names, *(name for name, _ in pack.skills)]))
+            world_skills = list(dict.fromkeys([*skill_names, *(name for name, _, _ in pack.skills)]))
             provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=world_skills,
                                      open_weight=configured[endpoint].get("open_weight", _open_model(model)))
             async with slots:
@@ -297,11 +323,15 @@ async def build_worlds(
                         if len(rows) < propose_count:
                             log("propose_partial", world=world, ep_id=completed[world], endpoint=task_endpoint,
                                 saved=len(rows), expected=propose_count)
+                            _notify(notify_chat, f"build-worlds {prefix}: {world} propose saved {len(rows)}/{propose_count} "
+                                                 f"[{task_endpoint}, log: {batch_dir / LOG_FILE}]")
                     return True
                 except Exception as exc:  # retain progress; cancellation still stops the batch
+                    err = f"{type(exc).__name__}: {exc}"
                     log("failed", world=world, phase=phase, endpoint=task_endpoint if phase == "propose" else endpoint,
-                        seconds=round(time.monotonic() - began, 3),
-                        error=f"{type(exc).__name__}: {exc}")
+                        seconds=round(time.monotonic() - began, 3), error=err)
+                    _notify(notify_chat, f"build-worlds {prefix}: {world} failed in {phase} "
+                                         f"[{task_endpoint if phase == 'propose' else endpoint}]: {err[:240]}")
                     return False
 
         failures += (await asyncio.gather(*(one(*work) for work in pending))).count(False)
@@ -310,6 +340,8 @@ async def build_worlds(
         if export_sft is not None:
             log("exported_sft", rows=export_sft_jsonl(lib, worlds, export_sft), path=str(export_sft))
         log.finished(completed=len(completed), failed=failures)
+        _notify(notify_chat, f"build-worlds {prefix} finished: {len(completed)}/{count} completed, "
+                             f"{failures} failed ({batch_dir / LOG_FILE})")
     print(f"{len(completed)}/{count} worlds completed; {failures} with failed work ({batch_dir / LOG_FILE})")
     return failures
 
@@ -357,18 +389,29 @@ def _progress(lib: Library, world: str, source: str, split: str) -> tuple[int, E
         return attempts, None
 
 
+def _notify(chat_id: str | None, text: str) -> None:
+    """Best-effort Meridian notification for a supervising session; never blocks or fails the batch."""
+    if not chat_id:
+        return
+    try:
+        subprocess.Popen(["meridian", "message", chat_id, text],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
 class _Pack(NamedTuple):
-    skills: list[tuple[str, str]]  # (name, text)
+    skills: list[tuple[str, str, Path]]  # (name, text, file)
     hint: str | None
 
 
-def _load_skills(paths: Sequence[Path]) -> list[tuple[str, str]]:
+def _load_skills(paths: Sequence[Path]) -> list[tuple[str, str, Path]]:
     """Each Markdown file, a directory's sorted by relative path, named by that path."""
     skills = []
     for path in paths:
         files = [(file.relative_to(path).as_posix(), file) for file in sorted(path.rglob("*.md")) if file.is_file()] \
             if path.is_dir() else [(path.name, path)]
-        skills += [(name, file.read_text(encoding="utf-8").strip()) for name, file in files]
+        skills += [(name, file.read_text(encoding="utf-8").strip(), file) for name, file in files]
     return skills
 
 
@@ -380,11 +423,11 @@ def _load_pool(paths: Sequence[Path]) -> list[_Pack]:
         members = sorted(p for p in path.iterdir() if p.is_dir() or p.suffix == ".md") if path.is_dir() else [path]
         for member in members:
             prefix = f"{path.name}/{member.name}/" if member.is_dir() else f"{path.name}/" if path.is_dir() else ""
-            skills = [(prefix + name, text) for name, text in _load_skills([member])]
+            skills = [(prefix + name, text, file) for name, text, file in _load_skills([member])]
             if not skills:
                 continue
-            hint = next((m[1] for _, text in skills if (m := _AUTHOR_HINT.search(text))), None)
-            packs.append(_Pack([(name, _AUTHOR_HINT.sub("", text).strip()) for name, text in skills], hint))
+            hint = next((m[1] for _, text, _ in skills if (m := _AUTHOR_HINT.search(text))), None)
+            packs.append(_Pack([(name, _AUTHOR_HINT.sub("", text).strip(), file) for name, text, file in skills], hint))
     return packs
 
 
