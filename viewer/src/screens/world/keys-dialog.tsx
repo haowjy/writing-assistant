@@ -11,19 +11,11 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { Kbd } from "@/components/ui/kbd"
+import type { ReaderShortcut } from "@/screens/world/use-reader-keyboard"
 
-const SHORTCUTS: { move: string; keys: string[]; click: string }[] = [
-  { move: "Next / previous rollout or state", keys: ["→", "←"], click: "Any dot or state node" },
-  { move: "Next / previous rollout marked !", keys: [".", ","], click: "Dot marked !" },
-  { move: "Next / previous situation (same rollout #)", keys: ["Shift+→", "Shift+←"], click: "Situation label" },
-  { move: "Writing full screen, and back", keys: ["W"], click: "⤢ on writing pane" },
-  { move: "Side pane full screen, and back", keys: ["C"], click: "⤢ on side pane" },
-  { move: "Switch side tab (Conversation ↔ Findings)", keys: ["Tab"], click: "Side tab" },
-  { move: "Step files through turns", keys: ["[", "]"], click: "Turn buttons above the file" },
-  { move: "Back to overview", keys: ["Esc"], click: "Overview button" },
-]
+export function KeysDialog({ shortcuts = [] }: { shortcuts?: readonly ReaderShortcut[] }) {
+  if (shortcuts.length === 0) return null
 
-export function KeysDialog() {
   return (
     <Dialog>
       <Tooltip>
@@ -39,7 +31,7 @@ export function KeysDialog() {
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Keyboard shortcuts</DialogTitle>
-          <DialogDescription>Active while reading a rollout or state.</DialogDescription>
+          <DialogDescription>Active in this view.</DialogDescription>
         </DialogHeader>
         <div className="overflow-hidden rounded-md border">
           <table className="w-full text-xs">
@@ -51,8 +43,8 @@ export function KeysDialog() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {SHORTCUTS.map((row) => (
-                <tr key={row.move}>
+              {shortcuts.map((row) => (
+                <tr key={row.id}>
                   <td className="px-3 py-1.5 text-foreground">{row.move}</td>
                   <td className="px-3 py-1.5 whitespace-nowrap">
                     <span className="inline-flex items-center gap-1">

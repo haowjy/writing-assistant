@@ -410,15 +410,22 @@ export function WorldReader({
     [turnCount],
   )
 
-  useReaderKeyboard({
+  const shortcuts = useReaderKeyboard({
     timeline,
     selection,
     goNavItem,
     goOverview,
+    goState,
+    conversationPrimary,
+    isProposeTrace: Boolean(family?.propose),
     rolloutTab,
     stateTab,
     hasStateGate,
+    openItem: search.state ? search.open : undefined,
+    onCloseOpen: () => updateStateSearch({ open: undefined }),
     onToggleSideTab: handleToggleSideTab,
+    fullscreen,
+    onExitFullscreen: () => setFullscreen(null),
     onToggleFullscreen: handleToggleFullscreen,
     turnCount,
     onStepTurn: handleStepTurn,
@@ -846,7 +853,7 @@ export function WorldReader({
               </DropdownMenu>
             )}
 
-            <KeysDialog />
+            <KeysDialog shortcuts={shortcuts} />
           </>
         }
       />

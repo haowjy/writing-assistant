@@ -1,6 +1,7 @@
-// Keyboard navigation and pane shortcuts for the World Reader.
+// Capability-driven keyboard navigation and pane shortcuts for the World Reader.
+// Builds one active shortcut list from the current view so the keydown handler and KeysDialog always agree.
 // Guards against firing through open Radix overlays, typing targets, and arrow-navigated controls.
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
 
 import type { RolloutTab, StateTab } from "@/router"
 import {
@@ -38,15 +39,38 @@ function isArrowControlTarget(target: EventTarget | null): boolean {
   )
 }
 
+export type ReaderShortcut = {
+  id: string
+  move: string
+  keys: string[]
+  click: string
+}
+
+type BoundShortcut = ReaderShortcut & {
+  /** Escape is dispatched separately so Radix overlays can consume it first. */
+  isEscape?: boolean
+  /** Skip when focus is inside an arrow-navigated widget (tablist, radiogroup, slider). */
+  skipInArrowControl?: boolean
+  match: (e: KeyboardEvent) => boolean
+  run: (e: KeyboardEvent) => void
+}
+
 export function useReaderKeyboard({
   timeline,
   selection,
   goNavItem,
   goOverview,
+  goState,
+  conversationPrimary,
+  isProposeTrace,
   rolloutTab,
   stateTab,
   hasStateGate,
+  openItem,
+  onCloseOpen,
   onToggleSideTab,
+  fullscreen,
+  onExitFullscreen,
   onToggleFullscreen,
   turnCount,
   onStepTurn,
@@ -55,14 +79,206 @@ export function useReaderKeyboard({
   selection: ActiveSelection
   goNavItem: (item: TimelineNavItem | null) => void
   goOverview: () => void
+  goState: (stateId: string, open?: string) => void
+  conversationPrimary: boolean
+  isProposeTrace: boolean
   rolloutTab: "primary" | "findings"
   stateTab: "gate" | "situations"
   hasStateGate: boolean
+  openItem: string | undefined
+  onCloseOpen: () => void
   onToggleSideTab: (next: StateTab | RolloutTab | undefined) => void
+  fullscreen: "writing" | "side" | null
+  onExitFullscreen: () => void
   onToggleFullscreen: (pane: "writing" | "side") => void
   turnCount: number
   onStepTurn: (dir: -1 | 1) => void
-}) {
+}): ReaderShortcut[] {
+  const inTimeline = Boolean(
+    timeline?.navItems.some((item) =>
+      selection.kind === "rollout"
+        ? item.kind === "rollout" && item.rollout.ep_id === selection.epId
+        : item.kind === "state" && item.state.ep_id === selection.stateId,
+    ),
+  )
+
+  const runnableSituationCount = timeline
+    ? timeline.sections.reduce(
+        (sum, sec) => sum + sec.situations.filter((s) => s.rollouts.length > 0).length,
+        0,
+      )
+    : 0
+
+  const activeStateSection =
+    timeline && selection.kind === "state"
+      ? (timeline.sections.find((s) => s.state.ep_id === selection.stateId) ?? null)
+      : null
+
+  const hasOpenItem = Boolean(
+    selection.kind === "state" &&
+      stateTab === "situations" &&
+      openItem &&
+      activeStateSection &&
+      (activeStateSection.situations.some((s) => s.situation.name === openItem) ||
+        activeStateSection.state.proposals.some((r) => r.ep_id === openItem)),
+  )
+
+  const proposeRunStateId =
+    timeline && selection.kind === "rollout"
+      ? (timeline.sections.find((s) =>
+          s.state.proposals.some((p) => p.ep_id === selection.epId),
+        )?.state.ep_id ?? null)
+      : null
+
+  const isTaskMakerTrace =
+    selection.kind === "rollout" && (Boolean(proposeRunStateId) || isProposeTrace)
+
+  const bound: BoundShortcut[] = []
+
+  if (timeline && inTimeline && timeline.navItems.length > 1) {
+    bound.push({
+      id: "step-nav",
+      move: "Next / previous rollout or state",
+      keys: ["→", "←"],
+      click: "Any dot or state node",
+      skipInArrowControl: true,
+      match: (e) => !e.shiftKey && (e.key === "ArrowRight" || e.key === "ArrowLeft"),
+      run: (e) => goNavItem(stepNavItem(timeline.navItems, selection, e.key === "ArrowRight" ? 1 : -1)),
+    })
+  }
+
+  if (timeline && inTimeline && timeline.flaggedCount > 0) {
+    bound.push({
+      id: "step-flagged",
+      move: "Next / previous rollout marked !",
+      keys: [".", ","],
+      click: "Dot marked !",
+      match: (e) => e.key === "." || e.key === ",",
+      run: (e) => goNavItem(stepFlaggedItem(timeline.navItems, selection, e.key === "." ? 1 : -1)),
+    })
+  }
+
+  if (timeline && inTimeline && runnableSituationCount > 1) {
+    bound.push({
+      id: "step-situation",
+      move: "Next / previous situation (same rollout #)",
+      keys: ["Shift+→", "Shift+←"],
+      click: "Situation label",
+      skipInArrowControl: true,
+      match: (e) => e.shiftKey && (e.key === "ArrowRight" || e.key === "ArrowLeft"),
+      run: (e) => goNavItem(stepSituationItem(timeline, selection, e.key === "ArrowRight" ? 1 : -1)),
+    })
+  }
+
+  bound.push({
+    id: "fullscreen-writing",
+    move:
+      selection.kind === "state"
+        ? "Files full screen, and back"
+        : conversationPrimary
+          ? "Conversation full screen, and back"
+          : "Writing full screen, and back",
+    keys: ["W"],
+    click:
+      selection.kind === "state"
+        ? "⤢ on Files pane"
+        : conversationPrimary
+          ? "⤢ on Conversation pane"
+          : "⤢ on writing pane",
+    match: (e) => e.key === "w" || e.key === "W",
+    run: () => onToggleFullscreen("writing"),
+  })
+
+  bound.push({
+    id: "fullscreen-side",
+    move: "Side pane full screen, and back",
+    keys: ["C"],
+    click: "⤢ on side pane",
+    match: (e) => e.key === "c" || e.key === "C",
+    run: () => onToggleFullscreen("side"),
+  })
+
+  if (selection.kind === "rollout" && !isTaskMakerTrace) {
+    bound.push({
+      id: "side-tab",
+      move: conversationPrimary
+        ? "Switch side tab (Files ↔ Findings)"
+        : "Switch side tab (Conversation ↔ Findings)",
+      keys: ["T"],
+      click: "Side tab",
+      match: (e) => e.key === "t" || e.key === "T",
+      run: () => onToggleSideTab(rolloutTab === "findings" ? undefined : "findings"),
+    })
+  } else if (selection.kind === "state" && hasStateGate) {
+    bound.push({
+      id: "side-tab",
+      move: "Switch side tab (Gate ↔ Placed here)",
+      keys: ["T"],
+      click: "Side tab",
+      match: (e) => e.key === "t" || e.key === "T",
+      run: () => onToggleSideTab(stateTab === "gate" ? "situations" : "gate"),
+    })
+  }
+
+  if (selection.kind === "rollout" && !conversationPrimary && turnCount > 1) {
+    bound.push({
+      id: "step-turn",
+      move: "Step files through turns",
+      keys: ["[", "]"],
+      click: "Turn buttons above the file",
+      match: (e) => e.key === "[" || e.key === "]",
+      run: (e) => onStepTurn(e.key === "[" ? -1 : 1),
+    })
+  }
+
+  if (fullscreen !== null) {
+    bound.push({
+      id: "escape",
+      move: "Exit full screen",
+      keys: ["Esc"],
+      click: "⤢ or side rail",
+      isEscape: true,
+      match: (e) => e.key === "Escape",
+      run: () => onExitFullscreen(),
+    })
+  } else if (hasOpenItem) {
+    bound.push({
+      id: "escape",
+      move: "Back to Placed here",
+      keys: ["Esc"],
+      click: "← Placed here",
+      isEscape: true,
+      match: (e) => e.key === "Escape",
+      run: () => onCloseOpen(),
+    })
+  } else if (selection.kind === "rollout" && proposeRunStateId) {
+    const epId = selection.epId
+    bound.push({
+      id: "escape",
+      move: "Back to Task Maker run",
+      keys: ["Esc"],
+      click: "Task Maker run in top bar",
+      isEscape: true,
+      match: (e) => e.key === "Escape",
+      run: () => goState(proposeRunStateId, epId),
+    })
+  } else {
+    bound.push({
+      id: "escape",
+      move: "Back to overview",
+      keys: ["Esc"],
+      click: "Overview button",
+      isEscape: true,
+      match: (e) => e.key === "Escape",
+      run: () => goOverview(),
+    })
+  }
+
+  const boundRef = useRef(bound)
+  useEffect(() => {
+    boundRef.current = bound
+  })
+
   useEffect(() => {
     // Capture whether an overlay was open when Escape started, before Radix's document-level
     // DismissableLayer closes and unmounts it in the bubble phase.
@@ -79,8 +295,10 @@ export function useReaderKeyboard({
         const wasOverlay = escapeConsumedByOverlay
         escapeConsumedByOverlay = false
         if (wasOverlay || e.defaultPrevented || hasOpenOverlay() || isTypingTarget(e.target)) return
+        const esc = boundRef.current.find((s) => s.isEscape && s.match(e))
+        if (!esc) return
         e.preventDefault()
-        goOverview()
+        esc.run(e)
         return
       }
 
@@ -88,43 +306,12 @@ export function useReaderKeyboard({
         return
       }
 
-      if (e.key === "ArrowRight") {
-        if (isArrowControlTarget(e.target)) return
+      for (const s of boundRef.current) {
+        if (s.isEscape || !s.match(e)) continue
+        if (s.skipInArrowControl && isArrowControlTarget(e.target)) return
         e.preventDefault()
-        if (!timeline) return
-        if (e.shiftKey) goNavItem(stepSituationItem(timeline, selection, 1))
-        else goNavItem(stepNavItem(timeline.navItems, selection, 1))
-      } else if (e.key === "ArrowLeft") {
-        if (isArrowControlTarget(e.target)) return
-        e.preventDefault()
-        if (!timeline) return
-        if (e.shiftKey) goNavItem(stepSituationItem(timeline, selection, -1))
-        else goNavItem(stepNavItem(timeline.navItems, selection, -1))
-      } else if (e.key === ".") {
-        e.preventDefault()
-        if (timeline) goNavItem(stepFlaggedItem(timeline.navItems, selection, 1))
-      } else if (e.key === ",") {
-        e.preventDefault()
-        if (timeline) goNavItem(stepFlaggedItem(timeline.navItems, selection, -1))
-      } else if (e.key === "w" || e.key === "W") {
-        e.preventDefault()
-        onToggleFullscreen("writing")
-      } else if (e.key === "c" || e.key === "C") {
-        e.preventDefault()
-        onToggleFullscreen("side")
-      } else if (e.key === "Tab") {
-        e.preventDefault()
-        if (selection.kind === "rollout") {
-          onToggleSideTab(rolloutTab === "findings" ? undefined : "findings")
-        } else if (hasStateGate) {
-          onToggleSideTab(stateTab === "gate" ? "situations" : "gate")
-        }
-      } else if (e.key === "[" && selection.kind === "rollout" && turnCount > 1) {
-        e.preventDefault()
-        onStepTurn(-1)
-      } else if (e.key === "]" && selection.kind === "rollout" && turnCount > 1) {
-        e.preventDefault()
-        onStepTurn(1)
+        s.run(e)
+        return
       }
     }
 
@@ -134,17 +321,7 @@ export function useReaderKeyboard({
       window.removeEventListener("keydown", onKeyCapture, true)
       window.removeEventListener("keydown", onKey)
     }
-  }, [
-    timeline,
-    selection,
-    goNavItem,
-    goOverview,
-    rolloutTab,
-    stateTab,
-    hasStateGate,
-    onToggleSideTab,
-    onToggleFullscreen,
-    turnCount,
-    onStepTurn,
-  ])
+  }, [])
+
+  return bound
 }
