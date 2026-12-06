@@ -186,6 +186,19 @@ export function compareSearch(p: {
   return out
 }
 
+// Explicit undefineds clear stripped keys in TanStack Router's search merge.
+const CLEAR_WORLD_SEARCH = {
+  state: undefined,
+  ep: undefined,
+  compare: undefined,
+  tab: undefined,
+  file: undefined,
+  mode: undefined,
+  actor: undefined,
+  verdict: undefined,
+  open: undefined,
+} as const
+
 function worldSearch(s: Record<string, unknown>): WorldSearch {
   const ep = str(s.ep)
   const compareRaw = str(s.compare)
@@ -197,36 +210,45 @@ function worldSearch(s: Record<string, unknown>): WorldSearch {
       s.tab === "kb" || s.tab === "conversation" || s.tab === "judging" ? s.tab : undefined
     const mode: CompareFileMode | undefined =
       s.mode === "read" || s.mode === "diff" ? s.mode : undefined
-    return compareSearch({ ep, compare, tab, file: str(s.file), mode, actor: str(s.actor) })
+    return {
+      ...CLEAR_WORLD_SEARCH,
+      ...compareSearch({ ep, compare, tab, file: str(s.file), mode, actor: str(s.actor) }),
+    } as WorldCompareSearch
   }
 
   if (ep) {
     const verdict = str(s.verdict)
     const tab: RolloutTab | undefined = verdict || s.tab === "findings" ? "findings" : undefined
-    return rolloutSearch({
-      ep,
-      tab,
-      file: str(s.file),
-      mode: s.mode === "diff" ? "diff" : undefined,
-      actor: str(s.actor),
-      verdict,
-    })
+    return {
+      ...CLEAR_WORLD_SEARCH,
+      ...rolloutSearch({
+        ep,
+        tab,
+        file: str(s.file),
+        mode: s.mode === "diff" ? "diff" : undefined,
+        actor: str(s.actor),
+        verdict,
+      }),
+    } as WorldRolloutSearch
   }
 
   const state = str(s.state)
   if (state) {
     const tab: StateTab | undefined =
       s.tab === "gate" || s.tab === "situations" ? s.tab : undefined
-    return stateSearch({
-      state,
-      tab,
-      file: str(s.file),
-      mode: s.mode === "diff" ? "diff" : undefined,
-      open: str(s.open),
-    })
+    return {
+      ...CLEAR_WORLD_SEARCH,
+      ...stateSearch({
+        state,
+        tab,
+        file: str(s.file),
+        mode: s.mode === "diff" ? "diff" : undefined,
+        open: str(s.open),
+      }),
+    } as WorldStateSearch
   }
 
-  return {}
+  return { ...CLEAR_WORLD_SEARCH } as WorldOverviewSearch
 }
 
 export const worldRoute = createRoute({

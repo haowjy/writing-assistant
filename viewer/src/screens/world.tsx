@@ -1,6 +1,7 @@
 // World Detail: overview (vertical timeline), reader (rollout or state), or compare.
 import { useQuery } from "@tanstack/react-query"
 import { useParams, useSearch } from "@tanstack/react-router"
+import { useEffect } from "react"
 
 import { worldQuery } from "@/lib/api"
 import { WorldCompare } from "@/screens/world-compare"
@@ -14,6 +15,27 @@ export function WorldScreen() {
   const search = useSearch({ from: FROM })
   const { judges } = search
   const { data, error } = useQuery(worldQuery(world, judges))
+
+  // Strip params that validateSearch dropped from the address bar so stale params don't linger.
+  useEffect(() => {
+    const raw = new URLSearchParams(window.location.search)
+    let dirty = false
+    for (const key of [...raw.keys()]) {
+      if ((search as Record<string, unknown>)[key] === undefined) {
+        raw.delete(key)
+        dirty = true
+      }
+    }
+    if (dirty) {
+      const qs = raw.toString()
+      window.history.replaceState(
+        window.history.state,
+        "",
+        qs ? `${window.location.pathname}?${qs}` : window.location.pathname,
+      )
+    }
+  }, [search])
+
   return (
     <div className="h-[calc(100dvh-var(--app-nav-height))] min-w-0">
       {search.ep !== undefined && search.compare !== undefined ? (
