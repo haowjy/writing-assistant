@@ -1,4 +1,5 @@
-"""Prepare an author's opening request and check it against earlier openings."""
+"""Write the author's messages to a World Maker: the opening request and the follow-ups after
+each build turn, and check openings against earlier ones."""
 
 from __future__ import annotations
 
@@ -7,10 +8,13 @@ import json
 import math
 import random
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from writing_assistant.makers.user_styles import pick_user_style
+from writing_assistant.episode import Episode
+from writing_assistant.episode.model import files_at
+from writing_assistant.makers.user_styles import UserStyle, pick_user_style
+from writing_assistant.suites.situations.world import WorldGate, project_files
 
 if TYPE_CHECKING:
     import numpy as np
@@ -127,52 +131,56 @@ async def rewrite_author_prompt(
     if meld_best_of == 1:
         message, stamp, history = await _rewrite(client, endpoint, prime, depth, research_files, request, seed)
         return message, {**stamp, "transcript": history}
-    if meld_scorer is None:
+
+    def draft(i: int) -> Awaitable[_Candidate]:
+        return _rewrite(client, endpoint, prime, depth, research_files, request, seed + i, sampled=True)
+
+    async def revise(history: list[dict[str, str]], stamp: dict[str, Any], phrases: list[str], i: int) -> _Candidate:
+        if not phrases:  # flagged as a whole: draw a fresh one
+            return await draft(i)
+        return await _revise_flagged(client, endpoint, prime, research_files, history, phrases, seed + i, stamp)
+
+    return await _meld_best(await draft(0), revise, meld_best_of, meld_scorer)
+
+
+_Candidate = tuple[str, dict[str, Any], list[dict[str, str]]]
+
+
+async def _meld_best(
+    first: _Candidate, revise: Callable[[list[dict[str, str]], dict[str, Any], list[str], int], Awaitable[_Candidate]],
+    best_of: int, scorer: MeldScorer | None,
+) -> tuple[str, dict[str, Any]]:
+    """Score up to `best_of` candidates with MELD, revising the flagged ones; keep the lowest."""
+    if scorer is None:
         from writing_assistant.llm.meld import score_meld
 
-        meld_scorer = score_meld
-
+        scorer = score_meld
     candidates: list[tuple[float, str, dict[str, Any]]] = []
     transcript: list[dict[str, str]] = []
     meld_attempts: list[dict[str, Any]] = []
-    history: list[dict[str, str]] | None = None
-    flagged_phrases: list[str] = []
-    for i in range(meld_best_of):
-        if i > 0 and history and flagged_phrases:
-            message, stamp, history = await _revise_flagged(
-                client, endpoint, prime, research_files, history, flagged_phrases, seed + i, stamp,
-            )
-            transcript.extend(history[-2:])
-        else:
-            message, stamp, history = await _rewrite(
-                client, endpoint, prime, depth, research_files, request, seed + i, sampled=True,
-            )
-            transcript.extend(history)
-        ranked = await asyncio.to_thread(meld_scorer, message)
+    previous: list[dict[str, str]] = []
+    phrases: list[str] = []
+    message, stamp, history = first
+    for i in range(best_of):
+        if i:
+            message, stamp, history = await revise(history, stamp, phrases, i)
+        # A revision continues the last conversation; a fresh draft starts its own.
+        transcript.extend(history[len(previous):] if history[:len(previous)] == previous else history)
+        previous = history
+        ranked = await asyncio.to_thread(scorer, message)
         score = ranked["score"]
         if not math.isfinite(score):
             raise ValueError("MELD did not return a finite score")
         flagged = ranked.get("flagged")
         phrases = list(ranked.get("flagged_phrases") or ())
         candidates.append((score, message, stamp))
-        meld_attempts.append({
-            "attempt": i + 1,
-            "message": message,
-            "meld_score": score,
-            "flagged": flagged,
-            "flagged_phrases": phrases,
-        })
+        meld_attempts.append({"attempt": i + 1, "message": message, "meld_score": score,
+                              "flagged": flagged, "flagged_phrases": phrases})
         if flagged is False:
             break
-        flagged_phrases = phrases
     score, message, stamp = min(candidates, key=lambda item: item[0])
-    return message, {
-        **stamp,
-        "meld_score": score,
-        "meld_candidates": len(candidates),
-        "transcript": transcript,
-        "meld_attempts": meld_attempts,
-    }
+    return message, {**stamp, "meld_score": score, "meld_candidates": len(candidates),
+                     "transcript": transcript, "meld_attempts": meld_attempts}
 
 
 def _finalize(message: str, finish_reason: str | None, endpoint: str, prime: dict,
@@ -238,12 +246,12 @@ async def _revise_flagged(
     history: list[dict[str, str]], flagged_phrases: Sequence[str], seed: int,
     stamp: dict[str, Any],
 ) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
-    quoted = ", ".join(repr(p) for p in flagged_phrases)
+    flagged = (f"These phrases read AI-written: {', '.join(repr(p) for p in flagged_phrases)}. "
+               if flagged_phrases else "The message reads AI-written. ")
     messages = [
         *history,
         {"role": "user", "content": (
-            f"These phrases read AI-written: {quoted}. "
-            "Rewrite the message more plainly and naturally in the same voice, "
+            f"{flagged}Rewrite the message more plainly and naturally in the same voice, "
             "without those phrases. Keep the ask and ideas. Output only the rewritten message."
         )},
     ]
@@ -252,6 +260,126 @@ async def _revise_flagged(
     casual = bool(stamp.get("casual_noise"))
     message = _finalize(raw, result.finish_reason, endpoint, prime, research_files, casual, seed)
     return message, dict(stamp), [*messages, {"role": "assistant", "content": raw}]
+
+
+# What the author asks for when a gate check fails, in their words, never the check's.
+GATE_FIXES = {
+    "finished": "tell me when you're done and end the conversation",
+    "word_budget": "flesh the material out a bit more",
+    "sections": "break out more distinct project notes",
+    "opening_scene": "save the requested scene or passage as prose",
+    "private_notes": "fill in the private notes",
+    "no_private_overlap": "keep the private notes separate from the public files",
+    "context_copy": "replace copied prompt or research wording with your own",
+    "source_names": "replace names borrowed from the reference",
+    "memorization": "replace passages lifted from the reference",
+}
+
+
+def gate_fixes(ep: Episode, gate: WorldGate) -> list[str]:
+    """The asks that would fix the failed checks; none when the gate passed."""
+    fixes = [GATE_FIXES[check] for check, ok in gate["checks"].items() if not ok]
+    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
+    if fixes and not any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items()):
+        fixes.insert(0, "save the project into files so we have them to work from")
+    return fixes
+
+
+class Verdict(TypedDict):
+    done: bool
+    reason: str
+    message: str
+    meld_score: float | None
+
+
+_DEPTH_BAR = {
+    "minimal": "A rough sketch. Done when it has concrete hooks, specific people and places, and a tension "
+               "to write toward; otherwise ask for one sharper pass.",
+    "rich": "A rich start. Done only when it feels lived-in: a vivid scene, specific characters with friction "
+            "or secrets, a concrete setting and stakes, and distinct notes rather than thin summaries or stock "
+            "tropes. Otherwise ask for what is missing, such as a second scene from another angle, a thin "
+            "character or faction made deeper, a change of course, or a messy unresolved tension.",
+    "research": "A story found in the shared research. Done when the notes borrow concrete details from it "
+                "and the story uses them.",
+}
+_EXCERPT = 300
+
+
+def _workspace(ep: Episode) -> str:
+    lines = []
+    for path, text in sorted(project_files(ep).items()):
+        excerpt = " ".join(text.split())[:_EXCERPT]
+        lines.append(f"- {path} ({len(text.split())} words): {excerpt}")
+    return "\n".join(lines) or "(no files)"
+
+
+async def review_and_nudge(
+    client: LLMClient, endpoint: str, ep: Episode, gate: WorldGate, *, depth: str, research_level: str,
+    style: UserStyle, nudge_round: int, max_nudges: int, meld_best_of: int = 1,
+    meld_scorer: MeldScorer | None = None, seed: int = 0,
+) -> Verdict:
+    """Judge the build as its author and, unless it is done, write the author's next message.
+
+    A failed gate is never done. A reply that is not the JSON verdict is asked for again once,
+    then raises ValueError, as does a message that talks about the harness.
+    """
+    fixes = gate_fixes(ep, gate)
+    searched = any(e.kind == "tool" and e.data.get("name") in {"search_web", "fetch_page"} for e in ep.events)
+    bar = [_DEPTH_BAR[depth]]
+    if research_level == "deep":
+        bar.append("The author wants real-world grounding. "
+                   + ("" if searched else "The co-writer has not looked anything up yet. ")
+                   + "Unless the work already uses specific real details, ask them to look up real specifics "
+                     "the story depends on (craft, history, place, law, technique) and work them into the notes "
+                     "and the prose.")
+    if fixes:
+        bar.append(f"Still missing, so not done: {'; '.join(fixes)}.")
+    messages = [
+        {"role": "system", "content": (
+            "You are the author who asked a co-writer to start a project. Judge their work so far and, unless it "
+            "is done, write your next message to them. Reply with JSON only: "
+            '{"done": true or false, "reason": "...", "message": "..."}. The message is what you type next, in '
+            "your voice: no file paths, word counts, tool names, or talk of benchmarks. Leave it empty when done."
+        )},
+        {"role": "user", "content": (
+            f"Voice: {style.voice}. Length and form: {_LENGTHS[style.length]}.\n"
+            f"What you asked for: {ep.state['converse']['opening']['text']}\n"
+            f"Bar: {' '.join(bar)}\n"
+            f"Follow-up {nudge_round} of at most {max_nudges}.\n\n"
+            f"Their last reply: {ep.last_reply()[:1500]}\n\nProject files:\n{_workspace(ep)}"
+        )},
+    ]
+    for attempt in range(2):
+        result = await client.chat(messages, endpoint=endpoint, temperature=0.7, max_tokens=2048,
+                                   seed=seed + attempt)
+        raw = result.response.strip()
+        try:
+            verdict = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+            done, reason, message = bool(verdict["done"]), str(verdict.get("reason", "")), str(verdict["message"])
+            break
+        except (ValueError, KeyError, TypeError):
+            if attempt:
+                raise ValueError(f"{endpoint}: did not return a review verdict") from None
+            messages = [*messages, {"role": "assistant", "content": raw},
+                        {"role": "user", "content": "Reply with the JSON object only."}]
+    done = done and not fixes
+    if done or not message.strip():
+        if fixes:
+            raise ValueError(f"{endpoint}: asked for nothing while the build is unfinished")
+        return Verdict(done=True, reason=reason, message="", meld_score=None)
+    prime = ep.meta["prime"]
+    research_files = [path for path in project_files(ep) if path.startswith("research/")]
+    history = [*messages, {"role": "assistant", "content": raw}]
+    message = _finalize(message, result.finish_reason, endpoint, prime, research_files, style.casual_noise, seed)
+    if meld_best_of == 1:
+        return Verdict(done=False, reason=reason, message=message, meld_score=None)
+
+    async def revise(history: list[dict[str, str]], stamp: dict[str, Any], phrases: list[str], i: int) -> _Candidate:
+        return await _revise_flagged(client, endpoint, prime, research_files, history, phrases, seed + i, stamp)
+
+    message, stamp = await _meld_best((message, {"casual_noise": style.casual_noise}, history),
+                                      revise, meld_best_of, meld_scorer)
+    return Verdict(done=False, reason=reason, message=message, meld_score=stamp["meld_score"])
 
 
 _PEN_SCOPE_AUTHOR_NOTE = {

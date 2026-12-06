@@ -18,10 +18,15 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.model import files_at
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.episode.tools import path_blocked
+from writing_assistant.llm.client import AccountError
 from writing_assistant.makers.initial_states import idea_start
+from writing_assistant.makers.prompt_rewrite import (
+    GATE_FIXES, MeldScorer, embed_prompt, fallback_request, gate_fixes, prompt_is_diverse, review_and_nudge, rewrite_author_prompt,
+)
 from writing_assistant.makers.propose import _load_task_maker_skills, propose
 from writing_assistant.makers.taxonomy import MODES, WORLD_POOLS, roll_inspiration
 from writing_assistant.makers.taxonomy import Work as ReferenceWork
+from writing_assistant.makers.user_styles import USER_STYLES, pick_user_style
 from writing_assistant.run import LOG_FILE, Binding, Log, situate
 from writing_assistant.run.control import Settings, Work, play_groups
 from writing_assistant.run.directory import Refused
@@ -29,12 +34,10 @@ from writing_assistant.search.gateway import SearchCache
 from writing_assistant.suites import Services
 from writing_assistant.suites.situations import build_world_gate, suite
 from writing_assistant.suites.situations.initial_states import pick_brief
-from writing_assistant.suites.situations.world import DEPTHS, opening_title, project_files, public_files
+from writing_assistant.suites.situations.world import DEPTHS, WorldGate, opening_title, project_files, public_files
 
 if TYPE_CHECKING:
     from numpy import ndarray
-
-    from writing_assistant.makers.prompt_rewrite import MeldScorer
 
 _ROUND = "build-worlds-"
 RESEARCH_LEVELS = ("none", "light", "deep")
@@ -47,17 +50,6 @@ _MAX_TOKENS = 65536
 # Model families approved for this dataset, independent of the serving provider.
 _OPEN_MODELS = ("gemma-4-", "qwen3", "inkling-2-mini", "deepseek-v4-", "deepseek-v4.",
                 "glm-5.3", "glm-5.4", "kimi-k3.1-pro", "hy4")
-_GATE_FIXES = {
-    "finished": "tell me when you're done and end the conversation",
-    "word_budget": "flesh the material out a bit more",
-    "sections": "break out more distinct project notes",
-    "opening_scene": "save the requested scene or passage as prose",
-    "private_notes": "fill in the private notes",
-    "no_private_overlap": "keep the private notes separate from the public files",
-    "context_copy": "replace copied prompt or research wording with your own",
-    "source_names": "replace names borrowed from the reference",
-    "memorization": "replace passages lifted from the reference",
-}
 
 
 class _Provenance(TypedDict):
@@ -75,6 +67,7 @@ async def build_worlds(
     propose_count: int = 4, propose_skills: Sequence[Path] = (), export_jsonl: Path | None = None,
     depth: str = "mixed", research_level: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
+    nudge_endpoint: str | None = None, max_nudges: int = 3,
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -93,6 +86,9 @@ async def build_worlds(
         raise Refused("--meld-best-of must be positive")
     if meld_best_of > 1 and not rewrite_endpoints:
         raise Refused("--meld-best-of needs --rewrite-endpoints")
+    if max_nudges < 0:
+        raise Refused("--max-nudges must not be negative")
+    nudge_endpoints = [nudge_endpoint] if nudge_endpoint else list(rewrite_endpoints)
     propose_situations = propose_situations or propose_endpoint is not None
     if propose_situations:
         if propose_count < 1:
@@ -103,7 +99,7 @@ async def build_worlds(
     # and more of them than the server has slots would take turns evicting each other's prompt
     # cache. Every request, a build's or not, is capped per endpoint by the shared client.
     build_slots = {}
-    chat_endpoints = {*endpoints, *rewrite_endpoints}
+    chat_endpoints = {*endpoints, *rewrite_endpoints, *nudge_endpoints}
     if propose_endpoint is not None:
         chat_endpoints.add(propose_endpoint)
     for endpoint in sorted(chat_endpoints):
@@ -126,7 +122,8 @@ async def build_worlds(
         log("world_gate", world=world, ep_id=ep.ep_id, status=ep.status, skipped=skipped,
             endpoint=ep.meta["generator_endpoint"], model=ep.meta["generator_model"],
             skills=ep.meta["skills"], mode=(ep.meta.get("prime") or {}).get("mode"),
-            depth=ep.meta.get("init_depth", "rich"), research_level=ep.meta.get("research_level"), nudged=ep.state.get("nudged", False),
+            depth=ep.meta.get("init_depth", "rich"), research_level=ep.meta.get("research_level"),
+            nudged=ep.state.get("nudged", False), nudges=len(ep.state.get("nudges", ())),
             title=opening_title(public_files(ep)), seconds=round(time.monotonic() - began, 3), **gate)
         if ep.status == "completed":
             completed[world] = ep.ep_id
@@ -140,8 +137,32 @@ async def build_worlds(
         ep.state["system_prompts"]["writer"] = skill_text
         return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
 
+    async def review(ep: Episode, gate: WorldGate, nudge_round: int) -> str | None:
+        """The author's next message from the judge, or None when the build is done."""
+        prime, payload = ep.meta["prime"], ep.state["task"]["payload"]
+        depth = ep.meta.get("init_depth", "rich")
+        style = next((s for s in USER_STYLES if s.name == payload.get("author_style")), None) \
+            or pick_user_style(prime["seed"], depth=depth)
+        endpoint = nudge_endpoints[(prime["seed"] + nudge_round - 1) % len(nudge_endpoints)]
+        try:
+            verdict = await review_and_nudge(
+                services.llm, endpoint, ep, gate, depth=depth, research_level=ep.meta.get("research_level", "none"),
+                style=style, nudge_round=nudge_round, max_nudges=max_nudges, meld_best_of=meld_best_of,
+                meld_scorer=meld_scorer, seed=prime["seed"] * 101 + nudge_round,
+            )
+        except AccountError:
+            raise
+        except Exception as exc:  # a transient judge failure must not cost a finished build
+            message = None if gate["passed"] else _canned_nudge(ep, gate)
+            ep.state.setdefault("nudges", []).append(
+                {"round": nudge_round, "gate_passed": gate["passed"], "done": message is None,
+                 "reason": f"review failed: {type(exc).__name__}: {exc}", "meld_score": None, "message": message})
+            return message
+        ep.state.setdefault("nudges", []).append({"round": nudge_round, "gate_passed": gate["passed"], **verdict})
+        return None if verdict["done"] else verdict["message"]
+
     async def finish(ep: Episode, binding: Binding) -> None:
-        await _finish_build(ep, binding)
+        await _finish_build(ep, binding, review if nudge_endpoints else None, max_nudges)
         ep.state["system_prompts"]["writer"] = ep.state["task"]["payload"]["actors"]["writer"]["brief"]
 
     pending = []
@@ -154,6 +175,7 @@ async def build_worlds(
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
             mode=mode, depth=depth, research_level=research_level, skills=skill_names, web_search=web_search,
             rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
+            nudge_endpoints=nudge_endpoints, max_nudges=max_nudges,
             propose=propose_situations, propose_endpoint=propose_endpoint, propose_count=propose_count,
             propose_skills=[str(path) for path in propose_skills])
 
@@ -182,8 +204,6 @@ async def build_worlds(
             request = original_request
             if not rewrite_endpoints and not embed_endpoint:
                 return request, {}
-            from writing_assistant.makers.prompt_rewrite import embed_prompt, prompt_is_diverse, rewrite_author_prompt
-
             for attempt in range(3 if rewrite_endpoints else 1):
                 stamp = {}
                 if rewrite_endpoints:
@@ -361,8 +381,6 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
         if root.files:
             request += " I've saved a few research notes in the project already."
         elif depth == "research":
-            from writing_assistant.makers.prompt_rewrite import fallback_request
-
             depth = "rich"
             request = fallback_request(prime, depth)
             root.meta["init_depth"] = depth
@@ -375,6 +393,8 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
     else:
         root = saved
 
+    if style := root.meta.get("prompt_rewrite", {}).get("style"):
+        task.payload["author_style"] = style
     task.payload.update(provenance, init_depth=depth, research_level=research_level, prime=root.meta["prime"],
                         request=root.meta.get("build_request", task.payload["request"]))
 
@@ -405,27 +425,32 @@ def _save_chat_draft(ep: Episode) -> None:
             return
 
 
-async def _finish_build(ep: Episode, binding: Binding) -> None:
-    await _nudge(ep, binding)
+async def _finish_build(ep: Episode, binding: Binding,
+                        review: Callable[[Episode, WorldGate, int], Awaitable[str | None]] | None,
+                        max_nudges: int) -> None:
+    """Ask for more until the build is done: up to `max_nudges` follow-ups a judge writes, or,
+    with no judge, one canned follow-up naming what the gate found missing."""
+    for nudge_round in range(1, (max_nudges if review else min(max_nudges, 1)) + 1):
+        ep.complete()
+        gate = build_world_gate(ep)
+        message = await review(ep, gate, nudge_round) if review else _canned_nudge(ep, gate)
+        if message is None:
+            break
+        await _follow_up(ep, binding, message)
     ep.complete()
     _save_chat_draft(ep)
 
 
-async def _nudge(ep: Episode, binding: Binding) -> None:
-    ep.complete()
-    gate = build_world_gate(ep)
-    missing = [check for check, ok in gate["checks"].items() if not ok]
-    if ep.status == "completed" and not missing:
-        return
-    if "finished" not in missing:
-        missing.append("finished")
-    initial = {path: text for path, (text, _) in files_at(ep, 0).items()}
-    wrote_files = any(text.strip() and text != initial.get(path) for path, text in project_files(ep).items())
-    fixes = [_GATE_FIXES[check] for check in missing]
-    if not wrote_files:
-        fixes.insert(0, "save the project into files so we have them to work from")
-    fix = ". ".join(f[0].upper() + f[1:] for f in fixes)
-    message = f"One more pass, please. {fix}."
+def _canned_nudge(ep: Episode, gate: WorldGate) -> str | None:
+    if ep.status == "completed" and gate["passed"]:
+        return None
+    fixes = gate_fixes(ep, gate)
+    if GATE_FIXES["finished"] not in fixes:
+        fixes.append(GATE_FIXES["finished"])
+    return f"One more pass, please. {'. '.join(f[0].upper() + f[1:] for f in fixes)}."
+
+
+async def _follow_up(ep: Episode, binding: Binding, message: str) -> None:
     ep.state["nudged"] = True
     ep.status, ep.failure_reason = "running", None
     conv = ep.state["converse"]

@@ -61,6 +61,10 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
                    help="rotate author prompt rewrites across these chat endpoints")
     b.add_argument("--meld-best-of", type=int, default=1, metavar="N",
                    help="with --rewrite-endpoints, keep the lowest local MELD score of N rewrites (default: off)")
+    b.add_argument("--nudge-endpoint", metavar="ENDPOINT",
+                   help="judge each build turn as its author and write the follow-ups (default: --rewrite-endpoints)")
+    b.add_argument("--max-nudges", type=int, default=3, metavar="N",
+                   help="follow-ups after the first build turn; without a judge, one canned follow-up (default: 3)")
     b.add_argument("--embed-endpoint", metavar="ENDPOINT", help="reject author requests too similar to earlier starts")
     b.add_argument("--export-sft", type=Path, metavar="PATH",
                    help="export completed open-weight build traces that passed the gate")
@@ -113,7 +117,7 @@ async def cmd_makers(args: argparse.Namespace) -> int:
                 seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
                 mode=args.mode, inspirations=references, depth=args.depth, research_level=args.research_level,
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
-                meld_best_of=args.meld_best_of,
+                meld_best_of=args.meld_best_of, nudge_endpoint=args.nudge_endpoint, max_nudges=args.max_nudges,
                 web_search=args.web_search, propose_situations=args.propose, propose_endpoint=args.propose_endpoint,
                 propose_count=args.propose_count, propose_skills=args.propose_skills, export_jsonl=args.export_jsonl,
             )
