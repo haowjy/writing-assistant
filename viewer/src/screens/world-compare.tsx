@@ -316,13 +316,27 @@ export function WorldCompare({
     [navigate, worldName, epA, epB, search.tab, search.file, search.mode, search.actor, judges, compareFrom],
   )
 
+  const goOverview = useCallback(() => {
+    void navigate({
+      to: FROM,
+      params: { world: worldName },
+      search: overviewSearch(judges),
+    })
+  }, [navigate, worldName, judges])
+
+  const backEpFailed = Boolean((backEp === epA && qA.error) || (backEp === epB && qB.error))
+
   const goBackToRollout = useCallback(() => {
+    if (backEpFailed) {
+      goOverview()
+      return
+    }
     void navigate({
       to: FROM,
       params: { world: worldName },
       search: rolloutSearch({ ep: backEp, judges }),
     })
-  }, [navigate, worldName, backEp, judges])
+  }, [backEpFailed, goOverview, navigate, worldName, backEp, judges])
 
   // Esc in Compare returns to the rollout you came from (unless an overlay or input handles it).
   useEffect(() => {
@@ -472,16 +486,18 @@ export function WorldCompare({
           </>
         }
         right={
-          <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" asChild>
-            <Link
-              to={FROM}
-              params={{ world: worldName }}
-              search={rolloutSearch({ ep: backEp, judges })}
-            >
-              <ArrowLeft className="size-3" />
-              Back to {backLabel}
-            </Link>
-          </Button>
+          !backEpFailed && (
+            <Button variant="outline" size="xs" className="h-7 gap-1 px-2 text-xs" asChild>
+              <Link
+                to={FROM}
+                params={{ world: worldName }}
+                search={rolloutSearch({ ep: backEp, judges })}
+              >
+                <ArrowLeft className="size-3" />
+                Back to {backLabel}
+              </Link>
+            </Button>
+          )
         }
       />
 
@@ -489,13 +505,7 @@ export function WorldCompare({
         <SelectionError
           title="Rollout not found"
           detail={String((qA.error ?? qB.error)?.message)}
-          onBack={() =>
-            void navigate({
-              to: FROM,
-              params: { world: worldName },
-              search: overviewSearch(judges),
-            })
-          }
+          onBack={goOverview}
         />
       ) : qA.isPending || qB.isPending || !famA || !famB || !episodeA || !episodeB ? (
         <div className="grid flex-1 grid-cols-2 gap-4 p-5">
