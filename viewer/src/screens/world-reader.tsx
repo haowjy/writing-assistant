@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { rolloutQuery, worldsQuery, type World } from "@/lib/api"
@@ -438,23 +439,32 @@ export function WorldReader({
           : "Rollout"
       : (activeStateSection?.label ?? "State")
 
-  const activeFacts = (() => {
-    if (selection.kind === "rollout" && activeRolloutItem) {
-      const r = activeRolloutItem.rollout
-      return [
-        activeRolloutItem.modelLabel,
-        r.words > 0 ? `${r.words.toLocaleString()} words` : null,
-        r.status !== "completed" ? statusLabel(r.status).toLowerCase() : null,
+  // What the info bubble beside the world name says about the selection.
+  const activeFacts: string[] = (() => {
+    const rolloutFacts = (item: TimelineRolloutItem) =>
+      [
+        item.modelLabel,
+        item.rollout.words > 0 ? `${item.rollout.words.toLocaleString()} words` : null,
+        item.rollout.status !== "completed" ? statusLabel(item.rollout.status).toLowerCase() : null,
       ]
         .filter(Boolean)
         .join(" · ")
+    if (selection.kind === "rollout") {
+      if (activeRolloutItem) return [rolloutFacts(activeRolloutItem)]
+      return family?.world_meta?.endpoint ? [family.world_meta.endpoint] : []
     }
-    if (selection.kind === "state" && activeStateSection && world) {
-      const st = activeStateSection.state
-      const isBuilt = st.ep_id === world.build_rollout
-      return isBuilt && world.gate?.passed ? "gate passed" : ""
-    }
-    return ""
+    if (!activeStateSection || !world || !timeline) return []
+    const st = activeStateSection.state
+    const madeBy = activeStateSection.madeBy
+    const maker = madeBy
+      ? timeline.navItems.find((n): n is TimelineRolloutItem => n.kind === "rollout" && n.rollout.ep_id === madeBy.epId)
+      : undefined
+    return [
+      madeBy ? `Made by ${madeBy.label}` : null,
+      maker ? rolloutFacts(maker) : null,
+      `${st.files_count} files`,
+      st.ep_id === world.build_rollout && world.gate ? (world.gate.passed ? "Gate passed" : "Gate failed") : null,
+    ].filter((v): v is string => Boolean(v))
   })()
 
   // Primary left pane (62%)
@@ -617,6 +627,27 @@ export function WorldReader({
               </span>
             )}
 
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="-ml-1 size-6 shrink-0 text-muted-foreground"
+                  aria-label={`About ${activeTitle}`}
+                >
+                  <Info className="size-3.5" aria-hidden="true" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-auto max-w-80 space-y-0.5 p-2.5 text-xs">
+                <p className="font-semibold text-foreground">{activeTitle}</p>
+                {activeFacts.map((line) => (
+                  <p key={line} className="text-muted-foreground">
+                    {line}
+                  </p>
+                ))}
+              </PopoverContent>
+            </Popover>
+
             <div className="flex shrink-0 items-center gap-1">
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -643,25 +674,6 @@ export function WorldReader({
                   onSelectRollout={goRollout}
                   onSelectState={goState}
                 />
-              )}
-
-              {/* What is selected, on hover: the timeline already marks where you are. */}
-              {(
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                      aria-label={[activeTitle, activeFacts].filter(Boolean).join(" · ")}
-                    >
-                      <Info className="size-3.5" aria-hidden="true" />
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <p className="font-semibold">{activeTitle}</p>
-                    {activeFacts && <p>{activeFacts}</p>}
-                  </TooltipContent>
-                </Tooltip>
               )}
 
               {activeProblems.length > 0 && (
