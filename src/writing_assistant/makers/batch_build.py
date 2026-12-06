@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from itertools import count as count_from
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter, RetryPromptPart, ToolReturnPart, UserPromptPart
 
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
 _ROUND = "build-worlds-"
+_AUTHOR_HINT = re.compile(r"<!--\s*author-hint:\s*(.+?)\s*-->\n?")
 RESEARCH_LEVELS = ("none", "light", "deep")
 # `mixed` research: 20% none, 30% light, 50% deep, spread so a batch of three or four meets all three.
 _RESEARCH_MIX = ("deep", "light", "deep", "none", "deep", "light", "deep", "light", "deep", "none")
@@ -67,7 +69,7 @@ async def build_worlds(
     propose_count: int = 4, propose_skills: Sequence[Path] = (), export_jsonl: Path | None = None,
     depth: str = "mixed", research_level: str = "mixed", rewrite_endpoints: Sequence[str] = (), embed_endpoint: str | None = None,
     export_sft: Path | None = None, meld_best_of: int = 1, meld_scorer: MeldScorer | None = None,
-    nudge_endpoint: str | None = None, max_nudges: int = 3,
+    nudge_endpoint: str | None = None, max_nudges: int = 3, skills_pool: Sequence[Path] = (),
 ) -> int:
     """Build `count` worlds, resuming their saved starts and rollouts. Return the number with failed work."""
     if count < 1 or concurrency < 1 or not endpoints:
@@ -109,7 +111,15 @@ async def build_worlds(
     if embed_endpoint and configured.get(embed_endpoint, {}).get("kind") != "openai-embeddings":
         raise Refused(f"{embed_endpoint!r}: no embedding endpoint with that name in {models}")
     lib.path(f"{prefix}-000")  # validate the prefix before using it as a directory name
-    skill_names, skill_text = _load_skills(skills)
+    base_skills = _load_skills(skills)
+    skill_names = [name for name, _ in base_skills]
+    pool = _load_pool(skills_pool)
+    if skills_pool and not pool:
+        raise Refused("--skills-pool: no Markdown files found")
+    skill_texts: dict[str, str] = {}
+    for name, text in [*base_skills, *(skill for pack in pool for skill in pack.skills)]:
+        if skill_texts.setdefault(name, text) != text:
+            raise Refused(f"two different skill files are both named {name!r}")
     batch_dir = lib.root / "build-worlds" / prefix
     batch_dir.mkdir(parents=True, exist_ok=True)
     log = Log(batch_dir / LOG_FILE)
@@ -134,7 +144,8 @@ async def build_worlds(
         if ep.meta.get("task_kind") != "build_world" or actor != "writer":
             return ()
         # This hook opens a session for the offline rollout, not the library start.
-        ep.state["system_prompts"]["writer"] = skill_text
+        ep.state["system_prompts"]["writer"] = "\n\n".join(
+            text for name in ep.meta["skills"] if (text := skill_texts[name]))
         return (roll_inspiration, search.search_web, search.fetch_page) if web_search else (roll_inspiration,)
 
     async def review(ep: Episode, gate: WorldGate, nudge_round: int) -> str | None:
@@ -173,7 +184,8 @@ async def build_worlds(
         except BlockingIOError:
             raise Refused(f"{batch_dir}: another build-worlds batch is running") from None
         log("started", cmd="build-worlds", count=count, split=split, endpoints=list(endpoints), seed=seed,
-            mode=mode, depth=depth, research_level=research_level, skills=skill_names, web_search=web_search,
+            mode=mode, depth=depth, research_level=research_level, skills=skill_names,
+            skills_pool=[[name for name, _ in pack.skills] for pack in pool], web_search=web_search,
             rewrite_endpoints=list(rewrite_endpoints), embed_endpoint=embed_endpoint, meld_best_of=meld_best_of,
             nudge_endpoints=nudge_endpoints, max_nudges=max_nudges,
             propose=propose_situations, propose_endpoint=propose_endpoint, propose_count=propose_count,
@@ -233,7 +245,9 @@ async def build_worlds(
                 world_research = research_level
             else:
                 world_research = "deep" if world_depth == "research" else _RESEARCH_MIX[i % len(_RESEARCH_MIX)]
-            provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=skill_names,
+            pack = pool[i % len(pool)] if pool else _Pack([], None)
+            world_skills = [*skill_names, *(name for name, _ in pack.skills)]
+            provenance = _Provenance(generator_endpoint=endpoint, generator_model=model, skills=world_skills,
                                      open_weight=configured[endpoint].get("open_weight", _open_model(model)))
             async with slots:
                 began = time.monotonic()
@@ -244,11 +258,11 @@ async def build_worlds(
                         legacy_mode = MODES[world_seed % len(MODES)] if mode == "mixed" else None
                         actual_mode, actual_depth, actual_research = await _start(
                             lib, services, world, source, split, world_seed, world_mode, world_depth, world_research,
-                            inspirations, provenance, legacy_mode=legacy_mode, search=search,
+                            inspirations, provenance, legacy_mode=legacy_mode, search=search, habit=pack.hint,
                             rewrite=lambda prime, depth, files, request: rewrite(i, prime, depth, files, request),
                         )
                         log("opened", world=world, endpoint=endpoint, model=model, attempt=attempt,
-                            mode=actual_mode, depth=actual_depth, research_level=actual_research, skills=skill_names)
+                            mode=actual_mode, depth=actual_depth, research_level=actual_research, skills=world_skills)
                         work = Work(world, source, 1, f"{_ROUND}{attempt}")
                         settings = Settings(endpoint, None, max_tokens=_MAX_TOKENS, concurrency=1,
                                             models=models, runs=batch_dir / "runs")
@@ -308,18 +322,35 @@ def _progress(lib: Library, world: str, source: str, split: str) -> tuple[int, E
         return attempts, None
 
 
-def _load_skills(paths: Sequence[Path]) -> tuple[list[str], str]:
-    names, texts = [], []
+class _Pack(NamedTuple):
+    skills: list[tuple[str, str]]  # (name, text)
+    hint: str | None
+
+
+def _load_skills(paths: Sequence[Path]) -> list[tuple[str, str]]:
+    """Each Markdown file, a directory's sorted by relative path, named by that path."""
+    skills = []
     for path in paths:
-        if path.is_dir():
-            for file in sorted(path.rglob("*.md")):
-                if file.is_file():
-                    names.append(file.relative_to(path).as_posix())
-                    texts.append(file.read_text(encoding="utf-8").strip())
-        else:
-            names.append(path.name)
-            texts.append(path.read_text(encoding="utf-8").strip())
-    return names, "\n\n".join(text for text in texts if text)
+        files = [(file.relative_to(path).as_posix(), file) for file in sorted(path.rglob("*.md")) if file.is_file()] \
+            if path.is_dir() else [(path.name, path)]
+        skills += [(name, file.read_text(encoding="utf-8").strip()) for name, file in files]
+    return skills
+
+
+def _load_pool(paths: Sequence[Path]) -> list[_Pack]:
+    """One pack per file, or per subdirectory of a pool directory, named under the pool's name.
+    A pack's `<!-- author-hint: ... -->` line goes to the author's request, not the brief."""
+    packs = []
+    for path in paths:
+        members = sorted(p for p in path.iterdir() if p.is_dir() or p.suffix == ".md") if path.is_dir() else [path]
+        for member in members:
+            prefix = f"{path.name}/{member.name}/" if member.is_dir() else f"{path.name}/" if path.is_dir() else ""
+            skills = [(prefix + name, text) for name, text in _load_skills([member])]
+            if not skills:
+                continue
+            hint = next((m[1] for _, text in skills if (m := _AUTHOR_HINT.search(text))), None)
+            packs.append(_Pack([(name, _AUTHOR_HINT.sub("", text).strip()) for name, text in skills], hint))
+    return packs
 
 
 def _open_model(model: str) -> bool:
@@ -350,7 +381,7 @@ def _research_notes(search: SearchCache, prime: dict, level: str) -> dict[str, s
 
 async def _start(lib: Library, services: Services, world: str, source: str, split: str, seed: int, mode: str,
                  depth: str, research_level: str, inspirations: Sequence[ReferenceWork], provenance: _Provenance, *,
-                 legacy_mode: str | None, search: SearchCache,
+                 legacy_mode: str | None, search: SearchCache, habit: str | None,
                  rewrite: Callable[[dict, str, dict[str, str], str], Awaitable[tuple[str, dict]]]) -> tuple[str, str, str]:
     saved = None
     if lib.path(world).exists():
@@ -384,6 +415,8 @@ async def _start(lib: Library, services: Services, world: str, source: str, spli
             depth = "rich"
             request = fallback_request(prime, depth)
             root.meta["init_depth"] = depth
+        if habit:  # how the author works, for the rewrite to keep as source material
+            request += f" {habit}"
         request, rewrite_stamp = await rewrite(prime, depth, root.files, request)
         root.meta.update(provenance, batch_schedule="endpoint_pass", build_request=request,
                          research_level=research_level)

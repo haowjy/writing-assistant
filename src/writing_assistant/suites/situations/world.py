@@ -1,6 +1,7 @@
 """The file contract and exact checks for build_world."""
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterable, Mapping
 from typing import TypedDict
 
@@ -32,6 +33,16 @@ _PLANNING = frozenset({"overview", "treatment", "bible", "note", "notes", "outli
 # cast list in capitals is no script.
 _SLUGLINE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:INT|EXT|I/E)[./ ]")
 _CUE = re.compile(r"(?m)^[ \t]*\**([A-Z][A-Z .'-]*[A-Z.])\**(?:[ \t]*\([^)\n]*\))?[ \t]*\n[ \t]*[^\s#]")
+# Other formats whose lines are no prose: a comic script's page and panel headers; a branching
+# script's knots, choices, options and diverts (Ink, ChoiceScript), but no Markdown checkbox; an in-world
+# record's headers (case file, log, transcript, memo).
+_COMIC = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:PAGE|Page|PANEL|Panel)[ \t]+(?:\d+|[A-Z][A-Z-]*\b)")
+_BRANCH = re.compile(r"(?m)^(?:[ \t]*(?:={2,}[ \t]*\w|[*+][ \t]*\[(?![ xX]\])|\*(?:fake_)?choice\b|\*go(?:to|sub)\b"
+                     r"|->[ \t]*\w)|[ \t]+#[^\s#])")
+_RECORD = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?[*_]*(?i:log|entry|interview|transcript|case|memo|file|incident"
+                     r"|addendum|report|statement)\b[ \t]*(?:#|No\.|\d|[A-Z0-9]{2,}|[:—–-])")
+# A speaker-tagged turn of a transcript (`DR. HALE: ...`).
+_TURN = re.compile(r"(?m)^[ \t]*[*_]*([A-Z][\w.'-]*(?:[ \t][A-Z][\w.'-]*){0,2})[*_]*:[ \t]+\S")
 
 
 def project_files(ep: Episode) -> dict[str, str]:
@@ -47,7 +58,8 @@ def private_files(ep: Episode) -> dict[str, str]:
 
 
 def scene_paths(public: dict[str, str]) -> list[str]:
-    """The story's scenes, prose or script, opening scene first; planning files are none."""
+    """The story's scenes, opening scene first: prose, or a screenplay, comic, branching or
+    in-world record script of SCENE_WORDS or more. Planning files are none."""
     # A long notes file can contain dialogue quotes. Look for sustained prose within a section.
     def is_prose(section: str) -> bool:
         prose = [part for part in re.split(r"\n[ \t]*\n", section.strip())
@@ -58,15 +70,31 @@ def scene_paths(public: dict[str, str]) -> list[str]:
 
     def is_script(text: str) -> bool:
         speakers = _CUE.findall(text)
-        marks = len(_SLUGLINE.findall(text)) + len(speakers) - len(set(speakers))
-        return marks >= 3 and len(norm_words(text)) >= SCENE_WORDS
+        return len(_SLUGLINE.findall(text)) + len(speakers) - len(set(speakers)) >= 3
 
-    def is_planning(path: str) -> bool:
+    def words_of(path: str) -> list[str]:
         *folders, name = path.casefold().split("/")
-        return not _PLANNING.isdisjoint([*folders, *re.findall(r"[a-z]+", name.rsplit(".", 1)[0])])
+        return [*folders, *re.findall(r"[a-z]+", name.rsplit(".", 1)[0])]
 
-    paths = [path for path, text in public.items() if not is_planning(path)
-             and (is_script(text) or any(is_prose(section) for section in _HEADING.split(text)[::2]))]
+    def is_record(path: str, text: str) -> bool:
+        headers = len(_RECORD.findall(text))
+        if headers >= 3:
+            return True
+        # Transcript turns count only in a record: elsewhere `Want:` and `Fear:` are note fields.
+        if not headers and {"interview", "transcript", "statement", "log"}.isdisjoint(words_of(path)):
+            return False
+        turns = Counter(_TURN.findall(text))
+        repeated = [n for n in turns.values() if n >= 2]
+        return len(repeated) >= 2 and sum(repeated) >= 6
+
+    def is_formatted(path: str, text: str) -> bool:
+        if len(norm_words(text)) < SCENE_WORDS:
+            return False
+        return (is_script(text) or len(_COMIC.findall(text)) >= 3 or len(_BRANCH.findall(text)) >= 3
+                or is_record(path, text))
+
+    paths = [path for path, text in public.items() if _PLANNING.isdisjoint(words_of(path))
+             and (is_formatted(path, text) or any(is_prose(section) for section in _HEADING.split(text)[::2]))]
     return sorted(paths, key=lambda p: (p != OPENING_SCENE, p))
 
 

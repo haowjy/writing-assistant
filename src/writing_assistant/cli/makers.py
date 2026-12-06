@@ -71,6 +71,9 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b.add_argument("--inspire-file", type=Path, metavar="JSONL", help="reference works in seed-world's JSONL format")
     b.add_argument("--skills", type=Path, action="append", default=[],
                    help="Markdown file or directory of Markdown files for the offline World Maker (repeatable)")
+    b.add_argument("--skills-pool", type=Path, action="append", default=[], metavar="PATH",
+                   help="workspace packs (a directory's Markdown files or subdirectories, or a file; repeatable): "
+                        "world i adds pack i mod N to --skills, and the pack's author-hint line to its request")
     b.add_argument("--web-search", action=argparse.BooleanOptionalAction, default=True,
                    help="let the World Maker search and read public references (default: on)")
     b.add_argument("--propose", action="store_true", help="save Seed Card situations on each completed world")
@@ -114,7 +117,7 @@ async def cmd_makers(args: argparse.Namespace) -> int:
         if args.cmd == "build-worlds":
             failures = await build_worlds(
                 lib, services, args.endpoints, count=args.count, split=args.split, prefix=args.prefix,
-                seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills,
+                seed=args.seed, concurrency=args.concurrency, models=args.models, skills=args.skills, skills_pool=args.skills_pool,
                 mode=args.mode, inspirations=references, depth=args.depth, research_level=args.research_level,
                 rewrite_endpoints=args.rewrite_endpoints, embed_endpoint=args.embed_endpoint, export_sft=args.export_sft,
                 meld_best_of=args.meld_best_of, nudge_endpoint=args.nudge_endpoint, max_nudges=args.max_nudges,

@@ -294,7 +294,7 @@ llmpick start gemma-4-26b-qat                                                  #
 uv run wa-bench seed-world ember-archive --endpoint gemma-4-26b --seed 27 [--split dev] [--tags pilot] [--mode original|real-world] [--culture Korean]
 uv run wa-bench seed-world tide-court --endpoint gemma-4-26b --seed 5 --inspire Middlemarch --inspire 'The Wire' [--inspire-file works.jsonl]
 uv run wa-bench seed-world unseen-quarter --endpoint gemma-4-26b --seed 3 --world-premise Discworld [--synopsis '...'] [--premise-tags satire,fantasy]
-uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--research-level mixed] [--nudge-endpoint EP] [--max-nudges 3] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--no-web-search] [--propose] [--propose-endpoint ENDPOINT] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
+uv run wa-bench build-worlds --count 12 --endpoints or-gemma-4-31b or-qwen3.8-27b --prefix pilot --split train [--library DIR] [--mode mixed] [--depth mixed] [--research-level mixed] [--nudge-endpoint EP] [--max-nudges 3] [--inspire-file works.jsonl] [--skills FILE_OR_DIR ...] [--skills-pool skills/world-archetypes] [--no-web-search] [--propose] [--propose-endpoint ENDPOINT] [--export-jsonl rows.jsonl] [--export-sft traces.jsonl]
 uv run wa-bench taxonomy-view [--port 8773]                                    # browse the taxonomy and names; roll primes, see the seeder prompt and the command
 uv run wa-bench propose --world alder-quay --at alder-quay --endpoint gemma-4-26b --count 3 --seed 42 [--kinds roleplay advance_scene] [--situate] [--out tasks.jsonl]
 uv run wa-bench grow --world alder-quay --at alder-quay --endpoint gemma-4-26b --generations 2 --candidates 2 --situations-per-gen 2 --seed 42 --out runs/growth
@@ -336,6 +336,15 @@ uv run wa-bench view --world alder-quay                                        #
   after each pass over the endpoints. `--inspire-file` uses the same JSONL as `seed-world`.
   Repeat `--skills` to append Markdown files or directories to the builder brief, in flag
   order with each directory's Markdown files sorted by relative path (including subdirectories).
+  `--skills-pool PATH` (repeatable) adds one workspace pack per world on top of `--skills`:
+  world `i` takes pack `i mod N`, where each Markdown file or subdirectory of a pool
+  directory is a pack, named `<pool>/<file>` in `meta["skills"]`. A pack's
+  `<!-- author-hint: ... -->` line is cut from the brief and appended to the author's request,
+  so the opening asks for that medium. `skills/world-archetypes/` holds twelve packs (novel
+  binders, a web serial, tabletop prep, TV, screenplay, interactive fiction, comics, in-world
+  archives). The gate's scene check (`scene_paths`) takes prose, screenplays, comic page and
+  panel scripts, Ink or ChoiceScript branching, and in-world records (case, log, interview,
+  memo headers or transcript turns), never in a planning-named file.
   `--depth` defaults to `mixed`, alternating `rich` and `minimal`; `research` (a start that
   asks about mounted references) is only explicit. Rich starts ask for prose and project
   notes, from early or late fiction scenes to essays and nonfiction. `--research-level`
