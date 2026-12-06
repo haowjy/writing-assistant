@@ -369,15 +369,23 @@ async def review_and_nudge(
         return Verdict(done=True, reason=reason, message="", meld_score=None)
     prime = ep.meta["prime"]
     research_files = [path for path in project_files(ep) if path.startswith("research/")]
-    history = [*messages, {"role": "assistant", "content": raw}]
     message = _finalize(message, result.finish_reason, endpoint, prime, research_files, style.casual_noise, seed)
     if meld_best_of == 1:
         return Verdict(done=False, reason=reason, message=message, meld_score=None)
+    # Use plain-text history for MELD revision so the JSON-only verdict prompt cannot leak braces into the rewrite.
+    revise_history = [
+        {"role": "system", "content": (
+            "Write only the author's next plain-text message to their co-writer, matching their voice. "
+            "No JSON, no file paths, no word counts, no tool names, no talk of benchmarks."
+        )},
+        {"role": "user", "content": f"Voice: {style.voice}. Length and form: {_LENGTHS[style.length]}."},
+        {"role": "assistant", "content": message},
+    ]
 
     async def revise(history: list[dict[str, str]], stamp: dict[str, Any], phrases: list[str], i: int) -> _Candidate:
         return await _revise_flagged(client, endpoint, prime, research_files, history, phrases, seed + i, stamp)
 
-    message, stamp = await _meld_best((message, {"casual_noise": style.casual_noise}, history),
+    message, stamp = await _meld_best((message, {"casual_noise": style.casual_noise}, revise_history),
                                       revise, meld_best_of, meld_scorer)
     return Verdict(done=False, reason=reason, message=message, meld_score=stamp["meld_score"])
 
