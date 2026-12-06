@@ -374,6 +374,7 @@ uv run wa-bench view --world alder-quay                                        #
   It never exports `test` or `local_dev` worlds.
 - `propose` checks a draft for story contradictions, impossible setups, and repeats. It
   logs rejected drafts and reasons to stderr and `worlds/<world>.proposals.jsonl`.
+  A failed model call drops that draft; a refused key or account stops the run.
   Both proposal paths fix catalog judge overrides and up to three situation-specific
   `request_met` questions in the task row before play. Unknown catalog names are ignored;
   `addressed_to_grader` cannot be dropped.

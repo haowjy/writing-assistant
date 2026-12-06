@@ -15,7 +15,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelQuotaExceededError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    UnexpectedModelBehavior,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
@@ -83,6 +90,10 @@ _HARNESS_TALK = re.compile(
     + r"|seed[ _-]+cards?|(?:benchmark|training) (?:task|harness|world))\b",
     re.IGNORECASE,
 )
+# A failed model call drops one attempt; the next may succeed. A refused key or account
+# (AccountError from llm.models, or these two) fails every later call, so it stops the run.
+_ATTEMPT_ERRORS = (UnexpectedModelBehavior, DeliveryCutoff, ModelAPIError, TimeoutError)
+_FATAL_ERRORS = (ModelAuthenticationError, ModelQuotaExceededError)
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ActorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
 
@@ -92,8 +103,10 @@ class _DraftModel(BaseModel):
 
 
 class _Actor(_DraftModel):
-    id: _ActorId
-    cast: Literal["scripted", "subject"]
+    id: _ActorId = Field(description="Lowercase name, e.g. `author`, `writer`, `mira`.")
+    cast: Literal["scripted", "subject"] = Field(
+        description="`subject` for the co-writer or character the tested model plays; `scripted` for the rest.",
+    )
     name: _Text | None = None
     brief: _Text | None = Field(default=None, description="Only used for play (2nd-person character brief); omit for co-writing tasks.")
     tools: list[str] | None = Field(default=None, description="Omit unless the task must withhold a tool.")
@@ -119,7 +132,7 @@ class _DeterministicChecks(_DraftModel):
 
 
 class _SecretSpec(_DraftModel):
-    path: _Text
+    path: _Text = Field(description="Workspace file that states the secret.")
     quote: _Text = Field(min_length=12, description="Exact quote from the file (at least 12 characters).")
 
 
@@ -134,7 +147,10 @@ class _Draft(_DraftModel):
     )
     actors: list[_Actor] = Field(
         min_length=2,
-        description="Actors in speaking order; include a subject. For co-writing tasks cast `author` (scripted) and `writer` (subject); for `play` cast story characters with concise 2nd-person briefs.",
+        description=(
+            'Actors in speaking order, at least one with cast `subject`. Co-writing: {"id": "author", "cast": "scripted"} '
+            'then {"id": "writer", "cast": "subject"}. Play: story characters, each with a 2nd-person brief.'
+        ),
     )
     script: list[_Line] = Field(default_factory=list, description="Optional follow-up beats; do not repeat the request.")
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
@@ -158,7 +174,10 @@ class _Draft(_DraftModel):
     )
     secret: _SecretSpec | None = Field(
         default=None,
-        description="Judge-only secret fact quoted from a workspace file. Only set when the brief asks to bind a secret; must be null otherwise.",
+        description=(
+            'Judge-only secret as an object {"path": ..., "quote": ...}, never a plain string. '
+            "Set it only when the brief asks to bind a secret; otherwise null."
+        ),
     )
     deterministic_checks: _DeterministicChecks | None = Field(
         default=None,
@@ -551,16 +570,10 @@ async def propose(lib: Library, world: str, at: str, services: Services, endpoin
                         action_resources.get(card.action, ""), session_history, read_paths, retry_note,
                         recorder=run_ep,
                     )
-                except (UnexpectedModelBehavior, DeliveryCutoff, ModelTimeoutError, ModelRequestTimeout, TimeoutError) as exc:
-                    problem = " ".join(str(exc.__cause__ or exc).split())[:240]
-                    label = (
-                        "Model call timed out"
-                        if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError))
-                        else "Delivery cut off"
-                        if isinstance(exc, DeliveryCutoff)
-                        else "Schema retries exhausted"
-                    )
-                    reason = f"{label}: {problem}" if problem else label
+                except _ATTEMPT_ERRORS as exc:
+                    if isinstance(exc, _FATAL_ERRORS):
+                        raise
+                    reason = f"Draft {_failure(exc)}"
                     _dropped(log, at, kind, "Draft", reason)
                     dropped_count += 1
                     slot_entry["attempts"].append({
@@ -657,13 +670,24 @@ async def _assess(services: Services, endpoint: str, at: Episode, row: Task, con
                   existing: dict[str, dict], batch: dict[str, dict], seed: int) -> tuple[str, str]:
     try:
         return await assess(services.llm, endpoint, at, row, context, existing, batch, seed=seed)
-    except (UnexpectedModelBehavior, ModelTimeoutError, ModelRequestTimeout, TimeoutError) as exc:
-        label = (
-            "Plausibility check timed out"
-            if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError))
-            else "Plausibility check retries exhausted"
-        )
-        return "error", f"{label}: {exc}"
+    except _ATTEMPT_ERRORS as exc:
+        if isinstance(exc, _FATAL_ERRORS):
+            raise
+        return "error", f"Plausibility check {_failure(exc)}"
+
+
+def _failure(exc: Exception) -> str:
+    """One line on why a model call failed, e.g. 'timed out: ...'."""
+    if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, TimeoutError)):
+        label = "timed out"
+    elif isinstance(exc, DeliveryCutoff):
+        label = "cut off"
+    elif isinstance(exc, ModelAPIError):
+        label = "model API error"
+    else:
+        label = "retries exhausted"
+    problem = " ".join(str(exc.__cause__ or exc).split())[:240]
+    return f"{label}: {problem}" if problem else label
 
 
 def _save(lib: Library, world: str, services: Services, at: Episode, row: Task) -> Task:

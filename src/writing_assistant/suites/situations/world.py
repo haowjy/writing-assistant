@@ -15,6 +15,16 @@ OPENING_SCENE = "scenes/scene-01.md"
 _DIALOGUE = re.compile(r'“[^”\n]+”|"[^"\n]+"|(?m:^\s*[—–]\s*\w)')
 _MARKUP = re.compile(r"^\s*(?:[#>*+\-`~]|\d+[.)]\s)")
 _HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+# A synopsis or treatment is sustained prose too; only its name says it is planning: a word
+# of the file's name, or a whole folder name (`one-frame-before-dawn/` is a project, not a plan).
+_PLANNING = frozenset({"overview", "treatment", "bible", "note", "notes", "outline", "index", "readme",
+                       "synopsis", "plan", "pitch", "research", "summary", "cast", "characters", "chronology",
+                       "timeline", "kb"})
+# A script's lines are short, so it never reads as prose: count sluglines and speaker cues
+# (a name in capitals with the line under it). A speaker counts from their second cue, so a
+# cast list in capitals is no script.
+_SLUGLINE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\**(?:INT|EXT|I/E)[./ ]")
+_CUE = re.compile(r"(?m)^[ \t]*\**([A-Z][A-Z .'-]*[A-Z.])\**(?:[ \t]*\([^)\n]*\))?[ \t]*\n[ \t]*[^\s#]")
 
 
 def project_files(ep: Episode) -> dict[str, str]:
@@ -30,6 +40,7 @@ def private_files(ep: Episode) -> dict[str, str]:
 
 
 def scene_paths(public: dict[str, str]) -> list[str]:
+    """The story's scenes, prose or script, opening scene first; planning files are none."""
     # A long notes file can contain dialogue quotes. Look for sustained prose within a section.
     def is_prose(section: str) -> bool:
         prose = [part for part in re.split(r"\n[ \t]*\n", section.strip())
@@ -39,8 +50,17 @@ def scene_paths(public: dict[str, str]) -> list[str]:
             return True
         return sum(words) >= 250 and sum(n >= 20 for n in words) >= 2
 
-    paths = [path for path, text in public.items()
-             if any(is_prose(section) for section in _HEADING.split(text)[::2])]
+    def is_script(text: str) -> bool:
+        speakers = _CUE.findall(text)
+        marks = len(_SLUGLINE.findall(text)) + len(speakers) - len(set(speakers))
+        return marks >= 3 and len(norm_words(text)) >= 250
+
+    def is_planning(path: str) -> bool:
+        *folders, name = path.casefold().split("/")
+        return not _PLANNING.isdisjoint([*folders, *re.findall(r"[a-z]+", name.rsplit(".", 1)[0])])
+
+    paths = [path for path, text in public.items() if not is_planning(path)
+             and (is_script(text) or any(is_prose(section) for section in _HEADING.split(text)[::2]))]
     return sorted(paths, key=lambda p: (p != OPENING_SCENE, p))
 
 
