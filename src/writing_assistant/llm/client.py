@@ -43,15 +43,19 @@ _FINISH = {
     "content_filter": "refusal", "refusal": "refusal",
 }
 
+def _retryable_status(status: int) -> bool:
+    return status == 429 or status >= 500
+
+
 def _retry_agent_request(error: BaseException) -> bool:
     # The transport cannot retry body reads. Let the harness handle timeouts at either phase.
     return isinstance(error, (httpx2.NetworkError, httpx2.RemoteProtocolError)) or (
-        isinstance(error, httpx2.HTTPStatusError) and error.response.status_code in (429, 503)
+        isinstance(error, httpx2.HTTPStatusError) and _retryable_status(error.response.status_code)
     )
 
 
 def _check_retry_status(response: httpx2.Response) -> None:
-    if response.status_code in (429, 503):
+    if _retryable_status(response.status_code):
         response.raise_for_status()
 
 
