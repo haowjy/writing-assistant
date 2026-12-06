@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { World } from "@/lib/api"
-import type { WorldSideTab } from "@/router"
+import type { StateTab } from "@/router"
 import { GateCheckCount, GateChecksList } from "@/screens/world/gate-checks"
 import type { TimelineSituationEntry, TimelineStateSection } from "@/screens/world/timeline-model"
 import { ProposeRunView } from "@/screens/world/propose-run"
@@ -58,8 +58,8 @@ export function StateSidePane({
   world?: World
   section: TimelineStateSection | null
   hasStateGate: boolean
-  activeTab: "gate" | "situations"
-  onTabChange: (tab: WorldSideTab) => void
+  activeTab: StateTab
+  onTabChange: (tab: StateTab) => void
   onSelectRollout: (epId: string) => void
   open: string | undefined
   onOpen: (id: string | undefined) => void
@@ -82,7 +82,7 @@ export function StateSidePane({
   return (
     <Tabs
       value={activeTab}
-      onValueChange={(v) => onTabChange(v as WorldSideTab)}
+      onValueChange={(v) => onTabChange(v as StateTab)}
       className="flex h-full min-h-0 flex-col gap-0 bg-background"
     >
       <div className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-muted/25 px-2">

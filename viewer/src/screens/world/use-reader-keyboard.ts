@@ -2,7 +2,7 @@
 // Guards against firing through open Radix overlays, typing targets, and arrow-navigated controls.
 import { useEffect } from "react"
 
-import type { WorldSideTab } from "@/router"
+import type { RolloutTab, StateTab } from "@/router"
 import {
   stepFlaggedItem,
   stepNavItem,
@@ -58,7 +58,7 @@ export function useReaderKeyboard({
   rolloutTab: "primary" | "findings"
   stateTab: "gate" | "situations"
   hasStateGate: boolean
-  onToggleSideTab: (next: WorldSideTab | undefined) => void
+  onToggleSideTab: (next: StateTab | RolloutTab | undefined) => void
   onToggleFullscreen: (pane: "writing" | "side") => void
   turnCount: number
   onStepTurn: (dir: -1 | 1) => void

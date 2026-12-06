@@ -14,13 +14,11 @@ export function WorldScreen() {
   const search = useSearch({ from: FROM })
   const { judges } = search
   const { data } = useQuery(worldQuery(world, judges))
-  const ep = search.ep ?? null
-  const state = search.state ?? null
   return (
     <div className="h-[calc(100dvh-var(--app-nav-height))] min-w-0">
-      {ep && search.compare ? (
-        <WorldCompare worldName={world} world={data} epA={ep} epB={search.compare} judges={judges} />
-      ) : ep || state ? (
+      {search.ep !== undefined && search.compare !== undefined ? (
+        <WorldCompare worldName={world} world={data} search={search} judges={judges} />
+      ) : search.ep !== undefined || search.state !== undefined ? (
         <WorldReader worldName={world} world={data} search={search} judges={judges} />
       ) : (
         <WorldOverview worldName={world} judges={judges} />

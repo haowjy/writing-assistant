@@ -23,7 +23,16 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { rolloutQuery, worldsQuery, type World } from "@/lib/api"
 import { fmt } from "@/lib/view"
-import type { WorldSearch, WorldSideTab } from "@/router"
+import {
+  compareSearch,
+  overviewSearch,
+  rolloutSearch,
+  stateSearch,
+  type RolloutTab,
+  type StateTab,
+  type WorldRolloutSearch,
+  type WorldStateSearch,
+} from "@/router"
 import { rolloutCapabilityScores } from "@/screens/world/capability-scores"
 import { DetailsSidebar, type DetailsTab } from "@/screens/world/details-sidebar"
 import { WorldPath } from "@/screens/world/world-path"
@@ -63,7 +72,7 @@ export function WorldReader({
 }: {
   worldName: string
   world?: World
-  search: WorldSearch
+  search: WorldStateSearch | WorldRolloutSearch
   judges?: string
 }) {
   const navigate = useNavigate({ from: FROM })
@@ -71,19 +80,24 @@ export function WorldReader({
   const stacked = useMedia(narrow)
 
   const selection = useMemo<ActiveSelection>(
-    () => (search.ep ? { kind: "rollout", epId: search.ep } : { kind: "state", stateId: search.state! }),
+    () => (search.ep !== undefined ? { kind: "rollout", epId: search.ep } : { kind: "state", stateId: search.state }),
     [search.ep, search.state],
   )
 
   const timeline = useMemo(() => (world ? buildWorldTimeline(world) : null), [world])
 
-  // Map ep_id -> situation name so we know when navigation crosses a situation boundary.
-  const epToSituation = useMemo(() => {
-    const map = new Map<string, string>()
+  // Map ep_id -> situation name and whether it wrote files, so navigation drops stale actor/mode.
+  const epMeta = useMemo(() => {
+    const map = new Map<string, { situationName: string; hasWrites: boolean }>()
     if (!timeline) return map
     for (const sec of timeline.sections) {
       for (const sit of sec.situations) {
-        for (const r of sit.rollouts) map.set(r.rollout.ep_id, sit.situation.name)
+        for (const r of sit.rollouts) {
+          map.set(r.rollout.ep_id, {
+            situationName: sit.situation.name,
+            hasWrites: r.rollout.files_changed.length > 0,
+          })
+        }
       }
     }
     return map
@@ -120,64 +134,110 @@ export function WorldReader({
     panelIds: ["reader-writing", "reader-side"],
   })
 
-  const updateSearch = useCallback(
-    (patch: Partial<WorldSearch & { judges?: string }>) => {
+  const updateStateSearch = useCallback(
+    (
+      patch: Partial<{
+        tab: StateTab | undefined
+        file: string | undefined
+        mode: "diff" | undefined
+        open: string | undefined
+        judges: string | undefined
+      }>,
+    ) => {
+      if (!search.state) return
       void navigate({
         to: FROM,
         params: { world: worldName },
-        search: (prev) => ({ ...prev, ...patch }),
+        search: stateSearch({
+          state: search.state,
+          tab: "tab" in patch ? patch.tab : search.tab,
+          file: "file" in patch ? patch.file : search.file,
+          mode: "mode" in patch ? patch.mode : search.mode,
+          open: "open" in patch ? patch.open : search.open,
+          judges: "judges" in patch ? patch.judges : judges,
+        }),
       })
     },
-    [navigate, worldName],
+    [navigate, worldName, search, judges],
+  )
+
+  const updateRolloutSearch = useCallback(
+    (
+      patch: Partial<{
+        tab: RolloutTab | undefined
+        file: string | undefined
+        mode: "diff" | undefined
+        actor: string | undefined
+        verdict: string | undefined
+        judges: string | undefined
+      }>,
+      opts?: { replace?: boolean },
+    ) => {
+      if (!search.ep) return
+      void navigate({
+        to: FROM,
+        params: { world: worldName },
+        search: rolloutSearch({
+          ep: search.ep,
+          tab: "tab" in patch ? patch.tab : search.tab,
+          file: "file" in patch ? patch.file : search.file,
+          mode: "mode" in patch ? patch.mode : search.mode,
+          actor: "actor" in patch ? patch.actor : search.actor,
+          verdict: "verdict" in patch ? patch.verdict : search.verdict,
+          judges: "judges" in patch ? patch.judges : judges,
+        }),
+        replace: opts?.replace,
+      })
+    },
+    [navigate, worldName, search, judges],
   )
 
   const goOverview = useCallback(() => {
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges }),
+      search: overviewSearch(judges),
     })
-  }, [navigate, worldName])
+  }, [navigate, worldName, judges])
 
-  // Keep file, Read/Diff mode, and rollout side tab steady when flipping; keep actor only within the same situation.
+  // Keep file, Read/Diff mode (when target wrote files), and Findings tab when flipping; keep actor only within the same situation.
   const goRollout = useCallback(
     (epId: string) => {
-      const targetSit = epToSituation.get(epId)
-      const currentSit = search.ep ? epToSituation.get(search.ep) : undefined
-      const sameSituation = Boolean(targetSit && currentSit && targetSit === currentSit)
+      const target = epMeta.get(epId)
+      const current = search.ep ? epMeta.get(search.ep) : undefined
+      const sameSituation = Boolean(target && current && target.situationName === current.situationName)
       void navigate({
         to: FROM,
         params: { world: worldName },
-        search: (prev) => ({
-          judges: prev.judges,
+        search: rolloutSearch({
           ep: epId,
-          file: prev.file,
-          mode: prev.mode,
-          tab: prev.tab === "findings" || prev.tab === "conversation" ? prev.tab : undefined,
-          actor: sameSituation ? prev.actor : undefined,
+          file: search.file,
+          mode: target?.hasWrites ? search.mode : undefined,
+          tab: search.ep && search.tab === "findings" ? "findings" : undefined,
+          actor: sameSituation && search.ep ? search.actor : undefined,
+          judges,
         }),
       })
     },
-    [navigate, worldName, epToSituation, search.ep],
+    [navigate, worldName, epMeta, search, judges],
   )
 
-  // Preserve Findings tab preference across state boundaries so flipping rollout -> state -> rollout stays on Findings.
   const goState = useCallback(
     (stateId: string, open?: string) => {
       void navigate({
         to: FROM,
         params: { world: worldName },
-        search: (prev) => ({
-          judges: prev.judges,
+        search: stateSearch({
           state: stateId,
-          file: prev.file,
-          mode: prev.mode,
-          tab: open ? "situations" : prev.tab === "findings" ? "findings" : undefined,
+          file: search.file,
+          mode: search.mode,
+          tab: open ? "situations" : undefined,
           open,
+          judges,
         }),
       })
     },
-    [navigate, worldName],
+    [navigate, worldName, search.file, search.mode, judges],
   )
 
   const goNavItem = useCallback(
@@ -190,11 +250,12 @@ export function WorldReader({
   )
 
   const openCompare = (otherEp: string) => {
-    if (!search.ep) return
+    if (!search.ep || otherEp === search.ep) return
     void navigate({
       to: FROM,
       params: { world: worldName },
-      search: (prev) => ({ judges: prev.judges, ep: search.ep, compare: otherEp }),
+      search: compareSearch({ ep: search.ep, compare: otherEp, judges }),
+      state: { compareFrom: search.ep },
     })
   }
 
@@ -226,22 +287,41 @@ export function WorldReader({
       ? activeRolloutItem.rollout.files_changed.length === 0
       : (family?.workspace?.writes.length ?? 0) === 0)
 
-  const viewMode: WorkspaceViewMode = search.mode === "diff" ? "diff" : "read"
+  // Strip stale mode=diff from the URL once we know a rollout changed no files.
+  const rolloutKnownNoWrites =
+    selection.kind === "rollout" &&
+    (activeRolloutItem
+      ? activeRolloutItem.rollout.files_changed.length === 0
+      : family?.workspace !== undefined && family.workspace.writes.length === 0)
+
+  useEffect(() => {
+    if (rolloutKnownNoWrites && search.mode === "diff") {
+      updateRolloutSearch({ mode: undefined }, { replace: true })
+    }
+  }, [rolloutKnownNoWrites, search.mode, updateRolloutSearch])
+
+  const viewMode: WorkspaceViewMode = search.mode === "diff" && !conversationPrimary ? "diff" : "read"
   const setViewMode = (mode: WorkspaceViewMode) => {
-    updateSearch({ mode: mode === "diff" ? "diff" : undefined })
+    const next = mode === "diff" ? "diff" : undefined
+    if (search.ep) updateRolloutSearch({ mode: next })
+    else updateStateSearch({ mode: next })
   }
 
   const allActors = useMemo(() => (episode ? Object.keys(episode.actors) : []), [episode])
-  const actorLens = search.actor && allActors.includes(search.actor) ? search.actor : undefined
+  const actorLens = search.ep && search.actor && allActors.includes(search.actor) ? search.actor : undefined
 
   // Side pane tab resolution
   const hasStateGate = Boolean(
     selection.kind === "state" && world && selection.stateId === world.build_rollout && world.gate,
   )
   const rolloutTab: "primary" | "findings" =
-    search.verdict || search.tab === "findings" ? "findings" : "primary"
-  const stateTab: "gate" | "situations" =
-    search.tab === "situations" ? "situations" : hasStateGate ? "gate" : "situations"
+    search.ep && (search.verdict || search.tab === "findings") ? "findings" : "primary"
+  const stateTab: StateTab =
+    search.state && (search.open || search.tab === "situations")
+      ? "situations"
+      : hasStateGate
+        ? "gate"
+        : "situations"
 
   // Turn stepper metadata for rollouts
   const turnCount = useMemo(() => {
@@ -295,10 +375,14 @@ export function WorldReader({
 
 
   const handleToggleSideTab = useCallback(
-    (next: WorldSideTab | undefined) => {
-      updateSearch({ tab: next, verdict: undefined })
+    (next: StateTab | RolloutTab | undefined) => {
+      if (search.ep) {
+        updateRolloutSearch({ tab: next === "findings" ? "findings" : undefined, verdict: undefined })
+      } else {
+        updateStateSearch({ tab: next === "gate" || next === "situations" ? next : undefined })
+      }
     },
-    [updateSearch],
+    [search.ep, updateRolloutSearch, updateStateSearch],
   )
 
   const handleToggleFullscreen = useCallback((pane: "writing" | "side") => {
@@ -373,22 +457,23 @@ export function WorldReader({
       setHighlightTick((n) => n + 1)
 
       if (conversationPrimary) {
-        updateSearch({ file: path, tab: undefined, verdict: undefined })
+        updateRolloutSearch({ file: path, tab: undefined, verdict: undefined })
         if (fullscreen === "writing") setFullscreen(null)
       } else {
-        updateSearch({ file: path })
+        updateRolloutSearch({ file: path })
         if (fullscreen === "side") setFullscreen(null)
       }
     },
-    [family?.workspace, turnCount, conversationPrimary, updateSearch, fullscreen],
+    [family?.workspace, turnCount, conversationPrimary, updateRolloutSearch, fullscreen],
   )
 
   const handleSelectFilePath = useCallback(
     (path: string) => {
       setHighlightQuote(null)
-      updateSearch({ file: path })
+      if (search.ep) updateRolloutSearch({ file: path })
+      else updateStateSearch({ file: path })
     },
-    [updateSearch],
+    [search.ep, updateRolloutSearch, updateStateSearch],
   )
 
   const handleTurnStepChange = useCallback((step: number | null) => {
@@ -403,7 +488,7 @@ export function WorldReader({
   }
 
   const handleSelectFinding = (findingId: string) => {
-    updateSearch({ tab: "findings", verdict: findingId })
+    updateRolloutSearch({ tab: "findings", verdict: findingId })
   }
 
   const handleJumpToTurn = (turnIdx: number) => {
@@ -414,7 +499,7 @@ export function WorldReader({
     }
     if (fullscreen === "writing") setFullscreen(null)
     if (rolloutTab !== "primary") {
-      updateSearch({ tab: undefined, verdict: undefined })
+      updateRolloutSearch({ tab: undefined, verdict: undefined })
       setPendingTurn(turnIdx)
       return
     }
@@ -485,7 +570,7 @@ export function WorldReader({
           allActors={allActors}
           showActorLens={showActorLens}
           actorLens={actorLens}
-          onActorLensChange={(actor) => updateSearch({ actor })}
+          onActorLensChange={(actor) => updateRolloutSearch({ actor })}
           hasAnyThinking={hasAnyThinking}
           showThinking={showThinking}
           onShowThinkingChange={setShowThinking}
@@ -550,13 +635,13 @@ export function WorldReader({
           family={family}
           episode={episode}
           profiles={family.profiles ?? world?.profiles ?? []}
-          onSelectProfile={(p) => updateSearch({ judges: p })}
+          onSelectProfile={(p) => updateRolloutSearch({ judges: p })}
           conversationPrimary={conversationPrimary}
           activeTab={rolloutTab}
           onTabChange={(v) =>
-            updateSearch({
+            updateRolloutSearch({
               tab: v === "findings" ? "findings" : undefined,
-              verdict: v === "findings" ? search.verdict : undefined,
+              verdict: v === "findings" && search.ep ? search.verdict : undefined,
             })
           }
           rolloutFiles={rolloutFiles}
@@ -569,7 +654,7 @@ export function WorldReader({
           allActors={allActors}
           showActorLens={showActorLens}
           actorLens={actorLens}
-          onActorLensChange={(actor) => updateSearch({ actor })}
+          onActorLensChange={(actor) => updateRolloutSearch({ actor })}
           hasAnyThinking={hasAnyThinking}
           showThinking={showThinking}
           onShowThinkingChange={setShowThinking}
@@ -577,7 +662,7 @@ export function WorldReader({
           onToggleDetails={() => setDetailsOpen((o) => !o)}
           fullscreen={fullscreen === "side"}
           onToggleFullscreen={() => handleToggleFullscreen("side")}
-          highlightedFindingId={search.verdict ?? null}
+          highlightedFindingId={search.ep ? (search.verdict ?? null) : null}
           onSelectFile={handleSelectFile}
           onInspectCall={handleInspectCall}
           onSelectFinding={handleSelectFinding}
@@ -590,10 +675,10 @@ export function WorldReader({
         section={activeStateSection}
         hasStateGate={hasStateGate}
         activeTab={stateTab}
-        onTabChange={(tab) => updateSearch({ tab })}
+        onTabChange={(tab) => updateStateSearch({ tab })}
         onSelectRollout={goRollout}
-        open={search.open}
-        onOpen={(open) => updateSearch({ open, tab: "situations" })}
+        open={search.state ? search.open : undefined}
+        onOpen={(open) => updateStateSearch({ open, tab: "situations" })}
         fullscreen={fullscreen === "side"}
         onToggleFullscreen={() => handleToggleFullscreen("side")}
       />

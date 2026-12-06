@@ -2,6 +2,8 @@ import { Link } from "@tanstack/react-router"
 import { ArrowLeft } from "lucide-react"
 import type { ReactNode } from "react"
 
+import { overviewSearch } from "@/router"
+
 /** Breadcrumbs and controls scoped to the current world or rollout. */
 export function WorldTopBar({ left, right }: { left: ReactNode; right?: ReactNode }) {
   return (
@@ -17,7 +19,7 @@ export function WorldTopBar({ left, right }: { left: ReactNode; right?: ReactNod
 /** The one way back to a world's overview, first in the bar of every screen inside it. */
 export function BackToWorld({ world }: { world: string }) {
   return (
-    <Link to="/worlds/$world" params={{ world }} search={(prev) => ({ judges: prev.judges })}
+    <Link to="/worlds/$world" params={{ world }} search={overviewSearch()}
       className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm font-semibold text-foreground hover:bg-muted">
       <ArrowLeft className="size-3.5 text-muted-foreground" aria-hidden="true" />
       {world}
