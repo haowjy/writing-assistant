@@ -8,6 +8,9 @@ url = "https://github.com/haowjy/meridian-dev-workflow"
 only_skills = true
 url = "https://github.com/googlecolab/google-colab-cli"
 
+[dependencies.meridian-prompter]
+url = "https://github.com/haowjy/meridian-prompter"
+
 [settings]
 targets = [".codex", ".opencode", ".pi", ".claude", ".agy"]
 models_cache_ttl_hours = 24
