@@ -23,9 +23,11 @@ chat/
 - Example dialogue is the character talking, in their own words, not a summary of their voice.
 - The first message drops {{user}} into a situation with a choice in it, not a greeting.
 - The author's note stays short: it is sent every turn, so it carries only what every turn needs.
+- The chat file is prose: the persona goes by their name or "you", never `{{user}}`, and
+  speech sits inside paragraphs, not on `**Name:**` lines.
 
 ## What a start looks like
 
 Two or three cards with first messages and example dialogue, a persona, six to ten lorebook
 entries (places, factions, at least one secret), a short author's note, and the opening of
-the chat in full prose, 500 words or more, where a card character and {{user}}'s persona both act.
+the chat in full prose, 500 words or more, where a card character and the persona both act.

@@ -20,7 +20,7 @@ sessions/
 ## Habits
 
 - `canon.md` only grows by moments the story cannot take back. Everything else goes in a summary.
-- Summaries record events and their consequences, not every reply.
+- Summaries are short: events and their consequences, a few hundred words, not every reply.
 - `tracker.md` is rewritten, not appended: it says what is true at the end of the latest session.
 - A `believes_false` row says what the character believes instead.
 - The latest session starts from the tracker's state and contradicts nothing in canon.

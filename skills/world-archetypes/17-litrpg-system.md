@@ -1,4 +1,4 @@
-<!-- author-hint: It's a LitRPG isekai: the System has hard rules with real costs, my protagonist and their party have status sheets, there's a quest log and an inventory, and I want the first chapter written with the System messages in it. -->
+<!-- author-hint: It's LitRPG, someone pulled into another world or the System arriving in ours: the System has hard rules with real costs, my protagonist and their party have status sheets, there's a quest log and an inventory, and I want the first chapter written with the System messages in it. -->
 # Workspace: LitRPG system binder
 
 A progression story with game rules the characters live under. The numbers are canon, and
