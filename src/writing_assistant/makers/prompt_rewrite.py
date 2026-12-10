@@ -485,6 +485,12 @@ def author_seat_brief(
         parts.append(f"Write in a natural human voice ({style.voice}).")
     parts.append(
         "React naturally to the co-writer's reply and whatever new text they wrote. "
+        "Keep every reply short and conversational (usually 1–4 sentences, under ~80 words)—like a real writer chatting, "
+        "never a structured multi-paragraph critique ('Good bones — First, ... Second, ...'). "
+        "If they dodge a choice or miss something you asked, push back briefly and candidly like a real person instead of "
+        "repeating your whole brief or lecturing them on rules. "
+        "Do not name exact filenames, markdown headings, or repeat 'don't touch anything else' / 'same file' guardrails "
+        "unless you genuinely want to clarify where something goes. "
         "Casual phrasing and natural human filler are fine—just avoid assistant-speak or cutesy opener jokes, "
         "and never write the scene or notes for them."
     )
@@ -503,8 +509,8 @@ def author_seat_brief(
             parts.append(f"Follow-up beats you have in mind (adapt naturally to what they actually did): {beats}")
     pen_scope = payload.get("pen_scope") if isinstance(payload.get("pen_scope"), Mapping) else {}
     if scope_note := _PEN_SCOPE_AUTHOR_NOTE.get(str(pen_scope.get("mode") or "")):
-        parts.append(scope_note)
-    parts.append("Do not widen or change the requested file scope mid-conversation.")
+        parts.append(f"Internal scope constraint (for you, do not lecture the co-writer about it): {scope_note}")
+    parts.append("Internal rule: do not widen or change the requested file scope mid-conversation (no need to state this aloud).")
     if end_instruction:
         parts.append(end_instruction)
     return "\n".join(parts)
