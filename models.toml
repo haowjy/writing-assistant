@@ -67,13 +67,13 @@ base_url = "https://api.deepinfra.com/v1/openai"
 model = "thinkingmachines/Inkling-2-Mini"
 api_key_env = "DEEPINFRA_API_KEY"
 
-# -- judges: local on the Mac mini j-mini48 over the tailnet (DECISIONS #13; p70) ---------
+# -- judges: local on the Mac mini minibox (was j-mini48) over the tailnet (DECISIONS #13; p70) ---------
 # `local = true`: the Mac is the project's own machine. Thinking off, as for hy4; a judge's
 # calibration holds for this setting only.
 
 [endpoints.qwen3-32b-mini]
 kind = "openai"
-base_url = "http://j-mini48:8400/v1"
+base_url = "http://minibox:8400/v1"
 model = "qwen3-32b"
 context_window = 24576
 api_key_env = ""
@@ -85,7 +85,7 @@ params = { chat_template_kwargs = { enable_thinking = false } }
 
 [endpoints.qwen3-14b-mini]
 kind = "openai"
-base_url = "http://j-mini48:8400/v1"
+base_url = "http://minibox:8400/v1"
 model = "qwen3-14b"
 context_window = 24576
 api_key_env = ""
@@ -95,7 +95,7 @@ params = { chat_template_kwargs = { enable_thinking = false } }
 
 [endpoints.qwen3-embed-mini]
 kind = "openai-embeddings"
-base_url = "http://j-mini48:8400/v1"
+base_url = "http://minibox:8400/v1"
 model = "qwen3-embed-0.6b"
 api_key_env = ""
 local = true
