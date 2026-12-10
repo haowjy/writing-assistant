@@ -18,12 +18,12 @@ and start at its `index.md` (goals, vocabulary, evaluation principles, training 
 items and their decisions are under `meridian context --name work`.
 
 Compute: an RTX 3090 on this machine (read `~/.context/MACHINE/gpu.md` before GPU work),
-Google Colab credits for training, and a 48 GB M4 Pro Mac mini on the tailnet (`j-mini48`)
+Google Colab credits for training, and a 48 GB M4 Pro Mac mini on the tailnet
 for inference and judge models.
 
 ## Where things run
 
-Run locally first (the 3090, `j-mini48`). Plan every cloud run in the work directory
+Run locally first (the 3090, the Mac mini). Plan every cloud run in the work directory
 before it starts: what runs, expected cost, what stops it. One that costs money needs
 Jimmy's approval; free usage does not.
 
