@@ -9,7 +9,7 @@ route-map.md                  # the game's routes and endings as she remembers t
 remembered-vs-real/
   <name>.md                   # the game's version of this person, then what they are actually like
 academy.md                    # classes, ranks, the term's calendar of events the game marked as key
-houses.tsv                    # house | rank | allies | debts | what they want from the protagonist
+houses.tsv                    # house | rank | allies | debts | wants
 chapters/
   ch-001-<title>.md           # chapter one, in prose, in her point of view
 ```

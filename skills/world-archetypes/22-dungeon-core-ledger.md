@@ -23,6 +23,7 @@ chapters/
 - The core does not know what the surface says about it; it learns from who walks in.
 - Adventurers have names, reasons and families; killing one changes the town's plans.
 - A rule in `core/rules.md` limits the core in a way the story will test.
+- The dungeon, the town, its guilds and its creatures are invented here, not borrowed from published serials.
 
 ## What a start looks like
 

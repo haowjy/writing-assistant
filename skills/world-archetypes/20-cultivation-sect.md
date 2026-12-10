@@ -10,7 +10,7 @@ system/
   techniques.tsv              # technique | realm | cost | drawback | who knows it
 sects/
   <sect>.md                   # hierarchy, rules for disciples, resources held, grudges with other sects
-resources.tsv                 # pills, ores, herbs, spirit stones: who controls supply, what it trades for
+resources.tsv                 # what cultivators consume: who controls supply, what it trades for
 arcs.md                       # volume one, arc by arc: what the protagonist gains and loses
 chapters/
   ch-001-<title>.md           # chapter one, in prose
