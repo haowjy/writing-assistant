@@ -41,4 +41,29 @@ export function rolloutTitle(rollout: SummaryRollout) {
   return rollout.situation === "build_world" ? "Build" : rollout.situation
 }
 
+export function kindBadgeClass(kind: string | null): string {
+  switch (kind) {
+    case "repair_story":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+    case "advance_scene":
+      return "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+    case "build_world":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+    case "roleplay":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+    default:
+      return "border-border bg-muted text-muted-foreground"
+  }
+}
+
+export function rewardToneClass(reward: number): string {
+  if (reward >= 0.85) return "text-emerald-700 dark:text-emerald-400"
+  if (reward > 0) return "text-amber-700 dark:text-amber-400"
+  return "text-red-700 dark:text-red-400"
+}
+
+export function formatAdv(adv: number): string {
+  return `${adv >= 0 ? "+" : ""}${adv.toFixed(2)}`
+}
+
 /** Back-to-back errors with the same world, phase and summary, as one row (the latest) and a count. */

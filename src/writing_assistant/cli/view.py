@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
+from writing_assistant.cli.view_grpo import GrpoStore
 from writing_assistant.cli.view_summary import (
     Logs, batch_prefix, error_row, failure_kind, natural, rollout_ref, same, signature, web_url,
 )
@@ -430,11 +431,14 @@ class World:
         for error in errors:
             if error["ep_id"] not in linked:
                 error["ep_id"] = None
+        wave = batch_prefix(self.name)
+        mode = fields.get("mode")
+        tags = list(dict.fromkeys(t for t in (split, wave if wave != self.name else None, mode) if t))
         return {
-            "name": self.name, "batch": batch_prefix(self.name), "title": gate_row.get("title") or self.name, "split": split,
+            "name": self.name, "batch": wave, "tags": tags, "title": gate_row.get("title") or self.name, "split": split,
             "endpoint": gate_row.get("endpoint") or fields.get("endpoint"),
             "model": gate_row.get("model") or fields.get("model"),
-            "depth": fields.get("depth"), "mode": fields.get("mode"), "words": gate_row.get("words"),
+            "depth": fields.get("depth"), "mode": mode, "words": gate_row.get("words"),
             "at": events[-1].get("at") if events else None, "build_rollout": metadata.get("build_rollout"),
             "latest_rollouts": list(latest.values()),
             "situations": metadata.get("situations", 0), "rollouts": metadata.get("rollouts", 0),
@@ -943,7 +947,8 @@ DETAIL_CHARS = 300  # of a recent error's detail in the summary; /api/errors has
 
 
 def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], training: list[dict],
-             training_errors: list[dict], exports: list[dict], library: str, wandb_url: str | None) -> dict:
+             training_errors: list[dict], exports: list[dict], library: str, wandb_url: str | None,
+             grpo_rollouts_total: int = 0) -> dict:
     """The library at a glance, with every error: `summary` is what the page polls."""
     summaries, errors, rollouts = [], [], []
     batches = {}
@@ -982,6 +987,7 @@ def overview(worlds: list[World], diagnostics: list[tuple[dict, list[dict]]], tr
             "worlds_broken": sum(b["broken"] for b in batches.values()),
             "situations_total": sum(row["situations"] for row in summaries),
             "errors_total": len(errors),
+            "grpo_rollouts_total": grpo_rollouts_total,
         },
     }
 
@@ -1036,10 +1042,13 @@ class Summary:
     (a world's diagnostics, the training runs, the exports) is the same object while its
     files did not change, so comparing the parts by identity costs nothing."""
 
-    def __init__(self, logs: Logs, train: list[Path], auto_train: Path, loopback: bool, wandb_url: str | None) -> None:
+    def __init__(self, logs: Logs, train: list[Path], auto_train: Path, loopback: bool, wandb_url: str | None,
+                 grpo: GrpoStore | None = None) -> None:
         self.logs, self.train, self.auto_train, self.loopback, self.wandb_url = logs, train, auto_train, loopback, wandb_url
+        self.grpo = grpo
         self._lock = threading.Lock()
         self._key: tuple = ()
+        self._grpo_total: int = -1
         self.full: dict = {}
         self.body = b""
         self.counts = b""
@@ -1049,23 +1058,26 @@ class Summary:
             diagnostics = [w.diagnostics(self.logs) for w in worlds]
             training, training_errors = self.logs.training(self.train, self.auto_train, self.loopback)
             exports = self.logs.exports()
+            grpo_total = self.grpo.count() if self.grpo else 0
             key = (training, training_errors, exports, *diagnostics)
-            if not (self._key and same(key, self._key)):
+            if not (self._key and same(key, self._key) and grpo_total == self._grpo_total):
                 library = str(self.logs.library) if self.loopback else self.logs.library.name
-                self.full = overview(worlds, diagnostics, training, training_errors, exports, library, self.wandb_url)
+                self.full = overview(worlds, diagnostics, training, training_errors, exports, library, self.wandb_url, grpo_total)
                 self.body = json.dumps(summary_of(self.full), ensure_ascii=False).encode("utf-8")
                 self.counts = json.dumps({"library": library, "errors_total": len(self.full["errors"])}).encode("utf-8")
                 self._key = key
+                self._grpo_total = grpo_total
             return self
 
 
 def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
                  lib: Library, discover: bool, train: list[Path], auto_train: Path,
-                 wandb_url: str | None = None) -> type[BaseHTTPRequestHandler]:
+                 wandb_url: str | None = None, train_dataset: Path | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler. `train` are the `--train` paths (a file, or every JSONL under a
     directory); under `auto_train` only `metrics.jsonl` files are training logs."""
     logs = Logs(lib.root)
-    summary = Summary(logs, train, auto_train, loopback, wandb_url)
+    grpo = GrpoStore(train, auto_train, train_dataset)
+    summary = Summary(logs, train, auto_train, loopback, wandb_url, grpo=grpo)
     found = threading.Lock()  # around discovery, which replaces `worlds`
 
     def current() -> dict[str, World]:
@@ -1085,6 +1097,11 @@ def make_handler(worlds: dict[str, World], loopback: bool, client: LLMClient, *,
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             if not url.path.startswith("/api/"):
                 return self._static(url.path)
+            if url.path == "/api/training-rollouts":
+                return self._json(grpo.list_rollouts(q))
+            if url.path == "/api/training-rollout":
+                item = grpo.get_rollout(q.get("id", ""))
+                return self._json(item) if item else self._send(404, b"no such training rollout", "text/plain")
             if url.path in ("/api/worlds", "/api/summary", "/api/counts", "/api/errors", "/api/training"):
                 visible = [w for w in current().values() if visible_world(w, loopback)]
                 if url.path == "/api/worlds":
@@ -1189,9 +1206,10 @@ def cmd_view(args: argparse.Namespace) -> int:
         if private:
             raise SystemExit(f"{', '.join(private)} cannot be verified free of local_dev text: serve on loopback only")
     shown_worlds = {n: w for n, w in worlds.items() if visible_world(w, loopback)}
+    train_dataset = Path(args.train_dataset) if getattr(args, "train_dataset", None) else None
     server = ThreadingHTTPServer((args.host, args.port), make_handler(
         worlds, loopback, client, lib=lib, discover=discover, train=[Path(p) for p in args.train],
-        auto_train=lib.root / "training", wandb_url=wandb_url))
+        auto_train=lib.root / "training", wandb_url=wandb_url, train_dataset=train_dataset))
     shown = "localhost" if loopback else args.host
     count = len(shown_worlds)
     landing = f"worlds/{quote(next(iter(worlds)), safe='')}" if not discover and len(worlds) == 1 else ""

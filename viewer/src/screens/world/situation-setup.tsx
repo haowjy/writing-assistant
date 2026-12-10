@@ -1,10 +1,13 @@
 // What a situation sets up, before any rollout: who opens and who the model plays, the opening
 // message and follow-ups, what the request_met judge asks, the edit scope, and the Task Maker's notes.
+import { useQuery } from "@tanstack/react-query"
+import { Link } from "@tanstack/react-router"
 import { ArrowLeft, ChevronRight } from "lucide-react"
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
-import type { WorldSituation } from "@/lib/api"
-import { readable } from "@/lib/view"
+import { trainingRolloutsQuery, type WorldSituation } from "@/lib/api"
+import { cn } from "@/lib/utils"
+import { formatAdv, readable, rewardToneClass } from "@/lib/view"
 import type { TimelineSituationEntry } from "@/screens/world/timeline-model"
 import { situationActorName as nameOf, situationCastLine, situationTarget, taskKindShort } from "@/screens/world/utils"
 
@@ -68,6 +71,8 @@ export function SituationSetup({
   onOpenRun: (runId: string) => void
 }) {
   const sit = entry.situation
+  const { data: grpoData } = useQuery(trainingRolloutsQuery({ situation_id: sit.name }))
+  const grpoRollouts = grpoData?.rollouts ?? []
   const cast = situationCastLine(sit)
   const target = situationTarget(sit)
   const checks = Object.entries(sit.deterministic_checks ?? {}).filter(([, v]) => v.length > 0)
@@ -125,6 +130,27 @@ export function SituationSetup({
                 {r.modelLabel && <span className="text-muted-foreground"> · {r.modelLabel}</span>}
               </button>
             ))}
+          </div>
+        )}
+        {grpoRollouts.length > 0 && (
+          <div className="space-y-1 pt-1.5">
+            <p className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+              Training rollouts ({grpoRollouts.length})
+            </p>
+            <div className="flex flex-wrap gap-1">
+              {grpoRollouts.map((gr) => (
+                <Link
+                  key={gr.id}
+                  to="/training"
+                  search={{ tab: "rollouts", ep: gr.id }}
+                  className="inline-flex items-center gap-1 rounded border bg-card px-2 py-0.5 font-mono text-[11px] hover:border-foreground/40 hover:bg-muted"
+                >
+                  <span>S{gr.step}#{gr.idx}</span>
+                  <span className={cn("font-semibold", rewardToneClass(gr.reward))}>{gr.reward.toFixed(2)}</span>
+                  <span className="text-muted-foreground">({formatAdv(gr.advantage)})</span>
+                </Link>
+              ))}
+            </div>
           </div>
         )}
       </header>

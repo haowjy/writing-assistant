@@ -40,6 +40,18 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
   const { counts } = data
   const run = data.training[0]
   const latest = run?.latest
+  const grpoCount = counts.grpo_rollouts_total ?? 0
+  const byTag = new Map<string, { name: string; passed: number; failed: number; broken: number; total: number }>()
+  for (const w of data.worlds) {
+    const split = w.split ?? "unsplit"
+    const row = byTag.get(split) ?? { name: split, passed: 0, failed: 0, broken: 0, total: 0 }
+    row.total += 1
+    row.passed += w.gate?.passed ? 1 : 0
+    row.failed += w.gate && !w.gate.passed ? 1 : 0
+    row.broken += w.status === "error" ? 1 : 0
+    byTag.set(split, row)
+  }
+  const splitRows = [...byTag.values()].sort((a, b) => a.name.localeCompare(b.name))
   return (
     <>
       <nav aria-label="Needs attention" className="flex flex-wrap items-center gap-2">
@@ -59,22 +71,29 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
           {latest ? <>Training <span className="text-muted-foreground tabular-nums">step {latest.step} · reward {fmt(latest.reward)}</span></>
             : run ? `Training ${run.status}` : "Training idle"}
         </Link>
+        {grpoCount > 0 && (
+          <Link to="/training" search={{ tab: "rollouts" }} className={chipClass}>
+            <Dot state="passed" />
+            <b className="font-semibold tabular-nums">{grpoCount}</b> training rollouts
+          </Link>
+        )}
         <span className="ml-auto text-sm text-muted-foreground tabular-nums">
           {counts.worlds_passed} of {counts.worlds_total} worlds passed · {counts.situations_total} situations
         </span>
       </nav>
       <div className="grid gap-3 sm:gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
         <div className="min-w-0 space-y-3 sm:space-y-4">
-          <Panel title="Batches" action={<Link to="/worlds" className={actionClass}>All worlds →</Link>}>
-            {data.batches.length ? (
+          <Panel title="Worlds" action={<Link to="/worlds" className={actionClass}>All worlds →</Link>}>
+            {splitRows.length ? (
               <ul className="space-y-0.5">
-                {data.batches.map((b) => <BatchRow key={b.name} batch={b} />)}
+                {splitRows.map((b) => <TagRow key={b.name} group={b} />)}
               </ul>
             ) : <p className="py-2 text-sm text-muted-foreground">No worlds in this library yet.</p>}
           </Panel>
           <Panel title="Training" action={
             <div className="flex items-center gap-3">
               {data.wandb_url && <WandbLink url={data.wandb_url} />}
+              {grpoCount > 0 && <Link to="/training" search={{ tab: "rollouts" }} className={actionClass}>Rollouts ({grpoCount}) →</Link>}
               {run && <Link to="/training" className={actionClass}>Curves →</Link>}
             </div>
           }>
@@ -111,18 +130,18 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
   )
 }
 
-function BatchRow({ batch }: { batch: SummaryResponse["batches"][number] }) {
-  const unchecked = batch.total - batch.passed - batch.failed - batch.broken
-  const parts = [["passed", batch.passed], ["failed", batch.failed], ["broken", batch.broken], ["idle", unchecked]] as const
-  const label = `${batch.passed} passed, ${batch.failed} failed gate, ${batch.broken} build errors, ${unchecked} not checked`
+function TagRow({ group }: { group: { name: string; passed: number; failed: number; broken: number; total: number } }) {
+  const unchecked = group.total - group.passed - group.failed - group.broken
+  const parts = [["passed", group.passed], ["failed", group.failed], ["broken", group.broken], ["idle", unchecked]] as const
+  const label = `${group.passed} passed, ${group.failed} failed gate, ${group.broken} build errors, ${unchecked} not checked`
   return (
     <li>
-      <Link to="/worlds" search={{ batch: batch.name }} className={cn(rowClass, "grid grid-cols-[minmax(0,8rem)_minmax(0,1fr)_auto] rounded-md")}>
-        <span className="truncate font-medium" title={batch.name}>{batch.name}</span>
+      <Link to="/worlds" search={{ tag: group.name }} className={cn(rowClass, "grid grid-cols-[minmax(0,8rem)_minmax(0,1fr)_auto] rounded-md")}>
+        <span className="truncate font-medium" title={group.name}>{group.name}</span>
         <span className="flex h-2 overflow-hidden rounded-full bg-muted" role="img" aria-label={label} title={label}>
-          {parts.map(([state, n]) => n > 0 && <span key={state} className={tone[state]} style={{ width: `${(n / batch.total) * 100}%` }} />)}
+          {parts.map(([state, n]) => n > 0 && <span key={state} className={tone[state]} style={{ width: `${(n / group.total) * 100}%` }} />)}
         </span>
-        <span className="text-xs text-muted-foreground tabular-nums">{batch.passed} / {batch.total} passed</span>
+        <span className="text-xs text-muted-foreground tabular-nums">{group.passed} / {group.total} passed</span>
       </Link>
     </li>
   )

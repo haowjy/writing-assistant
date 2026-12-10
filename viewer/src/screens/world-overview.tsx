@@ -3,14 +3,17 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { AlertCircle, ArrowLeft, ChevronRight, FolderOpen, WandSparkles } from "lucide-react"
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 
+import { GrpoRolloutSheet } from "@/components/grpo-rollouts"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { errorsQuery, latestErrors, worldQuery, worldsQuery } from "@/lib/api"
+import { errorsQuery, latestErrors, trainingRolloutsQuery, worldQuery, worldsQuery, type GrpoRolloutSummary } from "@/lib/api"
+import { cn } from "@/lib/utils"
+import { formatAdv, kindBadgeClass, rewardToneClass } from "@/lib/view"
 import { compareSearch, overviewSearch, rolloutSearch, stateSearch } from "@/router"
 import { situationSummaryParts } from "@/screens/world/capability-scores"
 import { ComparePickerPopover } from "@/screens/world/compare-picker"
@@ -31,6 +34,20 @@ export function WorldOverview({
   const navigate = useNavigate({ from: FROM })
   const { data: worlds = [] } = useQuery(worldsQuery)
   const { data, error } = useQuery(worldQuery(worldName, judges))
+  const { data: grpoData } = useQuery(trainingRolloutsQuery({ world: worldName }))
+  const [selectedGrpoId, setSelectedGrpoId] = useState<string | null>(null)
+
+  const grpoRollouts = grpoData?.rollouts ?? []
+  const grpoBySituation = useMemo(() => {
+    const map = new Map<string, GrpoRolloutSummary[]>()
+    for (const r of grpoData?.rollouts ?? []) {
+      if (!r.situation_id) continue
+      const list = map.get(r.situation_id) ?? []
+      list.push(r)
+      map.set(r.situation_id, list)
+    }
+    return map
+  }, [grpoData?.rollouts])
 
   const summaryWorld = useMemo(() => worlds.find((w) => w.name === worldName) ?? null, [worlds, worldName])
   const { data: errors } = useQuery(errorsQuery({ world: worldName }, !data))
@@ -410,6 +427,31 @@ export function WorldOverview({
                                     </>
                                   )}
                                 </div>
+                                {(() => {
+                                  const sitGrpo = grpoBySituation.get(sitEntry.situation.name)
+                                  if (!sitGrpo?.length) return null
+                                  return (
+                                    <div className="relative z-10 flex shrink-0 flex-wrap items-center gap-1">
+                                      {sitGrpo.map((gr) => (
+                                        <button
+                                          key={gr.id}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            setSelectedGrpoId(gr.id)
+                                          }}
+                                          title={`GRPO Step ${gr.step} #${gr.idx} · reward ${gr.reward.toFixed(3)} (${formatAdv(gr.advantage)})`}
+                                          className="inline-flex cursor-pointer items-center gap-1 rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] hover:border-foreground/50 hover:bg-muted"
+                                        >
+                                          <span className="text-muted-foreground">S{gr.step}#{gr.idx}</span>
+                                          <span className={cn("font-semibold", rewardToneClass(gr.reward))}>
+                                            {gr.reward.toFixed(2)}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )
+                                })()}
                               </div>
                             </li>
                           )
@@ -421,8 +463,68 @@ export function WorldOverview({
               })}
             </ol>
           )}
+
+          {grpoRollouts.length > 0 && (
+            <section className="mt-8 space-y-2.5 border-t pt-6">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">
+                  Training Rollouts{" "}
+                  <span className="font-mono text-xs font-normal text-muted-foreground tabular-nums">
+                    ({grpoRollouts.length})
+                  </span>
+                </h2>
+                <Link
+                  to="/training"
+                  search={{ tab: "rollouts", world: worldName }}
+                  className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                >
+                  Open in Training Rollouts →
+                </Link>
+              </div>
+              <div className="divide-y rounded-lg border bg-card">
+                {grpoRollouts.map((gr) => (
+                  <button
+                    key={gr.id}
+                    type="button"
+                    onClick={() => setSelectedGrpoId(gr.id)}
+                    className="flex w-full cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/40"
+                  >
+                    <span className="font-mono font-semibold tabular-nums">
+                      S{gr.step}#{gr.idx}
+                    </span>
+                    {gr.kind && (
+                      <Badge variant="outline" className={cn("h-4.5 px-1.5 text-[10px] font-medium", kindBadgeClass(gr.kind))}>
+                        {gr.kind}
+                      </Badge>
+                    )}
+                    <span className="min-w-0 truncate font-mono text-muted-foreground">
+                      {gr.situation_id ?? gr.prompt_preview}
+                    </span>
+                    <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                      {gr.penalties.map((p) => (
+                        <Badge
+                          key={p.key}
+                          variant="outline"
+                          className="h-4 border-red-500/35 bg-red-500/10 px-1 font-mono text-[10px] text-red-700 dark:text-red-300"
+                        >
+                          {p.name}:{p.value.toFixed(2)}
+                        </Badge>
+                      ))}
+                      <span className={cn("font-mono font-semibold tabular-nums", rewardToneClass(gr.reward))}>
+                        {gr.reward.toFixed(3)}
+                      </span>
+                      <span className="font-mono text-muted-foreground tabular-nums">
+                        ({formatAdv(gr.advantage)})
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       </main>
+      <GrpoRolloutSheet epId={selectedGrpoId} onClose={() => setSelectedGrpoId(null)} />
     </div>
   )
 }

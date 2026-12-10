@@ -418,6 +418,7 @@ export type JudgeRecord = {
 export type SummaryWorld = WorldSummary & {
   title: string
   batch: string
+  tags?: string[]
   status: "ok" | "gate_fail" | "error"
   endpoint: string | null
   model: string | null
@@ -495,6 +496,7 @@ export type SummaryResponse = {
     errors_total: number
     /** issues: errors of one phase and one message, numbers aside */
     error_kinds: number
+    grpo_rollouts_total?: number
   }
 }
 
@@ -598,4 +600,130 @@ export const judgeRecordQuery = (world: string, ep: string, rubric: string, acto
         turn: turn !== undefined ? String(turn) : undefined,
         judges: judges || undefined,
       }),
+  })
+
+// -- Halo GRPO training rollouts (/api/training-rollouts, /api/training-rollout) -----------------
+
+export type GrpoPenalty = { key: string; name: string; value: number }
+
+export type GrpoTurnBlock =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | {
+      type: "tool_call"
+      name: string
+      tool: string
+      args: unknown
+      raw?: string
+      diff?: { path?: string | null; old?: string | null; new?: string | null }
+      write?: { path?: string | null; content: string }
+    }
+  | {
+      type: "tool_result"
+      ok: boolean | null
+      error?: string
+      matches?: { path: string; line: number | null; text: string }[]
+      files?: { path: string; words?: number | null; readonly?: boolean; lines?: number | null; rev?: number | null }[]
+      fields?: Record<string, unknown>
+      prose?: { key: string; text: string }[]
+      raw?: string
+    }
+
+export type GrpoTurn = {
+  idx: number
+  role: "user" | "assistant" | "tool" | "system"
+  text: string
+  blocks: GrpoTurnBlock[]
+}
+
+export type GrpoVisibleMessage = {
+  idx: number
+  role: "user" | "assistant"
+  text: string
+}
+
+export type GrpoEdit = {
+  turn_idx: number
+  tool: string
+  path: string | null
+  old: string | null
+  new: string | null
+  content: string | null
+  args: unknown
+}
+
+export type GrpoRolloutSummary = {
+  id: string
+  run: string
+  step: number
+  rank: number
+  idx: number
+  group: number
+  world: string | null
+  situation_id: string | null
+  kind: string | null
+  title: string | null
+  prompt_preview: string
+  reward: number
+  advantage: number
+  reward_components: Record<string, number>
+  penalties: GrpoPenalty[]
+  judged: boolean
+  turns_count: number
+  edits_count: number
+  visible_count: number
+}
+
+export type GrpoRolloutDetail = GrpoRolloutSummary & {
+  prompt: string
+  task: Record<string, unknown> | null
+  reward_details: Record<string, string>
+  turns: GrpoTurn[]
+  visible_messages: GrpoVisibleMessage[]
+  edits: GrpoEdit[]
+  files: Record<string, string>
+}
+
+export type GrpoRolloutsResponse = {
+  available: boolean
+  error: string | null
+  total: number
+  all_total: number
+  runs: string[]
+  steps: number[]
+  kinds: string[]
+  worlds: string[]
+  rollouts: GrpoRolloutSummary[]
+}
+
+export type GrpoRolloutFilters = {
+  run?: string
+  step?: string
+  kind?: string
+  world?: string
+  situation_id?: string
+  judged?: "1" | "0"
+}
+
+export const trainingRolloutsQuery = (filters: GrpoRolloutFilters = {}, enabled = true) =>
+  queryOptions({
+    queryKey: ["training-rollouts", filters] as const,
+    queryFn: () =>
+      get<GrpoRolloutsResponse>("training-rollouts", {
+        run: filters.run || undefined,
+        step: filters.step || undefined,
+        kind: filters.kind || undefined,
+        world: filters.world || undefined,
+        situation_id: filters.situation_id || undefined,
+        judged: filters.judged || undefined,
+      }),
+    refetchInterval: 30_000,
+    enabled,
+  })
+
+export const trainingRolloutDetailQuery = (id: string | undefined) =>
+  queryOptions({
+    queryKey: ["training-rollout", id ?? ""] as const,
+    queryFn: () => get<GrpoRolloutDetail>("training-rollout", { id }),
+    enabled: Boolean(id),
   })

@@ -4,6 +4,7 @@ import { useDeferredValue, useState } from "react"
 
 import { Picker } from "@/components/picker"
 import { ErrorTarget, Page, Pending, SummaryPage } from "@/components/summary-ui"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -33,8 +34,26 @@ const shortModel = (m: string) => m.split("/").at(-1) ?? m
 
 const chipItem = "h-8 gap-1.5 px-2.5"
 
+const SPLIT_TAGS = new Set(["train", "dev", "local_dev"])
+const MODE_TAGS = new Set(["original", "real-world"])
+
+function tagsOf(w: SummaryWorld): string[] {
+  if (w.tags && w.tags.length > 0) return w.tags
+  const out: string[] = []
+  if (w.split) out.push(w.split)
+  if (w.batch && w.batch !== w.name && !out.includes(w.batch)) out.push(w.batch)
+  if (w.mode && !out.includes(w.mode)) out.push(w.mode)
+  return out
+}
+
+function tagRank(t: string): number {
+  if (SPLIT_TAGS.has(t)) return 0
+  if (MODE_TAGS.has(t)) return 2
+  return 1
+}
+
 export function WorldsScreen() {
-  const { batch, status } = worldsRoute.useSearch()
+  const { tag, status } = worldsRoute.useSearch()
   const navigate = worldsRoute.useNavigate()
   const [search, setSearch] = useState("")
   const [model, setModel] = useState("")
@@ -43,21 +62,29 @@ export function WorldsScreen() {
     const modelOf = (w: SummaryWorld) => w.model ?? w.endpoint ?? ""
     const q = search.trim().toLowerCase()
     // Each filter's counts come from the worlds the other filters leave.
-    const pass = (w: SummaryWorld, skip?: "batch" | "status" | "model") =>
-      (skip === "batch" || !batch || batch === w.batch) &&
+    const pass = (w: SummaryWorld, skip?: "tag" | "status" | "model") =>
+      (skip === "tag" || !tag || tagsOf(w).includes(tag)) &&
       (skip === "model" || !model || model === modelOf(w)) &&
       (skip === "status" || !status || status === gateOf(w)) &&
-      (!q || `${w.name} ${w.title} ${modelOf(w)} ${w.depth ?? ""} ${w.mode ?? ""}`.toLowerCase().includes(q))
-    const count = <K extends string>(skip: "batch" | "status" | "model", key: (w: SummaryWorld) => K) => {
+      (!q || `${w.name} ${w.title} ${tagsOf(w).join(" ")} ${modelOf(w)} ${w.depth ?? ""}`.toLowerCase().includes(q))
+    const count = <K extends string>(skip: "tag" | "status" | "model", key: (w: SummaryWorld) => K) => {
       const n = new Map<K, number>()
       for (const w of data.worlds) if (pass(w, skip)) n.set(key(w), (n.get(key(w)) ?? 0) + 1)
       return n
     }
     const byGate = count("status", gateOf)
-    const byBatch = count("batch", (w) => w.batch)
     const byModel = count("model", modelOf)
+    const byTag = new Map<string, number>()
+    const allTagsSet = new Set<string>()
+    for (const w of data.worlds) {
+      const wTags = tagsOf(w)
+      for (const t of wTags) allTagsSet.add(t)
+      if (pass(w, "tag")) {
+        for (const t of wTags) byTag.set(t, (byTag.get(t) ?? 0) + 1)
+      }
+    }
+    const allTags = [...allTagsSet].sort((a, b) => tagRank(a) - tagRank(b) || a.localeCompare(b, undefined, { numeric: true }))
     const worlds = data.worlds.filter((w) => pass(w))
-    const batches = [...new Set(worlds.map((w) => w.batch))]
     const modelItems = [...new Set(data.worlds.map(modelOf))].filter(Boolean).sort().map((m) => ({
       value: m, label: shortModel(m), detail: `${m.includes("/") ? `${m.split("/")[0]} · ` : ""}${byModel.get(m) ?? 0} worlds`,
     }))
@@ -78,22 +105,29 @@ export function WorldsScreen() {
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
-          <ToggleGroup type="single" variant="outline" size="sm" aria-label="Batch" value={batch ?? "all"} className="flex-wrap"
-            onValueChange={(v) => v && setSearchParam({ batch: v === "all" ? undefined : v })}>
-            <ToggleGroupItem value="all" className={chipItem}>All batches</ToggleGroupItem>
-            {data.batches.map((b) => (
-              <ToggleGroupItem key={b.name} value={b.name} className={chipItem} disabled={!byBatch.get(b.name) && batch !== b.name}>
-                {b.name} <span className="text-muted-foreground tabular-nums">{byBatch.get(b.name) ?? 0}</span>
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
         </div>
+        {allTags.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ToggleGroup type="single" variant="outline" size="sm" aria-label="Filter by tag" value={tag ?? "all"} className="flex-wrap"
+              onValueChange={(v) => v && setSearchParam({ tag: v === "all" ? undefined : v })}>
+              <ToggleGroupItem value="all" className={chipItem}>
+                All tags <span className="text-muted-foreground tabular-nums">{worlds.length}</span>
+              </ToggleGroupItem>
+              {allTags.map((t) => (
+                <ToggleGroupItem key={t} value={t} className={chipItem} disabled={!byTag.get(t) && tag !== t}>
+                  {t} <span className="text-muted-foreground tabular-nums">{byTag.get(t) ?? 0}</span>
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          </div>
+        )}
         {worlds.length ? (
           <div className="overflow-hidden rounded-lg border bg-card">
             <Table className="tabular-nums">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="pl-4">World</TableHead>
+                  <TableHead>Tags</TableHead>
                   <TableHead>Built by</TableHead>
                   <TableHead>Gate</TableHead>
                   <TableHead className="text-right">Words</TableHead>
@@ -102,20 +136,17 @@ export function WorldsScreen() {
                   <TableHead className="pr-4 text-right">Built</TableHead>
                 </TableRow>
               </TableHeader>
-              {batches.map((name) => {
-                const rows = worlds.filter((w) => w.batch === name)
-                const all = data.batches.find((b) => b.name === name)
-                return (
-                  <TableBody key={name} className="border-t-4 border-muted/60 first-of-type:border-t-0">
-                    <TableRow className="hover:bg-transparent">
-                      <TableCell colSpan={7} className="bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground">
-                        <span className="font-semibold text-foreground">{name}</span>{all && ` · ${all.passed} of ${all.total} passed`}
-                      </TableCell>
-                    </TableRow>
-                    {rows.map((w) => <WorldRow key={w.name} world={w} now={now} />)}
-                  </TableBody>
-                )
-              })}
+              <TableBody>
+                {worlds.map((w) => (
+                  <WorldRow
+                    key={w.name}
+                    world={w}
+                    now={now}
+                    activeTag={tag}
+                    onSelectTag={(t) => setSearchParam({ tag: tag === t ? undefined : t })}
+                  />
+                ))}
+              </TableBody>
             </Table>
           </div>
         ) : (
@@ -128,15 +159,48 @@ export function WorldsScreen() {
   }}</SummaryPage>
 }
 
-function WorldRow({ world: w, now }: { world: SummaryWorld; now: number }) {
+function WorldRow({
+  world: w,
+  now,
+  activeTag,
+  onSelectTag,
+}: {
+  world: SummaryWorld
+  now: number
+  activeTag?: string
+  onSelectTag: (tag: string) => void
+}) {
   const navigate = worldsRoute.useNavigate()
-  const tags = [w.title !== w.name ? w.title : null, w.depth, w.mode].filter(Boolean).join(" · ")
+  const subtitle = [w.title !== w.name ? w.title : null, w.depth].filter(Boolean).join(" · ")
   const model = w.model ?? w.endpoint
+  const tags = tagsOf(w)
   return (
     <TableRow className="cursor-pointer" onClick={() => void navigate({ to: "/worlds/$world", params: { world: w.name } })}>
       <TableCell className="pl-4">
         <Link className="font-medium hover:underline" to="/worlds/$world" params={{ world: w.name }} onClick={(e) => e.stopPropagation()}>{w.name}</Link>
-        {tags && <div className="max-w-[22rem] truncate text-xs text-muted-foreground" title={tags}>{tags}</div>}
+        {subtitle && <div className="max-w-[20rem] truncate text-xs text-muted-foreground" title={subtitle}>{subtitle}</div>}
+      </TableCell>
+      <TableCell>
+        <div className="flex flex-wrap gap-1">
+          {tags.map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                onSelectTag(t)
+              }}
+              className="cursor-pointer"
+            >
+              <Badge
+                variant={activeTag === t ? "default" : SPLIT_TAGS.has(t) ? "secondary" : "outline"}
+                className="h-5 px-1.5 font-mono text-[11px] font-normal"
+              >
+                {t}
+              </Badge>
+            </button>
+          ))}
+        </div>
       </TableCell>
       <TableCell className="text-muted-foreground" title={model ?? undefined}>{model ? shortModel(model) : "–"}</TableCell>
       <TableCell className="whitespace-normal"><GateCell world={w} /></TableCell>

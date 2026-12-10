@@ -42,22 +42,40 @@ const summaryAlias = createRoute({
   },
 })
 
-export type WorldsSearch = { batch?: string; status?: "passed" | "failed" | "error" | "unchecked" }
+export type WorldsSearch = { tag?: string; status?: "passed" | "failed" | "error" | "unchecked" }
 
 export const worldsRoute = createRoute({
   getParentRoute: () => root,
   path: "worlds",
   validateSearch: (s: Record<string, unknown>): WorldsSearch => ({
-    batch: str(s.batch),
+    tag: str(s.tag) ?? str(s.batch),
     status: s.status === "passed" || s.status === "failed" || s.status === "error" || s.status === "unchecked" ? s.status : undefined,
   }),
   component: WorldsScreen,
 })
 
+export type TrainingSearch = {
+  run?: string
+  tab?: "metrics" | "rollouts"
+  ep?: string
+  step?: string
+  kind?: string
+  judged?: "1" | "0"
+  world?: string
+}
+
 export const trainingRoute = createRoute({
   getParentRoute: () => root,
   path: "training",
-  validateSearch: (s: Record<string, unknown>) => ({ run: str(s.run) }) as { run?: string },
+  validateSearch: (s: Record<string, unknown>): TrainingSearch => ({
+    run: str(s.run),
+    tab: s.tab === "metrics" || s.tab === "rollouts" ? s.tab : undefined,
+    ep: str(s.ep),
+    step: str(s.step),
+    kind: str(s.kind),
+    judged: s.judged === "1" || s.judged === "0" ? s.judged : undefined,
+    world: str(s.world),
+  }),
   component: TrainingScreen,
 })
 

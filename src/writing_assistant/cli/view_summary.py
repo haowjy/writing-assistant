@@ -193,8 +193,18 @@ class Logs:
         JSONL under a directory. Under `auto` (the library's `training/`) only
         `metrics.jsonl` is a training log."""
         with self._lock:
-            named = {p.resolve() for root in explicit for p in (root.rglob("*.jsonl") if root.is_dir() else [root])}
-            paths = named | {p.resolve() for p in auto.rglob("metrics.jsonl")}
+            explicit_files: set[Path] = set()
+            named: set[Path] = set()
+            for root in explicit:
+                if root.is_dir():
+                    for p in root.rglob("*.jsonl"):
+                        if p.is_file():
+                            named.add(p.resolve())
+                else:
+                    resolved = root.resolve()
+                    explicit_files.add(resolved)
+                    named.add(resolved)
+            paths = named | {p.resolve() for p in auto.rglob("metrics.jsonl") if p.is_file()}
             runs, errors = [], []
             for path in sorted(paths):
                 agg = self._training.get(path) or _Run()
@@ -209,7 +219,7 @@ class Logs:
                     agg.add(row)
                 if agg.local_dev and not loopback:
                     continue
-                run, error = agg.view(path, known=path in named)
+                run, error = agg.view(path, known=path in explicit_files)
                 if run:
                     runs.append((run["status"] == "running", agg.tail.mtime, run))
                 if error:
@@ -311,7 +321,8 @@ class _Run:
     def _build(self, path: Path, known: bool) -> tuple[dict | None, dict | None]:
         if not self.steps and (not self.rows or (not known and path.name != "metrics.jsonl" and not self.marked)):
             return None, None
-        name = path.parent.name if path.stem in ("log", "metrics", "train", "training", "trainer_state") else path.stem
+        parent = path.parent.parent if path.parent.name == path.name else path.parent
+        name = parent.name if path.stem in ("log", "metrics", "train", "training", "trainer_state") else path.stem
         wandb_url, total_steps = self.wandb_url, self.total_steps
         try:
             metadata = json.loads(path.with_name("run.json").read_text())
