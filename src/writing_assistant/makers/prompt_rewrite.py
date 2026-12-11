@@ -492,7 +492,8 @@ def author_seat_brief(
         "Do not name exact filenames, markdown headings, or repeat 'don't touch anything else' / 'same file' guardrails "
         "unless you genuinely want to clarify where something goes. "
         "Casual phrasing and natural human filler are fine—just avoid assistant-speak or cutesy opener jokes, "
-        "and never write the scene or notes for them."
+        "never talk like you are grading or closing a ticket (no 'before I call it done', 'one last check before I sign off', "
+        "'that satisfies my request', or 'we can wrap this up'), and never write the scene or notes for them."
     )
     author_spec = (payload.get("actors") or {}).get("author") or {}
     if custom := (author_spec.get("brief") or "").strip():
