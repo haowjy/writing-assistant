@@ -148,9 +148,9 @@ export function useReaderKeyboard({
   if (!hasError && timeline && inTimeline && runnableSituationCount > 1) {
     bound.push({
       id: "step-situation",
-      move: "Next / previous situation (same rollout #)",
+      move: "Next / previous task (same rollout #)",
       keys: ["Shift+→", "Shift+←"],
-      click: "Situation label",
+      click: "Task label",
       skipInArrowControl: true,
       match: (e) => e.shiftKey && (e.key === "ArrowRight" || e.key === "ArrowLeft"),
       run: (e) => goNavItem(stepSituationItem(timeline, selection, e.key === "ArrowRight" ? 1 : -1)),

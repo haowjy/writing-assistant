@@ -131,7 +131,7 @@ export function WorldsScreen() {
                   <TableHead>Built by</TableHead>
                   <TableHead>Gate</TableHead>
                   <TableHead className="text-right">Words</TableHead>
-                  <TableHead className="text-right">Situations</TableHead>
+                  <TableHead className="text-right">Tasks</TableHead>
                   <TableHead className="text-right">Rollouts</TableHead>
                   <TableHead className="pr-4 text-right">Built</TableHead>
                 </TableRow>

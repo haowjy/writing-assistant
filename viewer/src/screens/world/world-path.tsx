@@ -142,11 +142,11 @@ export function WorldPath({
             ›
           </span>
           <DropdownMenu>
-            <DropdownMenuTrigger className={segment} aria-label={entry ? `Situation: ${entry.label}` : "Choose a situation"}>
+            <DropdownMenuTrigger className={segment} aria-label={entry ? `Task: ${entry.label}` : "Choose a task"}>
               {entry ? (
                 <span className="font-semibold">{situationShortName(entry.situation, world)}</span>
               ) : (
-                <span className="text-muted-foreground">Situation</span>
+                <span className="text-muted-foreground">Task</span>
               )}
               <ChevronDown className="size-3 text-muted-foreground" aria-hidden="true" />
             </DropdownMenuTrigger>

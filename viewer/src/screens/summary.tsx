@@ -78,7 +78,7 @@ function Dashboard({ data, now }: { data: SummaryResponse; now: number }) {
           </Link>
         )}
         <span className="ml-auto text-sm text-muted-foreground tabular-nums">
-          {counts.worlds_passed} of {counts.worlds_total} worlds passed · {counts.situations_total} situations
+          {counts.worlds_passed} of {counts.worlds_total} worlds passed · {counts.situations_total} tasks
         </span>
       </nav>
       <div className="grid gap-3 sm:gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">

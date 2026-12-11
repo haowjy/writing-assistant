@@ -57,7 +57,7 @@ export function ComparePickerPopover({
         {situations.length > 1 ? (
           <div className="space-y-1">
             <label htmlFor="compare-sit-select" className="block text-xs font-medium text-muted-foreground">
-              Situation
+              Task
             </label>
             <Select value={activeSit.situation.name} onValueChange={handleSituationChange}>
               <SelectTrigger id="compare-sit-select" size="sm" className="h-7 w-full text-xs">

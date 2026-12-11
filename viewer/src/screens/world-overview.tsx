@@ -136,7 +136,7 @@ export function WorldOverview({
                   {timeline.sections.length} {timeline.sections.length === 1 ? "state" : "states"}
                 </span>
                 <span>
-                  {data.situations.length} {data.situations.length === 1 ? "situation" : "situations"}
+                  {data.situations.length} {data.situations.length === 1 ? "task" : "tasks"}
                 </span>
                 <span>
                   {timeline.totalRollouts} {timeline.totalRollouts === 1 ? "rollout" : "rollouts"}
@@ -321,7 +321,7 @@ export function WorldOverview({
                     ))}
 
                     {sec.situations.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">No situations placed on this state.</p>
+                      <p className="text-xs text-muted-foreground">No tasks placed on this state.</p>
                     ) : (
                       <ul className="space-y-1.5">
                         {sec.situations.map((sitEntry) => {

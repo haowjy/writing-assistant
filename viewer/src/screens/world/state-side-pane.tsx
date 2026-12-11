@@ -161,7 +161,7 @@ export function StateSidePane({
             onOpenTrace={() => onSelectRollout(openRun.ep_id)}
           />
         ) : !section || (section.situations.length === 0 && runs.length === 0) ? (
-          <p className="text-xs text-muted-foreground">No situations placed on this state yet.</p>
+          <p className="text-xs text-muted-foreground">No tasks placed on this state yet.</p>
         ) : (
           <div className="space-y-4">
             {groups.map((g) => (

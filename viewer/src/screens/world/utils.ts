@@ -30,11 +30,11 @@ export function statesInOrder(states: WorldState[]): WorldState[] {
 
 const numbering = new WeakMap<World, Map<string, number>>()
 
-/** A situation's name everywhere it shows: "Build" for the build, else "Situation N", numbered
+/** A task's name everywhere it shows: "Build" for the build, else "Task N", numbered
  *  down the timeline. Model-written titles and request openings read as noise, so none are used. */
 export function situationName(sit: Pick<WorldSituation, "name" | "kind">, world?: World): string {
   if (sit.kind === "build_world") return "Build"
-  if (!world) return "Situation"
+  if (!world) return "Task"
   let numbers = numbering.get(world)
   if (!numbers) {
     numbers = new Map()
@@ -46,7 +46,7 @@ export function situationName(sit: Pick<WorldSituation, "name" | "kind">, world?
     numbering.set(world, numbers)
   }
   const n = numbers.get(sit.name)
-  return n ? `Situation ${n}` : "Situation"
+  return n ? `Task ${n}` : "Task"
 }
 
 /** What a situation asks for: its description, else the request the actors were given. */
@@ -122,12 +122,12 @@ export function rolloutName(
   return opts?.withModel && hit.modelLabel ? `${base} · ${hit.modelLabel}` : base
 }
 
-/** Short situation label for the world path ("Build", "S1", "S2", ...). */
+/** Short task label for the world path ("Build", "T1", "T2", ...). */
 export function situationShortName(sit: Pick<WorldSituation, "name" | "kind">, world?: World): string {
   if (sit.kind === "build_world") return "Build"
   const full = situationName(sit, world)
-  const m = full.match(/^Situation\s+(\d+)$/)
-  return m ? `S${m[1]}` : full
+  const m = full.match(/^Task\s+(\d+)$/)
+  return m ? `T${m[1]}` : full
 }
 
 /** Short task kind label for overview rows. */

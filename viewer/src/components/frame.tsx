@@ -210,9 +210,9 @@ function WorldJump({
   }
 
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange} title="Jump to" description="States, situations, rollouts, or worlds">
+    <CommandDialog open={open} onOpenChange={onOpenChange} title="Jump to" description="States, tasks, rollouts, or worlds">
       <Command>
-        <CommandInput placeholder="State, situation title, rollout, status, model…" />
+        <CommandInput placeholder="State, task title, rollout, status, model…" />
         <CommandList>
           <CommandEmpty>Nothing matches.</CommandEmpty>
           <CommandGroup heading={`World · ${worldName}`}>
@@ -265,7 +265,7 @@ function WorldJump({
           )}
 
           {world && world.situations.length > 0 && (
-            <CommandGroup heading="Situations">
+            <CommandGroup heading="Tasks">
               {world.situations.map((s) => {
                 const title = situationName(s, world)
                 const health = situationHealth(s)
@@ -273,7 +273,7 @@ function WorldJump({
                 return (
                   <CommandItem
                     key={s.name}
-                    value={`situation ${title} ${s.name}`}
+                    value={`task ${title} ${s.name}`}
                     onSelect={() =>
                       go(() =>
                         navigate({
