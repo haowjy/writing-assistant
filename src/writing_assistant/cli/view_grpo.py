@@ -121,11 +121,13 @@ def _parse_tool_call(name: str, raw_args: str) -> dict[str, Any]:
                 "old": args.get("old"),
                 "new": args.get("new"),
             }
-        elif base_name in ("write", "create") and isinstance(args.get("content"), str):
-            block["write"] = {
-                "path": args.get("path"),
-                "content": args["content"],
-            }
+        elif base_name in ("write", "create"):
+            content = args.get("content") if isinstance(args.get("content"), str) else args.get("text")
+            if isinstance(content, str):
+                block["write"] = {
+                    "path": args.get("path"),
+                    "content": content,
+                }
     return block
 
 
@@ -197,17 +199,19 @@ def parse_completion(text: str) -> tuple[list[dict[str, Any]], list[dict[str, An
             for b in blocks:
                 if b["type"] == "tool_call" and b.get("tool") in _EDIT_TOOLS:
                     args = b.get("args") if isinstance(b.get("args"), dict) else {}
+                    content = args.get("content") if isinstance(args.get("content"), str) else args.get("text")
                     edits.append({
                         "turn_idx": idx,
                         "tool": b["tool"],
                         "path": args.get("path"),
                         "old": args.get("old"),
                         "new": args.get("new"),
-                        "content": args.get("content"),
+                        "content": content,
                         "args": args,
                     })
-            if not body.startswith("<reasoning>") and not body.startswith("<tool_call"):
-                visible.append({"idx": idx, "role": "assistant", "text": body})
+            visible_text = "\n\n".join(b["text"] for b in blocks if b["type"] == "text").strip()
+            if visible_text:
+                visible.append({"idx": idx, "role": "assistant", "text": visible_text})
         else:
             blocks = [{"type": "text", "text": body}]
             if role == "user":
