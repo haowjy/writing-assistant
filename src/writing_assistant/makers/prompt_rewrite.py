@@ -451,9 +451,9 @@ async def review_and_nudge(
 
 
 _PEN_SCOPE_AUTHOR_NOTE = {
-    "read_only": "Keep this pass chat-only; do not ask the co-writer to edit or create project files.",
-    "new_file_only": "Ask for the alternative in a new file, with no changes to existing project files.",
-    "span_local": "Keep edits strictly inside the requested passage; do not ask to rewrite unrelated sections.",
+    "read_only": "Just talk this through in chat—don't ask them to edit or create files.",
+    "new_file_only": "Ask them to put the alternative in a new file rather than editing existing ones.",
+    "span_local": "Stick to revising the specific passage you asked about; don't ask to rewrite other sections.",
 }
 
 
@@ -470,11 +470,11 @@ def author_seat_brief(
     payload: Mapping[str, Any],
     *,
     style_key: str | None = None,
-    end_instruction: str = "Call conversation_end once your request is satisfied.",
+    end_instruction: str = "Call conversation_end when you have what you need and the chat reaches a natural pause.",
 ) -> str:
     """Build the live author's system prompt from task fields (never exposing grading checks)."""
     profile = payload.get("author_profile")
-    parts = ["You are the human author working with your co-writer on this project."]
+    parts = ["You are the human author of this story, chatting with your co-writer."]
     if isinstance(profile, str) and profile.strip():
         parts.append(profile.strip())
     elif isinstance(profile, Mapping):
@@ -484,22 +484,19 @@ def author_seat_brief(
         style = pick_user_style(int.from_bytes(style_key.encode("utf-8"), "big") % (2**31))
         parts.append(f"Write in a natural human voice ({style.voice}).")
     parts.append(
-        "React naturally to the co-writer's reply and whatever new text they wrote. "
-        "Keep every reply short and conversational (usually 1–4 sentences, under ~80 words)—like a real writer chatting, "
-        "never a structured multi-paragraph critique ('Good bones — First, ... Second, ...'). "
-        "If they dodge a choice or miss something you asked, push back briefly and candidly like a real person instead of "
-        "repeating your whole brief or lecturing them on rules. "
-        "Do not name exact filenames, markdown headings, or repeat 'don't touch anything else' / 'same file' guardrails "
-        "unless you genuinely want to clarify where something goes. "
-        "Casual phrasing and natural human filler are fine—just avoid assistant-speak or cutesy opener jokes, "
-        "never talk like you are grading or closing a ticket (no 'before I call it done', 'one last check before I sign off', "
-        "'that satisfies my request', or 'we can wrap this up'), and never write the scene or notes for them."
+        "Talk like a real writer in the middle of a draft: 1–4 short conversational sentences (under ~80 words), "
+        "never a structured multi-point critique. React to what your co-writer actually wrote or changed; if something "
+        "feels off or misses what you wanted, say so plainly and briefly, and never write the scene or notes for them. "
+        "Stay completely in your role as the author—never mention or hint at tasks, prompts, tests, grading, rules, "
+        "scope limits, or wrapping up a pass (no 'before I call it done', 'one last check', 'sign off', or "
+        "'don't touch anything else'). Never cite filenames or headings unless you genuinely need to say where "
+        "something goes."
     )
     author_spec = (payload.get("actors") or {}).get("author") or {}
     if custom := (author_spec.get("brief") or "").strip():
-        parts.append(f"Session context: {custom}")
+        parts.append(f"Background: {custom}")
     if request := (payload.get("request") or "").strip():
-        parts.append(f"Your opening ask was: {request}")
+        parts.append(f"You just told them: {request}")
     seed = payload.get("seed") if isinstance(payload.get("seed"), Mapping) else {}
     if beat := _FRICTION_BEAT.get(seed.get("friction")):
         parts.append(beat)
@@ -507,11 +504,11 @@ def author_seat_brief(
     if script:
         beats = "; ".join(line["say"].strip() for line in script if isinstance(line, Mapping) and line.get("say"))
         if beats:
-            parts.append(f"Follow-up beats you have in mind (adapt naturally to what they actually did): {beats}")
+            parts.append(f"Things on your mind to bring up if relevant: {beats}")
     pen_scope = payload.get("pen_scope") if isinstance(payload.get("pen_scope"), Mapping) else {}
     if scope_note := _PEN_SCOPE_AUTHOR_NOTE.get(str(pen_scope.get("mode") or "")):
-        parts.append(f"Internal scope constraint (for you, do not lecture the co-writer about it): {scope_note}")
-    parts.append("Internal rule: do not widen or change the requested file scope mid-conversation (no need to state this aloud).")
+        parts.append(f"Quiet preference (don't lecture them about it): {scope_note}")
+    parts.append("Keep your ask within the same scope (don't mention scope rules aloud).")
     if end_instruction:
         parts.append(end_instruction)
     return "\n".join(parts)
@@ -524,13 +521,8 @@ def meld_rejection_message(ranked: _MeldRank) -> str | None:
     phrases = list(ranked.get("flagged_phrases") or ())
     if phrases:
         quoted = ", ".join(repr(p) for p in phrases)
-        return (
-            f"Say that again more plainly and naturally, avoiding: {quoted}. "
-            "Keep the same meaning and constraints."
-        )
-    return (
-        "Say that again more plainly and naturally, keeping the same meaning and constraints."
-    )
+        return f"Say that again more plainly and naturally, avoiding: {quoted}. Keep the same meaning."
+    return "Say that again more plainly and naturally, keeping the same meaning."
 
 
 async def embed_prompt(client: LLMClient, embed_endpoint: str, text: str) -> np.ndarray:
