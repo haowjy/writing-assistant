@@ -262,8 +262,8 @@ function EpisodeListItem({
         </span>
       </div>
 
-      <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={ep.situation_id ?? ep.prompt_preview}>
-        {ep.situation_id ?? ep.prompt_preview}
+      <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={ep.task_id ?? ep.prompt_preview}>
+        {ep.task_id ?? ep.prompt_preview}
       </div>
 
       <div className="mt-1.5 flex flex-wrap items-center gap-1">
@@ -313,7 +313,7 @@ export function GrpoEpisodeDetail({
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold tabular-nums">
               Step {ep.step} · #{ep.idx}
-              {ep.situation_id && <span className="font-mono font-normal text-muted-foreground"> · {ep.situation_id}</span>}
+              {ep.task_id && <span className="font-mono font-normal text-muted-foreground"> · {ep.task_id}</span>}
             </h3>
             {ep.kind && (
               <Badge variant="outline" className={cn("h-5 px-1.5 text-[11px] font-medium", kindBadgeClass(ep.kind))}>

@@ -660,7 +660,7 @@ export type GrpoRolloutSummary = {
   idx: number
   group: number
   world: string | null
-  situation_id: string | null
+  task_id: string | null
   kind: string | null
   title: string | null
   prompt_preview: string
@@ -701,7 +701,7 @@ export type GrpoRolloutFilters = {
   step?: string
   kind?: string
   world?: string
-  situation_id?: string
+  task_id?: string
   judged?: "1" | "0"
 }
 
@@ -714,7 +714,7 @@ export const trainingRolloutsQuery = (filters: GrpoRolloutFilters = {}, enabled 
         step: filters.step || undefined,
         kind: filters.kind || undefined,
         world: filters.world || undefined,
-        situation_id: filters.situation_id || undefined,
+        task_id: filters.task_id || undefined,
         judged: filters.judged || undefined,
       }),
     refetchInterval: 30_000,

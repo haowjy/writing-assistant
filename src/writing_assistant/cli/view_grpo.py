@@ -1,7 +1,7 @@
 """Read-only Halo GRPO rollout loader for `wa-bench view`.
 
 Discovers `completions/completions_*/rank*.parquet` under `--train` run directories,
-optionally maps each rollout to `(world, situation_id, kind, task, files)` via
+optionally maps each rollout to `(world, task_id, kind, task, files)` via
 `--train-dataset`, and parses Halo completion transcripts into structured turns,
 file edits, tool calls/results, and untruncated judge verdicts.
 """
@@ -377,7 +377,7 @@ class GrpoStore:
                     ds_row = self._dataset_rows[ds_idx]
 
             world = ds_row.get("world") if ds_row else None
-            situation_id = ds_row.get("situation_id") if ds_row else None
+            task_id = (ds_row.get("task_id") or ds_row.get("situation_id")) if ds_row else None
             kind = ds_row.get("kind") if ds_row else None
             task_obj = _safe_json(ds_row.get("task"), {}) if ds_row else {}
             if not isinstance(task_obj, dict):
@@ -401,7 +401,7 @@ class GrpoStore:
                 "idx": i,
                 "group": i // group_size,
                 "world": world,
-                "situation_id": situation_id,
+                "task_id": task_id,
                 "kind": kind,
                 "title": title,
                 "prompt_preview": prompt[:180],
@@ -437,7 +437,7 @@ class GrpoStore:
             step_filter = int(q["step"]) if (q.get("step") or "").isdigit() else None
             kind_filter = q.get("kind") or None
             world_filter = q.get("world") or None
-            sit_filter = q.get("situation_id") or None
+            task_filter = q.get("task_id") or None
             judged_filter = q.get("judged")  # "1" or "0"
             include_detail = q.get("include") == "detail"
 
@@ -452,7 +452,7 @@ class GrpoStore:
                     continue
                 if world_filter and item["world"] != world_filter:
                     continue
-                if sit_filter and item["situation_id"] != sit_filter:
+                if task_filter and item["task_id"] != task_filter:
                     continue
                 if judged_filter == "1" and not item["judged"]:
                     continue

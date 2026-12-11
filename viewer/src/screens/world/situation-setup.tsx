@@ -71,7 +71,7 @@ export function SituationSetup({
   onOpenRun: (runId: string) => void
 }) {
   const sit = entry.situation
-  const { data: grpoData } = useQuery(trainingRolloutsQuery({ situation_id: sit.name }))
+  const { data: grpoData } = useQuery(trainingRolloutsQuery({ task_id: sit.name }))
   const grpoRollouts = grpoData?.rollouts ?? []
   const cast = situationCastLine(sit)
   const target = situationTarget(sit)

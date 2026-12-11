@@ -41,10 +41,10 @@ export function WorldOverview({
   const grpoBySituation = useMemo(() => {
     const map = new Map<string, GrpoRolloutSummary[]>()
     for (const r of grpoData?.rollouts ?? []) {
-      if (!r.situation_id) continue
-      const list = map.get(r.situation_id) ?? []
+      if (!r.task_id) continue
+      const list = map.get(r.task_id) ?? []
       list.push(r)
-      map.set(r.situation_id, list)
+      map.set(r.task_id, list)
     }
     return map
   }, [grpoData?.rollouts])
@@ -498,7 +498,7 @@ export function WorldOverview({
                       </Badge>
                     )}
                     <span className="min-w-0 truncate font-mono text-muted-foreground">
-                      {gr.situation_id ?? gr.prompt_preview}
+                      {gr.task_id ?? gr.prompt_preview}
                     </span>
                     <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
                       {gr.penalties.map((p) => (
