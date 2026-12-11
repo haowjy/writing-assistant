@@ -533,18 +533,44 @@ _CRAFT_BRIEF: dict[Craft, str] = {
 
 def format_seed_brief(seed: SeedCard) -> str:
     """Compact plain-English tail handed to the Task Maker after the cached prefix."""
-    lines = [f"Task goal: {_ACTION_BRIEF[seed.action]}"]
+    lines = [
+        f"Task goal: {_ACTION_BRIEF[seed.action]}",
+        "Voice rule: write request and script beats in natural human author language—express constraints as an "
+        "author would in conversation, never quoting rubric rules or harness jargon ('chat-only', 'read-only', "
+        "'working notes', 'draft the opening piece', 'don't touch anything else', 'on disk', 'same span', "
+        "'past the bound', 'Polti\\'s ...', 'trope:', or raw .md filenames unless the author genuinely needs to "
+        "name a specific chapter/file).",
+    ]
     if seed.scope == "read_only":
-        lines.append("Keep it chat-only: do not ask to edit or create any files.")
+        lines.append(
+            "Scope constraint (for you, not to quote verbatim): discussion-only pass—the co-writer must not edit "
+            "or create any files (omit save_to). Express this naturally as an author in request/script (e.g., asking "
+            "to talk it through, brainstorm, or answer in chat), never using 'chat-only', 'read-only', or "
+            "'do not edit or create files'."
+        )
     elif seed.scope == "what_if":
-        lines.append("Leave every existing file unchanged. Set save_to to a new path.")
+        lines.append(
+            "Scope constraint: keep existing files untouched and set save_to to a new path. In request/script, "
+            "frame this naturally as an author (e.g., asking for a separate take or alternate draft), never saying "
+            "'don't touch anything else' or 'leave existing files unchanged'."
+        )
     elif seed.scope == "surgical":
-        lines.append("Ask to edit only the passage below and leave the rest of the file unchanged. "
-                     "Quote both bounds in the request or name the file and give its exact editable line range.")
+        lines.append(
+            "Scope constraint: ask to revise only the passage below without rewriting the rest of the chapter. "
+            "To keep the edit target unambiguous, quote the opening and closing phrases below in request or name "
+            "the file and its exact line range—but phrase it naturally as an author (never use 'span', 'bound', "
+            "'surgical', or 'don't touch anything else')."
+        )
     elif seed.scope == "local_plus_notes":
-        lines.append("Allow updating the relevant notes alongside the primary work.")
+        lines.append(
+            "Allow updating the relevant notes alongside the primary work (phrase any note updates naturally "
+            "as an author, without 'working notes' or 'notes_file')."
+        )
     elif seed.scope == "retcon_named":
-        lines.append("Ask to retcon the quoted fact below and propagate the change across every affected file.")
+        lines.append(
+            "Ask to change the quoted detail below and update any places in the story or notes where it comes up, "
+            "phrased naturally as an author."
+        )
     if seed.epistemic != "none":
         lines.append(_EPISTEMIC_BRIEF[seed.epistemic])
     if seed.friction != "steady":
@@ -554,10 +580,13 @@ def format_seed_brief(seed: SeedCard) -> str:
     if seed.bind.target_paths:
         lines.append(f"Target path(s): {', '.join(seed.bind.target_paths)}.")
     if seed.bind.frozen_paths and seed.scope not in {"read_only", "what_if"}:
-        lines.append(f"Frozen path(s) (must not be modified): {', '.join(seed.bind.frozen_paths[:8])}.")
+        lines.append(
+            f"Frozen path(s) (internal scope list—do not list filenames or say 'don't touch anything else' "
+            f"in request/script): {', '.join(seed.bind.frozen_paths[:8])}."
+        )
     if seed.bind.before_anchor and seed.bind.after_anchor:
         lines.append(
-            f"Surgical edit span: between {seed.bind.before_anchor!r} and {seed.bind.after_anchor!r}."
+            f"Passage to revise (between these two lines): {seed.bind.before_anchor!r} ... {seed.bind.after_anchor!r}."
         )
     if seed.bind.quoted_fact:
         lines.append(f"Quoted fact to retcon: {seed.bind.quoted_fact!r}.")

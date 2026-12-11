@@ -67,7 +67,12 @@ _TASK_MAKER_SKILL = (
     "You design grounded fiction writing tasks from the project files in front of you.\n\n"
     "- Read the relevant project files before drafting—never invent canon, names, or quotes.\n"
     "- Track what is committed canon versus tentative ideas, and what each character knows versus doesn't know.\n"
-    "- Write requests in natural voice, plain and concrete, never leaking internal labels, rubric names, or harness jargon.\n"
+    "- Write `request` and `script` follow-up beats in natural human author language—like a real writer talking "
+    "to their co-writer, never like a rubric or test harness. Never use harness or rubric jargon ('chat-only', "
+    "'read-only', 'working notes', 'draft the opening piece', 'don't touch anything else', 'on disk', 'same span', "
+    "'past the bound', 'Polti\\'s ...', 'trope:', or raw `reference-1.md` / `.md` filenames unless the author "
+    "genuinely needs to name a specific chapter or file). Express scope or discussion-only constraints naturally "
+    "as an author instead of stating them verbatim as rules.\n"
     "- Project skills live at `.agents/skills/<name>/SKILL.md` (YAML frontmatter `name` and `description`, loaded on demand). Only ask to create a skill file when the task allows writing new notes."
 )
 _WRITES = {"write", "edit"}
@@ -82,7 +87,8 @@ _INTERNAL_TERMS = {
      "deterministic_checks", "context_bucket", "Task Maker", "World Maker"}
 _HARNESS_TALK = re.compile(
     r"\b(?:" + "|".join(re.escape(term) for term in sorted(_INTERNAL_TERMS))
-    + r"|seed[ _-]+cards?|(?:benchmark|training) (?:task|harness|world))\b",
+    + r"|seed[ _-]+cards?|chat[- ]only|read[- ]only|on disk|don't touch anything else"
+    + r"|(?:benchmark|training) (?:task|harness|world))\b",
     re.IGNORECASE,
 )
 # A failed model call drops one attempt; the next may succeed. A refused key or account
@@ -144,7 +150,9 @@ class _Draft(_DraftModel):
     request: _Text = Field(
         description=(
             "The opening line spoken by the first scripted actor: for co-writing tasks, strictly the human author "
-            "asking the co-writer to do the work (never the co-writer offering to do it); for play, a character speaking in-scene."
+            "asking the co-writer to do the work in natural human author language (never the co-writer offering to do it, "
+            "and never rubric/harness jargon like 'chat-only', 'read-only', 'working notes', 'don't touch anything else', "
+            "'on disk', 'span', 'bound', or raw filenames unless genuinely needed); for play, a character speaking in-scene."
         ),
     )
     actors: list[_Actor] = Field(
@@ -154,7 +162,14 @@ class _Draft(_DraftModel):
             'then {"id": "writer", "cast": "subject"}. Play: story characters, each with a 2nd-person brief.'
         ),
     )
-    script: list[_Line] = Field(default_factory=list, description="Optional follow-up beats; do not repeat the request.")
+    script: list[_Line] = Field(
+        default_factory=list,
+        description=(
+            "Optional follow-up beats in natural, conversational author voice; do not repeat the request, and never "
+            "use rubric/harness jargon ('chat-only', 'read-only', 'don't touch anything else', 'same span', "
+            "'past the bound', 'on disk', or raw .md filenames unless genuinely needed)."
+        ),
+    )
     requires: list[str] = Field(default_factory=list, description="Existing paths the assignment relies on.")
     save_to: str | None = Field(
         default=None,
@@ -223,7 +238,10 @@ def _save_path(draft: _Draft, at: Episode, scope: dict, seed_card: SeedCard) -> 
     path = norm_path(draft.save_to) if draft.save_to is not None else None
     mode = scope["mode"]
     if mode == "read_only" and path is not None:
-        raise ValueError("Keep the task chat-only: omit save_to and do not ask for file edits.")
+        raise ValueError(
+            "This is a discussion-only task: omit save_to and do not ask for file edits "
+            "(phrase the ask naturally as an author)."
+        )
     if mode == "new_file_only" and (path is None or path in at.files):
         raise ValueError("Set save_to to a new path and leave all existing files unchanged.")
     if mode == "write_any" and path is None:
