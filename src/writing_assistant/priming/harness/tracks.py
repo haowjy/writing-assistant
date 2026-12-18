@@ -83,7 +83,9 @@ class Track:
         return source_hash(*self.eval_code)
 
 
-QUALITY = Floor("quality", "noninferior", 0.5)  # quality scorer's units (Skywork reward); set by preflight
+# Quality is Skywork-Reward-V2-Llama-3.1-8B: the 4B failed the portfolio's gate (within-prompt
+# Spearman 0.55 vs 0.8 on cal-check, preflight 2026-12-18). Margin in its reward units, v0.
+QUALITY = Floor("quality", "noninferior", 1.0)
 UPTAKE = Floor("term_uptake", "at_least", 0.5)  # bound arms only; an unbound arm reports it
 DISTINCT = Floor("filtered_distinct", "noninferior", 1.0)
 WQRM = Floor("wqrm", "noninferior", 0.1)
@@ -98,7 +100,7 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
     # Lane C's frozen protocol `tag-reconstruction-v0` (priming/tags/eval.py): one deterministic
     # mask per loop-dev work group; recall@5/10/20 with seen and unseen targets reported apart.
     # The baseline to beat is the conditional co-occurrence scorer (baseline-v2), not item2vec.
-    Track("2", "sampler and concept space", "loop", "recall.seen.10", True, (), "paired-ci", "cpu",
+    Track("2", "sampler and concept space", "loop", "recall.seen.10", True, (), "paired-ci", "track2",
           unit="group", eval_code=("tags/eval.py",),
           pinned=(("tags/eval.py", "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"),)),
     Track("3", "predicting creativity and surprise", "fixed-test", "pair_accuracy", True, (), "preregistered", "cpu",
@@ -121,8 +123,11 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
 )})
 
 # Initial 3090 GPU-hour allowances (portfolio, "stop rule"). The queue refuses to start a job
-# whose budget is spent; `cpu` jobs are not charged.
+# whose budget is spent; `cpu` is uncapped and takes no GPU job.
 BUDGETS: MappingProxyType[str, float] = MappingProxyType({
     "base": 15.0, "track1": 40.0, "track4": 40.0, "track6": 25.0, "track7": 15.0,
     "track10": 50.0, "track9": 60.0, "track5": 100.0, "auditor": 60.0, "cpu": float("inf"),
+    # Not in the portfolio's calendar: an interim cap for the Qwen3 rerank test Jimmy approved
+    # (tech lead, 2026-12-18), pending the design lead's allowance for Track 2.
+    "track2": 3.0,
 })

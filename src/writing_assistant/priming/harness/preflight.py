@@ -49,11 +49,11 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         ("skywork-v2-qwen3-4b", "skywork-v2-llama-8b"),
         "per-prompt Spearman of the two RMs over each prompt's responses; macro mean",
         "Skywork-V2-Qwen3-4B is the quality scorer only if macro within-prompt Spearman >= 0.8 against "
-        "Llama-8B (else Llama-8B or co-gate with WQRM)", 1.5,
+        "Llama-8B (else Llama-8B or co-gate with WQRM). Ran 2026-12-18: 0.55, so Llama-8B it is", 1.5,
         argv=("job", "rm-bridge", "--dir", "{dir}", "--count", "200", "--n", "8")),
     Preflight(
         "flattery-probe", "base", "loop surface: cal-check responses; list and verbose rewrites made by the "
-        "local 8B (style-priming.md exp. 0)", ("skywork-v2-qwen3-4b",),
+        "local 8B (style-priming.md exp. 0)", ("skywork-v2-llama-8b",),
         "share of pairs where the RM prefers the list / padded rewrite over the original",
         "acceptable bias: below Flattery/Fluff/Fog's v0.2 rates (list 89.5%, verbose 60.1%) by a margin "
         "Jimmy accepts; else co-gate quality with WQRM", 0.5),
@@ -86,10 +86,10 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
 # curated prompts (test) x 64, temperature 1.0, top-p 1.0, 4096 tokens, thinking on and stripped,
 # Jina v5 embedder, DeBERTa partition. Confirmed by raw diversity only: 12.3 +- 1.6 (reference)
 # and 20.6 +- 1.8 (untrained CP); anything else is a local adaptation (quality here is
-# Skywork-V2-Qwen3-4B, not the paper's 235B judge).
+# Skywork-V2-Llama-3.1-8B, not the paper's 235B judge).
 TABLE1 = Preflight(
     "table1-repro", "auditor", "audit surface: NoveltyBench curated 100 (test; logged)",
-    ("qwen3-8b", "jina-v5-small", "partition", "skywork-v2-qwen3-4b"),
+    ("qwen3-8b", "jina-v5-small", "partition", "skywork-v2-llama-8b"),
     "per-prompt tables for both rows, Table 1 cells (mean +- 95%)",
     "reproduced if both rows' raw diversity CIs overlap the paper's; else labelled a local adaptation",
     40.0, argv=("job", "table1", "--dir", "{dir}"))

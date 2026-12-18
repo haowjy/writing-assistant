@@ -47,7 +47,9 @@ generations stop at the cap inside the thinking span and have an empty answer. T
   real text (scores identical to 4 decimals). The tokenizer is `microsoft/deberta-v3-large`
   (pinned), which the similarity repo does not ship.
 - Jina v5 is called with task `text-matching`; the paper does not say which adapter it used.
-- Quality in the reproduction is Skywork-V2-Qwen3-4B, not the paper's Qwen3-235B judge, so
+- Quality is Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55 within-prompt
+  Spearman on cal-check; `CP/jobs/preflight-skywork-spearman/README.md`). In the reproduction it
+  stands in for the paper's Qwen3-235B judge, so
   quality and the filtered columns are a local adaptation; raw diversity alone confirms Table 1.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.

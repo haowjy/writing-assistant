@@ -136,9 +136,10 @@ class EndpointEmbedder:
 
 
 class RewardModel:
-    """A Skywork-Reward-V2 sequence classifier: the scalar reward of (prompt, response)."""
+    """A Skywork-Reward-V2 sequence classifier: the scalar reward of (prompt, response). The
+    default, Llama-3.1-8B, is the quality scorer: the Qwen3-4B failed the gate (see tracks.QUALITY)."""
 
-    def __init__(self, name: str = "skywork-v2-qwen3-4b", device: str | None = None, batch: int = 8,
+    def __init__(self, name: str = "skywork-v2-llama-8b", device: str | None = None, batch: int = 8,
                  max_length: int = 16384) -> None:
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer

@@ -6,7 +6,8 @@ end), `queue.log` (events). Each job writes under `CP/jobs/<id>/` (`job.log`, it
 
 - One runner at a time: `run` takes `runner.lock` without waiting and exits if it is held.
 - Budgets: a job whose budget (`tracks.BUDGETS`) is spent is not started; a running job
-  finishes. Charged hours are wall-clock hours on the card, CPU jobs are charged to `cpu`.
+  finishes. Charged hours are wall-clock hours on the card; CPU jobs are charged to `cpu`,
+  which is uncapped and refuses GPU jobs (at submit, and at start for older job files).
 - VRAM: a GPU job starts only when `nvidia-smi` reports its `vram_gb` free; until then the
   runner waits and polls. It never stops another process.
 - Resume: a job's child dies with the runner (PR_SET_PDEATHSIG), so a killed runner leaves the
@@ -75,6 +76,8 @@ class Queue:
         """Add a job; a job id already in the queue is left as it is (resubmitting is a no-op)."""
         if job.budget not in BUDGETS:
             raise KeyError(f"unknown budget {job.budget!r}")
+        if job.gpu and job.budget == "cpu":
+            raise ValueError(f"{job.id}: a GPU job is charged to a GPU budget, not 'cpu'")
         if self._path(job.id).exists():
             return False
         self._save(job)
@@ -134,6 +137,11 @@ class Queue:
         finished, noted = 0, set()
         while True:
             used = self.used()
+            for j in self.jobs():  # written before the rule, or by hand
+                if j.state == "pending" and j.gpu and j.budget == "cpu":
+                    j.state = "failed"
+                    self._save(j)
+                    self.log("refused", job=j.id, reason="gpu job on the cpu budget")
             ready = [j for j in self.jobs() if j.state == "pending" and used.get(j.budget, 0.0) < BUDGETS[j.budget]]
             for j in self.jobs():
                 if j.state == "pending" and j not in ready and j.id not in noted:
