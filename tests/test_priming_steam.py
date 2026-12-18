@@ -153,11 +153,16 @@ def test_crawl_orders_by_review_count_applies_cutoff_resumes_and_records_receipt
     pc1 = PoliteClient(client=http1, min_interval=0.0, sleep_fn=lambda _: None)
     crawl(out_dir=out_dir, log_path=log_path, top=3, limit=1, client=pc1)
     assert fetched_apps == [730]
+    assert not (out_dir / "crawl-complete.json").exists()
 
     # Resume reuses app_list.json, skips 730, skips DLC 999, fetches 620, never fetches 100
     http2 = httpx.Client(transport=httpx.MockTransport(handler))
     pc2 = PoliteClient(client=http2, min_interval=0.0, sleep_fn=lambda _: None)
     counts = crawl(out_dir=out_dir, log_path=log_path, top=3, client=pc2)
+    sentinel = json.loads((out_dir / "crawl-complete.json").read_text())
+    assert sentinel["rank_limit"] == 3
+    assert sentinel["cutoff_review_count"] == 50000
+    assert sentinel["fetched"] == 2
 
     assert fetched_apps == [730, 999, 620]
     assert counts["fetched"] == 2

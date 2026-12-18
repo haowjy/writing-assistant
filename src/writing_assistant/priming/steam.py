@@ -599,15 +599,20 @@ def crawl(
             write_receipt(out_dir, counts, revision=revision)
             return dict(sorted(counts.items()))
 
+        if refresh_list:
+            (out_dir / "crawl-complete.json").unlink(missing_ok=True)
+
         write_receipt(out_dir, counts, revision=revision, app_list=app_list)
         target_apps = app_list["apps"]
         total_target = len(target_apps)
         already_in_target = sum(1 for item in target_apps if int(item["appid"]) in done)
         log(f"crawl_begin target={total_target} already_done={already_in_target}")
 
+        completed_target = True
         with apps_path.open("a", encoding="utf-8") as apps_f, skipped_path.open("a", encoding="utf-8") as skip_f:
             for rank_idx, item in enumerate(target_apps, start=1):
                 if stop_requested or (limit is not None and session_fetched >= limit):
+                    completed_target = False
                     break
                 appid = int(item["appid"])
                 if appid in done:
@@ -690,6 +695,23 @@ def crawl(
         receipt = write_receipt(out_dir, counts, revision=revision, app_list=app_list)
         elapsed = max(time.monotonic() - started, 1e-6)
         err_total = sum(v for k, v in counts.items() if k.startswith("errors:"))
+        if completed_target and not stop_requested:
+            _atomic_write_json(out_dir / "crawl-complete.json", {
+                "source": SOURCE,
+                "completed_at": _utc_now(),
+                "rank_limit": int(app_list["rank_limit"]),
+                "cutoff_review_count": int(app_list["cutoff_review_count"]),
+                "target_apps": total_target,
+                "fetched": int(counts["fetched"]),
+                "tagged": int(counts["tagged"]),
+                "no_tags": int(counts["no_tags"]),
+                "not_a_game": int(counts["not_a_game"]),
+                "age_gated": int(counts["age_gated"]),
+                "redirect": int(counts["redirect"]),
+                "errors": err_total,
+                "receipt_sha256": _file_info(out_dir / "receipt.json")["sha256"],
+            })
+            log(f"complete target={total_target} fetched={counts['fetched']} errors={err_total}")
         log(
             f"stop fetched={counts['fetched']} session_fetched={session_fetched} "
             f"tagged={counts['tagged']} no_tags={counts['no_tags']} "
