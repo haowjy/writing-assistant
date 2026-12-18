@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 import base64
 import bz2
@@ -12,7 +13,7 @@ import tarfile
 from zipfile import ZipFile
 
 from ..contract import normalize, sha256
-from .matrix import Work
+from .matrix import Work, log, write_json
 
 AO3_TYPES = {"Rating", "ArchiveWarning", "Category", "Freeform"}
 AO3_FREEFORMS_FOR_GROUP = 5
@@ -132,16 +133,27 @@ def _tvt_path(name):
     return base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode().partition(TV_PATH)[2]
 
 
-def tvtropes(path, vocab_file, labels):
-    alias = {}
-    with vocab_file.open(newline="", encoding="utf-8") as f:
-        for tag in csv.DictReader(f):
-            canon = tag["source_id"]
-            if tag["type"] == "index" or TV_META_TITLE.fullmatch(tag["term"]):
-                continue
-            labels[canon] = tag["term"]
-            alias.update({a: canon for a in tag["alias_ids"].split(" | ") if a})
-            alias[canon] = canon
+def _franchise_indexes(page):
+    # Only the middle (Index) column is a declared membership. Other Franchise
+    # links in the article or the Previous/Next columns are often just references.
+    section = page.find('class="section-links"')
+    if section < 0:
+        return []
+    start = page.find('class="links"', section)
+    if start < 0:
+        return []
+    indexes = []
+    for row in page[start:page.find("</div>", start)].split("<ul>")[1:]:
+        cells = row.split("<li>")[1:]
+        if len(cells) != 3:
+            continue
+        href = re.search(r'href="/pmwiki/pmwiki\.php/Franchise/([A-Za-z0-9_]+)"', cells[1])
+        if href:
+            indexes.append(href[1].casefold())
+    return indexes
+
+
+def _tv_records(path, alias):
     with tarfile.open(path, "r|gz") as archive:
         for member in archive:
             if not member.isfile() or not member.name.endswith(".html.bz2"):
@@ -164,4 +176,68 @@ def tvtropes(path, vocab_file, labels):
                 yield "redirect_outside_work_pages"
                 continue
             links = TV_MAIN_LINK.findall(article[0])
-            yield Work(work, f"tvtropes:family:{key.casefold()}", [alias[t] for t in links if t in alias])
+            yield work, key.casefold(), _franchise_indexes(page), sorted({alias[t] for t in links if t in alias})
+
+
+def tvtropes(path, vocab_file, labels, out):
+    alias = {}
+    with vocab_file.open(newline="", encoding="utf-8") as f:
+        for tag in csv.DictReader(f):
+            canon = tag["source_id"]
+            if tag["type"] == "index" or TV_META_TITLE.fullmatch(tag["term"]):
+                continue
+            labels[canon] = tag["term"]
+            alias.update({a: canon for a in tag["alias_ids"].split(" | ") if a})
+            alias[canon] = canon
+
+    staged = out / "checkpoints/trope-rows.jsonl.gz"
+    if not staged.exists():
+        tmp = staged.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as f:
+            for row in _tv_records(path, alias):
+                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+        tmp.replace(staged)
+
+    parents = {}
+
+    def root(key):
+        while key in parents:
+            child = key
+            key = parents[key]
+            if key in parents:
+                parents[child] = parents[key]
+        return key
+
+    works = Counter()
+    with gzip.open(staged, "rt", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if isinstance(row, str):
+                continue
+            _, key, families, tags = row
+            works[key] += bool(tags)
+            for family in families:
+                a, b = sorted((root(key), root(family)))
+                if a != b:
+                    parents[b] = a
+
+    groups = Counter()
+    for key, count in works.items():
+        if count:
+            groups[root(key)] += count
+    total = groups.total()
+    largest = [{"group": f"tvtropes:family:{g}", "works": n, "share": n / total}
+               for g, n in groups.most_common(10)]
+    write_json(out / "family-sizes.json", {"works": total, "groups": len(groups), "largest": largest})
+    if largest and largest[0]["share"] > 0.01:
+        raise ValueError(f"TV Tropes family exceeds 1% of tagged works: {largest[0]}")
+    log(out, status="families", groups=len(groups), works=total, largest=largest[0] if largest else None)
+
+    with gzip.open(staged, "rt", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if isinstance(row, str):
+                yield row
+            else:
+                work, key, _, tags = row
+                yield Work(work, f"tvtropes:family:{root(key)}", tags)

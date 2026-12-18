@@ -33,10 +33,10 @@ def build_fiction(source):
     else:
         vocab_file = DATA / "taxonomy/tvtropes/tvtropes_pages.csv"
         files[vocab_file.name] = file_stamp(vocab_file)
-        rows = tvtropes(path, vocab_file, labels)
+        rows = tvtropes(path, vocab_file, labels, out)
     receipt = Receipt(source=source, url=url, revision=revision, licence=licence, attribution=attribution,
                       fetched_at=datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
-                      files=files, importer=importer(), private=True, schema_version="2",
+                      files=files, importer=importer(), private=True, schema_version="3" if source == "tvtropes" else "2",
                       purpose={"local": True, "eval": True, "train": True, "release": False},
                       notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
     publish(out, receipt, rows, labels)

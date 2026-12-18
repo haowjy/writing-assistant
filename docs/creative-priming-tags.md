@@ -39,11 +39,15 @@ errors. Rebuild in a fresh version directory if the input or parsing rules chang
   Administrative, reading-year, ownership and format shelves are removed by
   fixed rules, never frequencies.
 - TV Tropes rows are media work-page keys. Canonical redirect destinations and
-  matching canonical slugs across media group together. Main trope links come from
+  matching canonical slugs across media group together. Declared Franchise
+  indexes (the middle slot of a work page’s Previous/Index/Next navigation)
+  link related work IDs and aliases transitively before the split. The largest
+  families are written to `family-sizes.json` before publishing shards.
+  Main trope links come from
   article bodies, resolved through the pinned dump vocabulary, excluding the
   vocabulary's index-marked targets and Main media-index titles. Families with
-  different slugs are not resolved
-  by title similarity. No cross-source disjointness is claimed.
+  different slugs are not inferred from titles or incidental links. No cross-source
+  disjointness is claimed.
 
 Train support counts binary occurrences in train **rows**, including Goodreads
 editions. Tags with fewer than five train rows are rare; zero-support tags are
