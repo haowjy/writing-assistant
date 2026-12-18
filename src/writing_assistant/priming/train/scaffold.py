@@ -66,11 +66,7 @@ def _load(run: Run):
     repo, _, rev = run.model.partition("@")
     four_bit = run.load_in_4bit
     if four_bit is None:
-        from huggingface_hub import HfApi
-
-        info = HfApi().model_info(repo, revision=rev or None, files_metadata=False)
-        params = (info.safetensors.total if info.safetensors else 0) or 0
-        four_bit = params * 2 > 0.4 * torch.cuda.get_device_properties(0).total_memory
+        four_bit = _weight_bytes(repo, rev) > 0.4 * torch.cuda.get_device_properties(0).total_memory
     model, tok = FastLanguageModel.from_pretrained(repo, revision=rev or None, max_seq_length=run.max_seq_length,
                                                    load_in_4bit=four_bit, dtype=None)
     model = FastLanguageModel.get_peft_model(
@@ -78,6 +74,19 @@ def _load(run: Run):
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         use_gradient_checkpointing="unsloth")
     return model, tok
+
+
+def _weight_bytes(repo: str, rev: str) -> int:
+    """bf16 weight bytes from the snapshot's safetensors (the local cache first, so it works
+    with HF_HUB_OFFLINE=1)."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError
+
+    try:
+        index = hf_hub_download(repo, "model.safetensors.index.json", revision=rev or None)
+        return int(json.loads(Path(index).read_text())["metadata"]["total_size"])
+    except EntryNotFoundError:
+        return Path(hf_hub_download(repo, "model.safetensors", revision=rev or None)).stat().st_size
 
 
 def _rewards(names: list[str]) -> list[Callable[..., list[float]]]:

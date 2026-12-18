@@ -84,7 +84,15 @@ class Generator:
                 else:
                     todo.append((i, s, key))
 
+        # The client caps requests in flight per endpoint; holding the same cap here lets
+        # `seconds` time the call itself, not the wait for a free slot.
+        slots = asyncio.Semaphore(self.client.endpoints[self.endpoint].get("concurrency", 16))
+
         async def one(i: int, s: int, key: str) -> None:
+            async with slots:
+                await call(i, s, key)
+
+        async def call(i: int, s: int, key: str) -> None:
             inp = inputs[i]
             t = time.monotonic()
             try:
