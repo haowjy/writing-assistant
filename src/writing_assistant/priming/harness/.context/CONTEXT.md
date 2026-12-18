@@ -71,3 +71,15 @@ generations stop at the cap inside the thinking span and have an empty answer. T
   present and differs, `Track.eval_version` raises.
 - Tracks 3, 8, 9 and 10 name metric files not written yet (`harness/pairs.py`,
   `harness/style.py`); they hash as absent until they land, which changes those versions.
+
+## Trainer (`priming/train/`)
+
+Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; README in
+`CP/jobs/smoke-train-sft/`): SFT trains and resumes from its last checkpoint; GRPO runs.
+- Models load from the pinned local snapshot path: given a Hub name, Unsloth swaps in its own
+  `unsloth/...` re-upload (another revision, not cached).
+- Qwen3 thinks by default; GRPO sets `enable_thinking` from the run (off unless asked), or a
+  short completion budget never reaches an answer.
+- Each run keeps its own datasets cache (`<out>/datasets-cache`): part of the shared HF cache is
+  root-owned.
+- Not exercised yet: the out-of-memory batch halving, and a run on Qwen3-8B in 4-bit.
