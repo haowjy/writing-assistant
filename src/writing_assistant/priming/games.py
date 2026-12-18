@@ -1,7 +1,7 @@
 """Game vocabularies for the registry: fetched once, pinned, then read from disk.
 
-Wikidata (CC0): the video game genre, theme, mechanic and feature classes, and every game's
-`P136` genres (the per-work pairs lane C's tag matrices read). IFDB (CC BY 3.0 US): the
+Wikidata (CC0): the video game genre, theme, mechanic and feature classes (per-game `P136`
+pairs are lane C's). IFDB (CC BY 3.0 US): the
 IF Archive's SQL dump, kept unmodified. Wikipedia's "List of video game genres" (CC BY-SA 4.0)
 at one revision, for section headings as genre names and their first sentences as glosses.
 Nothing here calls BoardGameGeek or Steam. BGG mechanic and category names are files Jimmy
@@ -37,7 +37,15 @@ RAW = CP / "registry" / "raw"
 RECEIPTS = CP / "registry" / "receipts"
 INBOX = CP / "inbox"
 UA = "writing-assistant-research/0.1 (creative-priming registry; one-off pinned fetch)"
-WDQS = "https://query.wikidata.org/sparql"
+# Wikimedia's listed alternative endpoint. In Dec 2026 WDQS answered queries 62 s apart with a
+# 1000 s Retry-After; QLever matched its counts (P136 pairs, 62 features).
+SPARQL = "https://qlever.dev/api/wikidata"
+GAP = 2
+_PREFIXES = """PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX schema: <http://schema.org/>
+"""
 IFDB_URL = "https://ifarchive.org/if-archive/info/ifdb/ifdb-archive-20261201.zip"
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_PAGE = "List of video game genres"
@@ -50,20 +58,9 @@ _VOCAB_QUERY = """SELECT ?item ?label ?description ?parent WHERE {{
   OPTIONAL {{ ?item schema:description ?description FILTER(LANG(?description) = "en") }}
   OPTIONAL {{ ?item wdt:P279 ?parent }}
 }}"""
-# One query for every pair runs past WDQS's 60 s limit, so the pairs come per chunk of genres
-# and their total is checked against a count.
-_P136_GENRES = "SELECT DISTINCT ?genre WHERE { ?game wdt:P31 wd:Q7889 ; wdt:P136 ?genre . }"
-_P136_COUNT = "SELECT (COUNT(*) AS ?n) WHERE { ?game wdt:P31 wd:Q7889 ; wdt:P136 ?genre . }"
-_P136_QUERY = """SELECT ?game ?label ?genre WHERE {{
-  VALUES ?genre {{ {genres} }}
-  ?game wdt:P31 wd:Q7889 ; wdt:P136 ?genre .
-  OPTIONAL {{ ?game rdfs:label ?label FILTER(LANG(?label) = "en") }}
-}}"""
-_CHUNK = 60
-
 
 def _get(url: str, accept: str = "*/*", timeout: int = 300) -> bytes:
-    """One GET; a 429 waits as long as the server asks (WDQS has allowed 1 request a minute)."""
+    """One GET; a 429 waits as long as the server asks."""
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
     for _ in range(5):
         try:
@@ -106,63 +103,51 @@ def _qid(iri: str) -> str:
 
 
 _last_query = 0.0
-WDQS_GAP = 62  # seconds between queries: during the Dec 2026 outage WDQS allows one a minute
-               # and answers an early one with a 1000 s Retry-After
 
 
 def _sparql(query: str) -> list[dict[str, str]]:
     global _last_query
-    time.sleep(max(0.0, _last_query + WDQS_GAP - time.monotonic()))
+    time.sleep(max(0.0, _last_query + GAP - time.monotonic()))
     _last_query = time.monotonic()
-    body = _get(f"{WDQS}?{urllib.parse.urlencode({'query': query})}", "application/sparql-results+json")
+    url = f"{SPARQL}?{urllib.parse.urlencode({'query': _PREFIXES + query})}"
+    body = _get(url, "application/sparql-results+json")
     return [{k: v["value"] for k, v in b.items()} for b in json.loads(body)["results"]["bindings"]]
 
 
 def fetch_wikidata(log) -> None:
+    """The four classes' items, English labels and descriptions, and `P279` parents. Per-game
+    `P136` pairs are lane C's (`CP/tags/games/`), the one copy of record."""
     if receipt("wikidata-games"):
         log("wikidata-games: receipt present, skipped")
         return
     out = RAW / "wikidata"
     out.mkdir(parents=True, exist_ok=True)
     counts: dict[str, int] = {}
-    # P136 first: lane C's tag matrices wait on it.
-    genres = sorted(_qid(r["genre"]) for r in _sparql(_P136_GENRES))
-    rows = []
-    for i in range(0, len(genres), _CHUNK):
-        rows += _sparql(_P136_QUERY.format(genres=" ".join(f"wd:{g}" for g in genres[i:i + _CHUNK])))
-        log(f"wikidata P136: genres {i + 1}-{min(i + _CHUNK, len(genres))} of {len(genres)}, {len(rows)} rows")
-    pairs = sorted({(_qid(r["game"]), r.get("label", ""), _qid(r["genre"])) for r in rows})
-    # Wikidata is live: allow the edits of the few minutes the chunks take.
-    expected, got = int(_sparql(_P136_COUNT)[0]["n"]), len({(g, genre) for g, _, genre in pairs})
-    counts["p136:count_query"] = expected
-    if abs(got - expected) > expected // 1000:
-        raise ValueError(f"P136: {got} pairs fetched, the count query says {expected}")
-    with (out / "game_genre_p136.tsv").open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f, delimiter="\t", lineterminator="\n")
-        w.writerow(["game_qid", "game_label", "genre_qid"])
-        w.writerows(pairs)
-    counts["p136:pairs"] = len(pairs)
-    counts["p136:games"] = len({p[0] for p in pairs})
-    log(f"wikidata P136: {counts['p136:pairs']} pairs, {counts['p136:games']} games")
     for facet, cls in WD_CLASSES.items():
-        rows = _sparql(_VOCAB_QUERY.format(cls=cls))
-        with (out / f"vocab_{facet}.tsv").open("w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f, delimiter="\t", lineterminator="\n")
-            w.writerow(["qid", "label", "description", "parent_qid"])
-            for r in sorted(rows, key=lambda r: (_qid(r["item"]), r.get("parent", ""))):
-                w.writerow([_qid(r["item"]), r.get("label", ""), r.get("description", ""), _qid(r.get("parent", ""))])
+        path = out / f"vocab_{facet}.tsv"
+        if not path.is_file():  # each file is written whole (renamed into place): a rerun keeps it
+            rows = _sparql(_VOCAB_QUERY.format(cls=cls))
+            tmp = path.with_name(path.name + ".part")
+            with tmp.open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f, delimiter="\t", lineterminator="\n")
+                w.writerow(["qid", "label", "description", "parent_qid"])
+                for r in sorted(rows, key=lambda r: (_qid(r["item"]), r.get("parent", ""))):
+                    w.writerow([_qid(r["item"]), r.get("label", ""), r.get("description", ""), _qid(r.get("parent", ""))])
+            tmp.replace(path)
+        with path.open(encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
         counts[f"vocab_{facet}:rows"] = len(rows)
-        counts[f"vocab_{facet}:items"] = len({r["item"] for r in rows})
+        counts[f"vocab_{facet}:items"] = len({r["qid"] for r in rows})
         log(f"wikidata {facet}: {counts[f'vocab_{facet}:items']} items")
     (out / "queries.json").write_text(json.dumps(
-        {"endpoint": WDQS, "vocab": {f: _VOCAB_QUERY.format(cls=c) for f, c in WD_CLASSES.items()},
-         "p136_genres": _P136_GENRES, "p136_chunk": _P136_QUERY, "p136_chunk_size": _CHUNK,
-         "p136_count": _P136_COUNT}, indent=2) + "\n")
+        {"endpoint": SPARQL, "prefixes": _PREFIXES,
+         "vocab": {f: _VOCAB_QUERY.format(cls=c) for f, c in WD_CLASSES.items()}}, indent=2) + "\n")
     write_receipt(Receipt(
-        source="wikidata-games", url=WDQS, revision=f"WDQS live, {_now()[:10]}", fetched_at=_now(),
-        files={p.name: _file(p) for p in sorted(out.iterdir())}, licence="CC0 1.0",
-        attribution="Wikidata", importer=importer(), counts=counts,
-        notes="Queries in queries.json. A game with several en labels appears once per label."))
+        source="wikidata-games", url=SPARQL, revision=f"QLever Wikidata index, queried {_now()[:10]}",
+        fetched_at=_now(), files={p.name: _file(p) for p in sorted(out.glob("vocab_*.tsv"))} | {
+            "queries.json": _file(out / "queries.json")},
+        licence="CC0 1.0", attribution="Wikidata", importer=importer(), counts=counts,
+        notes="Queries in queries.json."))
 
 
 def fetch_ifdb(log) -> None:

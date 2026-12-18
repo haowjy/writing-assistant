@@ -298,7 +298,9 @@ def coverage(terms: list[Term], skipped: Counter) -> dict:
     for c in sources.values():
         c["branches"] = len(c["branches"])
     facets = {}
-    for facet, pool in (*t.WORLD_POOLS.items(), *t._ROLL_POOLS.items()):
+    prime = t.WORLD_POOLS | t.STORY_POOLS  # world_prime's facets; roll_inspiration kinds that differ
+    pools = prime | {f"roll:{k}": p for k, p in t._ROLL_POOLS.items() if prime.get(k) != p}
+    for facet, pool in pools.items():
         facets[facet] = {key + (f" [{', '.join(keep)}]" if keep else ""): {
             "terms": sum(map(len, b.values())), "branches": len(b)}
             for key, keep in t.entries(pool, t.REPAIRED) for b in (t._branches(key, keep, t.REPAIRED),)}
