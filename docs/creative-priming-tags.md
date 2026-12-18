@@ -36,10 +36,16 @@ errors. Rebuild in a fresh version directory if the input or parsing rules chang
   in each row, never targets, candidates or model inputs.
   Group only exact retained tag/date/language/length/restriction signatures with at
   least five distinct freeforms; ubiquitous rating/category sets do not group.
+  Split-local `dates/*.jsonl.gz` sidecars map each work ID to the upstream
+  creation date; a resumed build can backfill these without changing the matrix.
 - Goodreads rows are editions; present work IDs win. With no work ID, use
   unambiguous ISBN or normalized title plus exact author IDs, otherwise edition ID.
   Administrative, reading-year, ownership and format shelves are removed by
-  fixed rules, never frequencies.
+  fixed rules. Candidate and target shelves must then appear in at least 75
+  distinct train work groups. Raw train had 83,983 shelves supported by 75
+  editions, retaining 84.5% of train shelf incidences; counting distinct train
+  works prevents edition multiplicity from qualifying a shelf. Goodreads has
+  no unseen cohort under this eligibility rule.
 - TV Tropes rows are media work-page keys. Canonical redirect destinations and
   matching canonical slugs across media group together. Declared Franchise
   indexes (the middle slot of a work page’s Previous/Index/Next navigation)

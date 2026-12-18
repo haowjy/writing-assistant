@@ -42,6 +42,9 @@ def build_fiction(source):
                       purpose={"local": True, "eval": True, "train": True, "release": False},
                       notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
     publish(out, receipt, rows, labels, train_group_support)
+    if source == "ao3":
+        from .dates import ao3_dates
+        ao3_dates(path, out, files[path.name])
     if source == "tvtropes":
         (out / "checkpoints/trope-rows.jsonl.gz").unlink(missing_ok=True)
     if source == "goodreads":
