@@ -135,18 +135,20 @@ def checkout(commit: str, root: Path | None = None) -> Path:
     return dest
 
 
-def audit_job(track: str, commit: str, argv: list[str], *, split: str = "audit-dev", vram_gb: float = 20.0,
+def audit_job(track: str, commit: str, argv: list[str], *, test: bool = False, vram_gb: float = 20.0,
               est_hours: float = 0.0, note: str = "") -> Job:
-    """A queue job that runs `argv` (a harness command, `{dir}` the job directory) inside the
-    commit's checkout with its own locked environment. A `test` run is logged when queued."""
+    """A queue job that runs a harness job command (`argv` after `job`, `{dir}` the job
+    directory) inside the commit's checkout, in that checkout's own locked environment. The
+    command reads the audit surface itself (`manifest.read("audit", auditor=True, ...)`, logged
+    there); a run on `test` is also logged here when queued."""
     if track not in TRACKS:
         raise KeyError(track)
-    if split == "test":
-        log_test_use(track, commit, note)
     dest = checkout(commit)
-    return Job(id=f"audit-{track}-{dest.name[:10]}-{split}", budget="auditor", cwd=str(dest),
-               argv=["uv", "run", "--frozen", "--project", str(dest), "python", "-m",
-                     "writing_assistant.priming.harness", *argv, "--surface", "audit", "--split", split],
+    if test:
+        log_test_use(track, dest.name, note)
+    return Job(id=f"audit-{track}-{dest.name[:10]}-{argv[0]}", budget="auditor", cwd=str(dest),
+               argv=["uv", "run", "--frozen", "--extra", "train", "--project", str(dest), "python", "-m",
+                     "writing_assistant.priming.harness", "job", *argv],
                vram_gb=vram_gb, est_hours=est_hours, note=note)
 
 
