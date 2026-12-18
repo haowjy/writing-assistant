@@ -108,12 +108,18 @@ def test_parse_app_page_handles_brackets_entities_and_types():
     assert redir["kind"] == "redirect"
 
 
-def test_crawl_resume_skips_done_and_writes_private_receipt(tmp_path: Path):
+def test_crawl_orders_by_review_count_applies_cutoff_resumes_and_records_receipt(tmp_path: Path):
     fetched_apps: list[int] = []
+    # 4 reviewed apps in unsorted review-count order; top=3 drops appid 100 (12 reviews).
     search_html = (
-        '<a data-ds-itemkey="App_620"></a>'
-        '<a data-ds-itemkey="App_999"></a>'
-        '<a data-ds-itemkey="App_730"></a>'
+        '<a href="https://store.steampowered.com/app/620/" data-ds-itemkey="App_620">'
+        '<span data-tooltip-html="98% of the 50,000 user reviews for this game are positive."></span></a>'
+        '<a href="https://store.steampowered.com/app/100/" data-ds-itemkey="App_100">'
+        '<span data-tooltip-html="99% of the 12 user reviews for this game are positive."></span></a>'
+        '<a href="https://store.steampowered.com/app/999/" data-ds-itemkey="App_999">'
+        '<span data-tooltip-html="90% of the 100,000 user reviews for this game are positive."></span></a>'
+        '<a href="https://store.steampowered.com/app/730/" data-ds-itemkey="App_730">'
+        '<span data-tooltip-html="85% of the 2,500,000 user reviews for this game are positive."></span></a>'
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -123,41 +129,45 @@ def test_crawl_resume_skips_done_and_writes_private_receipt(tmp_path: Path):
         if path == "/tagdata/populartags/english":
             return httpx.Response(200, json=[{"tagid": 4182, "name": "Singleplayer"}])
         if path == "/search/results/":
+            assert request.url.params.get("sort_by") == "Reviews_DESC"
             start = int(request.url.params.get("start", "0"))
             if start > 0:
-                return httpx.Response(200, json={"success": 1, "total_count": 3, "results_html": ""})
-            return httpx.Response(200, json={"success": 1, "total_count": 3, "results_html": search_html})
-        if path == "/app/620/":
-            fetched_apps.append(620)
-            return httpx.Response(200, text=GAME_HTML)
-        if path == "/app/999/":
-            fetched_apps.append(999)
-            return httpx.Response(200, text=DLC_HTML)
+                return httpx.Response(200, json={"success": 1, "total_count": 4, "results_html": ""})
+            return httpx.Response(200, json={"success": 1, "total_count": 4, "results_html": search_html})
         if path == "/app/730/":
             fetched_apps.append(730)
             return httpx.Response(200, text=GAME_HTML.replace("Portal &amp; 2", "CS2"))
+        if path == "/app/999/":
+            fetched_apps.append(999)
+            return httpx.Response(200, text=DLC_HTML)
+        if path == "/app/620/":
+            fetched_apps.append(620)
+            return httpx.Response(200, text=GAME_HTML)
         return httpx.Response(404)
 
     out_dir = tmp_path / "inbox" / "steam"
     log_path = tmp_path / "logs" / "steam-crawl.log"
 
-    # First run stops after 1 game (appid 620)
+    # First run scans all 4, picks top 3 by review count (730, 999, 620), stops after 1 game (730)
     http1 = httpx.Client(transport=httpx.MockTransport(handler))
     pc1 = PoliteClient(client=http1, min_interval=0.0, sleep_fn=lambda _: None)
-    crawl(out_dir=out_dir, log_path=log_path, limit=1, client=pc1)
-    assert fetched_apps == [620]
+    crawl(out_dir=out_dir, log_path=log_path, top=3, limit=1, client=pc1)
+    assert fetched_apps == [730]
 
-    # Resume finishes the rest (skips 620, skips DLC 999, fetches 730)
+    # Resume reuses app_list.json, skips 730, skips DLC 999, fetches 620, never fetches 100
     http2 = httpx.Client(transport=httpx.MockTransport(handler))
     pc2 = PoliteClient(client=http2, min_interval=0.0, sleep_fn=lambda _: None)
-    counts = crawl(out_dir=out_dir, log_path=log_path, client=pc2)
+    counts = crawl(out_dir=out_dir, log_path=log_path, top=3, client=pc2)
 
-    assert fetched_apps == [620, 999, 730]
+    assert fetched_apps == [730, 999, 620]
     assert counts["fetched"] == 2
     assert counts["not_a_game"] == 1
+    assert counts["rank_limit"] == 3
+    assert counts["cutoff_review_count"] == 50000
+    assert counts["list_scanned"] == 4
 
     rows = [json.loads(line) for line in (out_dir / "apps.jsonl").read_text().splitlines()]
-    assert [r["appid"] for r in rows] == [620, 730]
+    assert [r["appid"] for r in rows] == [730, 620]
     assert json.loads((out_dir / "tags.json").read_text()) == [{"tagid": 4182, "name": "Singleplayer"}]
 
     receipt = Receipt.model_validate_json((out_dir / "receipt.json").read_text())
@@ -165,4 +175,8 @@ def test_crawl_resume_skips_done_and_writes_private_receipt(tmp_path: Path):
     assert receipt.private is True
     assert receipt.purpose["release"] is False
     assert receipt.purpose["local"] is True
-    assert set(receipt.files) == {"tags.json", "apps.jsonl"}
+    assert set(receipt.files) == {"tags.json", "app_list.json", "apps.jsonl"}
+    assert "rank_limit=3" in receipt.notes
+    assert "cutoff_review_count=50000" in receipt.notes
+    assert "list_date=" in receipt.notes
+    assert "sort_by=Reviews_DESC" in receipt.notes

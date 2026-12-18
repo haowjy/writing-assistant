@@ -1,9 +1,10 @@
 """Polite, resumable crawler for Steam public store tags (`steam-store-web`).
 
-Collects the public tag catalog (`/tagdata/populartags/english`) and per-game top-20 user tags
-with vote counts from `https://store.steampowered.com/app/<appid>/`, discovering games from
-Steam's own store search (`category1=998`, Relevance order so the most popular/reviewed games
-are crawled first).
+Collects the complete public tag catalog (`/tagdata/populartags/english`) and per-game top-20
+user tags with vote counts from `https://store.steampowered.com/app/<appid>/` for the top N
+games by review count (default 25,000), ranked from Steam's own store search
+(`category1=998&sort_by=Reviews_DESC`, which covers all reviewed games and embeds each game's
+English review count in the search result row).
 
 Conditions enforced in code:
 - Reads `https://store.steampowered.com/robots.txt` at start and refuses any disallowed URL.
@@ -24,7 +25,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -42,6 +42,7 @@ BASE_URL = "https://store.steampowered.com"
 ROBOTS_URL = f"{BASE_URL}/robots.txt"
 TAGS_URL = f"{BASE_URL}/tagdata/populartags/english"
 SEARCH_URL = f"{BASE_URL}/search/results/"
+LIST_SOURCE_URL = f"{SEARCH_URL}?query=&category1=998&sort_by=Reviews_DESC&infinite=1"
 USER_AGENT = "WritingAssistantResearchCrawler/0.1 (creative-priming taxonomy research; <=1 req/s)"
 AGE_COOKIES = {
     "birthtime": "568022401",
@@ -51,9 +52,12 @@ AGE_COOKIES = {
 }
 MIN_INTERVAL = 1.05
 SEARCH_PAGE_SIZE = 100
+DEFAULT_TOP = 25_000
 BACKOFF_SECONDS = (5.0, 15.0, 45.0, 120.0)
 
+_ROW_SPLIT_RE = re.compile(r'(?=<a\s[^>]*data-ds-itemkey=")')
 _APP_KEY_RE = re.compile(r'data-ds-itemkey="App_(\d+)"')
+_REVIEW_COUNT_RE = re.compile(r"of the ([\d,]+) user reviews")
 _APP_NAME_RE = re.compile(r'<div[^>]*\bid="appHubAppName"[^>]*>(.*?)</div>', re.S)
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -95,18 +99,24 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def parse_search_results(payload: dict[str, Any]) -> tuple[list[int], int]:
-    """Extract ordered, unique appids and total_count from Steam's search/results JSON."""
+def parse_search_results(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], int]:
+    """Extract ordered, unique `(appid, review_count)` pairs and `total_count` from Steam search JSON."""
     html_text = payload.get("results_html") or ""
     total = int(payload.get("total_count") or 0)
     seen: set[int] = set()
-    appids: list[int] = []
-    for m in _APP_KEY_RE.finditer(html_text):
-        aid = int(m.group(1))
-        if aid not in seen:
-            seen.add(aid)
-            appids.append(aid)
-    return appids, total
+    rows: list[tuple[int, int]] = []
+    for block in _ROW_SPLIT_RE.split(html_text):
+        m_id = _APP_KEY_RE.search(block)
+        if not m_id:
+            continue
+        aid = int(m_id.group(1))
+        if aid in seen:
+            continue
+        seen.add(aid)
+        m_rev = _REVIEW_COUNT_RE.search(html.unescape(block))
+        reviews = int(m_rev.group(1).replace(",", "")) if m_rev else 0
+        rows.append((aid, reviews))
+    return rows, total
 
 
 def _extract_tags(html_text: str) -> list[dict[str, Any]]:
@@ -325,11 +335,43 @@ def _load_done_ids(path: Path) -> set[int]:
 
 def _load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"search_start": 0, "total_count": 0, "counts": {}}
+        return {}
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        return {"search_start": 0, "total_count": 0, "counts": {}}
+        return {}
+
+
+def _load_scanned_reviews(path: Path) -> dict[int, int]:
+    reviews: dict[int, int] = {}
+    if not path.exists():
+        return reviews
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            aid = int(rec["appid"])
+            rev = int(rec["review_count"])
+            if rev > reviews.get(aid, -1):
+                reviews[aid] = rev
+    return reviews
+
+
+def _list_notes(app_list: dict[str, Any] | None) -> str:
+    if not app_list:
+        return ""
+    return (
+        f"rank_limit={app_list['rank_limit']} "
+        f"cutoff_review_count={app_list['cutoff_review_count']} "
+        f"list_scanned={app_list['total_reviewed_scanned']} "
+        f"list_date={app_list['built_at']} "
+        f"list_source={app_list['source']}"
+    )
 
 
 def write_receipt(
@@ -337,15 +379,19 @@ def write_receipt(
     counts: Counter[str],
     *,
     revision: str,
-    notes: str = "",
+    app_list: dict[str, Any] | None = None,
 ) -> Receipt:
-    tags_path = out_dir / "tags.json"
-    apps_path = out_dir / "apps.jsonl"
     files: dict[str, dict[str, Any]] = {}
-    if tags_path.exists():
-        files["tags.json"] = _file_info(tags_path)
-    if apps_path.exists():
-        files["apps.jsonl"] = _file_info(apps_path)
+    for name in ("tags.json", "app_list.json", "apps.jsonl"):
+        p = out_dir / name
+        if p.exists():
+            files[name] = _file_info(p)
+
+    merged_counts = Counter(counts)
+    if app_list:
+        merged_counts["rank_limit"] = int(app_list["rank_limit"])
+        merged_counts["list_scanned"] = int(app_list["total_reviewed_scanned"])
+        merged_counts["cutoff_review_count"] = int(app_list["cutoff_review_count"])
 
     receipt = Receipt(
         source=SOURCE,
@@ -356,10 +402,10 @@ def write_receipt(
         licence="Steam store pages (no redistribution; private local research only)",
         attribution="Valve Corporation / Steam Store",
         importer=f"writing_assistant.priming.steam@{_git_commit()}",
-        counts=dict(sorted(counts.items())),
+        counts=dict(sorted(merged_counts.items())),
         purpose={"eval": True, "train": True, "release": False, "local": True},
         private=True,
-        notes=notes,
+        notes=_list_notes(app_list),
     )
     _atomic_write_json(out_dir / "receipt.json", receipt.model_dump())
     return receipt
@@ -378,17 +424,111 @@ def fetch_tags(client: PoliteClient, out_dir: Path, *, refresh: bool = False) ->
     return tags
 
 
+def build_app_list(
+    client: PoliteClient,
+    out_dir: Path,
+    *,
+    top: int = DEFAULT_TOP,
+    refresh: bool = False,
+    log: Callable[[str], None] = lambda _: None,
+    stop_check: Callable[[], bool] = lambda: False,
+) -> dict[str, Any] | None:
+    """Scan Steam's reviewed-games search pages and freeze the top-N appids by review count.
+
+    Resumable via `app_list_scan.jsonl` + `scan_state.json`. Returns None if stopped before
+    the scan finishes.
+    """
+    list_path = out_dir / "app_list.json"
+    if list_path.exists() and not refresh:
+        existing = json.loads(list_path.read_text(encoding="utf-8"))
+        if int(existing.get("rank_limit", 0)) == top:
+            return existing
+
+    scan_path = out_dir / "app_list_scan.jsonl"
+    scan_state_path = out_dir / "scan_state.json"
+    if refresh:
+        scan_path.unlink(missing_ok=True)
+        scan_state_path.unlink(missing_ok=True)
+
+    scan_state = _load_state(scan_state_path)
+    scan_start = int(scan_state.get("scan_start", 0))
+    total_count = int(scan_state.get("total_count", 0))
+    reviews = _load_scanned_reviews(scan_path)
+
+    log(f"scan_start start={scan_start} cached={len(reviews)} top={top}")
+    pages = 0
+    with scan_path.open("a", encoding="utf-8") as scan_f:
+        while not stop_check():
+            params = {
+                "query": "",
+                "start": scan_start,
+                "count": SEARCH_PAGE_SIZE,
+                "category1": "998",
+                "sort_by": "Reviews_DESC",
+                "infinite": "1",
+            }
+            resp = client.get(f"{client.base_url}/search/results/", params=params)
+            if resp.status_code != 200:
+                raise RuntimeError(f"search scan failed at start={scan_start}: HTTP {resp.status_code}")
+            payload = resp.json()
+            page_rows, page_total = parse_search_results(payload)
+            if page_total:
+                total_count = page_total
+            if not page_rows:
+                break
+
+            for aid, rev in page_rows:
+                if rev > reviews.get(aid, -1):
+                    reviews[aid] = rev
+                scan_f.write(json.dumps({"appid": aid, "review_count": rev}) + "\n")
+            scan_f.flush()
+
+            scan_start += len(page_rows)
+            pages += 1
+            _atomic_write_json(scan_state_path, {"scan_start": scan_start, "total_count": total_count})
+            if pages % 50 == 0:
+                log(f"scan_progress start={scan_start}/{total_count} unique={len(reviews)}")
+            if total_count and scan_start >= total_count:
+                break
+
+    if stop_check() and (not total_count or scan_start < total_count):
+        log(f"scan_paused start={scan_start}/{total_count} unique={len(reviews)}")
+        return None
+
+    ranked = sorted(reviews.items(), key=lambda kv: (-kv[1], kv[0]))
+    selected = ranked[:top]
+    cutoff = selected[-1][1] if selected else 0
+    max_rev = selected[0][1] if selected else 0
+    app_list = {
+        "source": f"{client.base_url}/search/results/?query=&category1=998&sort_by=Reviews_DESC&infinite=1",
+        "built_at": _utc_now(),
+        "rank_limit": top,
+        "total_reviewed_scanned": len(ranked),
+        "cutoff_review_count": cutoff,
+        "max_review_count": max_rev,
+        "apps": [{"appid": aid, "review_count": rev} for aid, rev in selected],
+    }
+    _atomic_write_json(list_path, app_list)
+    log(
+        f"app_list_ready count={len(selected)} scanned={len(ranked)} "
+        f"cutoff_review_count={cutoff} max_review_count={max_rev}"
+    )
+    return app_list
+
+
 def crawl(
     *,
     out_dir: Path | None = None,
     log_path: Path | None = None,
+    top: int = DEFAULT_TOP,
     limit: int | None = None,
     min_interval: float = MIN_INTERVAL,
     refresh_tags: bool = False,
+    refresh_list: bool = False,
     client: PoliteClient | None = None,
     receipt_every: int = 100,
 ) -> dict[str, int]:
-    """Run or resume the Steam store tag crawl."""
+    """Run or resume the top-N-by-review-count Steam store tag crawl."""
     out_dir = out_dir or (CP / "inbox" / "steam")
     log_path = log_path or (CP / "logs" / "steam-crawl.log")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -403,8 +543,6 @@ def crawl(
     done = done_apps | done_skipped
 
     state = _load_state(state_path)
-    search_start = int(state.get("search_start", 0))
-    total_count = int(state.get("total_count", 0))
     counts: Counter[str] = Counter(state.get("counts", {}))
     counts["fetched"] = len(done_apps)
     counts["tagged"] = prev_tagged
@@ -429,14 +567,11 @@ def crawl(
     log_file = log_path.open("a", encoding="utf-8", buffering=1)
 
     def log(msg: str) -> None:
-        line = f"{_utc_now()} {msg}\n"
-        log_file.write(line)
+        log_file.write(f"{_utc_now()} {msg}\n")
         log_file.flush()
 
     def save_state() -> None:
         _atomic_write_json(state_path, {
-            "search_start": search_start,
-            "total_count": total_count,
             "revision": revision,
             "counts": dict(sorted(counts.items())),
         })
@@ -449,151 +584,110 @@ def crawl(
     try:
         tags = fetch_tags(active_client, out_dir, refresh=refresh_tags)
         counts["tags_catalog"] = len(tags)
-        log(f"start pid={os.getpid()} out={out_dir} tags={len(tags)} resume_done={len(done)} search_start={search_start} limit={limit}")
+        log(f"start pid={os.getpid()} out={out_dir} tags={len(tags)} resume_done={len(done)} top={top} limit={limit}")
+
+        app_list = build_app_list(
+            active_client,
+            out_dir,
+            top=top,
+            refresh=refresh_list,
+            log=log,
+            stop_check=lambda: stop_requested,
+        )
+        if app_list is None:
+            save_state()
+            write_receipt(out_dir, counts, revision=revision)
+            return dict(sorted(counts.items()))
+
+        write_receipt(out_dir, counts, revision=revision, app_list=app_list)
+        target_apps = app_list["apps"]
+        total_target = len(target_apps)
+        already_in_target = sum(1 for item in target_apps if int(item["appid"]) in done)
+        log(f"crawl_begin target={total_target} already_done={already_in_target}")
 
         with apps_path.open("a", encoding="utf-8") as apps_f, skipped_path.open("a", encoding="utf-8") as skip_f:
-            while not stop_requested:
-                if limit is not None and session_fetched >= limit:
+            for rank_idx, item in enumerate(target_apps, start=1):
+                if stop_requested or (limit is not None and session_fetched >= limit):
                     break
+                appid = int(item["appid"])
+                if appid in done:
+                    continue
 
-                params = {
-                    "query": "",
-                    "start": search_start,
-                    "count": SEARCH_PAGE_SIZE,
-                    "category1": "998",
-                    "infinite": "1",
-                }
+                app_url = f"{active_client.base_url}/app/{appid}/"
                 try:
-                    sresp = active_client.get(f"{active_client.base_url}/search/results/", params=params)
-                except RobotsDisallowedError as exc:
+                    resp = active_client.get(app_url)
+                except RobotsDisallowedError:
                     counts["errors:robots"] += 1
-                    log(f"error kind=robots url={exc}")
-                    break
+                    log(f"error kind=robots appid={appid}")
+                    continue
                 except httpx.HTTPError as exc:
                     kind = type(exc).__name__
-                    counts[f"errors:search_{kind}"] += 1
-                    log(f"error kind=search_{kind} start={search_start}")
-                    break
+                    counts[f"errors:{kind}"] += 1
+                    log(f"error kind={kind} appid={appid}")
+                    continue
 
-                if sresp.status_code != 200:
-                    counts[f"errors:search_http_{sresp.status_code}"] += 1
-                    log(f"error kind=search_http_{sresp.status_code} start={search_start}")
-                    break
+                if resp.status_code != 200:
+                    counts[f"errors:http_{resp.status_code}"] += 1
+                    log(f"error kind=http_{resp.status_code} appid={appid}")
+                    continue
 
-                try:
-                    payload = sresp.json()
-                except ValueError:
-                    counts["errors:search_json"] += 1
-                    log(f"error kind=search_json start={search_start}")
-                    break
-
-                page_appids, page_total = parse_search_results(payload)
-                if page_total:
-                    total_count = page_total
-                if not page_appids:
-                    log(f"search_done start={search_start} total={total_count}")
-                    break
-
-                completed_page = True
-                for appid in page_appids:
-                    if stop_requested or (limit is not None and session_fetched >= limit):
-                        completed_page = False
-                        break
-                    if appid in done:
-                        continue
-
-                    app_url = f"{active_client.base_url}/app/{appid}/"
-                    try:
-                        resp = active_client.get(app_url)
-                    except RobotsDisallowedError:
-                        counts["errors:robots"] += 1
-                        log(f"error kind=robots appid={appid}")
-                        continue
-                    except httpx.HTTPError as exc:
-                        kind = type(exc).__name__
-                        counts[f"errors:{kind}"] += 1
-                        log(f"error kind={kind} appid={appid}")
-                        continue
-
-                    if resp.status_code != 200:
-                        counts[f"errors:http_{resp.status_code}"] += 1
-                        log(f"error kind=http_{resp.status_code} appid={appid}")
-                        continue
-
-                    parsed = parse_app_page(appid, resp.text, str(resp.url))
-                    kind = parsed["kind"]
-                    if kind == "age_gated":
-                        counts["age_gated"] += 1
-                        skip_f.write(json.dumps({"appid": appid, "reason": "age_gated", "fetched_at": _utc_now()}) + "\n")
-                        skip_f.flush()
-                        done.add(appid)
-                    elif kind == "redirect":
-                        counts["redirect"] += 1
-                        skip_f.write(json.dumps({"appid": appid, "reason": "redirect", "fetched_at": _utc_now()}) + "\n")
-                        skip_f.flush()
-                        done.add(appid)
-                    elif parsed["type"] != "game":
-                        counts["not_a_game"] += 1
-                        counts[f"not_a_game:{parsed['type']}"] += 1
-                        skip_f.write(json.dumps({
-                            "appid": appid,
-                            "reason": f"not_a_game:{parsed['type']}",
-                            "fetched_at": _utc_now(),
-                        }) + "\n")
-                        skip_f.flush()
-                        done.add(appid)
+                parsed = parse_app_page(appid, resp.text, str(resp.url))
+                kind = parsed["kind"]
+                if kind == "age_gated":
+                    counts["age_gated"] += 1
+                    skip_f.write(json.dumps({"appid": appid, "reason": "age_gated", "fetched_at": _utc_now()}) + "\n")
+                    skip_f.flush()
+                    done.add(appid)
+                elif kind == "redirect":
+                    counts["redirect"] += 1
+                    skip_f.write(json.dumps({"appid": appid, "reason": "redirect", "fetched_at": _utc_now()}) + "\n")
+                    skip_f.flush()
+                    done.add(appid)
+                elif parsed["type"] != "game":
+                    counts["not_a_game"] += 1
+                    counts[f"not_a_game:{parsed['type']}"] += 1
+                    skip_f.write(json.dumps({
+                        "appid": appid,
+                        "reason": f"not_a_game:{parsed['type']}",
+                        "fetched_at": _utc_now(),
+                    }) + "\n")
+                    skip_f.flush()
+                    done.add(appid)
+                else:
+                    row = {
+                        "appid": appid,
+                        "name": parsed["name"],
+                        "type": parsed["type"],
+                        "tags": parsed["tags"],
+                        "fetched_at": _utc_now(),
+                        "status": resp.status_code,
+                    }
+                    apps_f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    apps_f.flush()
+                    done.add(appid)
+                    counts["fetched"] += 1
+                    if parsed["tags"]:
+                        counts["tagged"] += 1
                     else:
-                        row = {
-                            "appid": appid,
-                            "name": parsed["name"],
-                            "type": parsed["type"],
-                            "tags": parsed["tags"],
-                            "fetched_at": _utc_now(),
-                            "status": resp.status_code,
-                        }
-                        apps_f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        apps_f.flush()
-                        done.add(appid)
-                        counts["fetched"] += 1
-                        if parsed["tags"]:
-                            counts["tagged"] += 1
-                        else:
-                            counts["no_tags"] += 1
-                        session_fetched += 1
+                        counts["no_tags"] += 1
+                    session_fetched += 1
 
-                        if session_fetched % 25 == 0:
-                            elapsed = max(time.monotonic() - started, 1e-6)
-                            rate = session_fetched / elapsed
-                            err_total = sum(v for k, v in counts.items() if k.startswith("errors:"))
-                            log(
-                                f"progress fetched={counts['fetched']} tagged={counts['tagged']} "
-                                f"no_tags={counts['no_tags']} not_a_game={counts['not_a_game']} "
-                                f"age_gated={counts['age_gated']} redirect={counts['redirect']} "
-                                f"errors={err_total} rate={rate:.2f}/s search_start={search_start}/{total_count}"
-                            )
-                        if session_fetched % receipt_every == 0:
-                            save_state()
-                            write_receipt(
-                                out_dir,
-                                counts,
-                                revision=revision,
-                                notes=f"search_start={search_start} total_count={total_count}",
-                            )
-
-                if completed_page:
-                    search_start += len(page_appids)
-                    save_state()
-                    if total_count and search_start >= total_count:
-                        log(f"search_done start={search_start} total={total_count}")
-                        break
+                    if session_fetched % 25 == 0:
+                        elapsed = max(time.monotonic() - started, 1e-6)
+                        rate = session_fetched / elapsed
+                        err_total = sum(v for k, v in counts.items() if k.startswith("errors:"))
+                        log(
+                            f"progress rank={rank_idx}/{total_target} fetched={counts['fetched']} "
+                            f"tagged={counts['tagged']} no_tags={counts['no_tags']} "
+                            f"not_a_game={counts['not_a_game']} age_gated={counts['age_gated']} "
+                            f"redirect={counts['redirect']} errors={err_total} rate={rate:.2f}/s"
+                        )
+                    if session_fetched % receipt_every == 0:
+                        save_state()
+                        write_receipt(out_dir, counts, revision=revision, app_list=app_list)
 
         save_state()
-        write_receipt(
-            out_dir,
-            counts,
-            revision=revision,
-            notes=f"search_start={search_start} total_count={total_count}",
-        )
+        receipt = write_receipt(out_dir, counts, revision=revision, app_list=app_list)
         elapsed = max(time.monotonic() - started, 1e-6)
         err_total = sum(v for k, v in counts.items() if k.startswith("errors:"))
         log(
@@ -601,9 +695,9 @@ def crawl(
             f"tagged={counts['tagged']} no_tags={counts['no_tags']} "
             f"not_a_game={counts['not_a_game']} age_gated={counts['age_gated']} "
             f"redirect={counts['redirect']} errors={err_total} "
-            f"elapsed={elapsed:.1f}s search_start={search_start}/{total_count}"
+            f"elapsed={elapsed:.1f}s target={total_target}"
         )
-        return dict(sorted(counts.items()))
+        return dict(receipt.counts)
     finally:
         log_file.close()
         if owns_client:
@@ -619,17 +713,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Crawl Steam public store tags (<=1 req/s).")
     parser.add_argument("--out", type=Path, default=None, help="Output directory (default: CP/inbox/steam)")
     parser.add_argument("--log", type=Path, default=None, help="Log file (default: CP/logs/steam-crawl.log)")
-    parser.add_argument("--limit", type=int, default=None, help="Stop after fetching N new games")
+    parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="Top N games by review count (default: 25000)")
+    parser.add_argument("--limit", type=int, default=None, help="Stop after fetching N new games in this run")
     parser.add_argument("--min-interval", type=float, default=MIN_INTERVAL, help="Seconds between requests (>=1.0)")
     parser.add_argument("--refresh-tags", action="store_true", help="Re-fetch tags.json even if present")
+    parser.add_argument("--refresh-list", action="store_true", help="Rebuild app_list.json from Steam search")
     args = parser.parse_args(argv)
 
     counts = crawl(
         out_dir=args.out,
         log_path=args.log,
+        top=args.top,
         limit=args.limit,
         min_interval=args.min_interval,
         refresh_tags=args.refresh_tags,
+        refresh_list=args.refresh_list,
     )
     print(json.dumps(counts, sort_keys=True))
     return 0
