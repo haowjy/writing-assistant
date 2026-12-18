@@ -1,0 +1,1298 @@
+{
+ "taxonomy_commit": "8bd322279971c7d8f7a5504c82832108989b3009",
+ "inputs": {
+  "goodreads/goodreads_genres_ucsd2017.csv": "c14db52f4bf9f5a86b7de2ba07b513da36983b3c531e78a7ea443abd810d97f9",
+  "loc/lcgft_fiction_subtrees.csv": "d67390b6eb9144aa757fdb6fe0ef4bf0de7baa06ca59bccda1a54465889ea4c1",
+  "names/normalized/ai-slop-names.csv": "a89fa54c2a873fd857166be3a795179f1d4e5384574bed53a06bb0f3720bf963",
+  "names/normalized/census-surnames-2000.csv": "7202b92aa758a3b343af5863dda393fb9413476a940ec5697af6cff88c0b813f",
+  "names/normalized/ons-babynames-1996-2025.csv": "3ab88c795043c439e106985a3c2b0e1b25f7136e25389e707564ce1fc3c1ca7d",
+  "names/normalized/ssa-baby-names.csv": "886b30b6806c1eaf04cbf0cf595f2ffb43e86493d2d9abee5fe7ec1ada889cd9",
+  "names/normalized/wikidata-family-names.csv": "58745c34560ec496df989872bd77179e206129e0d758f2421e5d8831352bc6a7",
+  "names/normalized/wikidata-given-names.csv": "24d33a4b02b4a6c6d6b929afc8b9c2bc2c2cce2581cbc725e61ef3fe9f64789e",
+  "names/normalized/wiktionary-names.csv": "2ba8a2f928688d9417444f9c370ba0135858d49c5724ca7a6b7563730c1248dc",
+  "nonfiction/openalex/openalex_topics.csv": "11432193eabad761620f60f3f9b9bfe7e9568d1ba2e5efa1b5c6b69c0c69415d",
+  "nonfiction/sep/sep_entries.csv": "4a87452ccdace7876b921d553d8cc2b6c008a72543c49f775a1587aacd2b9346",
+  "nonfiction/wikidata/wikidata_biomes_ecology.csv": "0292a80d9e78cc9b40606b448211908b81f6638e2f32bb9cca053f02468c95bb",
+  "nonfiction/wikidata/wikidata_crafts_materials.csv": "f7625951426112eb2b78d77316dfde27763c9e44dedf90aa739490c2ab156664",
+  "nonfiction/wikidata/wikidata_governance_systems.csv": "0323477a0a89b5b0df4635f9245fb44e0f0735406ccc44d2d2a887b23a87cf0d",
+  "nonfiction/wikidata/wikidata_historical_eras.csv": "89e6a2fd4b6cc55146a982d940f04d6ef7c76a817c06882d31ebf9fe16e5f266",
+  "nonfiction/wikidata/wikidata_occupations.csv": "0fc4b9910b9f3893398adffe4a8b03365940629d9a82506d1d85c4afa51ebdff",
+  "nonfiction/wikipedia/wikipedia_vital4.csv": "2cb8c50caf067d20e923bc3f9f3269bc77f7c5fd7713abd1a22915088af1d68f",
+  "novelupdates/novelupdates_tags_genres.csv": "809983e9415ffcc3782e2c440eb446c6b85b904574b3ab1dc201f560c84e053d",
+  "plots/big_list_of_rpg_plots_titles.csv": "f7b21794b0297901f57ceab574a8314d77b1b42d7413feb2f2045a2a5784bdb8",
+  "plots/polti.csv": "absent",
+  "romance/mozaika_romance_tropes.csv": "b70f60d69bd0653a498482b10478fa73f841b88cce1dc97724c7f738c104ed11",
+  "royalroad/royalroad_tags_hf2025.csv": "32753bae9e3a0b5cde6f39d59c9930e4dcfa28393fc419bd189c033392d366ca",
+  "story/tones.csv": "absent",
+  "tvtropes/tvtropes_index_edges.csv": "8374d46ec3ee387f304b86c6c0a2ec653ee514f281be4b681a6f63f469c7a46e",
+  "world/cultures.csv": "absent",
+  "world/fictional_traditions.csv": "absent",
+  "world/myth_and_folklore.csv": "absent",
+  "world/social_friction.csv": "absent",
+  "world/thompson_motif_index.csv": "absent"
+ },
+ "paths": {
+  "goodreads/goodreads_genres_ucsd2017": "c016192f3b89651f8daf624bcf12ca776b7a3513e7b3f645a729eba0779b38dc",
+  "loc/lcgft_fiction_subtrees": "1009b7d3d6386fe5035ed6003b06c562d4ce798732348a480203e3999bcc076a",
+  "names/normalized/ai-slop-names": "ee5c6dd5415edec9fcf226c957de33cbd5d7b1979e590b78f072fe881f204074",
+  "names/normalized/census-surnames-2000": "85b3f0bd5d9f6403b5c3bbc098db53c0e2a4733769c0fe81b66433ffa4b0cf61",
+  "names/normalized/ons-babynames-1996-2025": "ba06601b900a6a281d1fcf0181ed75540f07321e016f397e42ed1f06273a0084",
+  "names/normalized/ssa-baby-names": "5b9e9dbd3a36e63684121491f4b1a87b4d778f3302aa74cdda43bca32a57ce31",
+  "names/normalized/wikidata-family-names": "4cfd3b73c98a540ad14cf911d8822b5c243a60783227e80256b16a117e1b7d88",
+  "names/normalized/wikidata-given-names": "5bdbe63a8eb7c80d38693dc9a24d818a9eeac45805e10deaa5a5a01f19ed1025",
+  "names/normalized/wiktionary-names": "b26ff37a45a6eff85b652592a521149745b33762caed04c65832b4e9bfaef2e0",
+  "nonfiction/openalex/openalex_topics": "9935b2d707a6d95365cb73a55d30ecd6c02215f34ddaef814c746723b447f761",
+  "nonfiction/sep/sep_entries": "bbfb6365222deebd29f35111fb16d22b46ae3f3a6aedd1381358bfb0f46e8807",
+  "nonfiction/wikidata/wikidata_biomes_ecology": "33b09a9bb19d94f97086f6df301a189612a5172fb020424fe3695c8f2034d8e9",
+  "nonfiction/wikidata/wikidata_crafts_materials": "77222290200530bbf051bb2e8ca41c5bf35542997fab126f2f5333f0081e54e7",
+  "nonfiction/wikidata/wikidata_governance_systems": "36bec5800428fb854469be67452b887abb065c827ebbc254d15b453d1fd91500",
+  "nonfiction/wikidata/wikidata_historical_eras": "10a16cfcc2f92fa4a4957b7b11ee2ce07f3d133ebf512f2bac82e963175de057",
+  "nonfiction/wikidata/wikidata_occupations": "bd9f99ead34964ecd6b0456ce0635b6c6b5eee95d1666c005263a4638af6fac5",
+  "nonfiction/wikipedia/wikipedia_vital4": "e23b632cbb0a45e1f73526ac989b1da90fb4163622cf7a1d0359a783dab0469b",
+  "novelupdates/novelupdates_tags_genres": "79d2e3be3ee4de6958cf160e9bf8213ed097e4d88b66b0a947f34b6fa186bfcb",
+  "plots/big_list_of_rpg_plots_titles": "92095e2e2473c97b21e73660607669e954d4e73dd16e55c274a8ccb788eb6385",
+  "plots/polti": "5f161cc90a7f3ec6cef07be877214dd2ee436152054a687f31669fb9e22dbef0",
+  "romance/mozaika_romance_tropes": "ad19b9bf5b639ab129b891c25b7bf4a06ba0a2587dd4a1a7f2f4eb584eae91d2",
+  "royalroad/royalroad_tags_hf2025": "0536e04eb47a318b7a77d656cf6e64520a5f67435834722ed540586c52b67a3f",
+  "story/tones": "4d21442b38dd4f531642107db156373f686a3f21cb9111798f26f7f6d1c5a374",
+  "tvtropes/tvtropes_index_edges": "9cc8e1aa19935c12e2ccc1cbe0437eee403e050b995d337097e1fc249d230ecf",
+  "world/cultures": "fff9ec19f30503e221d1fbe22195a06d83bc554b7be5db2b2c34641ae20cf7af",
+  "world/fictional_traditions": "295a14fe21f20e6a36c0fc62bb0749ec1d9400aa781d62e3850d30c7c3bfe532",
+  "world/myth_and_folklore": "c89927acf1719b982a3d3c9ecf1d06292d78388bf1c4cccd3538c032ae77c668",
+  "world/social_friction": "b4e5d37e77d996d6f3cdc2f6e4decae498e886bafcbe14dc70389dff5d67a970",
+  "world/thompson_motif_index": "9a1201cd1455bd0ba2811f2935dc4550ffa683c179b832eab8c3b87c88de5608"
+ },
+ "world_prime": [
+  {
+   "seed": 0,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "polti",
+     "term": "Slaying of a kinsman unrecognized",
+     "source": "plots/polti",
+     "path": [
+      "dramatic situation",
+      "Slaying of a kinsman unrecognized"
+     ]
+    },
+    {
+     "facet": "conflict",
+     "term": "Take Us To Memphis And Don't Slow Down",
+     "source": "plots/big_list_of_rpg_plots_titles",
+     "path": [
+      "rpg_plot",
+      "Take Us To Memphis And Don't Slow Down"
+     ]
+    },
+    {
+     "facet": "motif",
+     "term": "Unnatural cruelty",
+     "source": "world/thompson_motif_index",
+     "path": [
+      "S",
+      "Unnatural cruelty"
+     ]
+    },
+    {
+     "facet": "world detail",
+     "term": "tanning",
+     "source": "nonfiction/wikidata/wikidata_crafts_materials",
+     "path": [
+      "craft",
+      "tanning"
+     ]
+    },
+    {
+     "facet": "world detail",
+     "term": "Transformer",
+     "source": "nonfiction/wikipedia/wikipedia_vital4",
+     "path": [
+      "Technology",
+      "Electronics",
+      "Components",
+      "Transformer"
+     ]
+    }
+   ],
+   "culture": "French",
+   "names": [
+    {
+     "name": "Aaron Delporte",
+     "culture": "French",
+     "given": {
+      "name": "Aaron",
+      "kind": "given",
+      "culture": "French",
+      "gender": "M",
+      "meaning": "given; from Hebrew | surname; from given names | given; from Hebrew; equivalent to Aaron | etymology: From la, from , from , of unknown meaning, possibly meaning “bearer of martyrs”, or perhaps also, or instead, related to the Ancient Egyp…"
+     },
+     "surname": {
+      "name": "Delporte",
+      "kind": "surname",
+      "culture": "French"
+     }
+    },
+    {
+     "name": "Laurianne Daubigny",
+     "culture": "French",
+     "given": {
+      "name": "Laurianne",
+      "kind": "given",
+      "culture": "French",
+      "gender": "F"
+     },
+     "surname": {
+      "name": "Daubigny",
+      "kind": "surname",
+      "culture": "French"
+     }
+    },
+    {
+     "name": "Abraham Jallow",
+     "culture": "French",
+     "given": {
+      "name": "Abraham",
+      "kind": "given",
+      "culture": "French",
+      "gender": "M",
+      "meaning": "given; from Hebrew | surname; from patronymics | given; equivalent to Abraham | etymology: From , from , from , from , from . Thomas L. Thompson suggests that the meaning of the name in Genesis was forgotten due to its age and that its ori…"
+     },
+     "surname": {
+      "name": "Jallow",
+      "kind": "surname",
+      "culture": "English, French"
+     }
+    },
+    {
+     "name": "Albane Alesi",
+     "culture": "French",
+     "given": {
+      "name": "Albane",
+      "kind": "given",
+      "culture": "French",
+      "gender": "F",
+      "meaning": "given | etymology: From ."
+     },
+     "surname": {
+      "name": "Alesi",
+      "kind": "surname",
+      "culture": "French",
+      "meaning": "surname; from Italian | surname | etymology: From it."
+     }
+    },
+    {
+     "name": "Akrem Houdet",
+     "culture": "French",
+     "given": {
+      "name": "Akrem",
+      "kind": "given",
+      "culture": "French",
+      "gender": "M",
+      "meaning": "given; from Arabic"
+     },
+     "surname": {
+      "name": "Houdet",
+      "kind": "surname",
+      "culture": "French"
+     }
+    },
+    {
+     "name": "Akiko Amari",
+     "culture": "French",
+     "given": {
+      "name": "Akiko",
+      "kind": "given",
+      "culture": "French",
+      "gender": "F",
+      "meaning": "given; from Japanese | etymology: Borrowed from ja."
+     },
+     "surname": {
+      "name": "Amari",
+      "kind": "surname",
+      "culture": "French",
+      "meaning": "surname | given | surname; from Arabic | etymology: The surname is of multiple origins, including: * A variant of Amaro, from . * A variant of Amar, from . See also . * A Japanese surname ultimately deriving from ja."
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  },
+  {
+   "seed": 1,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "myth or folklore",
+     "term": "Greek gods bound by a vow on the Styx",
+     "source": "world/myth_and_folklore",
+     "path": [
+      "Greek",
+      "Greek gods bound by a vow on the Styx"
+     ]
+    }
+   ],
+   "culture": "Korean",
+   "names": [
+    {
+     "name": "Baek Suk",
+     "culture": "Korean",
+     "given": {
+      "name": "Suk",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "Korean given name element 숙"
+     },
+     "surname": {
+      "name": "Baek",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (백)"
+     }
+    },
+    {
+     "name": "Yoo Chang",
+     "culture": "Korean",
+     "given": {
+      "name": "Chang",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "Korean given name element 창"
+     },
+     "surname": {
+      "name": "Yoo",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (유)"
+     }
+    },
+    {
+     "name": "Mangjul Hong",
+     "culture": "Korean",
+     "given": {
+      "name": "Hong",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "given name (홍)"
+     },
+     "surname": {
+      "name": "Mangjul",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (망절)"
+     }
+    },
+    {
+     "name": "Mangjul Sik",
+     "culture": "Korean",
+     "given": {
+      "name": "Sik",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "Korean given name element (식)"
+     },
+     "surname": {
+      "name": "Mangjul",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (망절)"
+     }
+    },
+    {
+     "name": "Mangjul Jun-seo",
+     "culture": "Korean",
+     "given": {
+      "name": "Jun-seo",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "Korean male given name (준서)"
+     },
+     "surname": {
+      "name": "Mangjul",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (망절)"
+     }
+    },
+    {
+     "name": "Jeon Hae",
+     "culture": "Korean",
+     "given": {
+      "name": "Hae",
+      "kind": "given",
+      "culture": "Korean",
+      "meaning": "Korean given name element 해"
+     },
+     "surname": {
+      "name": "Jeon",
+      "kind": "surname",
+      "culture": "Korean",
+      "meaning": "Korean family name (전)"
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  },
+  {
+   "seed": 2,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "culture",
+     "term": "Inca road and relay networks",
+     "source": "world/cultures",
+     "path": [
+      "Andes",
+      "Inca road and relay networks"
+     ]
+    },
+    {
+     "facet": "fictional tradition",
+     "term": "a guild that adopts its apprentices as kin",
+     "source": "world/fictional_traditions",
+     "path": [
+      "invented",
+      "a guild that adopts its apprentices as kin"
+     ]
+    },
+    {
+     "facet": "social friction",
+     "term": "one congregation split over what counts as keeping the faith",
+     "source": "world/social_friction",
+     "path": [
+      "religion",
+      "one congregation split over what counts as keeping the faith"
+     ]
+    },
+    {
+     "facet": "polti",
+     "term": "The enigma",
+     "source": "plots/polti",
+     "path": [
+      "dramatic situation",
+      "The enigma"
+     ]
+    },
+    {
+     "facet": "conflict",
+     "term": "Better Late Than Never",
+     "source": "plots/big_list_of_rpg_plots_titles",
+     "path": [
+      "rpg_plot",
+      "Better Late Than Never"
+     ]
+    },
+    {
+     "facet": "motif",
+     "term": "Reversal of fortune",
+     "source": "world/thompson_motif_index",
+     "path": [
+      "L",
+      "Reversal of fortune"
+     ]
+    }
+   ],
+   "culture": "Armenian",
+   "names": [
+    {
+     "name": "Azniv Elbakyan",
+     "culture": "Armenian",
+     "given": {
+      "name": "Azniv",
+      "kind": "given",
+      "culture": "Armenian",
+      "gender": "F"
+     },
+     "surname": {
+      "name": "Elbakyan",
+      "kind": "surname",
+      "culture": "Armenian",
+      "meaning": "family name (Էլբակյան)"
+     }
+    },
+    {
+     "name": "Haykanush Elbakyan",
+     "culture": "Armenian",
+     "given": {
+      "name": "Haykanush",
+      "kind": "given",
+      "culture": "Armenian",
+      "gender": "F"
+     },
+     "surname": {
+      "name": "Elbakyan",
+      "kind": "surname",
+      "culture": "Armenian",
+      "meaning": "family name (Էլբակյան)"
+     }
+    },
+    {
+     "name": "Astghik Arutyunyan",
+     "culture": "Armenian",
+     "given": {
+      "name": "Astghik",
+      "kind": "given",
+      "culture": "Armenian",
+      "gender": "F"
+     },
+     "surname": {
+      "name": "Arutyunyan",
+      "kind": "surname",
+      "culture": "Armenian",
+      "meaning": "family name (Հարությունյանց)"
+     }
+    },
+    {
+     "name": "Arevik Elbakyan",
+     "culture": "Armenian",
+     "given": {
+      "name": "Arevik",
+      "kind": "given",
+      "culture": "Armenian"
+     },
+     "surname": {
+      "name": "Elbakyan",
+      "kind": "surname",
+      "culture": "Armenian",
+      "meaning": "family name (Էլբակյան)"
+     }
+    },
+    {
+     "name": "Garnik Madoyan",
+     "culture": "Armenian",
+     "given": {
+      "name": "Garnik",
+      "kind": "given",
+      "culture": "Armenian",
+      "gender": "M"
+     },
+     "surname": {
+      "name": "Madoyan",
+      "kind": "surname",
+      "culture": "Armenian"
+     }
+    },
+    {
+     "name": "Haykaz Azarian",
+     "culture": "Armenian",
+     "given": {
+      "name": "Haykaz",
+      "kind": "given",
+      "culture": "Armenian"
+     },
+     "surname": {
+      "name": "Azarian",
+      "kind": "surname",
+      "culture": "Armenian"
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  },
+  {
+   "seed": 3,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "tone",
+     "term": "wry",
+     "source": "story/tones",
+     "path": [
+      "tone",
+      "wry"
+     ]
+    },
+    {
+     "facet": "conflict",
+     "term": "Take Us To Memphis And Don't Slow Down",
+     "source": "plots/big_list_of_rpg_plots_titles",
+     "path": [
+      "rpg_plot",
+      "Take Us To Memphis And Don't Slow Down"
+     ]
+    }
+   ],
+   "culture": "Lithuanian",
+   "names": [
+    {
+     "name": "Gendrikas Balčiūnaitė",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Gendrikas",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Balčiūnaitė",
+      "kind": "surname",
+      "culture": "Lithuanian"
+     }
+    },
+    {
+     "name": "Gintė Rimkus",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Gintė",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Rimkus",
+      "kind": "surname",
+      "culture": "Lithuanian"
+     }
+    },
+    {
+     "name": "Alminas Jablonskis",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Alminas",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Jablonskis",
+      "kind": "surname",
+      "culture": "Latvian, Lithuanian"
+     }
+    },
+    {
+     "name": "Ginutis Dirgėla",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Ginutis",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Dirgėla",
+      "kind": "surname",
+      "culture": "Lithuanian"
+     }
+    },
+    {
+     "name": "Ringaudas Jablonskis",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Ringaudas",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Jablonskis",
+      "kind": "surname",
+      "culture": "Latvian, Lithuanian"
+     }
+    },
+    {
+     "name": "Vaidievutis Abromavičius",
+     "culture": "Lithuanian",
+     "given": {
+      "name": "Vaidievutis",
+      "kind": "given",
+      "culture": "Lithuanian"
+     },
+     "surname": {
+      "name": "Abromavičius",
+      "kind": "surname",
+      "culture": "Lithuanian"
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  },
+  {
+   "seed": 4,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "myth or folklore",
+     "term": "blood feuds in the Icelandic sagas",
+     "source": "world/myth_and_folklore",
+     "path": [
+      "Norse",
+      "blood feuds in the Icelandic sagas"
+     ]
+    },
+    {
+     "facet": "myth or folklore",
+     "term": "Greek gods bound by a vow on the Styx",
+     "source": "world/myth_and_folklore",
+     "path": [
+      "Greek",
+      "Greek gods bound by a vow on the Styx"
+     ]
+    }
+   ],
+   "culture": "Danish",
+   "names": [
+    {
+     "name": "Anton Johnsen",
+     "culture": "Danish",
+     "given": {
+      "name": "Anton",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "M",
+      "meaning": "given; from Latin | surname | given | etymology: Borrowed from and from other northern European languages. .; Short form of Antoni."
+     },
+     "surname": {
+      "name": "Johnsen",
+      "kind": "surname",
+      "culture": "Danish, German, Norwegian"
+     }
+    },
+    {
+     "name": "Antoinette Jacobsen",
+     "culture": "Danish",
+     "given": {
+      "name": "Antoinette",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "F",
+      "meaning": "given; from French | given; from English < French | given | etymology: From , feminine diminutive of Antoine, equivalent to Anthony.; Of origin."
+     },
+     "surname": {
+      "name": "Jacobsen",
+      "kind": "surname",
+      "culture": "Danish, German, Norwegian"
+     }
+    },
+    {
+     "name": "Aage Aabech",
+     "culture": "Danish",
+     "given": {
+      "name": "Aage",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "M",
+      "meaning": "given | etymology: From . Cognate with ."
+     },
+     "surname": {
+      "name": "Aabech",
+      "kind": "surname",
+      "culture": "Danish"
+     }
+    },
+    {
+     "name": "Ann Beckmann",
+     "culture": "Danish",
+     "given": {
+      "name": "Ann",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "F",
+      "meaning": "given; from Hebrew | surname; from Welsh | given | etymology: From chiefly in reference to the apocryphal mother of Mary mother of Jesus but appearing in the Vulgate in reference to , from in the New Testament, from , from חַנָּה. Occasion…"
+     },
+     "surname": {
+      "name": "Beckmann",
+      "kind": "surname",
+      "culture": "Danish, German",
+      "meaning": "family name (Beckmann)"
+     }
+    },
+    {
+     "name": "Annemarie Erlandsen",
+     "culture": "Danish",
+     "given": {
+      "name": "Annemarie",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "F",
+      "meaning": "given"
+     },
+     "surname": {
+      "name": "Erlandsen",
+      "kind": "surname",
+      "culture": "Danish, Norwegian"
+     }
+    },
+    {
+     "name": "Allan Mortensen",
+     "culture": "Danish",
+     "given": {
+      "name": "Allan",
+      "kind": "given",
+      "culture": "Danish",
+      "gender": "M",
+      "meaning": "given; from Celtic languages | surname; from given names | given; from English < Celtic languages | etymology: From en, Alan, probably of or origin.; From in the 19th century."
+     },
+     "surname": {
+      "name": "Mortensen",
+      "kind": "surname",
+      "culture": "Danish"
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  },
+  {
+   "seed": 5,
+   "mode": "original",
+   "facets": [
+    {
+     "facet": "motif",
+     "term": "Rewards and punishments",
+     "source": "world/thompson_motif_index",
+     "path": [
+      "Q",
+      "Rewards and punishments"
+     ]
+    },
+    {
+     "facet": "trope",
+     "term": "Disgusting Public Toilet",
+     "source": "tvtropes/tvtropes_index_edges",
+     "path": [
+      "Filthiness Tropes",
+      "Disgusting Public Toilet"
+     ]
+    },
+    {
+     "facet": "motif",
+     "term": "Tests",
+     "source": "world/thompson_motif_index",
+     "path": [
+      "H",
+      "Tests"
+     ]
+    }
+   ],
+   "culture": "Irish",
+   "names": [
+    {
+     "name": "Ciarán Lane",
+     "culture": "Irish",
+     "given": {
+      "name": "Ciarán",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "M",
+      "meaning": "given; from Old Irish | etymology: From , originally a byname from . Popularized by Irish saints dating back from the 5th century."
+     },
+     "surname": {
+      "name": "Lane",
+      "kind": "surname",
+      "culture": "English, French, Irish"
+     }
+    },
+    {
+     "name": "Bairbre O'Hagan",
+     "culture": "Irish",
+     "given": {
+      "name": "Bairbre",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "F",
+      "meaning": "given; from Ancient Greek; equivalent to Barbara | etymology: From (name of a legendary saint), feminine form of barbarus, from . Cognate with and ."
+     },
+     "surname": {
+      "name": "O'Hagan",
+      "kind": "surname",
+      "culture": "English, Irish"
+     }
+    },
+    {
+     "name": "Aodhán Ryan",
+     "culture": "Irish",
+     "given": {
+      "name": "Aodhán",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "M",
+      "meaning": "given; from Old Irish | etymology: From (whence also ). ."
+     },
+     "surname": {
+      "name": "Ryan",
+      "kind": "surname",
+      "culture": "English, Irish, Norwegian"
+     }
+    },
+    {
+     "name": "Aifric Lynch",
+     "culture": "Irish",
+     "given": {
+      "name": "Aifric",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "F",
+      "meaning": "given"
+     },
+     "surname": {
+      "name": "Lynch",
+      "kind": "surname",
+      "culture": "English, Irish"
+     }
+    },
+    {
+     "name": "Brandubh Conboy",
+     "culture": "Irish",
+     "given": {
+      "name": "Brandubh",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "M",
+      "meaning": "given; equivalent to Braniff"
+     },
+     "surname": {
+      "name": "Conboy",
+      "kind": "surname",
+      "culture": "Irish"
+     }
+    },
+    {
+     "name": "Bréanainn Lynch",
+     "culture": "Irish",
+     "given": {
+      "name": "Bréanainn",
+      "kind": "given",
+      "culture": "Irish",
+      "gender": "M",
+      "meaning": "given; from Old Irish; equivalent to Brendan | etymology: From , from , ultimately from , a diminutive of *brigantī. ."
+     },
+     "surname": {
+      "name": "Lynch",
+      "kind": "surname",
+      "culture": "English, Irish"
+     }
+    }
+   ],
+   "inspirations": [],
+   "premise": null
+  }
+ ],
+ "sample": {
+  "conflict": [
+   {
+    "term": "Fatal imprudence",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "Fatal imprudence"
+    ]
+   },
+   {
+    "term": "All sacrificed for a passion",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "All sacrificed for a passion"
+    ]
+   },
+   {
+    "term": "Clearing The Hex",
+    "source": "plots/big_list_of_rpg_plots_titles",
+    "path": [
+     "rpg_plot",
+     "Clearing The Hex"
+    ]
+   },
+   {
+    "term": "We're On The Outside Looking In",
+    "source": "plots/big_list_of_rpg_plots_titles",
+    "path": [
+     "rpg_plot",
+     "We're On The Outside Looking In"
+    ]
+   }
+  ],
+  "culture": [
+   {
+    "term": "Bronze Age",
+    "source": "nonfiction/wikidata/wikidata_historical_eras",
+    "path": [
+     "archaeological age",
+     "Holocene",
+     "Bronze Age"
+    ]
+   },
+   {
+    "term": "Hanseatic merchant towns",
+    "source": "world/cultures",
+    "path": [
+     "Baltic",
+     "Hanseatic merchant towns"
+    ]
+   },
+   {
+    "term": "the book trade in medieval Timbuktu",
+    "source": "world/cultures",
+    "path": [
+     "West Africa",
+     "the book trade in medieval Timbuktu"
+    ]
+   },
+   {
+    "term": "Inca road and relay networks",
+    "source": "world/cultures",
+    "path": [
+     "Andes",
+     "Inca road and relay networks"
+    ]
+   }
+  ],
+  "fictional tradition": [
+   {
+    "term": "a diaspora that sends the same set of wedding clothes from household to household",
+    "source": "world/fictional_traditions",
+    "path": [
+     "invented",
+     "a diaspora that sends the same set of wedding clothes from household to household"
+    ]
+   },
+   {
+    "term": "a guild that adopts its apprentices as kin",
+    "source": "world/fictional_traditions",
+    "path": [
+     "invented",
+     "a guild that adopts its apprentices as kin"
+    ]
+   },
+   {
+    "term": "a guild that adopts its apprentices as kin",
+    "source": "world/fictional_traditions",
+    "path": [
+     "invented",
+     "a guild that adopts its apprentices as kin"
+    ]
+   },
+   {
+    "term": "competing loyalties across public institutions in The Wire",
+    "source": "world/fictional_traditions",
+    "path": [
+     "fictional",
+     "competing loyalties across public institutions in The Wire"
+    ]
+   }
+  ],
+  "genre": [
+   {
+    "term": "Post Apocalyptic",
+    "source": "royalroad/royalroad_tags_hf2025",
+    "path": [
+     "tag",
+     "Post Apocalyptic"
+    ]
+   },
+   {
+    "term": "fiction",
+    "source": "goodreads/goodreads_genres_ucsd2017",
+    "path": [
+     "ucsd_fuzzy_genre",
+     "fiction"
+    ]
+   },
+   {
+    "term": "Supernatural",
+    "source": "royalroad/royalroad_tags_hf2025",
+    "path": [
+     "tag",
+     "Supernatural"
+    ]
+   },
+   {
+    "term": "Mystery",
+    "source": "novelupdates/novelupdates_tags_genres",
+    "path": [
+     "genre",
+     "Mystery"
+    ]
+   }
+  ],
+  "motif": [
+   {
+    "term": "Traits of character",
+    "source": "world/thompson_motif_index",
+    "path": [
+     "W",
+     "Traits of character"
+    ]
+   },
+   {
+    "term": "Deceptions",
+    "source": "world/thompson_motif_index",
+    "path": [
+     "K",
+     "Deceptions"
+    ]
+   },
+   {
+    "term": "Captives and fugitives",
+    "source": "world/thompson_motif_index",
+    "path": [
+     "R",
+     "Captives and fugitives"
+    ]
+   },
+   {
+    "term": "The nature of life",
+    "source": "world/thompson_motif_index",
+    "path": [
+     "U",
+     "The nature of life"
+    ]
+   }
+  ],
+  "myth or folklore": [
+   {
+    "term": "Otherworld journeys in the immrama",
+    "source": "world/myth_and_folklore",
+    "path": [
+     "Irish",
+     "Otherworld journeys in the immrama"
+    ]
+   },
+   {
+    "term": "Otherworld journeys in the immrama",
+    "source": "world/myth_and_folklore",
+    "path": [
+     "Irish",
+     "Otherworld journeys in the immrama"
+    ]
+   },
+   {
+    "term": "the bargains of the Mabinogion",
+    "source": "world/myth_and_folklore",
+    "path": [
+     "Welsh",
+     "the bargains of the Mabinogion"
+    ]
+   },
+   {
+    "term": "blood feuds in the Icelandic sagas",
+    "source": "world/myth_and_folklore",
+    "path": [
+     "Norse",
+     "blood feuds in the Icelandic sagas"
+    ]
+   }
+  ],
+  "polti": [
+   {
+    "term": "Adultery",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "Adultery"
+    ]
+   },
+   {
+    "term": "Disaster",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "Disaster"
+    ]
+   },
+   {
+    "term": "All sacrificed for a passion",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "All sacrificed for a passion"
+    ]
+   },
+   {
+    "term": "Vengeance taken for kindred upon kindred",
+    "source": "plots/polti",
+    "path": [
+     "dramatic situation",
+     "Vengeance taken for kindred upon kindred"
+    ]
+   }
+  ],
+  "social friction": [
+   {
+    "term": "the same job done for a union wage and for a subcontractor",
+    "source": "world/social_friction",
+    "path": [
+     "labor relation",
+     "the same job done for a union wage and for a subcontractor"
+    ]
+   },
+   {
+    "term": "the gap between what is fair and what keeps everyone fed",
+    "source": "world/social_friction",
+    "path": [
+     "moral culture",
+     "the gap between what is fair and what keeps everyone fed"
+    ]
+   },
+   {
+    "term": "middle-class pride on an income that no longer covers rent",
+    "source": "world/social_friction",
+    "path": [
+     "subjective class",
+     "middle-class pride on an income that no longer covers rent"
+    ]
+   },
+   {
+    "term": "new money and an old working-class allegiance",
+    "source": "world/social_friction",
+    "path": [
+     "subjective class",
+     "new money and an old working-class allegiance"
+    ]
+   }
+  ],
+  "social_friction": [
+   {
+    "term": "a bank with a better reputation than the town council",
+    "source": "world/social_friction",
+    "path": [
+     "trust",
+     "a bank with a better reputation than the town council"
+    ]
+   },
+   {
+    "term": "a bank with a better reputation than the town council",
+    "source": "world/social_friction",
+    "path": [
+     "trust",
+     "a bank with a better reputation than the town council"
+    ]
+   },
+   {
+    "term": "three generations negotiating who gets the one spare room",
+    "source": "world/social_friction",
+    "path": [
+     "household",
+     "three generations negotiating who gets the one spare room"
+    ]
+   },
+   {
+    "term": "middle-class pride on an income that no longer covers rent",
+    "source": "world/social_friction",
+    "path": [
+     "subjective class",
+     "middle-class pride on an income that no longer covers rent"
+    ]
+   }
+  ],
+  "tone": [
+   {
+    "term": "tender",
+    "source": "story/tones",
+    "path": [
+     "tone",
+     "tender"
+    ]
+   },
+   {
+    "term": "brisk",
+    "source": "story/tones",
+    "path": [
+     "tone",
+     "brisk"
+    ]
+   },
+   {
+    "term": "elegiac",
+    "source": "story/tones",
+    "path": [
+     "tone",
+     "elegiac"
+    ]
+   },
+   {
+    "term": "tender",
+    "source": "story/tones",
+    "path": [
+     "tone",
+     "tender"
+    ]
+   }
+  ],
+  "trope": [
+   {
+    "term": "Mistaken Nationality",
+    "source": "tvtropes/tvtropes_index_edges",
+    "path": [
+     "Prejudice Tropes",
+     "Mistaken Nationality"
+    ]
+   },
+   {
+    "term": "Jerk Jock",
+    "source": "tvtropes/tvtropes_index_edges",
+    "path": [
+     "High School Tropes",
+     "Jerk Jock"
+    ]
+   },
+   {
+    "term": "Rebellion",
+    "source": "novelupdates/novelupdates_tags_genres",
+    "path": [
+     "tag",
+     "Rebellion"
+    ]
+   },
+   {
+    "term": "Conscience Makes You Go Back",
+    "source": "tvtropes/tvtropes_index_edges",
+    "path": [
+     "Responsibility Tropes",
+     "Conscience Makes You Go Back"
+    ]
+   }
+  ],
+  "world detail": [
+   {
+    "term": "Vapor recovery",
+    "source": "nonfiction/wikidata/wikidata_crafts_materials",
+    "path": [
+     "industrial process",
+     "Vapor recovery"
+    ]
+   },
+   {
+    "term": "neo-Ottomanism",
+    "source": "nonfiction/wikidata/wikidata_governance_systems",
+    "path": [
+     "political ideology",
+     "conservatism in Turkey",
+     "neo-Ottomanism"
+    ]
+   },
+   {
+    "term": "politics of Jordan",
+    "source": "nonfiction/wikidata/wikidata_governance_systems",
+    "path": [
+     "political system",
+     "politics of Jordan"
+    ]
+   },
+   {
+    "term": "politics of Brunei",
+    "source": "nonfiction/wikidata/wikidata_governance_systems",
+    "path": [
+     "political system",
+     "politics of Brunei"
+    ]
+   }
+  ]
+ },
+ "draws": [
+  [
+   "a",
+   "pressure: unexpected scrutiny; tension: loyalty versus candor; dynamic: uneasy allies; complication: an interruption changes who is present; dramatic situation: Discovery of the dishonor of a loved one; plot hook: I Beg Your Pardon?; genre or form: Mystery and miracle plays"
+  ],
+  [
+   "b",
+   "pressure: a closing window; tension: loyalty versus candor; dynamic: a witness who needs protection; complication: an interruption changes who is present; dramatic situation: All sacrificed for a passion; plot hook: Elementary, My Dear Watson; genre or form: Religious comics"
+  ],
+  [
+   "a",
+   "pressure: unexpected scrutiny; tension: loyalty versus candor; dynamic: someone in another's debt; complication: a small choice has an offstage cost; dramatic situation: Rivalry of kinsmen; plot hook: Don't Eat The Purple Ones; genre or form: Epic television programs"
+  ],
+  [
+   "b",
+   "pressure: a missing resource; tension: pride versus need; dynamic: a witness who needs protection; complication: a small choice has an offstage cost; dramatic situation: Fatal imprudence; plot hook: Hidden Base; genre or form: Bisexual drama"
+  ]
+ ]
+}
