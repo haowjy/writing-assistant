@@ -36,7 +36,7 @@ def build_fiction(source):
         rows = tvtropes(path, vocab_file, labels)
     receipt = Receipt(source=source, url=url, revision=revision, licence=licence, attribution=attribution,
                       fetched_at=datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
-                      files=files, importer=importer(), private=True,
+                      files=files, importer=importer(), private=True, schema_version="2",
                       purpose={"local": True, "eval": True, "train": True, "release": False},
                       notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
     publish(out, receipt, rows, labels)

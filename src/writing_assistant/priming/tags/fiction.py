@@ -17,19 +17,25 @@ from .matrix import Work
 AO3_TYPES = {"Rating", "ArchiveWarning", "Category", "Freeform"}
 AO3_FREEFORMS_FOR_GROUP = 5
 GOODREADS_ADMIN = re.compile(
-    r"(?:to[- ]read|currently[- ]reading|already[- ]read|want[- ]to[- ]read|read|owned|own|not[- ]owned|"
-    r"books?[- ]i[- ]own|dnf|did[- ]not[- ]finish|wishlist|wish[- ]list|tbr|borrowed|library|"
-    r"kindle|ebooks?|e[- ]books?|audiobooks?|physical|paperbacks?|hardcovers?|default|"
-    r"(?:read|reading|books)[- ]\d{4}|\d{4}(?:[- ](?:read|reading|books))?)"
+    r"(?:to[- ](?:read|buy)|want[- ]to[- ]read|currently[- ]reading)(?:[- ].*)?|"
+    r"(?:already[- ]read|read|reread|re[- ]read|owned|own|not[- ]owned|i[- ]own|own[- ]it|"
+    r"my[- ]books|my[- ]library|home[- ]library|have|books?|(?:owned|library)[- ]books?|"
+    r"books?[- ]i[- ]own|dnf|did[- ]not[- ]finish|abandoned|unfinished|finished|unread|"
+    r"wishlist|wish[- ]list|maybe|tbr|borrowed|library|reviewed|favorites?|favourites?|"
+    r"arc|arcs|first[- ]reads|calibre|nook|audible|kindle(?:[- ]books?)?|"
+    r"(?:e[- ]?|audio[- ]?)books?|audio|physical|paperbacks?|hardcovers?|default)|"
+    r"(?:read|reads|reading|books)(?:[- ]in)?[- ]\d{4}|\d{4}(?:[- ](?:read|reads|reading|books))?|"
+    r"[1-5][- ]stars?"
 )
 TV_MEDIA = frozenset("""
-Anime ComicBook ComicStrip Fanfic Film Franchise LightNovel Literature Manga Music Mythology
+Anime ComicBook ComicStrip Fanfic Film Franchise LightNovel Literature Manga Manhua Manhwa Music Mythology
 NewMedia OralTradition Pinball Podcast ProfessionalWrestling Radio Ride Series TabletopGame
 Theatre Toys VideoGame VisualNovel WebAnimation Webcomic WebOriginal Website WesternAnimation
 """.split())
 TV_PATH = "/pmwiki/pmwiki.php/"
 TV_ARTICLE = re.compile(r'id="main-article".*?</article>', re.S)
 TV_MAIN_LINK = re.compile(r"""href=["']/pmwiki/pmwiki\.php/(Main/[A-Za-z0-9_]+)["']""")
+TV_META_TITLE = re.compile(r"(?:.+ Media|.+ of the \d{4}s(?: – Franchises)?)")
 TV_CANON = re.compile(r'<link rel="canonical" href="https://tvtropes\.org/pmwiki/pmwiki\.php/([^"]+)"')
 
 
@@ -41,7 +47,7 @@ def zip_csv(archive, member):
 
 def ao3(path, digest, labels):
     with ZipFile(path) as archive:
-        aliases, freeforms = {}, set()
+        aliases, types, metadata_types = {}, {}, {"Rating", "ArchiveWarning", "Category"}
         with zip_csv(archive, "tags-20210226.csv") as tags:
             for row in tags:
                 if row["type"] not in AO3_TYPES or normalize(row["name"]) == "redacted":
@@ -49,8 +55,7 @@ def ao3(path, digest, labels):
                 tag = row["id"]
                 if row["canonical"] == "true":
                     labels[tag] = row["name"]
-                    if row["type"] == "Freeform":
-                        freeforms.add(tag)
+                    types[tag] = row["type"]
                 elif row["merger_id"]:
                     aliases[tag] = row["merger_id"]
         aliases = {tag: canon for tag, canon in aliases.items() if canon in labels}
@@ -60,10 +65,13 @@ def ao3(path, digest, labels):
                 work_id = f"{digest}:{n}"
                 tags = {aliases[t] for t in row["tags"].split("+") if t in aliases}
                 group = f"ao3:{work_id}"
-                if len(tags & freeforms) >= AO3_FREEFORMS_FOR_GROUP:
+                freeforms = [tag for tag in tags if types[tag] == "Freeform"]
+                if len(freeforms) >= AO3_FREEFORMS_FOR_GROUP:
                     signature = [row[k] for k in ("creation date", "language", "word_count", "restricted")]
                     group = "ao3:signature:" + sha256(json.dumps([signature, sorted(tags)]))
-                yield Work(work_id, group, list(tags))
+                metadata = {typ: sorted(labels[tag] for tag in tags if types[tag] == typ)
+                            for typ in sorted(metadata_types)}
+                yield Work(work_id, group, freeforms, metadata=metadata)
 
 
 def _books(path):
@@ -129,7 +137,7 @@ def tvtropes(path, vocab_file, labels):
     with vocab_file.open(newline="", encoding="utf-8") as f:
         for tag in csv.DictReader(f):
             canon = tag["source_id"]
-            if tag["type"] == "index":
+            if tag["type"] == "index" or TV_META_TITLE.fullmatch(tag["term"]):
                 continue
             labels[canon] = tag["term"]
             alias.update({a: canon for a in tag["alias_ids"].split(" | ") if a})

@@ -21,6 +21,7 @@ class Work(NamedTuple):
     group: str
     tags: list[str]
     votes: dict[str, int] | None = None
+    metadata: dict[str, list[str]] | None = None
 
 
 def file_stamp(path: Path) -> dict:
@@ -116,8 +117,10 @@ def _write_shard(out, i, batch):
                 continue
             tags = sorted(set(work.tags))
             if not tags:
-                counts["skipped:no_tags"] += 1
-                continue
+                if work.metadata is None or not any(work.metadata.values()):
+                    counts["skipped:no_tags"] += 1
+                    continue
+                counts["metadata_only"] += 1
             split = split_by_edges(work.group, TAG_EDGES)
             counts["accepted"] += 1
             counts[split] += 1
@@ -128,6 +131,8 @@ def _write_shard(out, i, batch):
                       "tag_sha256": sha256(json.dumps(tags))}
             if work.votes is not None:
                 record["votes"] = work.votes
+            if work.metadata is not None:
+                record["archive_metadata"] = work.metadata
             writers[split].write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
     for path in shards.values():
         if counts["input"]:

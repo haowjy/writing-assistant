@@ -24,6 +24,8 @@ def _sample(path):
     selected = {}
     largest = []
     for row in read_rows(path, "train"):
+        if not row["tags"]:
+            continue
         group = row["group"]
         if group in selected:
             selected[group].update(row["tags"])

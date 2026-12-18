@@ -16,6 +16,10 @@ MAX_GROUPS = 5_000
 
 def evaluate(matrix, predictors):
     vocabulary = json.loads((matrix / "train/vocab.json").read_text())
+    labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
+
+    def describe(tags):
+        return [{"id": tag, "name": labels[tag]["term"]} for tag in tags]
     trial = {}
     for row in read_rows(matrix, "loop-dev"):
         if len(row["tags"]) < 2:
@@ -37,17 +41,19 @@ def evaluate(matrix, predictors):
         for cohort, targets in masked.items():
             totals[cohort] += len(targets)
         visible = tuple(sorted(order[n:]))
-        example = {"group": group, "visible": visible, "masked": order[:n], "top10": {}}
+        example = None
+        if len(examples) < 3:
+            example = {"group": group, "visible": describe(visible), "masked": describe(order[:n]), "top10": {}}
         for name, predict in predictors.items():
             ranking = list(predict(visible, max(K)))
             if len(set(ranking)) != len(ranking) or set(visible).intersection(ranking):
                 raise ValueError(f"{name} returned duplicate or visible tags")
-            if len(examples) < 3:
-                example["top10"][name] = ranking[:10]
+            if example is not None:
+                example["top10"][name] = describe(ranking[:10])
             for k in K:
                 for cohort, targets in masked.items():
                     hits[name][cohort][k] += len(targets.intersection(ranking[:k]))
-        if len(examples) < 3:
+        if example is not None:
             examples.append(example)
     return {
         "protocol": VERSION,
