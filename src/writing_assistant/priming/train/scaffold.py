@@ -67,7 +67,12 @@ def _load(run: Run):
     four_bit = run.load_in_4bit
     if four_bit is None:
         four_bit = _weight_bytes(repo, rev) > 0.4 * torch.cuda.get_device_properties(0).total_memory
-    model, tok = FastLanguageModel.from_pretrained(repo, revision=rev or None, max_seq_length=run.max_seq_length,
+    # A local snapshot path, not the repo name: Unsloth swaps a Hub name for its own
+    # `unsloth/...` re-upload, which is neither the pinned revision nor in the cache.
+    from huggingface_hub import snapshot_download
+
+    path = snapshot_download(repo, revision=rev or None)
+    model, tok = FastLanguageModel.from_pretrained(path, max_seq_length=run.max_seq_length,
                                                    load_in_4bit=four_bit, dtype=None)
     model = FastLanguageModel.get_peft_model(
         model, r=run.lora_r, lora_alpha=run.lora_alpha, random_state=run.seed,
