@@ -40,6 +40,8 @@ def build_fiction(source):
                       purpose={"local": True, "eval": True, "train": True, "release": False},
                       notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
     publish(out, receipt, rows, labels)
+    if source == "tvtropes":
+        (out / "checkpoints/trope-rows.jsonl.gz").unlink(missing_ok=True)
 
 
 def main():
