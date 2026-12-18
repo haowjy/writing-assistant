@@ -83,3 +83,46 @@ first three selected groups (IDs and names). Closed-vocabulary baselines cannot 
 labels; their recall is zero if the cohort is nonempty. No branch-holdout or
 cross-source transfer inference follows from these results. Pin the evaluator
 from outside the loop.
+
+## CPU tag-set JEPA experiment
+
+Run with the harness's locked `train` extra (the same PyTorch install); this experiment
+does not require CUDA. From a checkout with that extra installed:
+
+```sh
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa ifdb --run jepa-v1 --seed 17
+```
+
+Repeat for seeds 17 and 29 and sources `ifdb`, `tvtropes`, `ao3`, `goodreads` and
+`wikidata`. When the harness packaging change is not yet in the checkout, run the
+same module with its virtualenv's Python and `PYTHONPATH=src`.
+
+The fitter reads the train shards on the loop surface; the frozen evaluator alone
+uses loop-dev rows. Both arms use the same hash sample of at most 20,000 train work
+groups and cap the group union at 32 tags. Like item2vec, JEPA fits tags with support
+at least two in that sample; groups with fewer than two such tags give no training
+example. Conditional co-occurrence can also rank sampled singleton tags.
+
+This is a set adaptation of T-JEPA, not a reproduction of its tabular Transformer.
+A mean-pooled 32-dimensional tag encoder with a 64-wide MLP predictor is the smallest
+order-invariant model for a CPU trial. Each epoch randomly holds out one third of
+each set (at least one tag), and the predictor regresses the mean of those teachers'
+tag vectors. The teacher is an EMA of the online tag table and sees only the masked
+subset; the target IDs are not supplied to the predictor. Held-out singleton vectors
+are consequently in the same space as the predicted set means. The VICReg
+variance and covariance terms operate on uniform samples from the online table so
+they guard the space used at retrieval without letting frequent labels dominate the
+regularizer. Retrieval is by cosine similarity to individual teacher tag vectors
+with no popularity prior. If no visible tags were fitted, the ranking is empty.
+
+Each source caches the train sample under `CP/tracks/t2/jepa/<run>/<source>/`;
+`seed-<seed>/` holds the atomic epoch checkpoint, config, build log,
+`loop-dev.json` (recalls and three worked examples), and `blend.json`. Rerun the
+same command to continue from the last completed epoch. Changing the inputs,
+code or config requires a new run name; completed results are not rewritten.
+The blend probe compares the same 20 pairs in both models' train-only vocabularies.
+Endpoints are among the 500 most supported fitted tags, with cosine in the bottom
+quartile of endpoint-pair cosines in both spaces. It ranks the five nearest other
+tags to the midpoint of unit endpoint vectors in the EMA and item2vec input
+embedding spaces. This is a qualitative probe, not a test of primer quality.

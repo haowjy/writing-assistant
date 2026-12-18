@@ -19,7 +19,7 @@ EPOCHS = 5
 MIN_COUNT = 2
 
 
-def _sample(path):
+def sample_train_groups(path):
     # Maintain a bottom-k hash sample of groups, unioning edition tags. The acceptance
     # threshold only decreases, so every finally selected group has all its rows.
     selected = {}
@@ -43,6 +43,18 @@ def _sample(path):
         sorted(sorted(tags, key=lambda t: sha256(f"track2-fit-v0:{group}:{t}"))[:MAX_TAGS])
         for group, tags in sorted(selected.items())
     ]
+
+
+def top_indices(scores, excluded, k):
+    scores[excluded] = -np.inf
+    n = min(k, len(scores) - len(excluded))
+    if n <= 0:
+        return []
+    # Equal scores resolve by input order, including at the cutoff.
+    cutoff = np.partition(scores, -n)[-n]
+    above = np.flatnonzero(scores > cutoff)
+    ties = np.flatnonzero(scores == cutoff)[:n - len(above)]
+    return sorted(np.concatenate((above, ties)), key=lambda i: (-scores[i], i))
 
 
 def _cooccurrence(works, index):
@@ -120,7 +132,7 @@ def _fit_and_score(path, out):
             support, offsets, cols, counts, center, context = (arrays[k] for k in (
                 "support", "offsets", "cols", "counts", "center", "context"))
     else:
-        works = _sample(path)
+        works = sample_train_groups(path)
         if not works:
             raise ValueError(f"no train works: {source}")
         support_counts = Counter(t for tags in works for t in tags)
@@ -145,16 +157,7 @@ def _fit_and_score(path, out):
     smoothed /= smoothed.sum()
 
     def top(score, observed, k):
-        score[observed] = -np.inf
-        # Resolve equal scores by train popularity then canonical ID, including at the cutoff.
-        n = min(len(ids) - len(observed), k)
-        if n <= 0:
-            return []
-        cutoff = np.partition(score, -n)[-n]
-        high = np.flatnonzero(score > cutoff)
-        ties = np.flatnonzero(score == cutoff)[:n - len(high)]
-        selected = sorted(np.concatenate((high, ties)), key=lambda i: (-score[i], i))
-        return [ids[i] for i in selected]
+        return [ids[i] for i in top_indices(score, observed, k)]
 
     def observed_ids(visible):
         return [index[t] for t in visible if t in index]
