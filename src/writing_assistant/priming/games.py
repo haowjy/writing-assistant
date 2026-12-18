@@ -105,7 +105,15 @@ def _qid(iri: str) -> str:
     return iri.rsplit("/", 1)[-1]
 
 
+_last_query = 0.0
+WDQS_GAP = 62  # seconds between queries: during the Dec 2026 outage WDQS allows one a minute
+               # and answers an early one with a 1000 s Retry-After
+
+
 def _sparql(query: str) -> list[dict[str, str]]:
+    global _last_query
+    time.sleep(max(0.0, _last_query + WDQS_GAP - time.monotonic()))
+    _last_query = time.monotonic()
     body = _get(f"{WDQS}?{urllib.parse.urlencode({'query': query})}", "application/sparql-results+json")
     return [{k: v["value"] for k, v in b.items()} for b in json.loads(body)["results"]["bindings"]]
 

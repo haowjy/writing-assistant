@@ -161,8 +161,6 @@ def _scholarly(name: str, skipped: Counter) -> list[Term]:
         for label in (s.strip() for s in r.get("parent", "").split(" | ")):
             if label and len(ids := by_label.get(label, ())) == 1 and (p := next(iter(ids))) not in parents and p != tid:
                 parents.append(p)
-        if len(path) > 1 and not parents:
-            skipped[f"{source}:parent is a heading with no row (term kept)"] += 1
         gloss = r.get("description", "").strip()
         if name == "periodo":
             gloss = "; ".join(x for x in (r["spatial"].strip(), "-".join(y for y in (r["start"], r["stop"]) if y)) if x)
@@ -250,7 +248,7 @@ def build(log) -> dict:
     (REG / "coverage.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
     (REG / "coverage.md").write_text(_coverage_md(report))
     for src, c in report["sources"].items():
-        log(f"{src}: {c['terms']} terms, {c['branches']} branches, {c['edges']} edges"
+        log(f"{src}: {c['terms']} terms, {c['branches']} branches, {c['edges']} edges, {c['roots']} roots"
             + "".join(f", skipped {n} ({r})" for r, n in c["skipped"].items()))
     log(f"preflight repaired strict: {'pass' if not report['preflight']['repaired'] else report['preflight']['repaired']}")
     return report
@@ -289,13 +287,14 @@ def coverage(terms: list[Term], skipped: Counter) -> dict:
     arm: the sources it reads and their terms. Preflight: what a strict arm would refuse."""
     sources: dict[str, dict] = {}
     for x in terms:
-        c = sources.setdefault(x.source, {"terms": 0, "branches": set(), "edges": 0, "skipped": {}})
+        c = sources.setdefault(x.source, {"terms": 0, "branches": set(), "edges": 0, "roots": 0, "skipped": {}})
         c["terms"] += 1
         c["branches"].add(x.path[0])
         c["edges"] += len(x.parent_ids)
+        c["roots"] += not x.parent_ids  # includes terms whose parent is a heading with no row
     for key, n in skipped.items():
         src, reason = key.split(":", 1)
-        sources.setdefault(src, {"terms": 0, "branches": set(), "edges": 0, "skipped": {}})["skipped"][reason] = n
+        sources.setdefault(src, {"terms": 0, "branches": set(), "edges": 0, "roots": 0, "skipped": {}})["skipped"][reason] = n
     for c in sources.values():
         c["branches"] = len(c["branches"])
     facets = {}
@@ -313,8 +312,10 @@ def _coverage_md(r: dict) -> str:
              f"{r['terms']} terms. Preflight, repaired arm strict: "
              + ("pass" if not r["preflight"]["repaired"] else "FAIL: " + "; ".join(r["preflight"]["repaired"])),
              "", "Old arm strict would refuse: " + ("; ".join(r["preflight"]["old"]) or "nothing"), "",
-             "## Sources", "", "| Source | Terms | Branches | Edges | Skipped |", "|---|---:|---:|---:|---|"]
-    lines += [f"| {s} | {c['terms']} | {c['branches']} | {c['edges']} | "
+             "## Sources", "", "Roots: terms with no parent id (a tree's top, or a parent that is a heading with no",
+             "row of its own, as in Thompson's ranges and PeriodO's authorities).", "",
+             "| Source | Terms | Branches | Edges | Roots | Skipped |", "|---|---:|---:|---:|---:|---|"]
+    lines += [f"| {s} | {c['terms']} | {c['branches']} | {c['edges']} | {c['roots']} | "
               + "; ".join(f"{k}: {v}" for k, v in c["skipped"].items()) + " |" for s, c in r["sources"].items()]
     lines += ["", "## Sampler facets (repaired arm)", "", "| Facet | Source | Terms | Branches |", "|---|---|---:|---:|"]
     lines += [f"| {f} | {s} | {c['terms']} | {c['branches']} |" for f, ss in r["facets"].items() for s, c in ss.items()]

@@ -357,13 +357,15 @@ def registry() -> dict[str, tuple[TermPath, ...]]:
 def paths(key: str, arm: Arm = OLD) -> tuple[TermPath, ...]:
     """Sorted distinct paths of a source, or its fallback when the file is absent.
 
-    The repaired arm reads `key` from the registry; a strict arm raises `MissingSource` where
-    another would fall back (or, repaired, find nothing).
+    The repaired arm reads `key` from the registry and, lenient, falls back to the old arm's
+    paths; a strict arm raises `MissingSource` wherever another would fall back.
     """
     if arm.repaired:
-        if not (found := registry().get(key, ())) and arm.strict:
+        if found := registry().get(key, ()):
+            return found
+        if arm.strict:
             raise MissingSource(f"{key}: no terms in {REGISTRY}")
-        return found
+        return paths(key)
     source = SOURCES.get(key) or Source(f"{key}.csv")
     file = ROOT / source.path
     if not file.is_file():
@@ -397,8 +399,8 @@ def _branches(key: str, keep: tuple[str, ...] | None, arm: Arm = OLD) -> dict[st
 def entries(pool: _Pool, arm: Arm = OLD) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
     """The (source, branches) a pool reads in an arm; the old arm reads the pool as written.
 
-    A lenient repaired arm keeps an old entry whose repair found nothing; it then reads the
-    registry under the old key, which holds every old source that has a file.
+    A lenient repaired arm keeps an old entry whose repair found nothing, and `paths` then
+    gives it the old arm's terms.
     """
     if not arm.repaired:
         return pool
