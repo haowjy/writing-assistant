@@ -87,7 +87,7 @@ class FakeLLM:
             raise AssertionError(f"FakeLLM ran out of scripted replies for {endpoint!r}")
         return queue.pop(0)
 
-    async def chat(self, messages, tools=None, *, endpoint, temperature, max_tokens, seed=None) -> CallRecord:
+    async def chat(self, messages, tools=None, *, endpoint, temperature, max_tokens, seed=None, params=None) -> CallRecord:
         return self.replies_for_model(messages, tools, endpoint, {"temperature": temperature, "max_tokens": max_tokens})
 
     def replies_for_model(self, messages, tools, endpoint, settings) -> CallRecord:
