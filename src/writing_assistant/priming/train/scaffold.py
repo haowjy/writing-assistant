@@ -49,6 +49,7 @@ class Run(BaseModel):
     max_completion_length: int = 1024
     temperature: float = 1.0
     beta: float = 0.0
+    thinking: bool = False  # Qwen3's template thinks by default: a short completion budget never ends
     # DPO
     dpo_beta: float = 0.1
     report_to: str = "none"
@@ -125,7 +126,8 @@ def _trainer(run: Run, model, tok, data, batch: int):
                "gradient_accumulation_steps": max(1, run.effective_batch // gen)}
     return trl.GRPOTrainer(model=model, processing_class=tok, train_dataset=data, reward_funcs=_rewards(run.rewards),
                            args=trl.GRPOConfig(num_generations=run.num_generations, temperature=run.temperature,
-                                               max_completion_length=run.max_completion_length, beta=run.beta, **common))
+                                               max_completion_length=run.max_completion_length, beta=run.beta,
+                                               chat_template_kwargs={"enable_thinking": run.thinking}, **common))
 
 
 def train(run: Run) -> dict[str, Any]:
