@@ -1,8 +1,7 @@
-from collections import Counter, defaultdict
+from collections import Counter
 import heapq
 from itertools import combinations
 import json
-from math import log as ln
 
 import numpy as np
 
@@ -14,6 +13,9 @@ FIT_GROUPS = 20_000
 MAX_TAGS = 32
 SEED = 20261218
 EMBED = 32
+ALPHA = 0.75
+EPOCHS = 5
+MIN_COUNT = 2
 
 
 def _sample(path):
@@ -40,14 +42,16 @@ def _sample(path):
     ]
 
 
-def _pmi(works, counts):
-    pairs = Counter(pair for tags in works for pair in combinations(tags, 2))
-    neighbours = defaultdict(dict)
-    for (a, b), n in pairs.items():
-        score = ln(n * len(works) / (counts[a] * counts[b]))
-        if score > 0:
-            neighbours[a][b] = neighbours[b][a] = score
-    return neighbours
+def _cooccurrence(works, index):
+    pairs = Counter(tuple(sorted(pair)) for tags in works for pair in combinations((index[t] for t in tags), 2))
+    left = np.fromiter((p[0] for p in pairs), dtype=np.int32, count=len(pairs))
+    right = np.fromiter((p[1] for p in pairs), dtype=np.int32, count=len(pairs))
+    row = np.concatenate((left, right))
+    col = np.concatenate((right, left))
+    values = np.tile(np.fromiter(pairs.values(), dtype=np.float32), 2)
+    order = np.argsort(row, kind="stable")
+    offsets = np.concatenate(([0], np.cumsum(np.bincount(row, minlength=len(index)))))
+    return offsets, col[order], values[order]
 
 
 def _item2vec(works, weights):
@@ -57,7 +61,7 @@ def _item2vec(works, weights):
     context = np.zeros_like(target)
     weights = weights.astype(np.float64) ** 0.75
     cdf = np.cumsum(weights) / weights.sum()
-    for epoch in range(3):
+    for epoch in range(EPOCHS):
         pairs = []
         for i in rng.permutation(len(works)):
             tags = works[i]
@@ -78,9 +82,7 @@ def _item2vec(works, weights):
             err[:, 1:] *= negatives != y[:, None]
             np.add.at(target, x, lr * np.einsum("bk,bkd->bd", err, b))
             np.add.at(context, outputs, lr * err[:, :, None] * a[:, None, :])
-    embeddings = target + context
-    norm = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    return embeddings / np.maximum(norm, 1e-8)
+    return target, context
 
 
 def baseline(source):
@@ -90,59 +92,87 @@ def baseline(source):
     receipt = json.loads((path / "receipt.json").read_text())
     if not receipt["purpose"].get("train") or not receipt["purpose"].get("eval"):
         raise ValueError(f"{source} is not enabled for both fit and evaluation")
-    out = path / "baseline"
+    out = path / "baseline-v1"
     out.mkdir(exist_ok=True)
     model = out / "fit.json"
+    matrix_stamp = file_stamp(path / "receipt.json")
     if model.exists():
         fit = json.loads(model.read_text())
-        if fit["matrix"] != file_stamp(path / "receipt.json"):
+        if fit["matrix"] != matrix_stamp:
             raise ValueError(f"matrix changed: {path}")
         ids = fit["tags"]
-        neighbours = {tag: coeff for tag, coeff in fit["pmi"].items()}
-        vectors = np.load(out / "item2vec.npy")
+        with np.load(out / "models.npz") as arrays:
+            support, offsets, cols, counts, center, context = (arrays[k] for k in (
+                "support", "offsets", "cols", "counts", "center", "context"))
     else:
         works = _sample(path)
         if not works:
             raise ValueError(f"no train works: {source}")
-        counts = Counter(t for tags in works for t in tags)
-        ids = sorted(counts, key=lambda t: (-counts[t], t))
-        neighbours = _pmi(works, counts)
+        support_counts = Counter(t for tags in works for t in tags)
+        ids = sorted(support_counts, key=lambda t: (-support_counts[t], t))
         index = {tag: i for i, tag in enumerate(ids)}
-        vectors = _item2vec([[index[t] for t in tags] for tags in works], np.array([counts[t] for t in ids]))
-        with (out / "item2vec.tmp").open("wb") as f:
-            np.save(f, vectors)
-        (out / "item2vec.tmp").replace(out / "item2vec.npy")
-        fit = {"matrix": file_stamp(path / "receipt.json"), "importer": importer(),
-               "train_groups": len(works), "train_tags": len(ids), "seed": SEED,
-               "tags": ids, "pmi": neighbours}
+        support = np.array([support_counts[t] for t in ids], dtype=np.int32)
+        offsets, cols, counts = _cooccurrence(works, index)
+        n_model = np.count_nonzero(support >= MIN_COUNT)
+        center, context = _item2vec([[index[t] for t in tags if index[t] < n_model] for tags in works],
+                                    support[:n_model]) if n_model else (np.empty((0, EMBED)), np.empty((0, EMBED)))
+        with (out / "models.tmp").open("wb") as f:
+            np.savez(f, support=support, offsets=offsets, cols=cols, counts=counts, center=center, context=context)
+        (out / "models.tmp").replace(out / "models.npz")
+        fit = {"matrix": matrix_stamp, "importer": importer(), "train_groups": len(works),
+               "train_tags": len(ids), "seed": SEED, "epochs": EPOCHS, "item2vec_min_count": MIN_COUNT,
+               "item2vec_tags": int(n_model), "tags": ids}
         write_json(model, fit)
         log(out, status="fit", train_groups=len(works), train_tags=len(ids))
     index = {tag: i for i, tag in enumerate(ids)}
+    prior = np.log(support / fit["train_groups"])
+    smoothed = support.astype(np.float64) ** ALPHA
+    smoothed /= smoothed.sum()
 
-    def popular(visible, k):
-        return heapq.nsmallest(k, set(ids[:k + len(visible)]) - set(visible), key=index.__getitem__)
-
-    def pmi(visible, k):
-        scores = Counter()
-        for tag in visible:
-            scores.update(neighbours.get(tag, {}))
-        candidates = scores.keys() - set(visible)
-        ranked = heapq.nsmallest(k, candidates, key=lambda t: (-scores[t], index[t]))
-        return (ranked + popular((*visible, *ranked), k - len(ranked)))[:k]
-
-    def item2vec(visible, k):
-        context = [index[t] for t in visible if t in index]
-        if not context:
-            return popular(visible, k)
-        score = vectors @ vectors[context].mean(axis=0)
-        score[context] = -np.inf
-        n = min(len(ids) - len(context), k)
+    def top(score, observed, k):
+        score[observed] = -np.inf
+        # Resolve equal scores by train popularity then canonical ID, including at the cutoff.
+        n = min(len(ids) - len(observed), k)
         if n <= 0:
             return []
-        top = np.argpartition(-score, n - 1)[:n]
-        return [ids[i] for i in sorted(top, key=lambda i: (-score[i], i))]
+        cutoff = np.partition(score, -n)[-n]
+        high = np.flatnonzero(score > cutoff)
+        ties = np.flatnonzero(score == cutoff)[:n - len(high)]
+        selected = sorted(np.concatenate((high, ties)), key=lambda i: (-score[i], i))
+        return [ids[i] for i in selected]
 
-    result = evaluate(path, {"popular": popular, "pmi": pmi, "item2vec": item2vec})
-    result["fit"] = {k: fit[k] for k in ("matrix", "importer", "train_groups", "train_tags", "seed")}
+    def observed_ids(visible):
+        return [index[t] for t in visible if t in index]
+
+    def popular(visible, k):
+        return top(prior.copy(), observed_ids(visible), k)
+
+    def conditional(visible, k):
+        observed = observed_ids(visible)
+        score = np.zeros(len(ids))
+        for o in observed:
+            edge = slice(offsets[o], offsets[o + 1])
+            score[cols[edge]] += counts[edge] / support[o]
+        return top(score, observed, k)
+
+    def pmi(visible, k):
+        observed = observed_ids(visible)
+        score = prior.copy()
+        for o in observed:
+            edge = slice(offsets[o], offsets[o + 1])
+            col = cols[edge]
+            score[col] += np.maximum(0, np.log(counts[edge] / support[o] / smoothed[col])) / len(observed)
+        return top(score, observed, k)
+
+    def item2vec(visible, k):
+        observed = observed_ids(visible)
+        observed_model = [o for o in observed if o < len(center)]
+        score = prior.copy()
+        if observed_model:
+            score[:len(context)] += context @ center[observed_model].mean(axis=0)
+        return top(score, observed, k)
+
+    result = evaluate(path, {"popular": popular, "conditional": conditional, "pmi": pmi, "item2vec": item2vec})
+    result["fit"] = {k: v for k, v in fit.items() if k != "tags"}
     write_json(out / "loop-dev.json", result)
-    log(out, **result)
+    log(out, **{k: v for k, v in result.items() if k != "examples"})

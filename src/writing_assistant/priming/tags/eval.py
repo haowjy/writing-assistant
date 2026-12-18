@@ -27,6 +27,7 @@ def evaluate(matrix, predictors):
     groups = heapq.nsmallest(MAX_GROUPS, trial, key=lambda g: sha256(f"{VERSION}:group:{g}"))
     totals: Counter = Counter()
     hits = {name: {split: Counter() for split in ("seen", "unseen")} for name in predictors}
+    examples = []
     for group in groups:
         _, tags = trial[group]
         order = sorted(tags, key=lambda tag: sha256(f"{VERSION}:mask:{group}:{tag}"))
@@ -36,19 +37,25 @@ def evaluate(matrix, predictors):
         for cohort, targets in masked.items():
             totals[cohort] += len(targets)
         visible = tuple(sorted(order[n:]))
+        example = {"group": group, "visible": visible, "masked": order[:n], "top10": {}}
         for name, predict in predictors.items():
             ranking = list(predict(visible, max(K)))
             if len(set(ranking)) != len(ranking) or set(visible).intersection(ranking):
                 raise ValueError(f"{name} returned duplicate or visible tags")
+            if len(examples) < 3:
+                example["top10"][name] = ranking[:10]
             for k in K:
                 for cohort, targets in masked.items():
                     hits[name][cohort][k] += len(targets.intersection(ranking[:k]))
+        if len(examples) < 3:
+            examples.append(example)
     return {
         "protocol": VERSION,
         "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "split": "loop-dev",
         "groups": len(groups),
         "target_counts": dict(totals),
+        "examples": examples,
         "recall": {name: {cohort: {str(k): h[k] / totals[cohort] if totals[cohort] else None for k in K}
                           for cohort, h in by_cohort.items()} for name, by_cohort in hits.items()},
     }
