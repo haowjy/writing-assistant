@@ -82,8 +82,14 @@ def _item2vec(works, weights):
             err = -1 / (1 + np.exp(-np.clip(np.einsum("bd,bkd->bk", a, b), -15, 15)))
             err[:, 0] += 1
             err[:, 1:] *= negatives != y[:, None]
-            np.add.at(target, x, lr * np.einsum("bk,bkd->bd", err, b))
-            np.add.at(context, outputs, lr * err[:, :, None] * a[:, None, :])
+            # A frequent tag can repeat hundreds of times against the same stale
+            # vectors in one batch. Apply one mean gradient per updated item.
+            _, xi, xn = np.unique(x, return_inverse=True, return_counts=True)
+            _, yi, yn = np.unique(outputs.ravel(), return_inverse=True, return_counts=True)
+            np.add.at(target, x, lr * np.einsum("bk,bkd->bd", err, b) / xn[xi, None])
+            np.add.at(context, outputs, lr * err[:, :, None] * a[:, None, :] / yn[yi].reshape(outputs.shape)[..., None])
+    if not np.isfinite(target).all() or not np.isfinite(context).all():
+        raise FloatingPointError("nonfinite item2vec vectors")
     return target, context
 
 
@@ -94,7 +100,7 @@ def baseline(source):
     receipt = json.loads((path / "receipt.json").read_text())
     if not receipt["purpose"].get("train") or not receipt["purpose"].get("eval"):
         raise ValueError(f"{source} is not enabled for both fit and evaluation")
-    out = path / "baseline-v1"
+    out = path / "baseline-v2"
     out.mkdir(exist_ok=True)
     model = out / "fit.json"
     matrix_stamp = file_stamp(path / "receipt.json")

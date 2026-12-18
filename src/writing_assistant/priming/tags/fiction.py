@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 import base64
 import bz2
@@ -209,26 +209,31 @@ def tvtropes(path, vocab_file, labels, out):
         return key
 
     works = Counter()
+    memberships = defaultdict(set)
     with gzip.open(staged, "rt", encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
-            if isinstance(row, str):
-                continue
-            _, key, families, tags = row
-            works[key] += bool(tags)
-            for family in families:
-                a, b = sorted((root(key), root(family)))
-                if a != b:
-                    parents[b] = a
+            if not isinstance(row, str):
+                _, key, families, tags = row
+                works[key] += bool(tags)
+                memberships[key].update(family for family in families if family != key)
+    bridges = {key for key, families in memberships.items() if len(families) > 1}
+    for key, families in memberships.items():
+        if key not in bridges and families:
+            family, = families
+            a, b = sorted((root(key), root(family)))
+            if a != b:
+                parents[b] = a
 
     groups = Counter()
     for key, count in works.items():
-        if count:
+        if count and key not in bridges:
             groups[root(key)] += count
     total = groups.total()
     largest = [{"group": f"tvtropes:family:{g}", "works": n, "share": n / total}
                for g, n in groups.most_common(10)]
-    write_json(out / "family-sizes.json", {"works": total, "groups": len(groups), "largest": largest})
+    write_json(out / "family-sizes.json", {"works": total, "groups": len(groups), "largest": largest,
+                                         "tagged_crossover_pages": sum(works[key] for key in bridges)})
     if largest and largest[0]["share"] > 0.01:
         raise ValueError(f"TV Tropes family exceeds 1% of tagged works: {largest[0]}")
     log(out, status="families", groups=len(groups), works=total, largest=largest[0] if largest else None)
@@ -240,4 +245,7 @@ def tvtropes(path, vocab_file, labels, out):
                 yield row
             else:
                 work, key, _, tags = row
-                yield Work(work, f"tvtropes:family:{root(key)}", tags)
+                if key in bridges:
+                    yield "crossover_bridge"
+                else:
+                    yield Work(work, f"tvtropes:family:{root(key)}", tags)

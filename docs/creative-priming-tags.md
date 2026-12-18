@@ -43,7 +43,9 @@ errors. Rebuild in a fresh version directory if the input or parsing rules chang
 - TV Tropes rows are media work-page keys. Canonical redirect destinations and
   matching canonical slugs across media group together. Declared Franchise
   indexes (the middle slot of a work page’s Previous/Index/Next navigation)
-  link related work IDs and aliases transitively before the split. The largest
+  link related work IDs and aliases transitively before the split. Canonical
+  work keys with more than one distinct franchise parent are quarantined as
+  crossover bridges rather than connecting otherwise separate franchises. The largest
   families are written to `family-sizes.json` before publishing shards.
   Main trope links come from
   article bodies, resolved through the pinned dump vocabulary, excluding the
@@ -63,12 +65,13 @@ PMI, and unordered SGNS (item2vec) from a fixed hash sample of at most 20,000
 at 32 tags. The conditional score is the sum of pair support divided by visible
 tag support. PMI uses 0.75 context-distribution smoothing; both PMI and SGNS add
 a train-popularity prior. SGNS trains for five epochs, with context sampled across
-the whole tag set and minimum support two. `baseline-v1/models.npz` stores train
+the whole tag set and minimum support two.
+Per-tag mean gradients prevent highly repeated genres from destabilizing a batch. `baseline-v2/models.npz` stores train
 counts, sparse pairs, and item vectors.
 
 The frozen evaluator (`priming/tags/eval.py`) takes one deterministic masked
 example per loop-dev group, up to 5,000 groups, and reports micro recall@5/10/20
-separately for train-seen and unseen targets in `baseline-v1/loop-dev.json`. The
+separately for train-seen and unseen targets in `baseline-v2/loop-dev.json`. The
 report includes the visible tags, masked targets and top-10 rankings for the
 first three selected groups (IDs and names). Closed-vocabulary baselines cannot recover unseen
 labels; their recall is zero if the cohort is nonempty. No branch-holdout or
