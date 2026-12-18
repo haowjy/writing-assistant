@@ -8,7 +8,7 @@ import re
 from zipfile import ZipFile
 
 from ..contract import CP, Receipt, normalize
-from .matrix import Work, file_stamp, importer, log, publish
+from .matrix import Work, file_stamp, importer, log, publish, write_json
 
 REGISTRY = CP / "registry"
 GAME_ROOT = CP / "tags/games"
@@ -42,7 +42,7 @@ def wikidata(path, labels):
             yield game, game, genre
 
 
-def _steam_apps(path, labels, target):
+def _steam_apps(path, skips_path, labels, target):
     seen = set()
     with path.open("rb") as f:
         for line in f:
@@ -67,6 +67,11 @@ def _steam_apps(path, labels, target):
                 labels[tag_id] = tag["name"]
                 votes[tag_id] = int(tag["count"])
             yield Work(work, f"steam:{work}", list(votes), votes)
+    with skips_path.open("rb") as f:
+        for line in f:
+            row = json.loads(line)
+            if str(row["appid"]) in target:
+                yield row["reason"]
 
 
 def _complete_prefix(path):
@@ -122,7 +127,7 @@ def build_steam():
                       files=files, importer=importer(), private=True,
                       purpose={"local": True, "train": True, "eval": True, "release": False})
     labels = {}
-    publish(out, receipt, _steam_apps(pinned, labels, target), labels)
+    publish(out, receipt, _steam_apps(pinned, out / "skipped.snapshot.jsonl", labels, target), labels)
 
 
 def _mysql_value(field):
