@@ -71,9 +71,13 @@ def build_steam():
     receipt_path = inbox / "receipt.json"
     out = GAME_ROOT / "steam"
     pinned = out / "apps.snapshot.jsonl"
-    if not pinned.exists() and (not source.exists() or not receipt_path.exists()):
-        log(GAME_ROOT, source="steam", status="absent")
-        return
+    if not pinned.exists():
+        if not source.exists() or not receipt_path.exists():
+            log(GAME_ROOT, source="steam", status="absent")
+            return
+        if not (inbox / "crawl-complete.json").exists():
+            log(GAME_ROOT, source="steam", status="awaiting_full_crawl")
+            return
     out.mkdir(exist_ok=True)
     with (out / "snapshot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
