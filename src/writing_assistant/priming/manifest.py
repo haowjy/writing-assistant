@@ -377,15 +377,19 @@ def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
             shutil.rmtree(new)
         keep = [r for r in rows if r.split in splits]
         _write(new / "rows.jsonl", (r.model_dump_json() for r in keep))
-        # A dot-named source directory is a tag build in progress, not a source.
-        shards = sorted(d for d in (root / "tags").glob("*/*")
-                        if d.is_dir() and d.name in splits and not d.parent.name.startswith("."))
+        # A source is any directory holding split shards, at any depth (games nest one deeper).
+        # A dot-named directory is a build in progress and `pilot-*` a trial snapshot: neither
+        # is a source.
+        tags = root / "tags"
+        shards = sorted(d for d in tags.rglob("*")
+                        if d.is_dir() and d.name in splits
+                        and not any(p.startswith(".") or p.startswith("pilot-") for p in d.relative_to(tags).parts))
         for d in shards:
-            _link_tree(d, new / "tags" / d.parent.name / d.name)
+            _link_tree(d, new / "tags" / d.relative_to(tags))
         meta = json.loads((manifest / "MANIFEST.json").read_text())
         _write(new / "SURFACE.json", [json.dumps({"manifest": name, "rows_sha256": meta["files"]["rows.jsonl"]["sha256"],
                                                   "splits": sorted(splits),
-                                                  "tags": [f"{d.parent.name}/{d.name}" for d in shards]}, indent=1)])
+                                                  "tags": [str(d.relative_to(tags)) for d in shards]}, indent=1)])
         dest = root / "surface" / which
         old = root / "surface" / f".{which}-old"
         if dest.exists():

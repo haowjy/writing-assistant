@@ -120,15 +120,18 @@ def test_surfaces_split_rows_and_tag_shards_and_audit_reads_are_logged(tmp_path)
                 subrole="fit" if s == "train" else "") for s in ("train", "loop-dev", "audit-dev", "test")]
     (m / "rows.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in rows))
     (m / "MANIFEST.json").write_text(json.dumps({"files": {"rows.jsonl": {"sha256": "x"}}}))
-    for split in ("train", "loop-dev", "audit-dev"):
-        (tmp_path / "tags" / "ao3" / split).mkdir(parents=True)
-        (tmp_path / "tags" / "ao3" / split / "works.jsonl").write_text(split)
+    # games nest one level deeper; a pilot snapshot is not a source
+    for source in ("ao3", "games/ifdb", "games/steam/pilot-181"):
+        for split in ("train", "loop-dev", "audit-dev"):
+            (tmp_path / "tags" / source / split).mkdir(parents=True)
+            (tmp_path / "tags" / source / split / "works.jsonl").write_text(split)
     (tmp_path / "tags" / "ao3" / "vocab.jsonl").write_text("all splits")
 
     manifest.surfaces("m", tmp_path)
     assert {r.split for r in manifest.read("loop", root=tmp_path)} == {"train", "loop-dev"}
     loop_files = sorted(str(p.relative_to(tmp_path / "surface" / "loop")) for p in (tmp_path / "surface" / "loop").rglob("*") if p.is_file())
-    assert loop_files == ["SURFACE.json", "rows.jsonl", "tags/ao3/loop-dev/works.jsonl", "tags/ao3/train/works.jsonl"]
+    assert loop_files == ["SURFACE.json", "rows.jsonl", "tags/ao3/loop-dev/works.jsonl", "tags/ao3/train/works.jsonl",
+                          "tags/games/ifdb/loop-dev/works.jsonl", "tags/games/ifdb/train/works.jsonl"]
     assert (tmp_path / "surface" / "audit" / "tags" / "ao3" / "audit-dev" / "works.jsonl").exists()
     assert not (tmp_path / "surface" / "audit" / "tags" / "ao3" / "vocab.jsonl").exists()
 
