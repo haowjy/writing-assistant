@@ -15,7 +15,7 @@ MAX_GROUPS = 5_000
 
 
 def evaluate(matrix, predictors):
-    vocabulary = json.loads((matrix / "train/vocab.json").read_text())
+    vocabulary = set(json.loads((matrix / "train/vocab.json").read_text()))
     labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
 
     def describe(tags):
@@ -36,8 +36,9 @@ def evaluate(matrix, predictors):
         _, tags = trial[group]
         order = sorted(tags, key=lambda tag: sha256(f"{VERSION}:mask:{group}:{tag}"))
         n = max(1, len(order) // 3)
-        masked = {"seen": set(order[:n]) & vocabulary.keys(),
-                  "unseen": set(order[:n]) - vocabulary.keys()}
+        masked = {"seen": set(), "unseen": set()}
+        for tag in order[:n]:
+            masked["seen" if tag in vocabulary else "unseen"].add(tag)
         for cohort, targets in masked.items():
             totals[cohort] += len(targets)
         visible = tuple(sorted(order[n:]))
