@@ -377,7 +377,9 @@ def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
             shutil.rmtree(new)
         keep = [r for r in rows if r.split in splits]
         _write(new / "rows.jsonl", (r.model_dump_json() for r in keep))
-        shards = sorted(d for d in (root / "tags").glob("*/*") if d.is_dir() and d.name in splits)
+        # A dot-named source directory is a tag build in progress, not a source.
+        shards = sorted(d for d in (root / "tags").glob("*/*")
+                        if d.is_dir() and d.name in splits and not d.parent.name.startswith("."))
         for d in shards:
             _link_tree(d, new / "tags" / d.parent.name / d.name)
         meta = json.loads((manifest / "MANIFEST.json").read_text())
