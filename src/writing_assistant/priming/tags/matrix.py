@@ -49,7 +49,8 @@ def read_rows(out: Path, split: str):
                 yield json.loads(line)
 
 
-def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: dict[str, str]) -> None:
+def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: dict[str, str],
+            train_group_support: dict[str, int] | None = None) -> None:
     counts: Counter = Counter()
     train: Counter = Counter()
     vocab = set()
@@ -94,6 +95,7 @@ def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: 
         for directory, terms in [(out, vocab), (out / "train", seen), (out / "loop-dev", seen | loop)]:
             write_json(directory / "vocab.json", {
                 tag: {"term": labels.get(tag, tag), "train_support": train[tag],
+                      **({"train_group_support": train_group_support[tag]} if train_group_support is not None else {}),
                       "rarity": ("unseen" if not train[tag] else "rare" if train[tag] < 5 else "common")}
                 for tag in sorted(terms)
             })

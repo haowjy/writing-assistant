@@ -2,7 +2,7 @@ from argparse import ArgumentParser
 from datetime import UTC, datetime
 
 from ..contract import CP, DATA, Receipt
-from .fiction import ao3, goodreads, tvtropes
+from .fiction import ao3, scoped_goodreads, tvtropes
 from .matrix import file_stamp, importer, log, publish
 
 FICTION = {
@@ -26,22 +26,26 @@ def build_fiction(source):
     out.mkdir(parents=True, exist_ok=True)
     files = {path.name: file_stamp(path)}
     labels = {}
+    train_group_support = None
     if source == "ao3":
         rows = ao3(path, files[path.name]["sha256"], labels)
     elif source == "goodreads":
-        rows = goodreads(path)
+        train_group_support = {}
+        rows = scoped_goodreads(path, out, train_group_support)
     else:
         vocab_file = DATA / "taxonomy/tvtropes/tvtropes_pages.csv"
         files[vocab_file.name] = file_stamp(vocab_file)
         rows = tvtropes(path, vocab_file, labels, out)
     receipt = Receipt(source=source, url=url, revision=revision, licence=licence, attribution=attribution,
                       fetched_at=datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
-                      files=files, importer=importer(), private=True, schema_version="3" if source == "tvtropes" else "2",
+                      files=files, importer=importer(), private=True, schema_version="2" if source == "ao3" else "3",
                       purpose={"local": True, "eval": True, "train": True, "release": False},
                       notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
-    publish(out, receipt, rows, labels)
+    publish(out, receipt, rows, labels, train_group_support)
     if source == "tvtropes":
         (out / "checkpoints/trope-rows.jsonl.gz").unlink(missing_ok=True)
+    if source == "goodreads":
+        (out / "checkpoints/goodreads-candidates.jsonl.gz").unlink(missing_ok=True)
 
 
 def main():

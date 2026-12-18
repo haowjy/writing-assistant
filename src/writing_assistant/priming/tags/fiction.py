@@ -10,13 +10,15 @@ import io
 import json
 import re
 import tarfile
+from sys import intern
 from zipfile import ZipFile
 
-from ..contract import normalize, sha256
+from ..contract import TAG_EDGES, normalize, sha256, split_by_edges
 from .matrix import Work, log, write_json
 
 AO3_TYPES = {"Rating", "ArchiveWarning", "Category", "Freeform"}
 AO3_FREEFORMS_FOR_GROUP = 5
+GOODREADS_MIN_WORKS = 75
 GOODREADS_ADMIN = re.compile(
     r"(?:to[- ](?:read|buy)|want[- ]to[- ]read|currently[- ]reading)(?:[- ].*)?|"
     r"(?:already[- ]read|read|reread|re[- ]read|owned|own|not[- ]owned|i[- ]own|own[- ]it|"
@@ -126,6 +128,45 @@ def goodreads(path):
                 group = f"goodreads:edition:{book}"
         tags = {normalize(s["name"]) for s in row["popular_shelves"]}
         yield Work(book, group, [t for t in tags if t and not GOODREADS_ADMIN.fullmatch(t)])
+
+
+def scoped_goodreads(path, out, train_group_support):
+    staged = out / "checkpoints/goodreads-candidates.jsonl.gz"
+    scope = out / "shelf-scope.json"
+    if not staged.exists():
+        tmp = staged.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as f:
+            for work in goodreads(path):
+                record = [work.id, work.group, work.tags] if work.tags else "no_tags"
+                f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        tmp.replace(staged)
+
+    if not scope.exists():
+        train_groups = defaultdict(set)
+        with gzip.open(staged, "rt", encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                if not isinstance(row, str):
+                    _, group, tags = row
+                    if split_by_edges(group, TAG_EDGES) == "train":
+                        train_groups[group].update(intern(tag) for tag in tags)
+        support = Counter(tag for tags in train_groups.values() for tag in tags)
+        eligible = {tag: n for tag, n in sorted(support.items()) if n >= GOODREADS_MIN_WORKS}
+        write_json(scope, {"minimum_train_work_groups": GOODREADS_MIN_WORKS,
+                           "train_shelves_before_scope": len(support),
+                           "train_shelves_after_scope": len(eligible), "eligible": eligible})
+        del train_groups, support
+    train_group_support.update(json.loads(scope.read_text())["eligible"])
+
+    with gzip.open(staged, "rt", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if isinstance(row, str):
+                yield row
+                continue
+            work, group, tags = row
+            keep = [tag for tag in tags if tag in train_group_support]
+            yield Work(work, group, keep) if keep else "below_train_support"
 
 
 def _tvt_path(name):
