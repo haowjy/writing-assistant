@@ -47,6 +47,26 @@ api_key_env = ""
 local = true
 concurrency = 2
 
+# -- creative-priming writer: vLLM on the RTX 3090 (work item creative-priming) ------------
+# Stock Qwen3-8B at its pinned revision, FP8 weights (W8A16 on Ampere). The priming harness
+# starts it from `serve` when nothing answers on the port and stops it before scoring;
+# `quant` goes into every generation's recipe. vLLM lives in its own environment
+# (/data/llm-engines/vllm, vLLM 0.35, torch 2.14 cu130). Measured 2026-12-18: ~82 tok/s one
+# stream, ~670 (thinking) to ~740 at 16, ~1,450 to ~1,935 at 64 concurrent.
+[endpoints.cp-qwen3-8b]
+kind = "openai"
+base_url = "http://127.0.0.1:18091/v1"
+model = "qwen3-8b"
+api_key_env = ""
+local = true
+concurrency = 64
+quant = "fp8-w8a16@vllm-0.35"
+serve = ["/data/llm-engines/vllm/.venv/bin/vllm", "serve",
+         "/data/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218",
+         "--served-model-name", "qwen3-8b", "--quantization", "fp8", "--max-model-len", "8192",
+         "--gpu-memory-utilization", "0.92", "--reasoning-parser", "qwen3", "--max-num-seqs", "64",
+         "--host", "127.0.0.1", "--port", "18091"]
+
 # -- subjects on DeepInfra: fallbacks only (DECISIONS #11, #13) ----------------------------
 
 [endpoints."qwen3.5-9b-deepinfra"]
