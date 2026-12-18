@@ -14,6 +14,7 @@ REGISTRY = CP / "registry"
 GAME_ROOT = CP / "tags/games"
 IFDB = REGISTRY / "raw/ifdb/ifdb-archive-20261201.zip"
 P136 = REGISTRY / "raw/wikidata/game_genre_p136.tsv"
+STEAM_RANK_LIMIT = 25_000
 VALUES = re.compile(r"\((?:[^()'\\]+|'(?:[^'\\]|\\.)*')*\)")
 ESCAPES = re.compile(r"\\(.)", re.S)
 
@@ -41,7 +42,7 @@ def wikidata(path, labels):
             yield game, game, genre
 
 
-def _steam_apps(path, labels):
+def _steam_apps(path, labels, target):
     seen = set()
     with path.open("rb") as f:
         for line in f:
@@ -53,6 +54,9 @@ def _steam_apps(path, labels):
                 yield "no_tags"
                 continue
             work = str(row["appid"])
+            if work not in target:
+                yield "outside_rank_target"
+                continue
             if work in seen:
                 yield "duplicate_app"
                 continue
@@ -65,51 +69,60 @@ def _steam_apps(path, labels):
             yield Work(work, f"steam:{work}", list(votes), votes)
 
 
+def _complete_prefix(path):
+    if not path.exists():
+        return b""
+    with path.open("rb") as f:
+        prefix = f.read(os.fstat(f.fileno()).st_size)
+    body, sep, _ = prefix.rpartition(b"\n")
+    return body + sep
+
+
 def build_steam():
     inbox = CP / "inbox/steam"
     source = inbox / "apps.jsonl"
     receipt_path = inbox / "receipt.json"
+    target_path = inbox / "app_list.json"
     out = GAME_ROOT / "steam"
     pinned = out / "apps.snapshot.jsonl"
-    if not pinned.exists():
-        if not source.exists() or not receipt_path.exists():
-            log(GAME_ROOT, source="steam", status="absent")
-            return
-        if not (inbox / "crawl-complete.json").exists():
-            log(GAME_ROOT, source="steam", status="awaiting_full_crawl")
-            return
+    pinned_target = out / "app_list.snapshot.json"
+    if not pinned.exists() and (not source.exists() or not receipt_path.exists()):
+        log(GAME_ROOT, source="steam", status="absent")
+        return
     out.mkdir(exist_ok=True)
     with (out / "snapshot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not pinned.exists():
-            with source.open("rb") as f:
-                prefix = f.read(os.fstat(f.fileno()).st_size)
-            prefix, sep, _ = prefix.rpartition(b"\n")
-            if not sep:
-                log(GAME_ROOT, source="steam", status="absent")
+            if not target_path.exists():
+                log(GAME_ROOT, source="steam", status="awaiting_full_crawl")
                 return
+            targets = json.loads(target_path.read_bytes())
+            target = {str(row["appid"]) for row in targets["apps"]}
+            apps = _complete_prefix(source)
+            skipped = _complete_prefix(inbox / "skipped.jsonl")
+            done = {str(json.loads(line)["appid"]) for blob in (apps, skipped) for line in blob.splitlines()}
+            if targets["rank_limit"] != STEAM_RANK_LIMIT or len(target) != STEAM_RANK_LIMIT or not target <= done:
+                log(GAME_ROOT, source="steam", status="awaiting_full_crawl", remaining=len(target - done))
+                return
+            write_json(pinned_target, targets)
+            (out / "upstream-receipt.json").write_bytes(receipt_path.read_bytes())
+            (out / "skipped.snapshot.jsonl").write_bytes(skipped)
             tmp = pinned.with_suffix(".tmp")
-            tmp.write_bytes(prefix + sep)
-            if not any(isinstance(r, Work) for r in _steam_apps(tmp, {})):
-                tmp.unlink()
-                log(GAME_ROOT, source="steam", status="absent")
-                return
-            receipt_tmp = out / "upstream-receipt.tmp"
-            receipt_tmp.write_bytes(receipt_path.read_bytes())
-            receipt_tmp.replace(out / "upstream-receipt.json")
+            tmp.write_bytes(apps)
             tmp.replace(pinned)
-    upstream = json.loads((out / "upstream-receipt.json").read_text())
+    upstream_path = out / "upstream-receipt.json"
+    upstream = json.loads(upstream_path.read_text())
+    target = {str(row["appid"]) for row in json.loads(pinned_target.read_text())["apps"]}
     now = datetime.fromtimestamp(pinned.stat().st_mtime, UTC).isoformat()
-    stamp = file_stamp(pinned)
+    files = {p.name: file_stamp(p) for p in (pinned, pinned_target, upstream_path, out / "skipped.snapshot.jsonl")}
     receipt = Receipt(source="steam-store-web", url=upstream.get("url", "https://store.steampowered.com/"),
-                      revision=f"apps.jsonl prefix {stamp['sha256']}", fetched_at=now,
+                      revision=f"top {STEAM_RANK_LIMIT} apps {files[pinned.name]['sha256']}", fetched_at=now,
                       licence=upstream.get("licence", "Steam store data; private project use only"),
                       attribution=upstream.get("attribution", "Valve and Steam users"),
-                      files={pinned.name: stamp, "upstream-receipt.json": file_stamp(out / "upstream-receipt.json")},
-                      importer=importer(), private=True,
+                      files=files, importer=importer(), private=True,
                       purpose={"local": True, "train": True, "eval": True, "release": False})
     labels = {}
-    publish(out, receipt, _steam_apps(pinned, labels), labels)
+    publish(out, receipt, _steam_apps(pinned, labels, target), labels)
 
 
 def _mysql_value(field):
@@ -166,6 +179,10 @@ def build_games(source):
         labels = {}
         path = {"wikidata": P136, "ifdb": IFDB}[name]
         parent = REGISTRY / "receipts" / {"wikidata": "wikidata-games.json", "ifdb": "ifdb.json"}[name]
+        if name == "wikidata":
+            local = GAME_ROOT / "wikidata-input"
+            if (local / "receipt.json").is_file():
+                path, parent = local / "game_genre_p136.tsv", local / "receipt.json"
         if not path.is_file() or not parent.is_file():
             log(GAME_ROOT, source=name, status="awaiting_registry")
             continue
@@ -174,8 +191,8 @@ def build_games(source):
         upstream = json.loads(parent.read_text())
         if name == "wikidata":
             url, licence, author = "https://query.wikidata.org/", "CC0", "Wikidata contributors"
-            vocab = REGISTRY / "raw/wikidata/vocab_genre.tsv"
-            if vocab.exists():
+            vocab = REGISTRY / "raw/wikidata/vocab_genre.tsv" if path == P136 else None
+            if vocab is not None and vocab.exists():
                 with vocab.open(newline="", encoding="utf-8") as f:
                     labels.update({row["qid"]: row["label"] for row in csv.DictReader(f, delimiter="\t")})
             edges = wikidata(path, labels)
@@ -184,7 +201,7 @@ def build_games(source):
                                     "CC BY 3.0 US (user-contributed tags)", "IFDB contributors")
             edges = ifdb(path)
         files = {path.name: stamp}
-        if name == "wikidata" and vocab.exists():
+        if name == "wikidata" and vocab is not None and vocab.exists():
             files[vocab.name] = file_stamp(vocab)
         files[f"{name}:upstream-receipt"] = file_stamp(parent)
         expected = upstream.get("files", {}).get(path.name)
