@@ -6,6 +6,11 @@ The vocabularies live under `DATA / "taxonomy"` and are read at run time: they a
 in that branch, so a branch with thousands of terms does not drown out one with ten. A source
 that is absent (tests, another machine) falls back to a few built-in paths.
 
+That is the old arm, pinned for creative-priming comparisons (`priming/old_sampler_snapshot.json`;
+change it only on purpose). The repaired arm (`arm=REPAIRED`) reads the same pools from the
+canonical registry `priming/registry.py` builds, with the absent facet files replaced through
+`REPAIRS`, and in strict mode raises `MissingSource` rather than fall back.
+
 `world_prime` primes a new world (`seed.py`); `draws` gives the taxonomy preview situation hints without
 replacement. Both depend only on the seed and the files on disk.
 
