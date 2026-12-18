@@ -1,6 +1,6 @@
-"""bench-v0 world tasks: only the old `dev` rows, by whole template family, two families to
-loop-dev and two to audit-dev. The bench's own split and hash are untouched; other dev
-families are not imported."""
+"""bench-v0 world tasks: only the old `dev` rows, by whole template family: families in rank
+order go to loop-dev until it holds at least 10 tasks, then to audit-dev likewise. The bench's
+own split and hash are untouched; dev families left over are not imported."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from writing_assistant.priming.contract import Receipt, rank, sha256
 from writing_assistant.priming.sources import Item, importer, local_file
 
 FILE = TASKS_DIR / "1a.jsonl"
-FAMILIES = {"loop-dev": 2, "audit-dev": 2}
+MIN_TASKS = {"loop-dev": 10, "audit-dev": 10}
 
 
 def family(row: dict) -> str:
@@ -29,8 +29,10 @@ def allocate(rows: list[dict]) -> tuple[list[Item], dict[str, int]]:
     order = sorted(by_family, key=lambda f: rank(f"bench-1a:{f}"))
     items, counts = [], {"input": len(rows), "input:dev": len(dev), "families:dev": len(order)}
     at = 0
-    for split, n in FAMILIES.items():
-        for fam in order[at : at + n]:
+    for split, least in MIN_TASKS.items():
+        n = 0
+        while n < least and at < len(order):
+            fam = order[at]
             for r in by_family[fam]:
                 canon = json.dumps(r, sort_keys=True, ensure_ascii=False)
                 items.append(Item(
@@ -38,7 +40,8 @@ def allocate(rows: list[dict]) -> tuple[list[Item], dict[str, int]]:
                     raw_sha256=sha256(canon), norm_sha256=sha256(canon), split=split,
                     meta={"kind": r["kind"], "template": fam, "world_seed": r["payload"].get("world_seed")},
                 ))
-        at += n
+            n += len(by_family[fam])
+            at += 1
     counts["skipped:family-not-drawn"] = sum(len(by_family[f]) for f in order[at:])
     counts["accepted"] = len(items)
     return items, counts

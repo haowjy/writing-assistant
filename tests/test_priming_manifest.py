@@ -88,7 +88,7 @@ def test_an_author_under_an_alias_is_kept_out_of_every_fit():
 def test_same_world_sibling_tasks_share_a_split():
     rows = []
     for fam in ("a", "b", "c", "d", "e"):
-        for seed in (0, 1):
+        for seed in (0, 1, 2):
             for pov in ("x", "y"):
                 rows.append({"task_id": f"1a:pov_write:{fam}:{seed}:{pov}", "split": "dev", "kind": "pov_write",
                              "payload": {"template": fam, "world_seed": seed}})

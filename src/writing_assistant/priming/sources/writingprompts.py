@@ -13,7 +13,7 @@ from pathlib import Path
 
 from writing_assistant.episode.store import DATA
 from writing_assistant.priming.contract import Receipt, normalize
-from writing_assistant.priming.sources import Item, importer, is_fiction, local_file, text_hashes
+from writing_assistant.priming.sources import Item, importer, local_file, text_hashes
 
 FILE = DATA / "taxonomy" / "writingprompts" / "writingprompts_premises.jsonl.gz"
 PROMPT_TAGS = {"WP", "EU", "SP", "CW", "TT", "RF", "FF", "HP"}
@@ -54,7 +54,7 @@ def load(root: Path, path: Path = FILE) -> tuple[Receipt, list[Item]]:
                 source="writingprompts", source_id=r["post_id"], upstream=f"wp:{r['post_id']}",
                 raw_sha256=raw, norm_sha256=norm, claim="train", text=r["premise"],
                 meta={"tag": tags[0] if tags else (r["flair"] or "").strip(), "year": r["created"][:4],
-                      "permalink": r["permalink"], "fiction": is_fiction(normalize(r["premise"]))},
+                      "permalink": r["permalink"], "fiction": True},  # every premise asks for a story
             ))
     counts["accepted"] = len(items)
     f = local_file(path)

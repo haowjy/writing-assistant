@@ -42,7 +42,7 @@ from writing_assistant.priming.contract import (
 )
 from writing_assistant.priming.dedup import RULES, Components, Edge, near_duplicates, tokens
 from writing_assistant.priming.sources import (
-    FICTION_RULE, PRIORITY, Item, bench_tasks, infinite_chats, noveltybench, pg19, writingprompts,
+    FICTION_RULE, PRIORITY, Item, bench_tasks, importer, infinite_chats, noveltybench, pg19, writingprompts,
 )
 
 NAME = "m1"
@@ -261,6 +261,8 @@ def _write(path: Path, lines: Iterable[str]) -> None:
 
 def _stage_source(stage: Path, name: str, load, root: Path) -> tuple[Receipt, list[Item]]:
     items_path, receipt_path = stage / f"{name}.items.jsonl", stage / f"{name}.receipt.json"
+    if receipt_path.exists() and Receipt.model_validate_json(receipt_path.read_text()).importer != importer(load.__module__):
+        receipt_path.unlink()  # staged by other code: import again
     if not receipt_path.exists():
         receipt, items = load(root)
         _write(items_path, (i.dump() for i in items))
