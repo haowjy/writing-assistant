@@ -1,0 +1,56 @@
+# Track 2 tag matrices
+
+Build locally from the pinned archives; each command can be repeated to resume:
+
+```sh
+CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build ao3
+CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build goodreads
+CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build tvtropes
+CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build games
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run python -m writing_assistant.priming.tags baseline ao3
+```
+
+The commands use `WA_DATA/creative-priming/v0/tags/`, beneath the normal data root.
+The game sources each have their own matrix under `tags/games/`; their build and
+baseline can also be called by source name. Steam consumes only
+a supplied `inbox/steam/work_tags.csv` with `work_id,tag` and optional
+`group_id`. A supplied `receipt.json` must allow training to fit a baseline.
+BoardGameGeek is vocabulary-only and always logged absent here.
+Wikidata and IFDB wait for the locally staged registry source files and their
+receipts, not for the registry vocabulary itself.
+
+Each `<split>/*.jsonl.gz` is the sparse binary matrix in row-list form: the source
+work record ID, group ID, split, sorted tag IDs, and hash of that canonical set.
+The source receipt is written last; don't consume an unfinished matrix. Checkpoints
+are atomic by shard (100,000 source records); compressed inputs replay to reach the
+next shard, but published shards aren't rewritten. `build.log` records counts and
+errors. Rebuild in a fresh version directory if the input or parsing rules change.
+
+- AO3 row IDs are archive SHA-256 plus one-based data-row ordinal. Redacted tags
+  and non-story metadata types are excluded; visible aliases map to canonical tags.
+  Group only exact retained tag/date/language/length/restriction signatures with at
+  least five distinct freeforms; ubiquitous rating/category sets do not group.
+- Goodreads rows are editions; present work IDs win. With no work ID, use
+  unambiguous ISBN or normalized title plus exact author IDs, otherwise edition ID.
+  Administrative shelves are removed by a fixed list and patterns, never frequencies.
+- TV Tropes rows are media work-page keys. Canonical redirect destinations and
+  matching canonical slugs across media group together. Main trope links come from
+  article bodies, resolved through the pinned dump vocabulary, excluding the
+  vocabulary's index-marked targets. Families with different slugs are not resolved
+  by title similarity. No cross-source disjointness is claimed.
+
+Train support counts binary occurrences in train **rows**, including Goodreads
+editions. Tags with fewer than five train rows are rare; zero-support tags are
+unseen, not training vocabulary. Root `vocab.json` is an operator inventory; never
+give it to the loop. Give the loop only `train/` and `loop-dev/`. Neither includes
+audit-only tags or held-out support counts.
+
+The CPU baseline fits positive PMI and unordered SGNS (item2vec) from a fixed hash
+sample of at most 20,000 **train groups**, unioning the group's editions/aliases and
+capping the sampled set at 32 tags. The fit files preserve the pair scores and item
+vectors. The frozen evaluator (`priming/tags/eval.py`) takes one deterministic masked
+example per loop-dev group, up to 5,000 groups, and reports micro recall@5/10/20
+separately for train-seen and unseen targets, plus a popularity control. The
+closed-vocabulary baselines cannot recover unseen labels; their recall is zero if
+the cohort is nonempty. No branch-holdout or cross-source transfer inference
+follows from these results. Pin the evaluator from outside the loop.
