@@ -128,7 +128,8 @@ def train(run: Run) -> dict[str, Any]:
     (out / "run.json").write_text(run.model_dump_json(indent=1))
     sized = out / "batch.json"
     batch = json.loads(sized.read_text())["batch"] if sized.exists() else run.batch
-    data = load_dataset("json", data_files=run.data, split="train")
+    # The run's own datasets cache: the shared HF cache is not writable by every user.
+    data = load_dataset("json", data_files=run.data, split="train", cache_dir=str(out / "datasets-cache"))
     model, tok = _load(run)
     while True:
         trainer = _trainer(run, model, tok, data, batch)
