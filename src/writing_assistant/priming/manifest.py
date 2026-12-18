@@ -1,0 +1,409 @@
+"""The immutable, lineage-aware split manifest and its two read surfaces.
+
+`build(name)` imports every source, dedups the prompt texts, assigns groups to splits and
+subroles, and writes `CP/manifest/<name>/` once (a built name is never rewritten; `check`
+rebuilds it elsewhere and compares bytes). Work in progress lives in
+`CP/manifest/.build-<name>/stage/`, so a killed build resumes from the sources it finished.
+
+Assignment (data plan, "Split and lineage contract" 2-4, 7):
+
+- Items whose upstream group, normalized text or a verified near duplicate connect form one
+  group. Its id is the upstream id of its highest-priority member; its claim the most
+  protected (`test` > `dev` > `train`). Members claiming less than their group are dropped,
+  so a conflicting training group leaves whole.
+- `test` groups are test. `dev` groups (NoveltyBench WildChat) alternate loop-dev / audit-dev
+  in rank order within fiction x length strata. Of the groups made only of WritingPrompts
+  premises, 600 are reserved by rank within tag x year strata, interleaved 2:5:5 into test,
+  loop-dev and audit-dev. Every other group is train, with a subrole by `SUBROLE_EDGES`.
+- Sources that fix their own split (bench tasks, PG-19 roles) are not compared.
+
+Readers get a surface, never the manifest: `CP/surface/loop/` (train and loop-dev rows, tag
+shards for those splits) and `CP/surface/audit/` (audit-dev and test). `read("audit")`
+needs `auditor=True` and logs each use to `CP/audit-uses.jsonl`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from writing_assistant.priming import contract
+from writing_assistant.priming.contract import (
+    AUDIT_SPLITS, CP, LOOP_SPLITS, SALT, Receipt, Row, allowed_ancestor, normalize, rank, split_by_edges,
+)
+from writing_assistant.priming.dedup import RULES, Components, Edge, near_duplicates, tokens
+from writing_assistant.priming.sources import (
+    FICTION_RULE, PRIORITY, Item, bench_tasks, infinite_chats, noveltybench, pg19, writingprompts,
+)
+
+NAME = "m1"
+SOURCES: dict[str, Callable[[Path], tuple[Receipt, list[Item]]]] = {
+    "infinite-chats": infinite_chats.load,
+    "noveltybench": noveltybench.load,
+    "writingprompts": writingprompts.load,
+    "bench-1a": bench_tasks.load,
+    "pg19": pg19.load,
+}
+SUBROLE_EDGES = {"fit": (0, 850), "cal-fit": (850, 900), "cal-check": (900, 950), "label-holdout": (950, 1000)}
+SUBROLE_SALT = f"{SALT}:subrole"
+# WritingPrompts reserve, interleaved in rank order: 2 test, 5 loop-dev, 5 audit-dev per 12.
+WP_RESERVE = 600
+WP_PATTERN = ("test", "loop-dev", "audit-dev", "loop-dev", "audit-dev", "loop-dev",
+              "test", "audit-dev", "loop-dev", "audit-dev", "loop-dev", "audit-dev")
+LENGTHS = (20, 60)  # token edges of short / medium / long, for dev strata
+log = logging.getLogger(__name__)
+
+
+class Forbidden(Exception):
+    """A row may not be read or exported where it was asked for."""
+
+
+# --- assignment (pure) -------------------------------------------------------------------
+
+@dataclass
+class Assignment:
+    rows: list[Row]
+    dropped: list[dict]
+    overlap: list[dict]
+    report: dict = field(default_factory=dict)
+
+
+def _length(norm: str) -> str:
+    n = len(tokens(norm))
+    return "short" if n < LENGTHS[0] else "medium" if n < LENGTHS[1] else "long"
+
+
+def _largest_remainder(sizes: dict[tuple, int], total: int) -> dict[tuple, int]:
+    whole = sum(sizes.values())
+    quota = {k: total * v / whole for k, v in sizes.items()}
+    out = {k: int(q) for k, q in quota.items()}
+    for k in sorted(quota, key=lambda k: (-(quota[k] - out[k]), k))[: total - sum(out.values())]:
+        out[k] += 1
+    return out
+
+
+def assign(items: list[Item], edges: list[Edge]) -> Assignment:
+    """Groups, splits and subroles for imported items, given the near-duplicate edges between
+    their normalized texts (keyed by norm_sha256)."""
+    ids = Counter(i.row_id for i in items)
+    if dupes := [k for k, n in ids.items() if n > 1]:
+        raise ValueError(f"duplicate row ids: {dupes[:5]}")
+    texts = [i for i in items if i.text is not None]
+    cc = Components()
+    for it in texts:
+        cc.union(f"u:{it.upstream}", f"n:{it.norm_sha256}")
+    for e in edges:
+        cc.union(f"n:{e.a}", f"n:{e.b}")
+    members: dict[str, list[Item]] = defaultdict(list)
+    for it in texts:
+        members[cc.find(f"n:{it.norm_sha256}")].append(it)
+
+    rows: list[Row] = []
+    dropped: list[dict] = []
+    kept: dict[str, list[Item]] = {}  # group id -> kept members, highest priority first
+    for group in members.values():
+        group.sort(key=lambda i: (PRIORITY[i.claim], i.upstream, i.row_id))
+        top = group[0]
+        gid = top.upstream
+        for it in group:
+            if PRIORITY[it.claim] > PRIORITY[top.claim]:
+                dropped.append({"row_id": it.row_id, "group_id": gid, "reason": f"conflict:{it.claim}<{top.claim}",
+                                "by": top.row_id})
+        kept[gid] = [i for i in group if i.claim == top.claim]
+
+    split_of: dict[str, str] = {}
+    norm_of = {i.norm_sha256: normalize(i.text) for i in texts}
+
+    def head(gid: str) -> Item:
+        return kept[gid][0]
+
+    dev = [g for g in kept if head(g).claim == "dev"]
+    order = sorted(dev, key=lambda g: (head(g).meta.get("fiction", False), _length(norm_of[head(g).norm_sha256]), rank(g)))
+    for n, g in enumerate(order):
+        split_of[g] = ("loop-dev", "audit-dev")[n % 2]
+    for g in kept:
+        if head(g).claim == "test":
+            split_of[g] = "test"
+
+    pool = [g for g in kept if head(g).claim == "train" and all(i.source == "writingprompts" for i in kept[g])]
+    strata: dict[tuple, list[str]] = defaultdict(list)
+    for g in pool:
+        strata[(head(g).meta["tag"], head(g).meta["year"])].append(g)
+    take = _largest_remainder({k: len(v) for k, v in strata.items()}, min(WP_RESERVE, len(pool)))
+    chosen = sorted((k, rank(g), g) for k, gs in strata.items() for g in sorted(gs, key=rank)[: take[k]])
+    for n, (_, _, g) in enumerate(chosen):
+        split_of[g] = WP_PATTERN[n % len(WP_PATTERN)]
+
+    for gid, group in sorted(kept.items()):
+        split = split_of.get(gid, "train")
+        subrole = split_by_edges(gid, SUBROLE_EDGES, SUBROLE_SALT) if split == "train" else ""
+        rep = group[0].row_id
+        for it in group:
+            meta = {**it.meta, "text": it.text}
+            if it.row_id != rep:
+                meta["dup_of"] = rep
+            rows.append(Row(row_id=it.row_id, source=it.source, source_id=it.source_id, group_id=gid,
+                            raw_sha256=it.raw_sha256, norm_sha256=it.norm_sha256, split=split, subrole=subrole,
+                            meta=meta))
+    for it in items:
+        if it.text is None:
+            rows.append(Row(row_id=it.row_id, source=it.source, source_id=it.source_id, group_id=it.upstream,
+                            raw_sha256=it.raw_sha256, norm_sha256=it.norm_sha256, split=it.split,
+                            subrole=it.subrole, meta=it.meta))
+    rows.sort(key=lambda r: r.row_id)
+    dropped.sort(key=lambda d: d["row_id"])
+    overlap = _overlap(texts, edges, members, cc)
+    return Assignment(rows, dropped, overlap, _report(items, rows, dropped, edges, overlap, members, len(norm_of)))
+
+
+def _overlap(texts: list[Item], edges: list[Edge], members: dict, cc: Components) -> list[dict]:
+    """For every NoveltyBench prompt: what in the other sources matches it, and how."""
+    by_norm: dict[str, list[Item]] = defaultdict(list)
+    for it in texts:
+        by_norm[it.norm_sha256].append(it)
+    near: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    for e in edges:
+        near[e.a].append((e.b, e.rule, e.score))
+        near[e.b].append((e.a, e.rule, e.score))
+    by_upstream: dict[str, list[Item]] = defaultdict(list)
+    for it in texts:
+        by_upstream[it.upstream].append(it)
+    out = []
+    for nb in (i for i in texts if i.source == "noveltybench"):
+        rec: dict = {"row_id": nb.row_id, "part": nb.meta["part"], "fiction": nb.meta["fiction"]}
+        for src in ("infinite-chats", "writingprompts"):
+            exact = sorted(i.row_id for i in by_norm[nb.norm_sha256] if i.source == src)
+            close = sorted({(i.row_id, rule, score) for h, rule, score in near[nb.norm_sha256]
+                            for i in by_norm[h] if i.source == src})
+            same_id = sorted(i.row_id for i in by_upstream[nb.upstream] if i.source == src)
+            group = sorted(i.row_id for i in members[cc.find(f"n:{nb.norm_sha256}")] if i.source == src)
+            rec[src] = {"exact": exact, "near": [list(c) for c in close], "same_id": same_id, "group": group}
+        out.append(rec)
+    return out
+
+
+def _report(items, rows, dropped, edges, overlap, members, unique) -> dict:
+    texts = [i for i in items if i.text is not None]
+    norm_count = Counter(i.norm_sha256 for i in texts)
+    by_row = {i.row_id: i for i in items}
+    report: dict = {
+        "rules": RULES, "fiction_rule": FICTION_RULE, "subrole_edges": SUBROLE_EDGES, "wp_reserve": WP_RESERVE,
+        "dedup": {
+            "text_items": len(texts), "unique_norm_texts": unique,
+            "items_sharing_exact_text": sum(n for n in norm_count.values() if n > 1),
+            "near_edges_by_rule": dict(sorted(Counter(e.rule for e in edges).items())),
+            "groups": len(members), "groups_with_2plus": sum(len(m) > 1 for m in members.values()),
+            "cross_source_groups": sum(len({i.source for i in m}) > 1 for m in members.values()),
+            "dup_rows_by_split": dict(sorted(Counter(r.split for r in rows if "dup_of" in r.meta).items())),
+        },
+        "dropped": dict(sorted(Counter(f"{by_row[d['row_id']].source}:{d['reason']}" for d in dropped).items())),
+        "rows": dict(sorted(Counter(f"{r.source}/{r.split}/{r.subrole or '-'}" for r in rows).items())),
+        "groups": dict(sorted(Counter(f"{src}/{split}" for src, split, _ in
+                                      {(r.source, r.split, r.group_id) for r in rows}).items())),
+        "fiction": dict(sorted(Counter(f"{r.source}/{r.split}/{'fiction' if r.meta.get('fiction') else 'nonfiction'}"
+                                       for r in rows if "fiction" in r.meta).items())),
+    }
+    nb: Counter = Counter()
+    for rec in overlap:
+        for src in ("infinite-chats", "writingprompts"):
+            for kind in ("exact", "near", "same_id", "group"):
+                if rec[src][kind]:
+                    nb[f"{rec['part']}/{src}/{kind}"] += 1
+                    nb[f"{rec['part']}/{src}/{kind}/{'fiction' if rec['fiction'] else 'nonfiction'}"] += 1
+    report["noveltybench_overlap"] = {"prompts": dict(Counter(r["part"] for r in overlap)), **dict(sorted(nb.items()))}
+    return report
+
+
+# --- lineage -----------------------------------------------------------------------------
+
+def check_lineage(rows: Iterable[Row], known: Mapping[str, Row], target: tuple[str, str]) -> None:
+    """Refuse unless each row and every ancestor, walked to the roots, may feed `target`
+    (split, subrole). An ancestor that `known` cannot name is refused too."""
+    for row in rows:
+        stack, seen = [row], set()
+        while stack:
+            r = stack.pop()
+            if r.row_id in seen:
+                continue
+            seen.add(r.row_id)
+            if not allowed_ancestor(target, (r.split, r.subrole)):
+                raise Forbidden(f"{row.row_id}: ancestor {r.row_id} is {r.split}/{r.subrole or '-'}, "
+                                f"not allowed for {target[0]}/{target[1] or '-'}")
+            for p in r.parents:
+                if p not in known:
+                    raise Forbidden(f"{row.row_id}: ancestor {p} is not in the manifest or the given rows")
+                stack.append(known[p])
+
+
+# --- build -------------------------------------------------------------------------------
+
+def _dump(obj) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _write(path: Path, lines: Iterable[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for line in lines:
+            f.write(line + "\n")
+    tmp.replace(path)
+
+
+def _stage_source(stage: Path, name: str, load, root: Path) -> tuple[Receipt, list[Item]]:
+    items_path, receipt_path = stage / f"{name}.items.jsonl", stage / f"{name}.receipt.json"
+    if not receipt_path.exists():
+        receipt, items = load(root)
+        _write(items_path, (i.dump() for i in items))
+        _write(receipt_path, [receipt.model_dump_json()])
+        log.info("import %s %s", name, _dump(receipt.counts))
+    else:
+        log.info("import %s staged", name)
+    receipt = Receipt.model_validate_json(receipt_path.read_text())
+    items = [Item(**json.loads(line)) for line in items_path.read_text(encoding="utf-8").splitlines()]
+    return receipt, items
+
+
+def _stage_edges(stage: Path, items: list[Item]) -> list[Edge]:
+    path = stage / "edges.jsonl"
+    if not path.exists():
+        texts = {i.norm_sha256: normalize(i.text) for i in items if i.text is not None}
+        edges = near_duplicates(texts)
+        _write(path, (_dump([e.a, e.b, e.rule, e.score]) for e in edges))
+        log.info("dedup texts=%d edges=%s", len(texts), _dump(Counter(e.rule for e in edges)))
+    return [Edge(*json.loads(line)) for line in path.read_text().splitlines()]
+
+
+def _setup_log(root: Path, name: str) -> None:
+    (root / "manifest").mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(root / "manifest" / f"{name}.log")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(process)d %(message)s"))
+    log.handlers[:] = [handler, logging.StreamHandler(sys.stderr)]
+    log.setLevel(logging.INFO)
+
+
+def build(name: str = NAME, root: Path = CP, *, into: str | None = None) -> Path:
+    """Build manifest `name` into `root/manifest/<into or name>/`; resumes a killed build."""
+    out_name = into or name
+    final = root / "manifest" / out_name
+    if final.exists():
+        raise FileExistsError(f"{final} exists; a built manifest is never rewritten")
+    _setup_log(root, out_name)
+    work = root / "manifest" / f".build-{out_name}"
+    stage, out = work / "stage", work / "out"
+    stage.mkdir(parents=True, exist_ok=True)
+    receipts, items = {}, []
+    for src, load in SOURCES.items():
+        receipts[src], got = _stage_source(stage, src, load, root)
+        items += got
+    edges = _stage_edges(stage, items)
+    a = assign(items, edges)
+    if out.exists():
+        shutil.rmtree(out)
+    _write(out / "rows.jsonl", (r.model_dump_json() for r in a.rows))
+    _write(out / "dropped.jsonl", (_dump(d) for d in a.dropped))
+    _write(out / "edges.jsonl", (_dump([e.a, e.b, e.rule, e.score]) for e in edges))
+    _write(out / "overlap.jsonl", (_dump(o) for o in a.overlap))
+    for src, receipt in receipts.items():
+        _write(out / "receipts" / f"{src}.json", [_dump(receipt.model_dump())])
+    _write(out / "report.json", [json.dumps(a.report, sort_keys=True, indent=1)])
+    files = {str(p.relative_to(out)): {"bytes": p.stat().st_size, "sha256": _file_hash(p)}
+             for p in sorted(out.rglob("*")) if p.is_file()}
+    _write(out / "MANIFEST.json", [json.dumps({"name": name, "contract": contract.VERSION, "salt": SALT,
+                                               "files": files}, sort_keys=True, indent=1)])
+    out.rename(final)
+    shutil.rmtree(work)
+    log.info("built %s rows=%d dropped=%d %s", final, len(a.rows), len(a.dropped),
+             _dump(Counter(r.split for r in a.rows)))
+    return final
+
+
+def _file_hash(p: Path) -> str:
+    from writing_assistant.priming.sources import file_sha256
+
+    return file_sha256(p)
+
+
+def check(name: str = NAME, root: Path = CP) -> list[str]:
+    """Rebuild `name` beside itself and list the files whose bytes differ (empty: identical)."""
+    built = json.loads((root / "manifest" / name / "MANIFEST.json").read_text())
+    probe = build(name, root, into=f".check-{name}")
+    try:
+        again = json.loads((probe / "MANIFEST.json").read_text())
+        names = sorted(set(built["files"]) | set(again["files"]))
+        return [f for f in names if built["files"].get(f) != again["files"].get(f)]
+    finally:
+        shutil.rmtree(probe)
+        (root / "manifest" / f".check-{name}.log").unlink(missing_ok=True)
+
+
+# --- read surfaces -----------------------------------------------------------------------
+
+Surface = Literal["loop", "audit"]
+SURFACE_SPLITS: dict[str, frozenset[str]] = {"loop": LOOP_SPLITS, "audit": AUDIT_SPLITS}
+
+
+def _link_tree(src: Path, dest: Path) -> None:
+    for p in sorted(src.rglob("*")):
+        if p.is_file():
+            target = dest / p.relative_to(src)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(p, target)
+            except OSError:
+                shutil.copy2(p, target)
+
+
+def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
+    """(Re)write `root/surface/{loop,audit}/` from manifest `name` and the tag shards under
+    `root/tags/<source>/<split>/`. Each surface is replaced whole."""
+    manifest = root / "manifest" / name
+    rows = [Row.model_validate_json(line) for line in (manifest / "rows.jsonl").read_text(encoding="utf-8").splitlines()]
+    counts = {}
+    for which, splits in SURFACE_SPLITS.items():
+        new = root / "surface" / f".{which}-new"
+        if new.exists():
+            shutil.rmtree(new)
+        keep = [r for r in rows if r.split in splits]
+        _write(new / "rows.jsonl", (r.model_dump_json() for r in keep))
+        shards = sorted(d for d in (root / "tags").glob("*/*") if d.is_dir() and d.name in splits)
+        for d in shards:
+            _link_tree(d, new / "tags" / d.parent.name / d.name)
+        meta = json.loads((manifest / "MANIFEST.json").read_text())
+        _write(new / "SURFACE.json", [json.dumps({"manifest": name, "rows_sha256": meta["files"]["rows.jsonl"]["sha256"],
+                                                  "splits": sorted(splits),
+                                                  "tags": [f"{d.parent.name}/{d.name}" for d in shards]}, indent=1)])
+        dest = root / "surface" / which
+        old = root / "surface" / f".{which}-old"
+        if dest.exists():
+            dest.rename(old)
+        new.rename(dest)
+        if old.exists():
+            shutil.rmtree(old)
+        counts[which] = dict(sorted(Counter(r.split for r in keep).items()), tag_shards=len(shards))
+    log.info("surfaces %s", _dump(counts))
+    return counts
+
+
+def read(surface: Surface, *, auditor: bool = False, purpose: str = "", root: Path = CP) -> list[Row]:
+    """The rows one surface holds. The audit surface is the auditor's only, and every read
+    of it is logged."""
+    if surface == "audit":
+        if not auditor or not purpose:
+            raise Forbidden("the audit surface is the auditor's: pass auditor=True and a purpose")
+        with (root / "audit-uses.jsonl").open("a") as f:
+            f.write(_dump({"at": datetime.now(UTC).isoformat(timespec="seconds"), "pid": os.getpid(),
+                           "argv": sys.argv, "purpose": purpose}) + "\n")
+    elif surface != "loop":
+        raise ValueError(f"no surface {surface!r}")
+    path = root / "surface" / surface / "rows.jsonl"
+    return [Row.model_validate_json(line) for line in path.read_text(encoding="utf-8").splitlines()]
