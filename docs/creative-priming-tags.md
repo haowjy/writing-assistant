@@ -27,16 +27,21 @@ next shard, but published shards aren't rewritten. `build.log` records counts an
 errors. Rebuild in a fresh version directory if the input or parsing rules change.
 
 - AO3 row IDs are archive SHA-256 plus one-based data-row ordinal. Redacted tags
-  and non-story metadata types are excluded; visible aliases map to canonical tags.
+  and excluded fandom, character and relationship types never enter the matrix.
+  Visible aliases map to canonical tags. Only Freeforms feed fit, masks or
+  candidates. Rating, ArchiveWarning and Category are typed sidecar columns
+  in each row, never targets, candidates or model inputs.
   Group only exact retained tag/date/language/length/restriction signatures with at
   least five distinct freeforms; ubiquitous rating/category sets do not group.
 - Goodreads rows are editions; present work IDs win. With no work ID, use
   unambiguous ISBN or normalized title plus exact author IDs, otherwise edition ID.
-  Administrative shelves are removed by a fixed list and patterns, never frequencies.
+  Administrative, reading-year, ownership and format shelves are removed by
+  fixed rules, never frequencies.
 - TV Tropes rows are media work-page keys. Canonical redirect destinations and
   matching canonical slugs across media group together. Main trope links come from
   article bodies, resolved through the pinned dump vocabulary, excluding the
-  vocabulary's index-marked targets. Families with different slugs are not resolved
+  vocabulary's index-marked targets and Main media-index titles. Families with
+  different slugs are not resolved
   by title similarity. No cross-source disjointness is claimed.
 
 Train support counts binary occurrences in train **rows**, including Goodreads
@@ -58,7 +63,7 @@ The frozen evaluator (`priming/tags/eval.py`) takes one deterministic masked
 example per loop-dev group, up to 5,000 groups, and reports micro recall@5/10/20
 separately for train-seen and unseen targets in `baseline-v1/loop-dev.json`. The
 report includes the visible tags, masked targets and top-10 rankings for the
-first three selected groups. Closed-vocabulary baselines cannot recover unseen
+first three selected groups (IDs and names). Closed-vocabulary baselines cannot recover unseen
 labels; their recall is zero if the cohort is nonempty. No branch-holdout or
 cross-source transfer inference follows from these results. Pin the evaluator
 from outside the loop.
