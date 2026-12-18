@@ -104,6 +104,9 @@ def load(root: Path, pg: Path = ROOT) -> tuple[Receipt, list[Item]]:
     items = []
     for r in records:
         book = pg / "train" / f"{r['pg_id']}.txt"
+        if not book.exists() and r["role"] == "locked":  # PG-19 validation/test: not downloaded
+            counts["skipped:locked-not-downloaded"] = counts.get("skipped:locked-not-downloaded", 0) + 1
+            continue
         text = book.read_text(encoding="utf-8")
         items.append(Item(
             source="pg19", source_id=r["pg_id"], upstream=f"pg19:{r['author']}:{r['work']}",
@@ -111,6 +114,7 @@ def load(root: Path, pg: Path = ROOT) -> tuple[Receipt, list[Item]]:
             split=r["split"], subrole=r["subrole"],
             meta={k: r[k] for k in ("author", "panel", "work", "role", "title")},
         ))
+    counts["accepted"] = len(items)
     files = {name: local_file(pg / name) for name in ("metadata.csv", "revision.json")}
     return Receipt(
         source="pg19", url="https://huggingface.co/datasets/deepmind/pg19",
