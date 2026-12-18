@@ -145,3 +145,11 @@ available for a full AO3 train sample (fewer than six million train rows).
 checkpoints from `jepa-v1` to compare cosine retrieval with and without the SGNS
 log-support prior, audit rankings, and report per-dimension standard deviations
 and effective rank (entropy of the normalized centered singular values).
+
+After both scaling seeds finish, run
+`writing_assistant.priming.tags.jepa_bands <groups>` in the same CPU environment.
+It replays the saved checkpoints through the unchanged evaluator and checks that
+the recall equals the saved scores. The supplemental top-10 rankings and masked
+targets are saved as `rankings.jsonl.gz`; `frequency-bands.json` counts hits from
+that file. Bands are fixed across scales using full train row support, breaking
+ties by tag ID: the first 1%, the next 9%, the rest of train, and unseen.
