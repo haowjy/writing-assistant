@@ -153,3 +153,37 @@ the recall equals the saved scores. The supplemental top-10 rankings and masked
 targets are saved as `rankings.jsonl.gz`; `frequency-bands.json` counts hits from
 that file. Bands are fixed across scales using full train row support, breaking
 ties by tag ID: the first 1%, the next 9%, the rest of train, and unseen.
+
+## Round 2: contrastive tag reconstruction
+
+The second round replaces latent-mean regression with discrimination: every hidden
+tag is a positive against a shared panel of 192 noise draws per batch. The noise
+distribution is proportional to square-root sampled tag support; panel labels that
+actually occur in a group's basket are not negatives for that group. The encoder's
+attention query depends on the visible set, without positional input. One set
+representation scores all candidates, but each hidden tag gets its own contrastive
+loss term. The target table is learned directly, not by EMA, so this is contrastive
+tag reconstruction rather than a second EMA JEPA. No popularity prior is added
+at inference. A fixed blend adds 0.25 times the latent reciprocal rank to the
+counting reciprocal rank, each with offset 10 and a depth of 100. Neither blend
+weights nor other settings are selected on loop-dev.
+
+Using the locked training environment, run both seeds (17 and 29), once per
+source at the default 20,000 cap (40 epochs), and for AO3 at the two larger caps
+(five epochs). For example:
+
+```sh
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa_contrast ao3 --groups 2000000 --seed 17
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa_bands 2000000 --contrast
+```
+
+The second command needs both seeds and also accepts `200000`. It replays all
+rankings through the same frozen evaluator, verifies recall against the original
+reports, and records up to three counting misses recovered per method and band.
+Samples, epoch checkpoints, logs and outputs are under
+`CP/tracks/t2/jepa/contrast-v1/<source>/groups-<limit>/`. This round reads only the
+train and loop-dev tag surface, not the operator inventories. Rerun the same
+command to resume the last completed epoch; use a fresh output version if inputs
+or fit settings change.

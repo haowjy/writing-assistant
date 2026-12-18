@@ -38,20 +38,40 @@ def _mask_metadata(matrix):
     return trials
 
 
-def _export(matrix, out, output):
-    trials = _mask_metadata(matrix)
-    with np.load(out / "seed-17/sample.npz") as data:
-        ids = data["ids"]
-        support = data["support"]
-        predictors = {"conditional": _conditional(ids, data["baskets"], support)}
+def _predictors(out, contrast):
+    sample = out / ("sample.npz" if contrast else "seed-17/sample.npz")
+    with np.load(sample) as data:
+        ids, support = data["ids"], data["support"]
+        conditional = _conditional(ids, data["baskets"], support)
+    predictors = {"conditional": conditional}
+    expected = {}
     n = int(np.count_nonzero(support >= MIN_COUNT))
     for seed in (17, 29):
-        state = torch.load(out / f"seed-{seed}/checkpoint.pt", weights_only=True)
-        model = JEPA(n).eval()
-        model.load_state_dict(state["model"])
-        vectors = state["teacher"]["weight"][1:]
-        predictors[f"jepa-{seed}"] = _predictor(ids[:n], model, vectors)
+        seed_dir = out / f"seed-{seed}"
+        state = torch.load(seed_dir / "checkpoint.pt", weights_only=True)
+        if contrast:
+            from .jepa_contrast import ContrastiveSet, with_latent
 
+            model = ContrastiveSet(n).eval()
+            model.load_state_dict(state["model"])
+            members = with_latent(conditional, ids, support, model)
+        else:
+            model = JEPA(n).eval()
+            model.load_state_dict(state["model"])
+            members = {"conditional": conditional,
+                       "jepa": _predictor(ids[:n], model, state["teacher"]["weight"][1:])}
+        saved = json.loads((seed_dir / "loop-dev.json").read_text())["recall"]
+        for name, predict in members.items():
+            key = name if name == "conditional" else f"{name}-{seed}"
+            if key in expected and saved[name] != expected[key]:
+                raise ValueError(f"seeds disagree on {key} scores")
+            predictors[key] = predict
+            expected[key] = saved[name]
+    return predictors, expected
+
+
+def _export(matrix, predictors, expected, output):
+    trials = _mask_metadata(matrix)
     calls = Counter()
 
     def record(name, predict):
@@ -69,11 +89,8 @@ def _export(matrix, out, output):
     replay = evaluation.evaluate(matrix, {name: record(name, fn) for name, fn in predictors.items()})
     if any(calls[name] != len(trials) for name in predictors):
         raise ValueError("evaluation group counts differ")
-    for seed in (17, 29):
-        original = json.loads((out / f"seed-{seed}/loop-dev.json").read_text())
-        for model, key in [("conditional", "conditional"), (f"jepa-{seed}", "jepa")]:
-            if replay["recall"][model] != original["recall"][key]:
-                raise ValueError(f"rank replay disagrees with saved {model} scores")
+    if replay["recall"] != expected:
+        raise ValueError("rank replay disagrees with saved scores")
     tmp = output.with_suffix(".tmp")
     with gzip.open(tmp, "wt", encoding="utf-8") as f:
         for row in trials:
@@ -82,23 +99,29 @@ def _export(matrix, out, output):
     return replay
 
 
-def run(groups):
+def run(groups, contrast=False):
     torch.set_num_threads(2)
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
-    matrix = CP / "surface/loop/tags/ao3"
-    out = CP / "tracks/t2/jepa/ao3-scale-v1" / f"groups-{groups}"
+    if contrast:
+        from .jepa_contrast import location
+
+        matrix, out = location("ao3", groups)
+    else:
+        matrix = CP / "surface/loop/tags/ao3"
+        out = CP / "tracks/t2/jepa/ao3-scale-v1" / f"groups-{groups}"
     ranks = out / "rankings.jsonl.gz"
-    replay = _export(matrix, out, ranks)
+    predictors, expected = _predictors(out, contrast)
+    replay = _export(matrix, predictors, expected, ranks)
     train = json.loads((matrix / "train/vocab.json").read_text())
     ordered = sorted(train, key=lambda t: (-train[t]["train_support"], t))
     head = math.ceil(len(ordered) * 0.01)
     torso = math.ceil(len(ordered) * 0.10)
     band = {tag: ("head" if i < head else "torso" if i < torso else "tail") for i, tag in enumerate(ordered)}
     labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
-    names = ("conditional", "jepa-17", "jepa-29")
+    names = tuple(predictors)
     counts = {b: Counter(targets=0, **dict.fromkeys(names, 0)) for b in ("head", "torso", "tail", "unseen")}
-    examples = {name: [] for name in names[1:]}
+    examples = {name: ({b: [] for b in counts} if contrast else []) for name in names[1:]}
     with gzip.open(ranks, "rt", encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
@@ -109,8 +132,9 @@ def run(groups):
                 for name in names:
                     counts[b][name] += tag in tops[name]
                 for name in names[1:]:
-                    if tag in tops[name] and tag not in tops["conditional"] and len(examples[name]) < 3:
-                        examples[name].append({
+                    wins = examples[name][b] if contrast else examples[name]
+                    if tag in tops[name] and tag not in tops["conditional"] and len(wins) < 3:
+                        wins.append({
                             "group": row["group"], "band": b, "hidden_hit": labels[tag]["term"],
                             "visible": [labels[t]["term"] for t in row["visible"]],
                             "rank": row["top10"][name].index(tag) + 1,
@@ -130,4 +154,6 @@ def run(groups):
 if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("groups", type=int, choices=(20_000, 200_000, 2_000_000))
-    run(parser.parse_args().groups)
+    parser.add_argument("--contrast", action="store_true")
+    args = parser.parse_args()
+    run(args.groups, args.contrast)
