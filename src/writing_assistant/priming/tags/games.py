@@ -70,11 +70,11 @@ def build_steam():
     source = inbox / "apps.jsonl"
     receipt_path = inbox / "receipt.json"
     out = GAME_ROOT / "steam"
-    if not source.exists() or not receipt_path.exists():
+    pinned = out / "apps.snapshot.jsonl"
+    if not pinned.exists() and (not source.exists() or not receipt_path.exists()):
         log(GAME_ROOT, source="steam", status="absent")
         return
     out.mkdir(exist_ok=True)
-    pinned = out / "apps.snapshot.jsonl"
     with (out / "snapshot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not pinned.exists():
@@ -167,7 +167,7 @@ def build_games(source):
             continue
         stamp = file_stamp(path)
         now = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
-        upstream = json.loads(parent.read_text()) if parent.exists() else {}
+        upstream = json.loads(parent.read_text())
         if name == "wikidata":
             url, licence, author = "https://query.wikidata.org/", "CC0", "Wikidata contributors"
             vocab = REGISTRY / "raw/wikidata/vocab_genre.tsv"
@@ -182,11 +182,10 @@ def build_games(source):
         files = {path.name: stamp}
         if name == "wikidata" and vocab.exists():
             files[vocab.name] = file_stamp(vocab)
-        if parent.exists():
-            files[f"{name}:upstream-receipt"] = file_stamp(parent)
-            expected = upstream.get("files", {}).get(path.name)
-            if expected and expected["sha256"] != stamp["sha256"]:
-                raise ValueError(f"receipt checksum mismatch: {path}")
+        files[f"{name}:upstream-receipt"] = file_stamp(parent)
+        expected = upstream.get("files", {}).get(path.name)
+        if expected and expected["sha256"] != stamp["sha256"]:
+            raise ValueError(f"receipt checksum mismatch: {path}")
         receipt = Receipt(source=name, url=upstream.get("url", url), revision=upstream.get("revision", now),
                           fetched_at=upstream.get("fetched_at", now), files=files,
                           licence=upstream.get("licence", licence), attribution=upstream.get("attribution", author),

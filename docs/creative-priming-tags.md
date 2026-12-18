@@ -45,12 +45,20 @@ unseen, not training vocabulary. Root `vocab.json` is an operator inventory; nev
 give it to the loop. Give the loop only `train/` and `loop-dev/`. Neither includes
 audit-only tags or held-out support counts.
 
-The CPU baseline fits positive PMI and unordered SGNS (item2vec) from a fixed hash
-sample of at most 20,000 **train groups**, unioning the group's editions/aliases and
-capping the sampled set at 32 tags. The fit files preserve the pair scores and item
-vectors. The frozen evaluator (`priming/tags/eval.py`) takes one deterministic masked
+The CPU baseline fits popularity, conditional co-occurrence, smoothed positive
+PMI, and unordered SGNS (item2vec) from a fixed hash sample of at most 20,000
+**train groups**, unioning each group's editions/aliases and capping its fit set
+at 32 tags. The conditional score is the sum of pair support divided by visible
+tag support. PMI uses 0.75 context-distribution smoothing; both PMI and SGNS add
+a train-popularity prior. SGNS trains for five epochs, with context sampled across
+the whole tag set and minimum support two. `baseline-v1/models.npz` stores train
+counts, sparse pairs, and item vectors.
+
+The frozen evaluator (`priming/tags/eval.py`) takes one deterministic masked
 example per loop-dev group, up to 5,000 groups, and reports micro recall@5/10/20
-separately for train-seen and unseen targets, plus a popularity control. The
-closed-vocabulary baselines cannot recover unseen labels; their recall is zero if
-the cohort is nonempty. No branch-holdout or cross-source transfer inference
-follows from these results. Pin the evaluator from outside the loop.
+separately for train-seen and unseen targets in `baseline-v1/loop-dev.json`. The
+report includes the visible tags, masked targets and top-10 rankings for the
+first three selected groups. Closed-vocabulary baselines cannot recover unseen
+labels; their recall is zero if the cohort is nonempty. No branch-holdout or
+cross-source transfer inference follows from these results. Pin the evaluator
+from outside the loop.
