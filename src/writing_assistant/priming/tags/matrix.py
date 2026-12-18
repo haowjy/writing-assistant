@@ -5,7 +5,7 @@ from contextlib import ExitStack
 import fcntl
 import gzip
 import hashlib
-from itertools import islice
+from itertools import count, islice
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +20,7 @@ class Work(NamedTuple):
     id: str
     group: str
     tags: list[str]
+    votes: dict[str, int] | None = None
 
 
 def file_stamp(path: Path) -> dict:
@@ -52,7 +53,7 @@ def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: 
     train: Counter = Counter()
     vocab = set()
     checkpoints = out / "checkpoints"
-    checkpoints.mkdir(exist_ok=True)
+    checkpoints.mkdir(parents=True, exist_ok=True)
     for split in TAG_EDGES:
         (out / split).mkdir(exist_ok=True)
     with (out / "build.lock").open("a") as lock:
@@ -66,7 +67,7 @@ def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: 
             log(out, status="complete")
             return
         records = iter(records)
-        for i in range(10**9):
+        for i in count():
             stamp = checkpoints / f"{i:05}.json"
             batch = islice(records, SHARD)
             if stamp.exists():
@@ -123,9 +124,11 @@ def _write_shard(out, i, batch):
             if split == "train":
                 train.update(tags)
             vocab.update(tags)
-            writers[split].write(json.dumps({"work": work.id, "group": work.group, "split": split,
-                                            "tags": tags, "tag_sha256": sha256(json.dumps(tags))},
-                                           separators=(",", ":"), ensure_ascii=False) + "\n")
+            record = {"work": work.id, "group": work.group, "split": split, "tags": tags,
+                      "tag_sha256": sha256(json.dumps(tags))}
+            if work.votes is not None:
+                record["votes"] = work.votes
+            writers[split].write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
     for path in shards.values():
         if counts["input"]:
             path.with_suffix(".tmp").replace(path)

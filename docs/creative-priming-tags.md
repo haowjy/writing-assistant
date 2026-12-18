@@ -12,9 +12,9 @@ CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run python -m writing_assistant.
 
 The commands use `WA_DATA/creative-priming/v0/tags/`, beneath the normal data root.
 The game sources each have their own matrix under `tags/games/`; their build and
-baseline can also be called by source name. Steam consumes only
-a supplied `inbox/steam/work_tags.csv` with `work_id,tag` and optional
-`group_id`. A supplied `receipt.json` must allow training to fit a baseline.
+baseline can also be called by source name. Steam consumes only a supplied `inbox/steam/apps.jsonl` and its receipt.
+The first nonempty build pins a complete-line prefix of that append-only feed,
+retaining vote counts keyed by tag ID; reruns use the same prefix.
 BoardGameGeek is vocabulary-only and always logged absent here.
 Wikidata and IFDB wait for the locally staged registry source files and their
 receipts, not for the registry vocabulary itself.
