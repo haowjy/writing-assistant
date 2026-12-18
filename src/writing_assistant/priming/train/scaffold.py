@@ -70,8 +70,12 @@ def _load(run: Run):
     # A local snapshot path, not the repo name: Unsloth swaps a Hub name for its own
     # `unsloth/...` re-upload, which is neither the pinned revision nor in the cache.
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    path = snapshot_download(repo, revision=rev or None)
+    try:  # the cache first: snapshot_download lists the repo on the Hub even for a cached commit
+        path = snapshot_download(repo, revision=rev or None, local_files_only=True)
+    except LocalEntryNotFoundError:
+        path = snapshot_download(repo, revision=rev or None)
     model, tok = FastLanguageModel.from_pretrained(path, max_seq_length=run.max_seq_length,
                                                    load_in_4bit=four_bit, dtype=None)
     model = FastLanguageModel.get_peft_model(
