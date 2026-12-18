@@ -3,11 +3,12 @@
     queue run [--wait]              run pending jobs one at a time (one runner; resumes a killed job)
     queue status                    jobs, states and hours charged per budget
     queue submit-fake ID [--shards N --seconds S --gpu --vram GB]
-    queue submit-preflight NAME --prompts FILE
+    queue submit-preflight NAME
     queue requeue ID
     job fake --dir D [--shards N --seconds S]
-    job refs --dir D --prompts FILE --endpoint EP [--n 8]
-    job table1 --dir D --prompts FILE --endpoint EP
+    job refs --dir D --count N [--source S --subroles fit --stratify fiction --n 8]
+    job rm-bridge --dir D [--count 200 --n 8]   (half cal-fit, half cal-check)
+    job table1 --dir D [--count 100 --n 64]     (auditor: NoveltyBench curated, test)
 """
 
 from __future__ import annotations
@@ -41,7 +42,6 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--vram", type=float, default=0.0)
     p = q.add_parser("submit-preflight")
     p.add_argument("name")
-    p.add_argument("--prompts", required=True)
     rq = q.add_parser("requeue")
     rq.add_argument("id")
 
@@ -50,15 +50,15 @@ def main(argv: list[str] | None = None) -> int:
     jf.add_argument("--dir", required=True, type=Path)
     jf.add_argument("--shards", type=int, default=10)
     jf.add_argument("--seconds", type=float, default=1.0)
-    for name in ("refs", "table1"):
+    for name in ("refs", "rm-bridge", "table1"):
         g = j.add_parser(name)
         g.add_argument("--dir", required=True, type=Path)
-        g.add_argument("--prompts", required=True, type=Path)
         g.add_argument("--endpoint", default="cp-qwen3-8b")
-        g.add_argument("--n", type=int, default=8 if name == "refs" else 64)
-        g.add_argument("--surface", choices=("loop", "audit"), default="loop" if name == "refs" else "audit")
-        g.add_argument("--split", default=None)
-        g.add_argument("--limit", type=int, default=0)
+        g.add_argument("--n", type=int, default=64 if name == "table1" else 8)
+        g.add_argument("--count", type=int, default=0, help="prompts (refs: required; rm-bridge: 200; table1: 100)")
+        g.add_argument("--source", default="infinite-chats")
+        g.add_argument("--subroles", default="fit")
+        g.add_argument("--stratify", default="fiction")
 
     a = ap.parse_args(argv)
     if a.group == "queue":
@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
             from writing_assistant.priming.harness.preflight import PREFLIGHT, TABLE1
 
             spec = TABLE1 if a.name == TABLE1.name else PREFLIGHT[a.name]
-            print(queue.submit(spec.job(prompts=str(Path(a.prompts).resolve()))))
+            print(queue.submit(spec.job()))
         elif a.cmd == "requeue":
             queue.requeue(a.id)
         return 0

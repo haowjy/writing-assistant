@@ -27,12 +27,12 @@ class Preflight:
     decides: str
     est_gpu_hours: float
     runs_on: str = "3090"
-    argv: tuple[str, ...] = ()  # harness command; `{dir}` is the job directory, `{prompts}` the input file
+    argv: tuple[str, ...] = ()  # harness command; the queue replaces `{dir}` with the job directory
 
-    def job(self, **subst: str) -> Job:
+    def job(self) -> Job:
         if not self.argv:
             raise ValueError(f"{self.name}: no harness command yet; implement it against this definition")
-        argv = [a.format(dir="{dir}", **subst) for a in self.argv]
+        argv = list(self.argv)
         return Job(id=f"preflight-{self.name}", budget=self.budget, gpu=self.runs_on == "3090",
                    argv=[sys.executable, "-m", "writing_assistant.priming.harness", *argv],
                    est_hours=self.est_gpu_hours, note=self.decides)
@@ -43,13 +43,14 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "pilot-refs", "base", "loop surface: 400 train prompts (fit), stratified fiction/nonfiction",
         ("qwen3-8b",), "8 stock references per prompt in the refs store (lazy: these 400 only)",
         "nothing; it feeds spread, think-off and Skywork checks", 3.0,
-        argv=("job", "refs", "--dir", "{dir}", "--prompts", "{prompts}", "--n", "8")),
+        argv=("job", "refs", "--dir", "{dir}", "--count", "400", "--n", "8")),
     Preflight(
-        "skywork-spearman", "base", "loop surface: cal-check prompts with their pilot references",
+        "skywork-spearman", "base", "loop surface: 100 cal-fit + 100 cal-check Infinite-Chats groups, 8 stock references each",
         ("skywork-v2-qwen3-4b", "skywork-v2-llama-8b"),
         "per-prompt Spearman of the two RMs over each prompt's responses; macro mean",
         "Skywork-V2-Qwen3-4B is the quality scorer only if macro within-prompt Spearman >= 0.8 against "
-        "Llama-8B (else Llama-8B or co-gate with WQRM)", 1.5),
+        "Llama-8B (else Llama-8B or co-gate with WQRM)", 1.5,
+        argv=("job", "rm-bridge", "--dir", "{dir}", "--count", "200", "--n", "8")),
     Preflight(
         "flattery-probe", "base", "loop surface: cal-check responses; list and verbose rewrites made by the "
         "local 8B (style-priming.md exp. 0)", ("skywork-v2-qwen3-4b",),
@@ -91,4 +92,4 @@ TABLE1 = Preflight(
     ("qwen3-8b", "jina-v5-small", "partition", "skywork-v2-qwen3-4b"),
     "per-prompt tables for both rows, Table 1 cells (mean +- 95%)",
     "reproduced if both rows' raw diversity CIs overlap the paper's; else labelled a local adaptation",
-    40.0, argv=("job", "table1", "--dir", "{dir}", "--prompts", "{prompts}"))
+    40.0, argv=("job", "table1", "--dir", "{dir}"))

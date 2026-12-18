@@ -1,19 +1,16 @@
-"""Score one arm's response sets against the stock references: the per-prompt table.
+"""Choosing a job's prompts from a read surface, and scoring one arm's response sets against
+the stock references (the per-prompt table).
 
-Inputs come from the manifest's read surface. Until Lane A's reader is merged, a prompt file
-is JSONL of `{"row": <contract.Row>, "text": <prompt>}` (`load_prompts`); the assumption is
-that the surface hands out rows with their text, and only this function changes if not.
+Prompts are manifest rows (`manifest.read`); their text is `row.meta["text"]`.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
-from pathlib import Path
 
 import numpy as np
 
-from writing_assistant.priming.contract import Generation, Row
+from writing_assistant.priming.contract import Generation, Row, rank
 from writing_assistant.priming.harness.generate import Input
 from writing_assistant.priming.harness.metrics import Equivalent, prompt_table
 from writing_assistant.priming.harness.records import Score
@@ -23,15 +20,24 @@ Quality = Callable[[str, Sequence[str]], list[float]]
 Embed = Callable[[Sequence[str]], np.ndarray]
 
 
-def load_prompts(path: Path, split: str | None = None) -> list[Input]:
-    out = []
-    for line in Path(path).read_text().splitlines():
-        if line.strip():
-            d = json.loads(line)
-            row = Row.model_validate(d["row"])
-            if split is None or row.split == split:
-                out.append(Input(row, d["text"]))
-    return out
+def select(rows: list[Row], *, source: str, split: str, subroles: tuple[str, ...] = ("",), count: int,
+           stratify: str = "") -> list[Input]:
+    """`count` prompts, one per group, in `contract.rank` order: the same rows on every call.
+    With `stratify` (a boolean meta key such as `fiction`), half from each side."""
+    by_group: dict[str, Row] = {}
+    for r in rows:
+        if r.source == source and r.split == split and r.subrole in subroles and "text" in r.meta:
+            if r.group_id not in by_group or r.row_id < by_group[r.group_id].row_id:
+                by_group[r.group_id] = r
+    ranked = sorted(by_group.values(), key=lambda r: rank(r.group_id))
+    if stratify:
+        sides = [[r for r in ranked if bool(r.meta.get(stratify)) is side] for side in (True, False)]
+        picked = sides[0][: count - count // 2] + sides[1][: count // 2]
+    else:
+        picked = ranked[:count]
+    if len(picked) < count:
+        raise ValueError(f"{source}/{split}/{subroles}: {len(picked)} groups, {count} asked")
+    return [Input(r, r.meta["text"]) for r in picked]
 
 
 def score_arm(track: str, arm: str, prompts: list[Input], outs: list[list[Generation]],

@@ -68,9 +68,18 @@ class Track:
     writer_variant: bool = False  # its writers are variants: never primer reward or training data
     unit: Literal["prompt", "family", "group"] = "prompt"  # bootstrap unit; bench tasks resample by template family
     eval_code: tuple[str, ...] = IDEA_EVAL  # files under priming/ that compute the primary and floors
+    # Evaluators frozen by another lane: path -> full sha256. The version is computed from the
+    # pin, and a present file that differs from it raises: the protocol moved under the track.
+    pinned: tuple[tuple[str, str], ...] = ()
 
     @property
     def eval_version(self) -> str:
+        for path, digest in self.pinned:
+            f = PRIMING / path
+            if f.exists() and sha256(f.read_bytes()) != digest:
+                raise RuntimeError(f"track {self.key}: {path} is not the pinned evaluator {digest[:12]}")
+        if self.pinned:
+            return sha256(":".join(d for _, d in self.pinned))[:16]
         return source_hash(*self.eval_code)
 
 
@@ -88,8 +97,10 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
     _idea("1", "untrained arms", "sweep", "track1", False),
     # Lane C's frozen protocol `tag-reconstruction-v0` (priming/tags/eval.py): one deterministic
     # mask per loop-dev work group; recall@5/10/20 with seen and unseen targets reported apart.
+    # The baseline to beat is the conditional co-occurrence scorer (baseline-v2), not item2vec.
     Track("2", "sampler and concept space", "loop", "recall.seen.10", True, (), "paired-ci", "cpu",
-          unit="group", eval_code=("tags/eval.py",)),
+          unit="group", eval_code=("tags/eval.py",),
+          pinned=(("tags/eval.py", "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"),)),
     Track("3", "predicting creativity and surprise", "fixed-test", "pair_accuracy", True, (), "preregistered", "cpu",
           eval_code=("harness/pairs.py",)),
     _idea("4", "offline primer training", "loop", "track4", True),
