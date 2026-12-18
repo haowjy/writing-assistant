@@ -126,3 +126,22 @@ Endpoints are among the 500 most supported fitted tags, with cosine in the botto
 quartile of endpoint-pair cosines in both spaces. It ranks the five nearest other
 tags to the midpoint of unit endpoint vectors in the EMA and item2vec input
 embedding spaces. This is a qualitative probe, not a test of primer quality.
+
+The separate AO3 scaling sweep keeps epochs fixed across data sizes (five by
+default; the 40-epoch matched runs above are a different comparison). It uses
+nested hash samples; a train-only inverted index returns the same conditional
+co-occurrence scores without precomputing unqueried pairs:
+
+```sh
+for groups in 20000 200000 2000000; do
+  CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run --extra train python \
+    -m writing_assistant.priming.tags.jepa_scale "$groups" --seed 17
+done
+```
+
+Results are under `CP/tracks/t2/jepa/ao3-scale-v1/`. The `6000000` cap is
+available for a full AO3 train sample (fewer than six million train rows).
+`writing_assistant.priming.tags.jepa_diagnostics` reloads the two TV Tropes
+checkpoints from `jepa-v1` to compare cosine retrieval with and without the SGNS
+log-support prior, audit rankings, and report per-dimension standard deviations
+and effective rank (entropy of the normalized centered singular values).

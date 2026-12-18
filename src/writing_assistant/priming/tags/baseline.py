@@ -3,6 +3,7 @@ import fcntl
 import heapq
 from itertools import combinations
 import json
+import sys
 
 import numpy as np
 
@@ -19,7 +20,7 @@ EPOCHS = 5
 MIN_COUNT = 2
 
 
-def sample_train_groups(path):
+def sample_train_groups(path, limit=FIT_GROUPS):
     # Maintain a bottom-k hash sample of groups, unioning edition tags. The acceptance
     # threshold only decreases, so every finally selected group has all its rows.
     selected = {}
@@ -29,18 +30,19 @@ def sample_train_groups(path):
             continue
         group = row["group"]
         if group in selected:
-            selected[group].update(row["tags"])
+            selected[group].update(map(sys.intern, row["tags"]))
             continue
         rank = int(sha256(f"track2-fit-v0:{group}")[:16], 16)
-        if len(selected) == FIT_GROUPS:
+        if len(selected) == limit:
             if rank >= -largest[0][0]:
                 continue
             _, evicted = heapq.heappop(largest)
             del selected[evicted]
         heapq.heappush(largest, (-rank, group))
-        selected[group] = set(row["tags"])
+        selected[group] = set(map(sys.intern, row["tags"]))
     return [
-        sorted(sorted(tags, key=lambda t: sha256(f"track2-fit-v0:{group}:{t}"))[:MAX_TAGS])
+        sorted(tags if len(tags) <= MAX_TAGS else
+               sorted(tags, key=lambda t: sha256(f"track2-fit-v0:{group}:{t}"))[:MAX_TAGS])
         for group, tags in sorted(selected.items())
     ]
 

@@ -74,7 +74,7 @@ def _fit(sample, out, config):
         teacher.load_state_dict(state["teacher"])
         opt.load_state_dict(state["optimizer"])
         log(out, status="resumed", epoch=state["epoch"])
-    for epoch in range(1 if state is None else state["epoch"] + 1, EPOCHS + 1):
+    for epoch in range(1 if state is None else state["epoch"] + 1, config["epochs"] + 1):
         start = monotonic()
         rng = np.random.default_rng([seed, epoch])
         metrics = torch.zeros(4)
