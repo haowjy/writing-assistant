@@ -1,0 +1,345 @@
+"""Track 2: does a stock Qwen3 know which tags go together beyond what counting finds?
+
+Conditional co-occurrence proposes its top POOL tags; each Qwen3 size scores every candidate
+by the log-likelihood of `" <tag>,"` after a tag list holding the visible tags, and the pool
+is reranked by that score alone, by it minus the candidate's likelihood with no visible tags
+(LM association), or by either added to the log counting score. All rankings go through the
+frozen evaluator. Steps, each resumable: `candidates` (CPU), `score` (GPU, one shard of
+groups at a time), `report` (CPU).
+"""
+
+from argparse import ArgumentParser
+from collections import Counter
+import gzip
+import hashlib
+import heapq
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from ..contract import CP, sha256
+from . import eval as evaluation
+from .matrix import log, read_rows, write_json
+
+EVALUATOR = "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"
+OUT = CP / "tracks/t2/qwen-rerank-v1"
+POOL = 50
+SHARD = 250
+SOURCES = {
+    "ao3": ("surface/loop/tags/ao3", "Archive of Our Own fanfiction tags:"),
+    "ifdb": ("surface/loop/tags/games/ifdb", "IFDB interactive fiction tags:"),
+}
+# Snapshots pinned in CP/logs/model-downloads.log.
+MODELS = {
+    "qwen3-0.6b": ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca"),
+    "qwen3-1.7b": ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"),
+    "qwen3-4b": ("Qwen/Qwen3-4B", "1cfa9a7208912126459214e8b04321603b3df60c"),
+    "qwen3-8b": ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218"),
+}
+VARIANTS = ("qwen", "qwen-pmi", "count+qwen", "count+qwen-pmi")
+
+
+def _counting(source):
+    """Train-only conditional co-occurrence: the sum over visible tags of P(candidate | tag).
+
+    AO3 uses the 200,000-group train sample JEPA round 1 fit on; IFDB the frozen baseline's
+    fit (all 10,550 train groups). Both order tags by sample support, the ties' order."""
+    if source == "ao3":
+        with np.load(CP / "tracks/t2/jepa/ao3-scale-v1/groups-200000/seed-17/sample.npz") as data:
+            ids, baskets, support = list(data["ids"]), data["baskets"], data["support"]
+        flat = baskets.ravel()
+        nonzero = np.flatnonzero(flat)
+        rows = (nonzero[np.argsort(flat[nonzero], kind="stable")] // baskets.shape[1]).astype(np.int32)
+        offsets = np.concatenate(([0], support.cumsum()))
+
+        def edges(o):
+            counts = np.bincount(baskets[rows[offsets[o]:offsets[o + 1]]].ravel(), minlength=len(ids) + 1)[1:]
+            col = np.flatnonzero(counts)
+            return col, counts[col].astype(np.float32) / np.float32(support[o])
+    else:
+        base = CP / "tags/games/ifdb/baseline-v2"
+        ids = json.loads((base / "fit.json").read_text())["tags"]
+        with np.load(base / "models.npz") as data:
+            support, offsets, cols, counts = (data[k] for k in ("support", "offsets", "cols", "counts"))
+
+        def edges(o):
+            edge = slice(offsets[o], offsets[o + 1])
+            return cols[edge], counts[edge] / support[o]
+    index = {tag: i for i, tag in enumerate(ids)}
+    cache = {}
+
+    def score(visible):
+        observed = [index[t] for t in visible if t in index]
+        total = np.zeros(len(ids))
+        for o in observed:
+            if o not in cache:
+                cache[o] = edges(o)
+            col, p = cache[o]
+            total[col] += p
+        return total, observed
+
+    return ids, score
+
+
+def _top(score, observed, k):
+    # The frozen baselines' order: score, then sample popularity (index), at the cutoff too.
+    score = score.copy()
+    score[observed] = -np.inf
+    n = min(len(score) - len(observed), k)
+    cutoff = np.partition(score, -n)[-n]
+    high = np.flatnonzero(score > cutoff)
+    ties = np.flatnonzero(score == cutoff)[:n - len(high)]
+    return sorted(np.concatenate((high, ties)), key=lambda i: (-score[i], i))
+
+
+def _trials(matrix):
+    # The evaluator exports masks for only three groups; replay its selection here.
+    # `candidates` checks the replay against the evaluator's own calls.
+    version = evaluation.VERSION
+    best = {}
+    for row in read_rows(matrix, "loop-dev"):
+        if len(row["tags"]) < 2:
+            continue
+        rank = sha256(f"{version}:example:{row['work']}")
+        if row["group"] not in best or rank < best[row["group"]][0]:
+            best[row["group"]] = rank, row["tags"]
+    groups = heapq.nsmallest(evaluation.MAX_GROUPS, best, key=lambda g: sha256(f"{version}:group:{g}"))
+    trials = []
+    for group in groups:
+        ordered = sorted(best[group][1], key=lambda tag: sha256(f"{version}:mask:{group}:{tag}"))
+        cut = max(1, len(ordered) // 3)
+        trials.append({"group": group, "visible": sorted(ordered[cut:]), "masked": ordered[:cut]})
+    return trials
+
+
+def _check_evaluator():
+    if hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest() != EVALUATOR:
+        raise ValueError("Track 2 evaluator changed")
+
+
+def _read(path):
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
+def candidates(source):
+    _check_evaluator()
+    matrix = CP / SOURCES[source][0]
+    out = OUT / source
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "candidates.jsonl.gz"
+    if path.exists():
+        log(out, status="candidates exist")
+        return
+    ids, score = _counting(source)
+    trials = _trials(matrix)
+    calls = Counter()
+
+    def counting(visible, k):
+        row = trials[calls["conditional"]]
+        if tuple(row["visible"]) != visible:
+            raise ValueError("mask replay differs from frozen evaluator")
+        calls["conditional"] += 1
+        total, observed = score(visible)
+        pool = _top(total, observed, POOL)
+        row["candidates"] = [ids[i] for i in pool]
+        row["count"] = [float(total[i]) for i in pool]
+        return row["candidates"][:k]
+
+    def popular(visible, k):
+        observed = {t for t in visible}
+        return [t for t in ids if t not in observed][:k]
+
+    result = evaluation.evaluate(matrix, {"conditional": counting, "popular": popular})
+    if calls["conditional"] != len(trials):
+        raise ValueError("evaluation group count differs from replay")
+    tmp = path.with_suffix(".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        for row in trials:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+    write_json(out / "counting.json", result)
+    log(out, status="candidates", groups=len(trials), pool=POOL, recall=result["recall"])
+
+
+def _loglik(model, sequences, device, budget):
+    """Sum log P(target tokens | context) for each (context ids, target ids) pair."""
+    import torch
+
+    totals = np.zeros(len(sequences), dtype=np.float64)
+    order = sorted(range(len(sequences)), key=lambda i: len(sequences[i][0]) + len(sequences[i][1]))
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and (end + 1 - start) * sum(map(len, sequences[order[end]])) <= budget:
+            end += 1
+        batch = order[start:end]
+        width = max(sum(map(len, sequences[i])) for i in batch)
+        ids = torch.zeros((len(batch), width), dtype=torch.long)
+        mask = torch.zeros_like(ids)
+        rows, positions, targets, owners = [], [], [], []
+        for b, i in enumerate(batch):
+            context, target = sequences[i]
+            ids[b, :len(context) + len(target)] = torch.tensor(context + target)
+            mask[b, :len(context) + len(target)] = 1
+            for j, t in enumerate(target):
+                rows.append(b)
+                positions.append(len(context) - 1 + j)
+                targets.append(t)
+                owners.append(i)
+        with torch.inference_mode():
+            hidden = model.model(input_ids=ids.to(device), attention_mask=mask.to(device)).last_hidden_state
+            logits = model.lm_head(hidden[torch.tensor(rows), torch.tensor(positions)]).float()
+            lp = logits.log_softmax(-1).gather(1, torch.tensor(targets, device=device)[:, None])[:, 0]
+        np.add.at(totals, owners, lp.cpu().double().numpy())
+        start = end
+    return totals
+
+
+def score(source, name, device, shards, budget):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    out = OUT / source / name
+    out.mkdir(parents=True, exist_ok=True)
+    rows = _read(OUT / source / "candidates.jsonl.gz")
+    labels = json.loads((CP / SOURCES[source][0] / "loop-dev/vocab.json").read_text())
+    repo, revision = MODELS[name]
+    tok = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        repo, revision=revision, local_files_only=True,
+        dtype=torch.bfloat16 if device == "cuda" else torch.float32).to(device).eval()
+    header = tok(SOURCES[source][1], add_special_tokens=False)["input_ids"]
+    pieces = {}
+
+    def piece(tag):
+        if tag not in pieces:
+            pieces[tag] = tok(f" {labels[tag]['term']},", add_special_tokens=False)["input_ids"]
+        return pieces[tag]
+
+    prior_path = out / "prior.json"
+    if not prior_path.exists():
+        tags = sorted({t for row in rows for t in row["candidates"]})
+        ll = _loglik(model, [(header, piece(t)) for t in tags], device, budget)
+        write_json(prior_path, dict(zip(tags, ll.tolist())))
+        log(out, status="prior", tags=len(tags))
+    n_shards = math.ceil(len(rows) / SHARD)
+    for s in range(min(n_shards, shards or n_shards)):
+        path = out / f"shard-{s:04d}.npy"
+        if path.exists():
+            continue
+        part = rows[s * SHARD:(s + 1) * SHARD]
+        sequences = []
+        for row in part:
+            context = header + [t for v in row["visible"] for t in piece(v)]
+            sequences.extend((context, piece(c)) for c in row["candidates"])
+        ll = _loglik(model, sequences, device, budget).reshape(len(part), POOL).astype(np.float32)
+        with path.with_suffix(".tmp").open("wb") as f:
+            np.save(f, ll)
+        path.with_suffix(".tmp").replace(path)
+        log(out, status="shard", shard=s, of=n_shards, groups=len(part))
+    log(out, status="scored", model=repo, revision=revision)
+
+
+def _orders(row, ll, prior):
+    count = np.log(np.maximum(np.array(row["count"]), 1e-12))
+    pmi = ll - np.array([prior[t] for t in row["candidates"]])
+    scores = {"qwen": ll, "qwen-pmi": pmi, "count+qwen": count + ll, "count+qwen-pmi": count + pmi}
+    # Stable: equal scores keep counting's order.
+    return {v: [row["candidates"][i] for i in np.argsort(-s, kind="stable")] for v, s in scores.items()}
+
+
+def report(source):
+    _check_evaluator()
+    matrix = CP / SOURCES[source][0]
+    out = OUT / source
+    rows = _read(out / "candidates.jsonl.gz")
+    labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
+    train = json.loads((matrix / "train/vocab.json").read_text())
+    ordered = sorted(train, key=lambda t: (-train[t]["train_support"], t))
+    head, torso = math.ceil(len(ordered) * 0.01), math.ceil(len(ordered) * 0.10)
+    band = {t: "head" if i < head else "torso" if i < torso else "tail" for i, t in enumerate(ordered)}
+    n_shards = math.ceil(len(rows) / SHARD)
+    rankings = {"conditional": [row["candidates"] for row in rows]}
+    for name in MODELS:
+        if not all((out / name / f"shard-{s:04d}.npy").exists() for s in range(n_shards)):
+            continue
+        ll = np.concatenate([np.load(out / name / f"shard-{s:04d}.npy") for s in range(n_shards)])
+        prior = json.loads((out / name / "prior.json").read_text())
+        for i, row in enumerate(rows):
+            for variant, order in _orders(row, ll[i], prior).items():
+                rankings.setdefault(f"{name}/{variant}", []).append(order)
+    by_visible = {}
+    for i, row in enumerate(rows):
+        by_visible.setdefault(tuple(row["visible"]), i)
+
+    def predictor(name):
+        return lambda visible, k: rankings[name][by_visible[visible]][:k]
+
+    result = evaluation.evaluate(matrix, {name: predictor(name) for name in rankings})
+    bands = ("head", "torso", "tail", "unseen")
+    counts = {b: Counter() for b in bands}
+    gained, lost = Counter(), Counter()
+    examples = {name: [] for name in rankings if name != "conditional"}
+    for i, row in enumerate(rows):
+        base = set(row["candidates"][:10])
+        for tag in row["masked"]:
+            b = band.get(tag, "unseen")
+            counts[b]["targets"] += 1
+            for k in (10, 20, POOL):
+                counts[b][f"pool@{k}"] += tag in row["candidates"][:k]
+            for name, ranks in rankings.items():
+                hit = tag in ranks[i][:10]
+                counts[b][name] += hit
+                if name == "conditional":
+                    continue
+                gained[name] += hit and tag not in base
+                lost[name] += tag in base and not hit
+                if hit and tag not in base and b != "head" and len(examples[name]) < 5:
+                    examples[name].append({
+                        "group": row["group"], "band": b, "hidden_hit": labels[tag]["term"],
+                        "rank": ranks[i].index(tag) + 1,
+                        "counting_rank": row["candidates"].index(tag) + 1,
+                        "visible": [labels[t]["term"] for t in row["visible"]],
+                        "counting_top10": [labels[t]["term"] for t in row["candidates"][:10]],
+                        "top10": [labels[t]["term"] for t in ranks[i][:10]],
+                    })
+    seen = bands[:3]
+    for name in rankings:
+        assert sum(counts[b][name] for b in seen) / result["target_counts"]["seen"] == result["recall"][name]["seen"]["10"]
+    result["bands"] = {b: dict(c) for b, c in counts.items()}
+    result["band_sizes"] = {"head": head, "torso": torso - head, "tail": len(ordered) - torso}
+    result["gained_vs_counting@10"] = dict(gained)
+    result["lost_vs_counting@10"] = dict(lost)
+    result["examples"] = examples
+    result["counting"] = json.loads((out / "counting.json").read_text())["recall"]
+    result["pool"] = POOL
+    write_json(out / "report.json", result)
+    log(out, status="report", models=[n for n in MODELS if f"{n}/qwen" in rankings],
+        seen10={n: r["seen"]["10"] for n, r in result["recall"].items()})
+
+
+def main():
+    parser = ArgumentParser()
+    sub = parser.add_subparsers(dest="step", required=True)
+    for step in ("candidates", "report"):
+        sub.add_parser(step).add_argument("source", choices=SOURCES)
+    s = sub.add_parser("score")
+    s.add_argument("source", choices=SOURCES)
+    s.add_argument("model", choices=MODELS)
+    s.add_argument("--device", default="cuda")
+    s.add_argument("--shards", type=int, default=0, help="score only the first N shards (smoke)")
+    s.add_argument("--budget", type=int, default=16384, help="padded tokens per forward pass")
+    a = parser.parse_args()
+    if a.step == "candidates":
+        candidates(a.source)
+    elif a.step == "score":
+        score(a.source, a.model, a.device, a.shards, a.budget)
+    else:
+        report(a.source)
+
+
+if __name__ == "__main__":
+    main()
