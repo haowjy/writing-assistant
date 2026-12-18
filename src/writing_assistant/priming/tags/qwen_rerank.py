@@ -191,9 +191,14 @@ def _loglik(model, sequences, device, budget):
                 owners.append(i)
         with torch.inference_mode():
             hidden = model.model(input_ids=ids.to(device), attention_mask=mask.to(device)).last_hidden_state
-            logits = model.lm_head(hidden[torch.tensor(rows), torch.tensor(positions)]).float()
-            lp = logits.log_softmax(-1).gather(1, torch.tensor(targets, device=device)[:, None])[:, 0]
-        np.add.at(totals, owners, lp.cpu().double().numpy())
+            picked = hidden[torch.tensor(rows), torch.tensor(positions)]
+            target = torch.tensor(targets, device=device)
+            # Short sequences pack thousands of target tokens per batch; project them
+            # onto the 151k vocabulary a slice at a time.
+            for i in range(0, len(targets), 1024):
+                logits = model.lm_head(picked[i:i + 1024]).float()
+                lp = logits.gather(1, target[i:i + 1024, None])[:, 0] - logits.logsumexp(-1)
+                np.add.at(totals, owners[i:i + 1024], lp.cpu().double().numpy())
         start = end
     return totals
 
