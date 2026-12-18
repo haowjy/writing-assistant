@@ -1,4 +1,5 @@
 from collections import Counter
+import fcntl
 import heapq
 from itertools import combinations
 import json
@@ -102,6 +103,12 @@ def baseline(source):
         raise ValueError(f"{source} is not enabled for both fit and evaluation")
     out = path / "baseline-v2"
     out.mkdir(exist_ok=True)
+    with (out / "fit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _fit_and_score(path, out)
+
+
+def _fit_and_score(path, out):
     model = out / "fit.json"
     matrix_stamp = file_stamp(path / "receipt.json")
     if model.exists():
