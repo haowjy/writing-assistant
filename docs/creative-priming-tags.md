@@ -392,3 +392,18 @@ single-label rules (59/60 agreement on an in-corpus hand-checked sample),
 not a writer usefulness evaluation. See
 `CP/tracks/t2/review-v1/ao3/HIT-KINDS.md` and its referenced labeled hits
 and visible-context examples. There was no 2M Qwen score cache.
+
+### Replaying historical commands after the matrix switch
+
+The legacy baseline, JEPA fit/scale/contrast, diagnostics, band replay, and
+Qwen rerank commands default to the original `CP/tags` matrix, not the
+moving `CP/surface/loop/tags` symlink tree. They accept `--matrix-root`;
+choose the actual version's directory with its matching split files and
+operator receipts. For legacy JEPA, give another version a fresh `--run`
+name, and for scale, band replay, diagnostics, contrast and Qwen use a
+matching or fresh `--run-dir` as appropriate. For scientific comparisons on
+regrouped splits, use the `review_*` commands instead.
+
+`review_contrast 20000 --source SOURCE` is the same train-fold-selected fit
+and report for a smaller sample; run both widths as for the two larger AO3
+caps. The default source is AO3.

@@ -11,9 +11,10 @@ from pathlib import Path
 import subprocess
 from typing import Iterable, NamedTuple
 
-from ..contract import Receipt, TAG_EDGES, sha256, split_by_edges
+from ..contract import CP, Receipt, TAG_EDGES, sha256, split_by_edges
 
 SHARD = 100_000
+LEGACY_MATRIX_ROOT = CP / "tags"
 
 
 class Work(NamedTuple):

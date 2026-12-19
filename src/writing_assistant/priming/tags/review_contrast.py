@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from .baseline import MIN_COUNT
-from .jepa import _pin
+from .jepa import SOURCES, _pin
 from .jepa_bands import _mask_metadata
 from .jepa_contrast import ContrastiveSet, _fit, _predictor
 from .matrix import write_json
@@ -25,8 +25,8 @@ def ranks(predict, rows):
     return [predict(row["visible"], 20) for row in rows]
 
 
-def fit(groups, dim, cap=CAP, **inputs):
-    matrix, root, (ids, baskets, support), val = prepare("ao3", groups, **inputs)
+def fit(groups, dim, cap=CAP, *, source="ao3", **inputs):
+    matrix, root, (ids, baskets, support), val = prepare(source, groups, **inputs)
     out = root / f"contrast-{dim}"
     out.mkdir(exist_ok=True)
     with (out / "fit.lock").open("a") as lock:
@@ -65,8 +65,8 @@ def fit(groups, dim, cap=CAP, **inputs):
         return best_epoch()
 
 
-def report(groups, *, weighted_replay=False, **inputs):
-    matrix, out, (ids, baskets, support), val = prepare("ao3", groups, **inputs)
+def report(groups, *, source="ao3", weighted_replay=False, **inputs):
+    matrix, out, (ids, baskets, support), val = prepare(source, groups, **inputs)
     band = bands(dict(zip(ids.tolist(), support.tolist())))
     models = {}
     for dim in DIMS:
@@ -101,7 +101,8 @@ def report(groups, *, weighted_replay=False, **inputs):
 
 def main():
     p = ArgumentParser()
-    p.add_argument("groups", type=int, choices=(200_000, 2_000_000))
+    p.add_argument("groups", type=int, choices=(20_000, 200_000, 2_000_000))
+    p.add_argument("--source", choices=SOURCES, default="ao3")
     p.add_argument("--dim", type=int, choices=DIMS)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--cap", type=int, choices=range(20, 81, 5), default=CAP)
@@ -109,11 +110,13 @@ def main():
     add_paths(p)
     a = p.parse_args()
     inputs = paths(p, a)
+    if a.source != "ao3" and a.groups != 20_000:
+        p.error("larger fits are AO3-only")
     torch.set_num_threads(a.threads)
     if a.dim:
-        fit(a.groups, a.dim, a.cap, **inputs)
+        fit(a.groups, a.dim, a.cap, source=a.source, **inputs)
     else:
-        report(a.groups, weighted_replay=a.weighted_replay, **inputs)
+        report(a.groups, source=a.source, weighted_replay=a.weighted_replay, **inputs)
 
 
 if __name__ == "__main__":

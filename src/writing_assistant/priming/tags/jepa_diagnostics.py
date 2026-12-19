@@ -1,3 +1,4 @@
+from argparse import ArgumentParser
 from collections import Counter
 import json
 from pathlib import Path
@@ -10,7 +11,10 @@ from ..contract import CP
 from . import eval as evaluation
 from .baseline import top_indices
 from .jepa import EVALUATOR, JEPA, _predictor
-from .matrix import file_stamp, log, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
+
+
+OUT = CP / "tracks/t2/jepa/jepa-v1/tvtropes"
 
 
 def geometry(x):
@@ -26,11 +30,10 @@ def geometry(x):
 
 
 @torch.inference_mode()
-def run(seed):
-    out = CP / "tracks/t2/jepa/jepa-v1/tvtropes"
-    model_out = out / f"seed-{seed}"
-    matrix = CP / "surface/loop/tags/tvtropes"
-    baseline = CP / "tags/tvtropes/baseline-v2"
+def run(seed, *, matrix_root=LEGACY_MATRIX_ROOT, run_dir=OUT):
+    model_out = run_dir / f"seed-{seed}"
+    matrix = matrix_root / "tvtropes"
+    baseline = matrix / "baseline-v2"
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
     torch.set_num_threads(2)
@@ -38,7 +41,7 @@ def run(seed):
     fit = json.loads((baseline / "fit.json").read_text())
     all_ids = fit["tags"]
     all_index = {tag: i for i, tag in enumerate(all_ids)}
-    with np.load(out / "sample.npz") as data:
+    with np.load(run_dir / "sample.npz") as data:
         ids = data["ids"].tolist()
     with np.load(baseline / "models.npz") as data:
         prior = np.log(data["support"] / fit["train_groups"])
@@ -105,5 +108,11 @@ def run(seed):
 
 
 if __name__ == "__main__":
+    parser = ArgumentParser()
+    parser.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
+    parser.add_argument("--run-dir", type=Path, default=OUT)
+    args = parser.parse_args()
+    if args.matrix_root != LEGACY_MATRIX_ROOT and args.run_dir == OUT:
+        parser.error("a different matrix root needs its matching --run-dir")
     for seed in (17, 29):
-        run(seed)
+        run(seed, matrix_root=args.matrix_root, run_dir=args.run_dir)

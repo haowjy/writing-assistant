@@ -14,7 +14,7 @@ from . import eval as evaluation
 from .baseline import MIN_COUNT
 from .jepa import EVALUATOR, JEPA, _predictor
 from .jepa_scale import _conditional
-from .matrix import file_stamp, read_rows, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, read_rows, write_json
 
 
 def _mask_metadata(matrix, split="loop-dev", *, include=lambda group: True, limit=evaluation.MAX_GROUPS):
@@ -101,17 +101,17 @@ def _export(matrix, predictors, expected, output):
     return replay
 
 
-def run(groups, contrast=False):
+def run(groups, contrast=False, *, matrix_root=LEGACY_MATRIX_ROOT, run_dir=None):
     torch.set_num_threads(2)
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
     if contrast:
-        from .jepa_contrast import location
+        from .jepa_contrast import OUT, location
 
-        matrix, out = location("ao3", groups)
+        matrix, out = location("ao3", groups, matrix_root=matrix_root, run_dir=run_dir or OUT)
     else:
-        matrix = CP / "surface/loop/tags/ao3"
-        out = CP / "tracks/t2/jepa/ao3-scale-v1" / f"groups-{groups}"
+        matrix = matrix_root / "ao3"
+        out = (run_dir or CP / "tracks/t2/jepa/ao3-scale-v1") / f"groups-{groups}"
     ranks = out / "rankings.jsonl.gz"
     predictors, expected = _predictors(out, contrast)
     replay = _export(matrix, predictors, expected, ranks)
@@ -158,5 +158,9 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("groups", type=int, choices=(20_000, 200_000, 2_000_000))
     parser.add_argument("--contrast", action="store_true")
+    parser.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
+    parser.add_argument("--run-dir", type=Path)
     args = parser.parse_args()
-    run(args.groups, args.contrast)
+    if args.matrix_root != LEGACY_MATRIX_ROOT and args.run_dir is None:
+        parser.error("a different matrix root needs its matching --run-dir")
+    run(args.groups, args.contrast, matrix_root=args.matrix_root, run_dir=args.run_dir)

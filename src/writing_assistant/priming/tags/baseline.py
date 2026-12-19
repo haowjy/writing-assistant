@@ -7,9 +7,9 @@ import sys
 
 import numpy as np
 
-from ..contract import CP, sha256
+from ..contract import sha256
 from .eval import evaluate
-from .matrix import file_stamp, importer, log, read_rows, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, importer, log, read_rows, write_json
 
 FIT_GROUPS = 20_000
 MAX_TAGS = 32
@@ -110,10 +110,9 @@ def _item2vec(works, weights):
     return target, context
 
 
-def baseline(source):
-    path = CP / "tags" / source
-    if source in {"wikidata", "ifdb", "steam", "bgg"}:
-        path = CP / "tags/games" / source
+def baseline(source, *, matrix_root=LEGACY_MATRIX_ROOT):
+    relative = f"games/{source}" if source in {"wikidata", "ifdb", "steam", "bgg"} else source
+    path = matrix_root / relative
     receipt = json.loads((path / "receipt.json").read_text())
     if not receipt["purpose"].get("train") or not receipt["purpose"].get("eval"):
         raise ValueError(f"{source} is not enabled for both fit and evaluation")

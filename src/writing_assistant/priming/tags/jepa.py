@@ -15,7 +15,7 @@ from torch.nn import functional as F
 from ..contract import CP, Receipt
 from . import eval as evaluation
 from .baseline import FIT_GROUPS, MAX_TAGS, MIN_COUNT, sample_train_groups, top_indices
-from .matrix import file_stamp, log, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
 
 EVALUATOR = "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"
 SOURCES = {"ifdb": "games/ifdb", "wikidata": "games/wikidata",
@@ -191,20 +191,18 @@ def _pin(path, config):
         write_json(path, config)
 
 
-def run(source, name, seed):
+def run(source, name, seed, *, matrix_root=LEGACY_MATRIX_ROOT):
     started = monotonic()
     torch.set_num_threads(THREADS)
-    relative = SOURCES[source]
-    matrix = CP / "surface/loop/tags" / relative
-    operator = CP / "tags" / relative
-    baseline = operator / "baseline-v2"
+    matrix = matrix_root / SOURCES[source]
+    baseline = matrix / "baseline-v2"
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
-    receipt_path = operator / "receipt.json"
+    receipt_path = matrix / "receipt.json"
     receipt = Receipt.model_validate_json(receipt_path.read_text())
     if not all(receipt.purpose.get(purpose) for purpose in ("train", "eval")):
         raise ValueError(f"{source} is not enabled for both fit and evaluation")
-    # Surface receipts are not copied; pin the concrete split-local inputs as well.
+    # Pin the concrete split-local inputs as well as the operator receipt.
     shards = sorted(p for split in ("train", "loop-dev") for p in (matrix / split).iterdir()
                     if p.name == "vocab.json" or p.name.endswith(".jsonl.gz"))
     stamp = {str(p.relative_to(matrix)): [p.stat().st_size, p.stat().st_mtime_ns] for p in shards}
@@ -260,11 +258,12 @@ def main():
     args = ArgumentParser()
     args.add_argument("source", choices=SOURCES)
     args.add_argument("--run", required=True)
+    args.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
     args.add_argument("--seed", required=True, type=int)
     opts = args.parse_args()
     if Path(opts.run).name != opts.run or opts.run in ("", "..", ".") or opts.seed < 0:
         args.error("expected a run basename and nonnegative seed")
-    run(opts.source, opts.run, opts.seed)
+    run(opts.source, opts.run, opts.seed, matrix_root=opts.matrix_root)
 
 
 if __name__ == "__main__":

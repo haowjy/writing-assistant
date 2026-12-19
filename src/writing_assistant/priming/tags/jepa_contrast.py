@@ -16,10 +16,11 @@ from . import eval as evaluation
 from .baseline import FIT_GROUPS, MIN_COUNT, top_indices
 from .jepa import DIM, EVALUATOR, SOURCES, _mask, _pin
 from .jepa_scale import _conditional, _sample
-from .matrix import file_stamp, log, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
 
 BATCH = 512
 NEGATIVES = 192
+OUT = CP / "tracks/t2/jepa/contrast-v1"
 SIZES = (FIT_GROUPS, 200_000, 2_000_000)
 
 
@@ -164,18 +165,18 @@ def with_latent(conditional, ids, support, model):
             "contrastive": lambda v, k: rankings(v)[1][:k], "blend": blend}
 
 
-def location(source, groups):
-    matrix = CP / "surface/loop/tags" / SOURCES[source]
-    out = CP / "tracks/t2/jepa/contrast-v1" / source / f"groups-{groups}"
+def location(source, groups, *, matrix_root=LEGACY_MATRIX_ROOT, run_dir=OUT):
+    matrix = matrix_root / SOURCES[source]
+    out = run_dir / source / f"groups-{groups}"
     return matrix, out
 
 
-def run(source, groups, seed, epochs, threads):
+def run(source, groups, seed, epochs, threads, *, matrix_root=LEGACY_MATRIX_ROOT, run_dir=OUT):
     started = monotonic()
     torch.set_num_threads(threads)
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
-    matrix, shared = location(source, groups)
+    matrix, shared = location(source, groups, matrix_root=matrix_root, run_dir=run_dir)
     out = shared / f"seed-{seed}"
     out.mkdir(parents=True, exist_ok=True)
     with (shared / "sample.lock").open("a") as lock:
@@ -220,13 +221,18 @@ def main():
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
+    parser.add_argument("--run-dir", type=Path, default=OUT)
     args = parser.parse_args()
+    if args.matrix_root != LEGACY_MATRIX_ROOT and args.run_dir == OUT:
+        parser.error("a different matrix root needs a fresh --run-dir")
     epochs = args.epochs if args.epochs is not None else (40 if args.groups == FIT_GROUPS else 5)
     if args.seed < 0 or epochs < 1 or args.threads < 1:
         parser.error("nonnegative seed and positive epochs and threads required")
     if args.groups != FIT_GROUPS and args.source != "ao3":
         parser.error("the scaling sweep is AO3 only")
-    run(args.source, args.groups, args.seed, epochs, args.threads)
+    run(args.source, args.groups, args.seed, epochs, args.threads,
+        matrix_root=args.matrix_root, run_dir=args.run_dir)
 
 
 if __name__ == "__main__":

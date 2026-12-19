@@ -13,8 +13,9 @@ from ..contract import CP, Receipt
 from . import eval as evaluation
 from .baseline import MAX_TAGS, MIN_COUNT, sample_train_groups, top_indices
 from .jepa import EVALUATOR, _fit, _pin, _predictor
-from .matrix import file_stamp, log, write_json
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
 
+OUT = CP / "tracks/t2/jepa/ao3-scale-v1"
 SIZES = (20_000, 200_000, 2_000_000, 6_000_000)
 
 
@@ -80,17 +81,17 @@ def _conditional(ids, baskets, support):
     return predict
 
 
-def run(limit, seed, epochs, threads):
+def run(limit, seed, epochs, threads, *, matrix_root=LEGACY_MATRIX_ROOT, run_dir=OUT):
     started = monotonic()
     torch.set_num_threads(threads)
-    matrix = CP / "surface/loop/tags/ao3"
-    receipt_path = CP / "tags/ao3/receipt.json"
+    matrix = matrix_root / "ao3"
+    receipt_path = matrix / "receipt.json"
     receipt = Receipt.model_validate_json(receipt_path.read_text())
     if not all(receipt.purpose.get(purpose) for purpose in ("train", "eval")):
         raise ValueError("AO3 is not enabled for fit and evaluation")
     if file_stamp(Path(evaluation.__file__))["sha256"] != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
-    out = CP / "tracks/t2/jepa/ao3-scale-v1" / f"groups-{limit}" / f"seed-{seed}"
+    out = run_dir / f"groups-{limit}" / f"seed-{seed}"
     out.mkdir(parents=True, exist_ok=True)
     with (out / "fit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -129,10 +130,14 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
+    parser.add_argument("--run-dir", type=Path, default=OUT)
     args = parser.parse_args()
+    if args.matrix_root != LEGACY_MATRIX_ROOT and args.run_dir == OUT:
+        parser.error("a different matrix root needs a fresh --run-dir")
     if args.seed < 0 or args.epochs < 1 or args.threads < 1:
         parser.error("nonnegative seed and positive epochs and threads required")
-    run(args.groups, args.seed, args.epochs, args.threads)
+    run(args.groups, args.seed, args.epochs, args.threads, matrix_root=args.matrix_root, run_dir=args.run_dir)
 
 
 if __name__ == "__main__":

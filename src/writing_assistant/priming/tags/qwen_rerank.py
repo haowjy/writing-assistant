@@ -21,17 +21,18 @@ import numpy as np
 from ..contract import CP
 from . import eval as evaluation
 from .baseline import top_indices
+from .jepa import _pin
 from .jepa_bands import _mask_metadata
-from .jepa_scale import conditional_scores
-from .matrix import log, write_json
+from .jepa_scale import _sample, conditional_scores
+from .matrix import LEGACY_MATRIX_ROOT, log, write_json
 
 EVALUATOR = "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"
 OUT = CP / "tracks/t2/qwen-rerank-v1"
 POOL = 50
 SHARD = 250
 SOURCES = {
-    "ao3": ("surface/loop/tags/ao3", "Archive of Our Own fanfiction tags:"),
-    "ifdb": ("surface/loop/tags/games/ifdb", "IFDB interactive fiction tags:"),
+    "ao3": ("ao3", "Archive of Our Own fanfiction tags:"),
+    "ifdb": ("games/ifdb", "IFDB interactive fiction tags:"),
 }
 # Snapshots pinned in CP/logs/model-downloads.log.
 MODELS = {
@@ -42,16 +43,19 @@ MODELS = {
 }
 
 
-def _counting(source):
+def _counting(source, matrix, out):
     """Train-only conditional co-occurrence: the sum over visible tags of P(candidate | tag).
 
     AO3 uses the 200,000-group train sample JEPA round 1 fit on; IFDB the frozen baseline's
     fit (all 10,550 train groups). Both order tags by sample support, the ties' order."""
+    if matrix != LEGACY_MATRIX_ROOT / SOURCES[source][0] or out != OUT / source:
+        ids, baskets, support = _sample(matrix, out, 200_000 if source == "ao3" else 20_000)
+        return ids, conditional_scores(ids, baskets, support)
     if source == "ao3":
         with np.load(CP / "tracks/t2/jepa/ao3-scale-v1/groups-200000/seed-17/sample.npz") as data:
             ids, baskets, support = list(data["ids"]), data["baskets"], data["support"]
         return ids, conditional_scores(ids, baskets, support)
-    base = CP / "tags/games/ifdb/baseline-v2"
+    base = matrix / "baseline-v2"
     ids = json.loads((base / "fit.json").read_text())["tags"]
     with np.load(base / "models.npz") as data:
         support, offsets, cols, counts = (data[k] for k in ("support", "offsets", "cols", "counts"))
@@ -85,16 +89,25 @@ def _read(path):
         return [json.loads(line) for line in f]
 
 
-def candidates(source):
+def _matrix_inputs(out, matrix):
+    _pin(out / "inputs.json", {"matrix": str(matrix.resolve()), "evaluator": EVALUATOR,
+                               "splits": {str(p.relative_to(matrix)): [p.stat().st_size, p.stat().st_mtime_ns]
+                                          for split in ("train", "loop-dev")
+                                          for p in (matrix / split).iterdir() if p.is_file()}})
+
+
+def candidates(source, *, matrix_root=LEGACY_MATRIX_ROOT, root=OUT):
     _check_evaluator()
-    matrix = CP / SOURCES[source][0]
-    out = OUT / source
+    matrix = matrix_root / SOURCES[source][0]
+    out = root / source
     out.mkdir(parents=True, exist_ok=True)
     path = out / "candidates.jsonl.gz"
+    if root != OUT:
+        _matrix_inputs(out, matrix)
     if path.exists():
         log(out, status="candidates exist")
         return
-    ids, score = _counting(source)
+    ids, score = _counting(source, matrix, out)
     trials = _mask_metadata(matrix)
     calls = Counter()
 
@@ -171,7 +184,7 @@ def score(source, name, device, shards, budget, *, root=OUT, split="loop-dev", m
     out = root / source / name
     out.mkdir(parents=True, exist_ok=True)
     rows = _read(root / source / "candidates.jsonl.gz")
-    matrix = matrix if matrix is not None else CP / SOURCES[source][0]
+    matrix = matrix if matrix is not None else LEGACY_MATRIX_ROOT / SOURCES[source][0]
     labels = json.loads((matrix / split / "vocab.json").read_text())
     repo, revision = MODELS[name]
     tok = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=True)
@@ -223,10 +236,10 @@ def _orders(row, ll, prior):
     return {v: [row["candidates"][i] for i in np.argsort(-s, kind="stable")] for v, s in scores.items()}
 
 
-def report(source):
+def report(source, *, matrix_root=LEGACY_MATRIX_ROOT, root=OUT):
     _check_evaluator()
-    matrix = CP / SOURCES[source][0]
-    out = OUT / source
+    matrix = matrix_root / SOURCES[source][0]
+    out = root / source
     rows = _read(out / "candidates.jsonl.gz")
     labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
     train = json.loads((matrix / "train/vocab.json").read_text())
@@ -310,21 +323,29 @@ def report(source):
 def main():
     parser = ArgumentParser()
     sub = parser.add_subparsers(dest="step", required=True)
-    for step in ("candidates", "report"):
-        sub.add_parser(step).add_argument("source", choices=SOURCES)
-    s = sub.add_parser("score")
-    s.add_argument("source", choices=SOURCES)
+    commands = {}
+    for step in ("candidates", "report", "score"):
+        commands[step] = child = sub.add_parser(step)
+        child.add_argument("source", choices=SOURCES)
+        child.add_argument("--matrix-root", type=Path, default=LEGACY_MATRIX_ROOT)
+        child.add_argument("--run-dir", type=Path, default=OUT)
+    s = commands["score"]
     s.add_argument("model", choices=MODELS)
     s.add_argument("--device", default="cuda")
     s.add_argument("--shards", type=int, default=0, help="score only the first N shards (smoke)")
     s.add_argument("--budget", type=int, default=16384, help="padded tokens per forward pass")
     a = parser.parse_args()
+    if a.matrix_root != LEGACY_MATRIX_ROOT and a.run_dir == OUT:
+        parser.error("a different matrix root needs a fresh --run-dir")
+    if a.step != "candidates" and a.run_dir != OUT:
+        _matrix_inputs(a.run_dir / a.source, a.matrix_root / SOURCES[a.source][0])
     if a.step == "candidates":
-        candidates(a.source)
+        candidates(a.source, matrix_root=a.matrix_root, root=a.run_dir)
     elif a.step == "score":
-        score(a.source, a.model, a.device, a.shards, a.budget)
+        score(a.source, a.model, a.device, a.shards, a.budget, root=a.run_dir,
+              matrix=a.matrix_root / SOURCES[a.source][0])
     else:
-        report(a.source)
+        report(a.source, matrix_root=a.matrix_root, root=a.run_dir)
 
 
 if __name__ == "__main__":

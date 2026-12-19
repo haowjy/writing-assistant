@@ -1,9 +1,10 @@
 from argparse import ArgumentParser
 from datetime import UTC, datetime
+from pathlib import Path
 
 from ..contract import CP, DATA, Receipt
 from .fiction import ao3, scoped_goodreads, tvtropes
-from .matrix import file_stamp, importer, log, publish
+from .matrix import LEGACY_MATRIX_ROOT, file_stamp, importer, log, publish
 
 FICTION = {
     "ao3": ("archive-dl/ao3/20210226-stats.zip",
@@ -55,18 +56,22 @@ def main():
     parser = ArgumentParser()
     parser.add_argument("command", choices=("build", "baseline"))
     parser.add_argument("source", choices=(*FICTION, "games", "wikidata", "ifdb", "steam", "bgg"))
+    parser.add_argument("--matrix-root", type=Path, help="matrix input version for baseline (default: original tags)")
     args = parser.parse_args()
+    if args.command != "baseline" and args.matrix_root is not None:
+        parser.error("--matrix-root applies only to baseline")
     try:
         if args.command == "baseline":
             from .baseline import baseline
-            baseline(args.source)
+            baseline(args.source, matrix_root=args.matrix_root or LEGACY_MATRIX_ROOT)
         elif args.source in FICTION:
             build_fiction(args.source)
         else:
             from .games import build_games
             build_games(args.source)
     except Exception as error:
-        target = CP / "tags-v2" / (args.source if args.source in FICTION else "games")
+        root = (args.matrix_root or LEGACY_MATRIX_ROOT) if args.command == "baseline" else CP / "tags-v2"
+        target = root / (args.source if args.source in FICTION else "games")
         target.mkdir(parents=True, exist_ok=True)
         log(target, status="error", source=args.source, error=str(error))
         raise
