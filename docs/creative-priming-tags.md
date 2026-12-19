@@ -459,3 +459,30 @@ AO3 target sample contains 30 portable torso ideas and one portable tail
 idea out of 80 targets sampled per band; none of the selected methods hit
 that one tail idea. The sample cannot establish comparative tail idea
 recall. The v2 audit also includes selected hit lists and visible contexts.
+
+## Topic structure study: tree vs graph vs hierarchy-shaped latent (`topics-v1`)
+
+`priming/tags/topics_structure.py`, `topics_latent.py`, and `topics_inspect.py` compare
+strict trees (projected from given TV Tropes / Wikidata hierarchies, or induced via SVD +
+recursive spherical 2-means), multi-parent graphs (given index DAG and 2-hop co-occurrence
+RWR), and hierarchy-shaped latent spaces (Lorentz hyperboloid, softplus Box embeddings, and
+zero-shot WordNet HiT) against the `review-v2` flat bars on `CP/tags-v2` (`tvtropes`,
+`ifdb`, `wikidata`, 20k fit cap). Outputs and plain-English findings live in
+`CP/tracks/t2/topics-v1/README.md` and `inspection.json`.
+
+Key results on `tvtropes/20000` (86,805 seen story-trope targets):
+- Multi-parent DAG (`graph_given_dag`, 4.16 parents/trope) beats its single-parent tree
+  projection (`tree_given`) by 2.7× standalone (`0.0178` vs `0.0066` seen recall@10; 313 vs
+  254 tail hits) and reaches `0.0460` overall when blended with `ease:200` (vs `0.0448` flat
+  bar, winning all three bands).
+- 2-hop co-occurrence graph propagation (`graph_cooc`) reaches 343 tail hits standalone
+  (beating `review-v2`'s `knn:0.75` tail bar of 312) and raises popularity-weighted recall by
+  +9.3% when blended with `ease:200` (`0.0164` vs `0.0150`).
+- Standalone `box-hier-64` (`0.0247`) and `lorentz-cooc-32` (`0.0199`) beat Euclidean
+  `contrast-64` (`0.0168`) and recover generality-ordered geometry (`r = +0.788` box volume
+  vs log-support; `r = -0.394` Lorentz `x_0` vs log-support), but do not beat `ease:200`
+  on sparse 29k-tag TV Tropes; on denser 751-genre Wikidata, `box-hier-32` beats `ease:10`
+  on overall (`0.9273` vs `0.9246`), weighted (`0.5392` vs `0.5283`), and tail (19 vs 9).
+- Zero-shot HiT (`Hierarchy-Transformers/HiT-MiniLM-L12-WordNetNoun`) is the only method
+  with non-zero cold-start unseen recall on IFDB (`0.0213`) and orders 79.6% of sampled
+  Thompson Motif-Index parent edges closer than random motifs (64.8% child norm > parent).
