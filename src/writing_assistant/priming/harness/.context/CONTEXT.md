@@ -74,6 +74,10 @@ so `table1` and `auditor` drop them.
   `CP/jobs/preflight-av-ceiling-floor/README.md`). The `av-ceiling-floor` job reads the loop
   surface's train PG-19 books only (reward-reference vs conditioning for the ceiling); it ran
   under m5, before m6 moved 8 conditioning books to loop-dev.
+- The draw-rule premise test (`scripts/priming/draws.py`) uses frozen `Salesforce/WQRM-PRE`
+  alongside Skywork, as two separate measures. It uses the same paragraph scoring code as
+  `Salesforce/WQRM`, but the checkpoint and its scores are not interchangeable with the
+  WQRM calibration above. Neither score is used as a training reward in this test.
 - The grader is provisional (`GRADER_VALIDATED`); the preflight lane's validation picks it.
   The placeholder, `judge:qwen3-32b-mini`, is the paper's Figure 17 judge (six universal components, mean, 0-100)
   on the Mac mini: on Qwen3-14B there it took ~33 s per response at 4 in flight, far too slow

@@ -59,6 +59,7 @@ MODELS: dict[str, Pin] = {
     "luar-mud": Pin("rrivera1849/LUAR-MUD", "a811e5b7bc7d9f623f49536c18fe6d96bec26ae1", "apache-2.0"),
     "styledistance": Pin("StyleDistance/styledistance", "b7df5f0b0480773c097ba3121d83ca32b71015ca", "mit"),
     "wqrm": Pin("Salesforce/WQRM", "1fc117dcf9504fca2f9f822420db93547c139537", "mit"),
+    "wqrm-pre": Pin("Salesforce/WQRM-PRE", "6793823730e210b815185a0a316ab2932fda2c74", "mit"),
 }
 
 # NoveltyBench's classifier check: each side truncated to 128 tokens, P(equivalent) > 0.102.
