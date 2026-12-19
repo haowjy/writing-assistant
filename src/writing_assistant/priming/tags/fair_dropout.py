@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from .fair_data import prepare
-from .fair_l3ae import atomic_numpy, collab_precision, combined, observations, rank
+from .fair_l3ae import FINE_POST, atomic_numpy, collab_precision, combined, observations, rank
 from .fair_review import POST, checked_loop, exact, select
 from .jepa import _pin
 from .jepa_bands import _mask_metadata
@@ -35,17 +35,19 @@ def precision_cache(path, label, gram, penalty):
     return np.load(file, mmap_mode="r")
 
 
-def run(matrix, out, fit, val, limit):
+def run(matrix, out, fit, val, limit, fine):
     root = out / f"ease-{limit}"
-    path = root / "dropout-review"
-    path.mkdir(exist_ok=True)
+    base = root / "dropout-review"
+    path = base / "fine-post" if fine else base
+    path.mkdir(parents=True, exist_ok=True)
+    post = FINE_POST if fine else POST
     gram = np.load(root / "gram.npy", mmap_mode="r")
     ids, _, support = fit
     ids, support = ids[:limit], support[:limit]
     voc = vocabulary(matrix)
     obs = observations(val, ids)
     _pin(path / "recipe.json", {"limit": limit, "constant_ridge": list(RIDGES),
-                                "p_and_floor": [list(x) for x in DROPOUT], "post": list(POST)})
+                                "p_and_floor": [list(x) for x in DROPOUT], "post": list(post)})
     val_metrics = {}
     families = {"large-ridge": [], "edlae": [], "dlae": []}
     specs = {}
@@ -59,10 +61,12 @@ def run(matrix, out, fit, val, limit):
             specs[key] = (label, penalty, family)
             if not score.exists():
                 if prec is None:
-                    prec = precision_cache(path, label, gram, penalty)
+                    prec = precision_cache(base, label, gram, penalty)
                 w = dlae_weights(prec, penalty) if family == "dlae" else combined(prec, None, 0.)
-                curve = exact(val, rank(w, ids, obs, support, POST, 10), voc)
-                write_json(score, {f"{key}/{a}": metric for a, metric in curve.items()})
+                cached = read(base / score.name) if fine else {}
+                missing = tuple(a for a in post if f"{key}/{a}" not in cached)
+                curve = exact(val, rank(w, ids, obs, support, missing, 10), voc)
+                write_json(score, cached | {f"{key}/{a}": metric for a, metric in curve.items()})
                 log(path, variant=key, validation_groups=len(val))
             scores = read(score)
             val_metrics.update(scores)
@@ -75,7 +79,7 @@ def run(matrix, out, fit, val, limit):
     for key in dict.fromkeys(k for setting in chosen.values() for k in setting.values()):
         variant, exponent = key.rsplit("/", 1)
         label, penalty, arm = specs[variant]
-        precision = precision_cache(path, label, gram, penalty)
+        precision = precision_cache(base, label, gram, penalty)
         w = dlae_weights(precision, penalty) if arm == "dlae" else combined(precision, None, 0.)
         a = float(exponent)
         ranked[key] = rank(w, ids, obs, support, (a,))[a]
@@ -89,7 +93,8 @@ def run(matrix, out, fit, val, limit):
             "hits_from_new_slots": sum(len(set(row["masked"]) & newly & set(rank_[:10]))
                                        for row, rank_ in zip(rows, guesses, strict=True)),
         }
-    write_json(out / f"dropout-{limit}-loop-dev.json", {"metrics": measures, "selected": chosen,
+    suffix = "-fine" if fine else ""
+    write_json(out / f"dropout-{limit}{suffix}-loop-dev.json", {"metrics": measures, "selected": chosen,
                "validation_metrics": val_metrics, "new_slots": slot_counts})
     log(path, phase="loop-dev", methods=len(ranked), groups=len(rows))
 
@@ -99,8 +104,9 @@ def main():
     p.add_argument("--matrix-root", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--items", type=int, default=16384)
+    p.add_argument("--fine-post", action="store_true")
     a = p.parse_args()
-    run(*prepare("tvtropes", a.out, a.matrix_root, 20_000), a.items)
+    run(*prepare("tvtropes", a.out, a.matrix_root, 20_000), a.items, a.fine_post)
 
 
 if __name__ == "__main__":
