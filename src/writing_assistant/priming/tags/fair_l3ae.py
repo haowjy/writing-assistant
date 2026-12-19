@@ -17,7 +17,7 @@ from .matrix import file_stamp, log, write_json
 from .review_baselines import Counts, EASE_LIMIT, LAMBDAS
 from .review_examples import read
 from .review_protocol import vocabulary
-from .review_round3 import atomic_numpy, name_vectors
+from .tag_names import atomic_numpy, name_vectors
 
 TEXT_REG = (.1, 1., 10.)
 FRACTIONS = (.125, .5, .875)

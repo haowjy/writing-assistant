@@ -8,14 +8,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..contract import sha256
-from ..harness.scorers import JinaEmbedder, MODELS
 from .baseline import MIN_COUNT
+from .fair_data import prepare
 from .jepa import SOURCES, _mask, _pin
 from .jepa_contrast import BATCH, NEGATIVES, ContrastiveSet
 from .matrix import file_stamp, log
-from .review_examples import read
-from .review_protocol import prepare, vocabulary
+from .review_protocol import vocabulary
+from .tag_names import name_vectors
 
 ARMS = {"control": (False, 1), "names": (True, 1), "guesses-2": (False, 2), "guesses-4": (False, 4)}
 DIM, SEED, EPOCHS = 64, 17, 40
@@ -42,51 +41,6 @@ class Model(ContrastiveSet):
         if self.names is not None:
             vec = F.normalize(self.text(self.names[ids]), dim=-1) + vec
         return vec, bias
-
-
-def name_vectors(terms, out, device, prefix=None, chunk=2048):
-    path = out / "vectors.npy"
-    out.mkdir(exist_ok=True)
-    setup = {"revision": MODELS["jina-v5-small"].revision,
-             "task": "text-matching", "max_length": 128, "device": device}
-    schema = setup | {"terms_hash": sha256("\0".join(terms))}
-    if chunk != 2048:
-        schema["chunk"] = chunk
-    _pin(out / "config.json", schema)
-    if not path.exists():
-        embed = None
-        values = []
-        begin = 0
-        if prefix is not None and (prefix / "vectors.npy").exists():
-            cached = np.load(prefix / "vectors.npy", mmap_mode="r")
-            n = len(cached) - 1
-            cfg = read(prefix / "config.json")
-            identity = setup | {"terms_hash": sha256("\0".join(terms[:n]))}
-            if 0 < n < len(terms) and all(cfg.get(k) == value for k, value in identity.items()):
-                values.append(cached[1:])
-                begin = n
-                log(out, reused_prefix=n, total=len(terms))
-        for i in range(begin, len(terms), chunk):
-            shard = out / f"{i:07d}.npy"
-            if not shard.exists():
-                if embed is None:
-                    embed = JinaEmbedder(device=device, batch=128, max_length=128)
-                z = embed(terms[i:i + chunk])
-                if len(z) != len(terms[i:i + chunk]) or not np.isfinite(z).all():
-                    raise ValueError("invalid tag-name embeddings")
-                atomic_numpy(shard, z)
-                log(out, encoded=i + len(z), total=len(terms))
-            values.append(np.load(shard))
-        z = np.concatenate(values)
-        atomic_numpy(path, np.pad(z, ((1, 0), (0, 0))))
-    return torch.from_numpy(np.load(path))
-
-
-def atomic_numpy(path, values):
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as f:
-        np.save(f, values)
-    tmp.replace(path)
 
 
 def save(path, payload):
@@ -141,12 +95,16 @@ def train(works, support, model, out, check, device):
         start = ckpt["epoch"] + 1
         check(start - 1, model.eval())
     cdf = np.cumsum(np.sqrt(support))
+    lengths = works.lengths
     panel = np.full(len(support) + 1, -1, dtype=np.int32)
     for epoch in range(start, EPOCHS + 1):
         model.train()
         rng = np.random.default_rng([SEED, epoch])
         total = torch.zeros((), device=device)
-        batches = np.array_split(rng.permutation(len(works)), (len(works) + BATCH - 1) // BATCH)
+        perm = rng.permutation(len(works))
+        order = perm[np.argsort(lengths[perm], kind="stable")]
+        batches = np.array_split(order, (len(works) + BATCH - 1) // BATCH)
+        rng.shuffle(batches)
         for indices in batches:
             batch = works[indices]
             batch = batch[:, :np.count_nonzero(batch, axis=1).max()]
@@ -182,8 +140,8 @@ def train(works, support, model, out, check, device):
         check(epoch, model.eval())
 
 
-def fit(source, cap, arm, matrix_root, review, out_root, device):
-    matrix, _, (ids, baskets, support), _ = prepare(source, cap, matrix_root=matrix_root, run_dir=review)
+def fit(source, cap, arm, matrix_root, protocol, out_root, device):
+    matrix, _, (ids, baskets, support), _ = prepare(source, protocol, matrix_root, cap)
     out = out_root / source / str(cap)
     out.mkdir(parents=True, exist_ok=True)
     with (out / "fit.lock").open("a") as lock:
@@ -208,10 +166,7 @@ def fit_arm(matrix, out, ids, baskets, support, arm, device):
         if epoch in CHECKS and not path.exists():
             save(path, current.state_dict())
 
-    kept = np.where(baskets <= n, baskets, 0)
-    kept = kept[np.count_nonzero(kept, axis=1) >= 2]
-    kept.sort(axis=1)
-    train(np.ascontiguousarray(kept[:, ::-1]), support[:n], model, arm_dir, check, device)
+    train(baskets.restrict(n), support[:n], model, arm_dir, check, device)
 
 
 def main():
@@ -220,12 +175,12 @@ def main():
     p.add_argument("cap", type=int)
     p.add_argument("arm", choices=ARMS)
     p.add_argument("--matrix-root", required=True, type=Path)
-    p.add_argument("--review", required=True, type=Path)
+    p.add_argument("--protocol", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--device", default="cuda", choices=("cpu", "cuda"))
     args = p.parse_args()
     torch.set_num_threads(2)
-    fit(args.source, args.cap, args.arm, args.matrix_root, args.review, args.out, args.device)
+    fit(args.source, args.cap, args.arm, args.matrix_root, args.protocol, args.out, args.device)
 
 
 if __name__ == "__main__":

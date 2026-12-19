@@ -11,7 +11,6 @@ from .jepa import _pin
 from .matrix import log, write_json
 from .qwen_rerank import MODELS
 from .review_examples import read
-from .tag_kinds import classifier
 
 JUDGE = "qwen3-4b"
 CODES = {"A": "near-synonym", "B": "related", "C": "unrelated"}
@@ -31,6 +30,31 @@ Do not infer a scene or event that isn't in the tags. The last line must be A, B
 """
 UNSCORED = "ungraded"
 
+
+def _quick_judge(model_name, prompt, codes, device="cuda"):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    repo, revision = MODELS[model_name]
+    tok = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=True, padding_side="left")
+    tokens = [tok.encode(c, add_special_tokens=False) for c in codes]
+    if any(len(t) != 1 for t in tokens):
+        raise ValueError("label codes must each be a single token")
+    positions = [t[0] for t in tokens]
+    model = AutoModelForCausalLM.from_pretrained(repo, revision=revision, local_files_only=True,
+                                               dtype=torch.bfloat16 if device == "cuda" else torch.float32).to(device).eval()
+
+    @torch.inference_mode()
+    def classify(items):
+        texts = [tok.apply_chat_template(
+            [{"role": "system", "content": prompt}, {"role": "user", "content": item}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False) for item in items]
+        encoded = tok(texts, padding=True, return_tensors="pt").to(device)
+        hidden = model.model(**encoded, use_cache=False).last_hidden_state[:, -1]
+        winner = (hidden @ model.lm_head.weight[positions].T).argmax(dim=1).tolist()
+        return [tuple(codes.values())[i] for i in winner]
+
+    return classify
 
 def thinking_judge():
     import torch
@@ -87,7 +111,7 @@ def rate(path, out):
     _pin(out / "recipe.json", {"model": list(MODELS[JUDGE]), "prompt": PROMPT, "codes": CODES,
                                "input": sha256(path.read_text()), "shard": SHARD, "batch": BATCH})
     if not ready.exists():
-        grade = classifier(JUDGE, PROMPT, CODES)
+        grade = _quick_judge(JUDGE, PROMPT, CODES)
         ordered = sorted(unique)
         labels = {}
         for start in range(0, len(ordered), SHARD):

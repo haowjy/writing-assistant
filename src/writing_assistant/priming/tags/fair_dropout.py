@@ -5,13 +5,14 @@ from pathlib import Path
 import numpy as np
 
 from .fair_data import prepare
-from .fair_l3ae import FINE_POST, atomic_numpy, collab_precision, combined, observations, rank
+from .fair_l3ae import FINE_POST, collab_precision, combined, observations, rank
 from .fair_review import POST, checked_loop, exact, select
 from .jepa import _pin
 from .jepa_bands import _mask_metadata
 from .matrix import log, write_json
 from .review_examples import read
 from .review_protocol import vocabulary
+from .tag_names import atomic_numpy
 
 RIDGES = (2500, 5000)
 DROPOUT = ((.2, 0), (.5, 0), (.8, 0), (.5, 10))
