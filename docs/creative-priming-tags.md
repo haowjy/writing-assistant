@@ -292,7 +292,6 @@ tagrun review_contrast 200000 --matrix-root "$MATRIX" --run-dir "$RUN"
 tagrun review_qwen candidates ao3 --matrix-root "$MATRIX" --run-dir "$RUN"
 tagrun review_qwen score ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
 tagrun review_qwen select ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
-# Only start selected loop scoring if it fits the remaining queue budget.
 tagrun review_qwen loop-candidates ao3 --matrix-root "$MATRIX" --run-dir "$RUN"
 tagrun review_qwen loop-score ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
 tagrun review_qwen report ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
@@ -603,3 +602,60 @@ to produce recall estimates and paired intervals (`--matrix-root` is not
 required when scoring). The rubric and published panel are beside the run
 output. The settings are those selected on train-fold all-tag weighted
 recall; loop-dev idea labels never select a setting.
+
+## Topic structure study: tree vs graph vs hierarchy-shaped latent (`topics-v1`)
+
+`priming/tags/topics_structure.py`, `topics_latent.py`, and `topics_inspect.py` compare
+strict trees (projected from given TV Tropes / Wikidata hierarchies, or induced via SVD +
+recursive spherical 2-means), multi-parent graphs (given index DAG and 2-hop co-occurrence
+RWR), and hierarchy-shaped latent spaces (Lorentz hyperboloid, softplus Box embeddings, and
+zero-shot WordNet HiT) against the `review-v2` flat bars on `CP/tags-v2` (`tvtropes`,
+`ifdb`, `wikidata`, 20k fit cap). Outputs and plain-English findings live in
+`CP/tracks/t2/topics-v1/README.md` and `inspection.json`.
+
+Key results on `tvtropes/20000` (86,805 seen story-trope targets):
+- Multi-parent DAG (`graph_given_dag`, 4.16 parents/trope) beats its single-parent tree
+  projection (`tree_given`) by 2.7× standalone (`0.0178` vs `0.0066` seen recall@10; 313 vs
+  254 tail hits) and reaches `0.0460` overall when blended with `ease:200` (vs `0.0448` flat
+  bar, winning all three bands).
+- 2-hop co-occurrence graph propagation (`graph_cooc`) reaches 343 tail hits standalone
+  (beating `review-v2`'s `knn:0.75` tail bar of 312) and raises popularity-weighted recall by
+  +9.3% when blended with `ease:200` (`0.0164` vs `0.0150`).
+- Standalone `box-hier-64` (`0.0247`) and `lorentz-cooc-32` (`0.0199`) beat Euclidean
+  `contrast-64` (`0.0168`) and recover generality-ordered geometry (`r = +0.788` box volume
+  vs log-support; `r = -0.394` Lorentz `x_0` vs log-support), but do not beat `ease:200`
+  on sparse 29k-tag TV Tropes; on denser 751-genre Wikidata, `box-hier-32` beats `ease:10`
+  on overall (`0.9273` vs `0.9246`), weighted (`0.5392` vs `0.5283`), and tail (19 vs 9).
+- Zero-shot HiT (`Hierarchy-Transformers/HiT-MiniLM-L12-WordNetNoun`) is the only method
+  with non-zero cold-start unseen recall on IFDB (`0.0213`) and orders 79.6% of sampled
+  Thompson Motif-Index parent edges closer than random motifs (64.8% child norm > parent).
+
+### Revised work-basket protocol (`topics-v2`, supersedes `topics-v1`)
+
+`priming/tags/topics_fair.py` re-runs the comparison directly on `cp-t2-round3`'s
+`CP/tracks/t2/protocol-fix/` inputs (per-work uncapped baskets, metadata-projected
+matrices, 5,000-group full-train-band validation, oracle-normalized recall, matched `POST`
+log-support scaling for every model, and `ease8192:200` on TV Tropes / `ease4096:50` on
+IFDB), testing curated registry hierarchies first (`CP/tracks/t2/topics-v2/README.md` and
+`curated-registry-audit.json`):
+- Curated registry trees: zero-shot HiT orders parent closer than random on 79.6% of
+  Thompson (39,821 edges), 88.2% of Getty AAT (45,296 edges), and 96.8% of LCSH (44,190
+  edges).
+- On `protocol-fix` TV Tropes (85,342 seen targets, oracle ceiling 37,119), against Round 3's
+  strongest per-band bars (`ease16384/200/0.0` = 4,456 seen; `l3ae-16384` = 3,335 head, 0.0252
+  weighted; `ease8192/200/-0.025` = 1,493 torso; `ease8192/50/-0.1` = 657 tail, `ease8192/10/-0.25`
+  = 519 coarse), **no topic-structure method or blend beats the flat/autoencoder bars in any band**
+  (`curated_dag_full` gets 270 tail with zero co-occurrence; `curated_dag_full+flat` gets 4,378
+  seen / 1,286 torso / 179 tail / 0.0195 weighted). What stands is the within-structure ranking:
+  multi-parent `curated_dag_full` (2,208 seen, 270 tail) beats its strict single-parent tree
+  projection `curated_tree` (953 seen, 165 tail) by 2.32×, and `graph_cooc` (2,835 seen, 174 tail)
+  beats `tree_induced` (1,975 seen, 51 tail) by +43.5% overall and 3.4× on tail. Leakage audit of
+  `tvtropes_index_edges.csv` confirms 126,930/126,930 edges are `Main/` namespace index/trope pages
+  only (0 overlap with the 6,625 `loop-dev` work IDs; `tvtropes_pages.csv` `count` is never read).
+- On `protocol-fix` IFDB (959 idea-filtered targets across 622 `loop-dev` works), paired 95%
+  bootstrap CIs over works show `graph_cooc+flat` vs `ease4096:50/a=-1.0` is within noise on
+  overall (320 vs 319, diff `+1 [-8, +10]`) and weighted recall (0.2009 vs 0.1887, diff
+  `+0.0123 [-0.0071, +0.0339]`); on tail, `graph_cooc` (37) and `graph_cooc+flat` (35) beat
+  `ease4096:50/a=-1.0` (26, CI `[+3, +20]` / `[+2, +17]`) and `popularity:0.5` (30, CI `[+1, +12]`
+  at `alpha=0.5`), but do not clear Round 3's strongest IFDB tail method `knn:0.625` (32, CI
+  `[-2, +10]`).
