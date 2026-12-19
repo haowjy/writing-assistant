@@ -564,3 +564,20 @@ the completed uncapped-work and capped-union checkpoints with no epoch cap.
 It stops on the same validation patience rule; `report --plateau` keeps the
 result separate from the bounded diagnostic. Widened linear studies wait for
 those two receipts before the 16,384-item EASE/name/description sequence.
+
+The 16,384-ID experiment exposed a coarse popularity-grid failure: the
+same boost that helped rare tags at 8,192 admitted almost nothing but
+new candidates at 16,384. Keep the original score, and use `--fine-post`
+for a separate exploratory train-fold grid closer to zero, for both EASE
+and its paired semantic study. Because the coarse loop-dev run was already
+seen, the fine-grid replay is not a new audit.
+
+`fair_dropout` tests larger constant ridges and the full-rank [DLAE and
+full-emphasis EDLAE formulas](https://proceedings.neurips.cc/paper_files/paper/2020/file/e33d974aae13e4d877477d51d8bafdc4-Paper.pdf).
+Their dropout-style penalty scales with the Gram diagonal, which is fit
+support for binary work/tag rows. Full-emphasis EDLAE uses the same
+zero-diagonal constraint as EASE; DLAE has different column scaling, and
+its self-weight is immaterial because visible tags are never guesses.
+The paper's low-rank recommendation experiments do not establish a gain on
+this exact reconstruction task. Run the original grid first; `--fine-post`
+reuses its cached solves and prior validation metrics.
