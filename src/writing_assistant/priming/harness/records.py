@@ -3,7 +3,7 @@
 A store is a directory per track: `contract.Generation` lines (keyed by `cache_key`) in one
 file per recipe, and `Score` lines (metric and harness versions live there, so a metric fix
 rescoring old generations keeps them). Nothing is rewritten; a later score line for the same
-row, arm and eval version supersedes.
+row, arm, run and eval version supersedes.
 
 Two stores, two surfaces: the loop store (`CP/records/`) accepts only train and loop-dev rows;
 the auditor's (`CP/audit/records/`) holds its reruns on audit-dev and test. Loops are given the
@@ -135,6 +135,9 @@ class Records:
             append(path, rows)
 
     def score(self, scores: list[Score]) -> None:
+        for s in scores:
+            if s.split not in SURFACE_SPLITS[self.surface]:
+                raise PermissionError(f"{s.row_id}: a {s.split} score cannot go in the {self.surface} store")
         for track in {s.track for s in scores}:
             append(self._dir(track) / "scores.jsonl", [s.model_dump(mode="json") for s in scores if s.track == track])
 

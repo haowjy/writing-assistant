@@ -178,6 +178,37 @@ def test_no_track_is_graded_by_the_model_it_trained_against():
         verdict("4", [ArmRun("s0", "s0"), ArmRun("s1", "s1")], ArmRun("base", "base"), records=store)
 
 
+def test_held_out_test_rows_and_repeated_seeds_never_decide_an_audit(tmp_path):
+    import pytest
+    from writing_assistant.priming.harness.auditor import ArmRun, verdict
+    from writing_assistant.priming.harness.records import Score
+    from writing_assistant.priming.harness.tracks import TRACKS
+
+    v = TRACKS["1"].eval_version
+    live = {f"d:{i}": ("audit-dev", "") for i in range(20)} | {f"t:{i}": ("test", "") for i in range(40)}
+    store = Records("audit", Path("/nonexistent"), live=live)
+
+    def lines(split: str, prefix: str, n: int, run: str, arm: str, seed: int, value: float) -> list[Score]:
+        return [Score(row_id=f"{prefix}:{i}", track="1", arm=arm, eval_version=v, run=run, split=split, seed=seed,
+                      generations=[f"g:{run}:{i}"], scores={"filtered_distinct": value}, grader="judge:x")
+                for i in range(n)]
+
+    # On audit-dev the candidate loses; on test, under the same arm names, it would win.
+    scores = (lines("audit-dev", "d", 20, "c0", "cand", 0, 1.0) + lines("audit-dev", "d", 20, "c1", "cand", 1, 1.0)
+              + lines("audit-dev", "d", 20, "b", "base", 0, 2.0) + lines("test", "t", 40, "tc", "cand", 0, 9.0)
+              + lines("test", "t", 40, "tb", "base", 0, 1.0))
+    store.scores = lambda track: scores
+    cands, base = [ArmRun("cand", "c0"), ArmRun("cand", "c1")], ArmRun("base", "b")
+    assert not verdict("1", cands, base, records=store, floors=[]).won
+    with pytest.raises(ValueError, match="comparison is on audit-dev"):
+        verdict("1", [ArmRun("cand", "tc")], ArmRun("base", "tb"), records=store, floors=[])
+    with pytest.raises(ValueError, match="repeat a seed"):
+        verdict("1", [ArmRun("cand", "c0"), ArmRun("cand", "c0")], base, records=store, floors=[])
+    with pytest.raises(PermissionError, match="cannot go in the loop store"):
+        Records("loop", tmp_path, live={}).score(lines("test", "t", 1, "tc", "cand", 0, 9.0))
+    assert not any(tmp_path.rglob("scores.jsonl"))
+
+
 def test_fiction_rule_rejects_coding_prompts_and_grpo_gen_batch_shrinks():
     from writing_assistant.priming.contract import normalize
     from writing_assistant.priming.sources import FICTION_RULE, is_fiction
