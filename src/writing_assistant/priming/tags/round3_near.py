@@ -76,6 +76,28 @@ def rate(path, out):
                 examples[result].append({"group": group, "rank": rank, **unique[key]})
         output[method] = {"counts": counts, "guesses": len(packed), "examples": examples}
     write_json(out / "summary.json", output)
+    lines = [
+        "# How close were the missed guesses?", "",
+        "Each method ranks the same works. Exact matches are checked against the hidden labels; "
+        "Qwen3-4B sees only a missed guess and the hidden tags, not the method or the visible tags. "
+        "A near-synonym describes essentially the same idea. A related guess overlaps in meaning "
+        "but names a different idea. None of these judgments changes exact recall.", "",
+        "The counts below are guesses, not hidden targets. Compare methods on the same sample, "
+        "checking the blind hand audit before using small differences to rank them.", "",
+    ]
+    for method, entry in output.items():
+        counts = entry["counts"]
+        lines.append(f"- **{method}**, of {entry['guesses']:,} guesses: {counts['exact']:,} exact; "
+                     f"{counts['near-synonym']:,} near-synonym; {counts['related']:,} related; "
+                     f"{counts['unrelated']:,} unrelated.")
+    lines.extend(["", "Examples of each grade and the method's rank are in `summary.json`.", ""])
+    for method, entry in output.items():
+        examples = entry["examples"]
+        pair = next(iter(examples["near-synonym"] or examples["related"]), None)
+        if pair:
+            lines.append(f"- {method} guessed **{pair['prediction']}** with "
+                         f"{'; '.join(pair['hidden'])} hidden.")
+    (out / "README.md").write_text("\n".join(lines) + "\n")
 
 
 def audit(path, gold, labels, n):
