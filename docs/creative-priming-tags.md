@@ -155,7 +155,7 @@ done
 
 Results are under `CP/tracks/t2/jepa/ao3-scale-v1/`. The `6000000` cap is
 available for a full AO3 train sample (fewer than six million train rows).
-`writing_assistant.priming.tags.jepa_diagnostics` reloads the two TV Tropes
+`scripts/priming/t2/jepa_diagnostics.py` reloads the two TV Tropes
 checkpoints from `jepa-v1` to compare cosine retrieval with and without the SGNS
 log-support prior, audit rankings, and report per-dimension standard deviations
 and effective rank (entropy of the normalized centered singular values).
@@ -487,6 +487,15 @@ tag, so its seen-selected setting also maximizes overall validation recall.
 Use the hand-labelled sample only to describe idea hits; the machine labelers
 did not pass their blind checks.
 
+One-off studies and diagnostics are scripts, not package modules: `fair_qwen`,
+`round3_near`, `contrast_ablation`, `fair_dropout`, `idea_audit`,
+`review_examples`, `review_round3`, `jepa_diagnostics` and the topic study
+(`topics_fair`, `topics_structure`, `topics_latent`, `topics_inspect`) live in
+`scripts/priming/t2/` and run as
+`uv run --extra train python scripts/priming/t2/<name>.py ...` with the
+arguments given below. The package keeps the parsers, the evaluator and the
+methods those studies share.
+
 ```sh
 CP="$WA_DATA/creative-priming/v0"
 FIX="$CP/tracks/t2/protocol-fix"
@@ -594,7 +603,7 @@ completion, not a measure of idea quality or usefulness to writers.
 
 The final portable-idea audit is a separate, prediction-blind survey.
 After the two fine-grid EASE runs and the wide description L³AE report,
-build it with `python -m "$PKG.idea_audit" panel --matrix-root "$CP/tags-v2"
+build it with `python scripts/priming/t2/idea_audit.py panel --matrix-root "$CP/tags-v2"
 --study "$FIX" --out "$FIX/idea-panel"`. Give the annotator only the rubric
 and `blank.tsv`, not `design.json`. Save the annotated sheet as
 `labels.tsv`. Run the same command with `score` instead of `panel`
@@ -605,7 +614,7 @@ recall; loop-dev idea labels never select a setting.
 
 ## Topic structure study: tree vs graph vs hierarchy-shaped latent (`topics-v1`)
 
-`priming/tags/topics_structure.py`, `topics_latent.py`, and `topics_inspect.py` compare
+`scripts/priming/t2/topics_structure.py`, `topics_latent.py`, and `topics_inspect.py` compare
 strict trees (projected from given TV Tropes / Wikidata hierarchies, or induced via SVD +
 recursive spherical 2-means), multi-parent graphs (given index DAG and 2-hop co-occurrence
 RWR), and hierarchy-shaped latent spaces (Lorentz hyperboloid, softplus Box embeddings, and
@@ -632,7 +641,7 @@ Key results on `tvtropes/20000` (86,805 seen story-trope targets):
 
 ### Revised work-basket protocol (`topics-v2`, supersedes `topics-v1`)
 
-`priming/tags/topics_fair.py` re-runs the comparison directly on `cp-t2-round3`'s
+`scripts/priming/t2/topics_fair.py` re-runs the comparison directly on `cp-t2-round3`'s
 `CP/tracks/t2/protocol-fix/` inputs (per-work uncapped baskets, metadata-projected
 matrices, 5,000-group full-train-band validation, oracle-normalized recall, matched `POST`
 log-support scaling for every model, and `ease8192:200` on TV Tropes / `ease4096:50` on
@@ -644,18 +653,30 @@ IFDB), testing curated registry hierarchies first (`CP/tracks/t2/topics-v2/READM
 - On `protocol-fix` TV Tropes (85,342 seen targets, oracle ceiling 37,119), against Round 3's
   strongest per-band bars (`ease16384/200/0.0` = 4,456 seen; `l3ae-16384` = 3,335 head, 0.0252
   weighted; `ease8192/200/-0.025` = 1,493 torso; `ease8192/50/-0.1` = 657 tail, `ease8192/10/-0.25`
-  = 519 coarse), **no topic-structure method or blend beats the flat/autoencoder bars in any band**
-  (`curated_dag_full` gets 270 tail with zero co-occurrence; `curated_dag_full+flat` gets 4,378
-  seen / 1,286 torso / 179 tail / 0.0195 weighted). What stands is the within-structure ranking:
-  multi-parent `curated_dag_full` (2,208 seen, 270 tail) beats its strict single-parent tree
-  projection `curated_tree` (953 seen, 165 tail) by 2.32×, and `graph_cooc` (2,835 seen, 174 tail)
-  beats `tree_induced` (1,975 seen, 51 tail) by +43.5% overall and 3.4× on tail. Leakage audit of
-  `tvtropes_index_edges.csv` confirms 126,930/126,930 edges are `Main/` namespace index/trope pages
-  only (0 overlap with the 6,625 `loop-dev` work IDs; `tvtropes_pages.csv` `count` is never read).
-- On `protocol-fix` IFDB (959 idea-filtered targets across 622 `loop-dev` works), paired 95%
-  bootstrap CIs over works show `graph_cooc+flat` vs `ease4096:50/a=-1.0` is within noise on
-  overall (320 vs 319, diff `+1 [-8, +10]`) and weighted recall (0.2009 vs 0.1887, diff
-  `+0.0123 [-0.0071, +0.0339]`); on tail, `graph_cooc` (37) and `graph_cooc+flat` (35) beat
-  `ease4096:50/a=-1.0` (26, CI `[+3, +20]` / `[+2, +17]`) and `popularity:0.5` (30, CI `[+1, +12]`
-  at `alpha=0.5`), but do not clear Round 3's strongest IFDB tail method `knn:0.625` (32, CI
-  `[-2, +10]`).
+  = 519 coarse), and the final wide description L³AE (4,560 seen, 3,336 head, 0.02608 weighted),
+  **no topic-structure method or blend beats the flat/autoencoder bars in any band**
+  (`curated_dag_full` gets 270 tail at propagation 0; `curated_dag_full+flat` gets 4,378
+  seen / 1,286 torso / 179 tail / 0.0195 weighted). `graph_cooc` (2,835 seen, 174 tail) beats
+  `tree_induced` (1,975 seen, 51 tail) by +43.5% overall and 3.4× on tail, as two configurations
+  (graph RWR 0.35, tree propagation 0.3). Leakage audit of `tvtropes_index_edges.csv` confirms
+  126,930/126,930 edges are `Main/` namespace index/trope pages only (0 overlap with the 6,625
+  `loop-dev` work IDs; `tvtropes_pages.csv` `count` is never read).
+- **Withdrawn (review `p24093`, 2026-12-19): "multi-parent DAG beats the strict tree 2.32×".** The
+  tree ran at propagation 0.3 and `curated_dag_full` at 0. At 0.3, the only setting both ran, each
+  at its own train-fold-selected popularity adjustment, the DAG gets 859 seen / 855 head / 27 torso /
+  22 tail hits / 0.0026 weighted vs the tree's 953 / 592 / 273 / 165 / 0.0050. The 2,208 comes from
+  switching propagation off, which the tree never tried, so it says nothing about multiple parents
+  (matched table: `CP/tracks/t2/topics-v2/README.md`, section 2a).
+- **Withdrawn: every popularity-scaled or blended Lorentz/Box result.** The study filled unsupported
+  candidates with -1e4 before z-scoring rows, so any non-zero `a` or `+flat` blend ranks by
+  popularity alone (995/1,000 TV Tropes and 1,000/1,000 IFDB guesses in the reviewer's replay).
+  Unscaled (`a=0`) rows stand: Box 2,349 / 2,165 seen on TV Tropes, well below the bars.
+- On `protocol-fix` IFDB (959 metadata-filtered targets across 564 `loop-dev` works; 923-group
+  validation fold), paired 95% bootstrap CIs over works show `graph_cooc+flat` vs
+  `ease4096:50/a=-1.0` is within noise on overall (320 vs 319, diff `+1 [-8, +10]`) and weighted
+  recall (0.2009 vs 0.1887, diff `+0.0123 [-0.0071, +0.0339]`); on tail, `graph_cooc` (37) and
+  `graph_cooc+flat` (35) beat `ease4096:50/a=-1.0` (26, CI `[+3, +20]` / `[+2, +17]`). Against
+  Round 3's tail methods, the reported graph (RWR `alpha=0.35`, 2 hops) gets 37 vs `knn:0.625` 32
+  vs `popularity:0.5` 30; graph minus kNN `[-1, +11]` (crosses 0), minus popularity `[+2, +13]`
+  (review `p24093`'s replay, 10,000 paired draws; the intervals first published here were from a
+  separate `alpha=0.5` run).

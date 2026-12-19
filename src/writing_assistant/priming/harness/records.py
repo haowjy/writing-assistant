@@ -32,7 +32,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from writing_assistant.episode.store import append_jsonl, read_jsonl
-from writing_assistant.priming.contract import CP, LOOP_SPLITS, SPLITS, Generation, Recipe
+from writing_assistant.priming.contract import CP, LOOP_SPLITS, SPLITS, Generation, Recipe, Split
 from writing_assistant.priming.harness.tracks import HARNESS_VERSION, TRACKS
 
 log = logging.getLogger(__name__)
@@ -53,16 +53,24 @@ def append(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 class Score(BaseModel):
-    """Scores of one generation (or, with `row_id` a prompt row, of one prompt's set)."""
+    """Scores of one prompt's set of generations for one arm, with its experimental identity:
+    the run that wrote it (the queue job id), the prompt's split when scored, the arm's
+    generation seed and the generations scored (empty for a track that scores no generation).
+    The auditor compares only scores it can tie to one run, split and seed per arm
+    (`auditor.resolve`). A line without these fields does not validate."""
 
     model_config = ConfigDict(extra="forbid")
 
-    row_id: str
+    row_id: str  # the prompt row
     track: str
     arm: str
     scores: dict[str, float]
     eval_version: str  # TRACKS[track].eval_version of the code that computed them
-    grader: str = ""  # the quality column's scorer (`scorers.grader`); "" on lines written before it was recorded
+    grader: str  # the quality column's scorer (`scorers.grader`)
+    run: str
+    split: Split
+    seed: int
+    generations: list[str]  # row ids (cache keys) of the scored generations
     harness_version: str = HARNESS_VERSION
     at: str = Field(default_factory=now)
 
@@ -172,15 +180,16 @@ class Records:
         """This recipe's generations by row id (`cache_key`): what a resumed run reuses."""
         return {g.row.row_id: g for g in self.generations(track, "analysis", recipe)}
 
-    def scores(self, track: str, eval_version: str | None = None) -> dict[tuple[str, str], Score]:
-        """The latest score line per (row, arm) under one eval version (default: the track's
-        current)."""
+    def scores(self, track: str, eval_version: str | None = None) -> list[Score]:
+        """Every score line under one eval version (default: the track's current), in order
+        written. A later line for the same prompt, arm and run supersedes an earlier one."""
         eval_version = eval_version or TRACKS[track].eval_version
-        out: dict[tuple[str, str], Score] = {}
+        out: dict[tuple[str, str, str], Score] = {}
         for d in read_jsonl(self._dir(track) / "scores.jsonl"):
             if d["eval_version"] == eval_version:
-                out[d["row_id"], d["arm"]] = Score.model_validate(d)
-        return out
+                s = Score.model_validate(d)
+                out[s.row_id, s.arm, s.run] = s
+        return list(out.values())
 
 
 class Experiment(BaseModel):

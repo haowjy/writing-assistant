@@ -9,17 +9,16 @@ import shutil
 import numpy as np
 import torch
 
-from ..contract import sha256
-from .baseline import MIN_COUNT
-from .baskets import Baskets
-from .fair_data import prepare, validation
-from .fair_review import POST, SEED, TARGETS, checked_loop, cohorts, contrast_ranks, exact, reach, select
-from .jepa import _pin
-from .jepa_bands import _mask_metadata
-from .jepa_contrast import ContrastiveSet, _fit
-from .matrix import file_stamp, log, read_rows, write_json
-from .review_examples import read
-from .review_protocol import vocabulary
+from writing_assistant.priming.contract import sha256
+from writing_assistant.priming.tags.baseline import MIN_COUNT
+from writing_assistant.priming.tags.baskets import Baskets
+from writing_assistant.priming.tags.fair_data import prepare, validation
+from writing_assistant.priming.tags.fair_review import POST, SEED, TARGETS, checked_loop, cohorts, contrast_ranks, exact, reach, select
+from writing_assistant.priming.tags.jepa import _pin
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.jepa_contrast import ContrastiveSet, _fit
+from writing_assistant.priming.tags.matrix import file_stamp, log, read_rows, write_json, read_json
+from writing_assistant.priming.tags.review_protocol import vocabulary
 
 MODES = {"work": ("work", .5), "work32": ("work32", .5), "union32": ("union32", .5), "uniform": ("work", 0.)}
 WIDTH, FIRST, STEP, PATIENCE, LIMIT = 64, 60, 5, 20, 180
@@ -120,11 +119,11 @@ def fit(root, out, matrix, val, anchor, variant, continuation=None):
         _pin(arm / "recipe.json", recipe)
         if (continuation or variant == "work") and not (arm / "checkpoint.pt").exists():
             prior = continuation / variant if continuation else out / f"contrast-{WIDTH}"
-            previous = read(prior / "recipe.json")
+            previous = read_json(prior / "recipe.json")
             if continuation:
                 if previous | {"limit": None} != recipe:
                     raise ValueError("plateau continuation changed its training recipe")
-                read(prior / "finished.json")
+                read_json(prior / "finished.json")
             elif previous["epochs"] != FIRST:
                 raise ValueError("unexpected reference fit horizon")
             # Resume the identical optimizer, work order, held-out fold and noise law.
@@ -145,7 +144,7 @@ def fit(root, out, matrix, val, anchor, variant, continuation=None):
                 "mean_negative_mass_removed_by_basket": overlap_noise(data, weights),
                 "negative_mass_by_band": masses}
         write_json(arm / "input-diagnostics.json", diag)
-        history = read(hist) if hist.exists() else {}
+        history = read_json(hist) if hist.exists() else {}
 
         def check(epoch, model):
             if epoch % STEP:
@@ -171,11 +170,11 @@ def report(root, matrix, anchor, variants, continuation=None):
     scores, ranks_by_variant = {}, {}
     for variant in variants:
         arm = root / variant
-        done = read(arm / "finished.json")
+        done = read_json(arm / "finished.json")
         mode, _ = MODES[variant]
         ids, _, support = sample(continuation or root, mode, anchor)
         n = int(np.count_nonzero(support >= MIN_COUNT))
-        hist = read(arm / "validation.json")
+        hist = read_json(arm / "validation.json")
         candidates = {f"{e}/{a}": metrics for e, grid in hist.items() for a, metrics in grid.items()}
         chosen = select(candidates, list(candidates))
         predictions = {}
@@ -190,9 +189,9 @@ def report(root, matrix, anchor, variants, continuation=None):
         scores[variant] = {"finish": done, "selected": chosen,
                            "metrics": {b: evaluation[name][b] for b, name in chosen.items()},
                            "coverage_oracle": reach(rows, ids[:n], vocab),
-                           "input_diagnostics": read(arm / "input-diagnostics.json")}
+                           "input_diagnostics": read_json(arm / "input-diagnostics.json")}
     band = cohorts(vocab)
-    vocabulary_labels = read(matrix / "loop-dev/vocab.json")
+    vocabulary_labels = read_json(matrix / "loop-dev/vocab.json")
     for name, selected_ranks in ranks_by_variant.items():
         examples = scores[name]["examples"] = {}
         for b in ("torso", "tail"):

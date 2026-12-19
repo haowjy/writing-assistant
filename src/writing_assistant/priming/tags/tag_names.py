@@ -6,6 +6,7 @@ import torch
 
 from ..contract import sha256
 from ..harness.scorers import JinaEmbedder, MODELS
+from ..harness.shards import atomic
 from .jepa import _pin
 from .matrix import log
 
@@ -49,7 +50,5 @@ def name_vectors(terms, out, device, prefix=None, chunk=2048):
 
 
 def atomic_numpy(path, values):
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as f:
+    with atomic(path) as f:
         np.save(f, values)
-    tmp.replace(path)

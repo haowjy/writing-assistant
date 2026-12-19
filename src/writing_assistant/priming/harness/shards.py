@@ -1,19 +1,31 @@
 """Resumable shards: how a queued job keeps its finished work.
 
 A job writes its outputs as shards under its directory: a finished shard is a file renamed
-into place, so a restart skips it and redoes only the shard it was killed in.
+into place, so a restart skips it and redoes only the shard it was killed in. Any other file a
+restart trusts because it exists (a .npy or .pt cache) is written through `atomic` likewise.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.priming.harness.records import now
+
+
+@contextmanager
+def atomic(path: Path) -> Iterator[BinaryIO]:
+    """A binary file that appears at `path` only once fully written: `np.save(f, a)` or
+    `torch.save(obj, f)` into it. A writer killed midway leaves no file at `path`."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("wb") as f:
+        yield f
+    os.replace(tmp, path)
 
 
 class Shards:

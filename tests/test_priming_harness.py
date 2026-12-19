@@ -161,20 +161,21 @@ def test_deviation_uses_the_same_reference_count_for_every_prompt():
 
 def test_no_track_is_graded_by_the_model_it_trained_against():
     import pytest
-    from writing_assistant.priming.harness.auditor import verdict
+    from writing_assistant.priming.harness.auditor import ArmRun, verdict
     from writing_assistant.priming.harness.records import Score
     from writing_assistant.priming.harness.scorers import TRAINING_REWARD, grader
     from writing_assistant.priming.harness.tracks import TRACKS
 
     with pytest.raises(ValueError, match="training reward"):
         grader(TRAINING_REWARD)
-    store = Records("audit", Path("/nonexistent"))
+    store = Records("audit", Path("/nonexistent"), live={f"p:{i}": ("audit-dev", "") for i in range(20)})
     v = TRACKS["4"].eval_version
-    store.scores = lambda track: {(f"p:{i}", a): Score(row_id=f"p:{i}", track="4", arm=a, eval_version=v,
-                                                       scores={"filtered_distinct": 1.0}, grader=TRAINING_REWARD)
-                                  for i in range(20) for a in ("s0", "s1", "base")}
+    store.scores = lambda track: [Score(row_id=f"p:{i}", track="4", arm=a, eval_version=v, run=a, split="audit-dev",
+                                        seed=seed, generations=[f"g:{a}:{i}"], scores={"filtered_distinct": 1.0},
+                                        grader=TRAINING_REWARD)
+                                  for i in range(20) for seed, a in enumerate(("s0", "s1", "base"))]
     with pytest.raises(ValueError, match="not a grader independent"):
-        verdict("4", ["s0", "s1"], "base", records=store)
+        verdict("4", [ArmRun("s0", "s0"), ArmRun("s1", "s1")], ArmRun("base", "base"), records=store)
 
 
 def test_fiction_rule_rejects_coding_prompts_and_grpo_gen_batch_shrinks():

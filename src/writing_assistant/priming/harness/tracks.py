@@ -35,8 +35,8 @@ def source_hash(*paths: str) -> str:
 
 IDEA_EVAL = ("harness/evaluate.py", "harness/metrics.py", "harness/scorers.py")
 # Metric code not written yet has its place here and hashes as absent until it lands:
-# `harness/pairs.py` (Jimmy's blind pairs, pair accuracy, rank stability), `harness/style.py`
-# (EQ slop rate, LUAR/StyleDistance AV similarity, WQRM).
+# `harness/pairs.py` (Jimmy's blind pairs, pair accuracy, rank stability). `harness/style.py`
+# (LUAR/StyleDistance AV similarity, WQRM) has landed; EQ slop rate is not in it yet.
 TRACKS_VERSION = source_hash("harness/tracks.py")
 # The code that decides what a generation or a score contains; the queue, CLI and auditor
 # don't, so editing them leaves stored records current.
@@ -119,7 +119,9 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
     _idea("1", "untrained arms", "sweep", "track1", False),
     # Lane C's frozen protocol `tag-reconstruction-v0` (priming/tags/eval.py): one deterministic
     # mask per loop-dev work group; recall@5/10/20 with seen and unseen targets reported apart.
-    # The baseline to beat is the conditional co-occurrence scorer (baseline-v2), not item2vec.
+    # The bars to beat are Round 3's train-fold-selected per-band bars under protocol-fix (tuned
+    # EASE and the wide description L3AE; docs/creative-priming-tags.md), not conditional
+    # co-occurrence (baseline-v2), which tuned EASE beats.
     Track("2", "sampler and concept space", "loop", "recall.seen.10", True, (), "paired-ci", "track2",
           unit="group", eval_code=("tags/eval.py",),
           pinned=(("tags/eval.py", "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"),)),

@@ -13,9 +13,8 @@ from .fair_data import prepare
 from .fair_review import POST, TARGETS, checked_loop, cohorts, exact, own_examples, reach, select
 from .jepa import SOURCES, _pin
 from .jepa_bands import _mask_metadata
-from .matrix import file_stamp, log, write_json
+from .matrix import file_stamp, log, write_json, read_json
 from .review_baselines import Counts, EASE_LIMIT, LAMBDAS
-from .review_examples import read
 from .review_protocol import vocabulary
 from .tag_names import atomic_numpy, name_vectors
 
@@ -70,7 +69,7 @@ def locations(out, text, limit):
 def session(out, matrix, fit, device, text=None, limit=EASE_LIMIT):
     ids = fit[0][:limit]
     labels = vocabulary(matrix)
-    details = read(text)["descriptions"] if text is not None else {}
+    details = read_json(text)["descriptions"] if text is not None else {}
     terms = [f"{labels[t]['term']}: {details[t]}" if t in details else labels[t]["term"] for t in ids]
     _, vector_out = locations(out, text, limit)
     prefix = locations(out, text, EASE_LIMIT)[1] if limit > EASE_LIMIT else None
@@ -89,10 +88,10 @@ def precision_for(out, gram, total, limit):
 
 
 def baseline_at(out, limit):
-    raw = read(out / "baseline-selection.json")
+    raw = read_json(out / "baseline-selection.json")
     if limit == EASE_LIMIT:
         return {m: int(name.split(":")[1]) for m, name in raw["ease"].items()}
-    chosen = read(out / f"ease-{limit}/unscaled-selected.json")
+    chosen = read_json(out / f"ease-{limit}/unscaled-selected.json")
     return {m: int(name.split("/")[1]) for m, name in chosen.items()}
 
 
@@ -152,7 +151,7 @@ def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT, fine=False
             w = combined(prec, None, 0.)
             matches = exact(val, rank(w, ids, obs, support, post, 10), v)
             write_json(paired, {f"paired-ease/{total}/{a}": score for a, score in matches.items()})
-        control_scores.update({"paired-ease/" + key.split("/", 1)[1]: value for key, value in read(paired).items()})
+        control_scores.update({"paired-ease/" + key.split("/", 1)[1]: value for key, value in read_json(paired).items()})
         for reg in TEXT_REG:
             key = path / f"{total}-{reg}.json"
             if not key.exists():
@@ -168,7 +167,7 @@ def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT, fine=False
                     records.update({f"{total}/{reg}/{frac}/{a}": state for a, state in by_post.items()})
                 write_json(key, records)
                 log(path, regularization=total, semantic=reg, validation_groups=len(val))
-            scores.update(read(key))
+            scores.update(read_json(key))
     selected, paired = {}, {}
     # Follow the paper's constraint: tune pure EASE's strength first, then keep
     # that total unchanged when selecting the semantic fraction for each target.
@@ -229,8 +228,8 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
     label, vector_out = locations(out, text, limit)
     label += "-fine" if fine else ""
     path = out / label
-    chosen = read(path / "selected.json")
-    base = read(out / "baseline-selection.json")
+    chosen = read_json(path / "selected.json")
+    base = read_json(out / "baseline-selection.json")
     ids, _, support = fit
     n = min(limit, len(ids))
     ids, support = ids[:n], support[:n]
@@ -258,7 +257,7 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
                 ranked[name] = rank(combined(precision, None, 0.), ids, obs, support, (a,))[a]
     selected = chosen | {"ease": base["ease"], "bar": base["bar"]}
     if limit != EASE_LIMIT:
-        baseline = read(out / f"ease-{limit}{'-fine' if fine else ''}-loop-dev.json")["selected"]
+        baseline = read_json(out / f"ease-{limit}{'-fine' if fine else ''}-loop-dev.json")["selected"]
         selected["wide-ease"] = baseline
         for name in dict.fromkeys(baseline.values()):
             _, total, exponent = name.split("/")
@@ -279,7 +278,7 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
         name_label = locations(out, None, limit)[0] + ("-fine" if fine else "")
         prior = out / name_label / "loop-group-hits.json"
         if prior.exists():
-            result["paired_vs_name"] = paired_intervals(paired, read(prior), "l3ae")
+            result["paired_vs_name"] = paired_intervals(paired, read_json(prior), "l3ae")
     write_json(out / f"{label}-loop-dev.json", result)
     log(path, phase="loop-dev", methods=len(ranked), groups=len(rows))
 
@@ -301,12 +300,12 @@ def wider_ease(matrix, out, fit, val, limit, fine=False):
         cache = path / f"{lam}-validation.json"
         if not cache.exists():
             weights = combined(precision_for(out, gram, lam, limit), None, 0.)
-            old = read(base / f"{lam}-validation.json") if fine else {}
+            old = read_json(base / f"{lam}-validation.json") if fine else {}
             missing = tuple(a for a in (FINE_POST if fine else POST) if f"ease{limit}/{lam}/{a}" not in old)
             curve = exact(val, rank(weights, ids, obs, support, missing, 10), vocab)
             write_json(cache, old | {f"ease{limit}/{lam}/{a}": row for a, row in curve.items()})
             log(path, ridge=lam, validation_groups=len(val))
-        curves.update(read(cache))
+        curves.update(read_json(cache))
     selection = select(curves, list(curves))
     _pin(path / "selected.json", selection)
     unscaled = select(curves, [name for name in curves if name.endswith("/0.0")])

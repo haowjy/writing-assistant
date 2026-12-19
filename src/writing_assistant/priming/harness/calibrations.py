@@ -25,10 +25,9 @@ import numpy as np
 
 from writing_assistant.makers import taxonomy
 from writing_assistant.priming import manifest
-from writing_assistant.priming.contract import Decoder, Generation, Recipe, sha256
+from writing_assistant.priming.contract import Decoder, Generation, sha256
 from writing_assistant.priming.harness.evaluate import select
 from writing_assistant.priming.harness.generate import (
-    PRIMER_TEMPLATE,
     PRIMER_TEMPLATE_ID,
     RESPONSE_TEMPLATE,
     RESPONSE_TEMPLATE_ID,
@@ -38,7 +37,7 @@ from writing_assistant.priming.harness.generate import (
 from writing_assistant.priming.harness.metrics import mean_ci, prompt_table
 from writing_assistant.priming.harness.records import Records
 from writing_assistant.priming.harness.runs import EVAL_DECODER, served, spearman, stock
-from writing_assistant.priming.harness.shards import Shards
+from writing_assistant.priming.harness.shards import Shards, atomic
 from writing_assistant.priming.sources.pg19 import ROOT as PG19_ROOT
 
 # Verbalized Sampling prompt (untrained diversity arm).
@@ -268,8 +267,8 @@ async def run_spread_and_sizing(a: argparse.Namespace, models_toml: Path) -> int
         jina = JinaEmbedder()
         for m, arm in need_e:
             flat = [g.response for gs in gens[(m, arm)] for g in gs]
-            arr = jina(flat).reshape(len(prompts), k, -1)
-            np.save(emb_dir / f"jina.{m}.{arm}.npy", arr)
+            with atomic(emb_dir / f"jina.{m}.{arm}.npy") as f:
+                np.save(f, jina(flat).reshape(len(prompts), k, -1))
         del jina
         _free_cuda()
         print(json.dumps({"phase": "jina", "seconds": round(time.monotonic() - t)}), flush=True)

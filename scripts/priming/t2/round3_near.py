@@ -6,11 +6,10 @@ import json
 import re
 from pathlib import Path
 
-from ..contract import sha256
-from .jepa import _pin
-from .matrix import log, write_json
-from .qwen_rerank import MODELS
-from .review_examples import read
+from writing_assistant.priming.contract import sha256
+from writing_assistant.priming.tags.jepa import _pin
+from writing_assistant.priming.tags.matrix import log, write_json, read_json
+from writing_assistant.priming.tags.qwen_rerank import MODELS
 
 JUDGE = "qwen3-4b"
 CODES = {"A": "near-synonym", "B": "related", "C": "unrelated"}
@@ -105,7 +104,7 @@ def items(rows):
 
 
 def rate(path, out):
-    unique, members = items(read(path))
+    unique, members = items(read_json(path))
     out.mkdir(parents=True, exist_ok=True)
     ready = out / "labels.json"
     _pin(out / "recipe.json", {"model": list(MODELS[JUDGE]), "prompt": PROMPT, "codes": CODES,
@@ -124,9 +123,9 @@ def rate(path, out):
                                                     for k in batch]), strict=True))
                 write_json(shard, result)
                 log(out, judged=start + len(result), total=len(unique))
-            labels.update(read(shard))
+            labels.update(read_json(shard))
         write_json(ready, labels)
-    labels = read(ready)
+    labels = read_json(ready)
     if set(labels) != set(unique):
         raise ValueError("judge labels do not match input pairs")
     output = {}
@@ -180,7 +179,7 @@ def judge_quality(data):
 
 
 def audit(path, gold, labels, n, exclude_gold=None, contrast_first=False):
-    unique, members = items(read(path))
+    unique, members = items(read_json(path))
     if not gold.exists():
         excluded = {r["key"] for r in gold_rows(exclude_gold)} if exclude_gold else set()
         pool = sorted(unique.keys() - excluded, key=lambda k: sha256("near-hand-v1:" + k))
@@ -197,7 +196,7 @@ def audit(path, gold, labels, n, exclude_gold=None, contrast_first=False):
                 writer.writerow([key, unique[key]["prediction"], "; ".join(unique[key]["hidden"]), ""])
         return
     truth = gold_rows(gold)
-    predicted = read(labels)
+    predicted = read_json(labels)
     data = [{**r, "judge_label": predicted[r["key"]]} for r in truth]
     write_json(gold.with_suffix(".json"), judge_quality(data))
 
@@ -211,7 +210,7 @@ def gold_rows(path):
 
 
 def check_thinking(path, gold, out):
-    unique, _ = items(read(path))
+    unique, _ = items(read_json(path))
     truth = gold_rows(gold)
     pairs = [json.dumps(unique[r["key"]], ensure_ascii=False) for r in truth]
     out.mkdir(parents=True, exist_ok=True)
@@ -221,7 +220,7 @@ def check_thinking(path, gold, out):
     if not labels.exists():
         answer = thinking_judge()(pairs)
         write_json(labels, dict(zip((r["key"] for r in truth), answer, strict=True)))
-    predicted = read(labels)
+    predicted = read_json(labels)
     write_json(out / "hand-agreement.json",
                judge_quality([{**r, "judge_label": predicted[r["key"]]} for r in truth]))
 

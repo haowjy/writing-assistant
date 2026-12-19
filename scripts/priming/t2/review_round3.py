@@ -8,13 +8,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .baseline import MIN_COUNT
-from .fair_data import prepare
-from .jepa import SOURCES, _mask, _pin
-from .jepa_contrast import BATCH, NEGATIVES, ContrastiveSet
-from .matrix import file_stamp, log
-from .review_protocol import vocabulary
-from .tag_names import name_vectors
+from writing_assistant.priming.tags.baseline import MIN_COUNT
+from writing_assistant.priming.tags.fair_data import prepare
+from writing_assistant.priming.tags.jepa import SOURCES, _mask, _pin
+from writing_assistant.priming.tags.jepa_contrast import BATCH, NEGATIVES, ContrastiveSet
+from writing_assistant.priming.tags.matrix import file_stamp, log
+from writing_assistant.priming.tags.review_protocol import vocabulary
+from writing_assistant.priming.tags.tag_names import name_vectors
 
 ARMS = {"control": (False, 1), "names": (True, 1), "guesses-2": (False, 2), "guesses-4": (False, 4)}
 DIM, SEED, EPOCHS = 64, 17, 40

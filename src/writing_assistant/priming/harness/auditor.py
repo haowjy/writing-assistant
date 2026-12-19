@@ -11,7 +11,13 @@ never feed track allocation.
 the working tree's; `audit_job` is the queue job that runs it there with `--surface audit`.
 Every read of the audit surface is logged by `manifest.read` in `CP/audit-uses.jsonl`, with
 the queue job id and the splits read: that file is the record of test-split use.
-`verdict` reads the per-prompt scores of the rerun arms from the audit store and decides.
+
+A comparison names each arm by the run that scored it (`ArmRun`). `resolve` takes those score
+lines from the audit store and refuses any that cannot be compared: lines from another split,
+prompts the live manifest no longer has on that split, a run with more than one seed, two
+candidates on one seed, a generation scored under two arms, or arms graded by different
+graders or partition judges. `verdict` decides on `audit-dev`; `confirm` applies the same rule
+on `test`, labelled as such, and is never an input to track allocation.
 
 A percentile bootstrap over few units is anticonservative: under a symmetric null, the
 one-sided false-positive rate of the 95% gate is 24.7% with 2 template families, 9.4% with 4,
@@ -25,7 +31,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +82,7 @@ class Check:
 class Verdict:
     track: str
     seeds: list[list[Check]]  # per seed: the primary first, then each floor
+    split: str = ""  # the held-out split it was decided on (`verdict` / `confirm`)
     won: bool = field(init=False)
 
     def __post_init__(self) -> None:
@@ -96,7 +103,7 @@ def _check(metric: str, higher: bool, cand: PerPrompt, base: PerPrompt, units: M
     ids = _valid_ids(metric, cand, base)
     sign = 1.0 if higher else -1.0
     m, lo, hi = paired_bootstrap([sign * cand[i][metric] for i in ids], [sign * base[i][metric] for i in ids],
-                                 [units[i] for i in ids] if units else None)
+                                 [units[i] for i in ids] if units is not None else None)
     # Decided in the good direction (sign); reported in the metric's own units.
     ends = sorted((sign * lo, sign * hi))
     return Check(metric, sign * m, ends[0], ends[1], lo > -margin if rule == "noninferior" else lo > 0, label or rule)
@@ -138,8 +145,11 @@ def decide(track: Track, candidate_seeds: Sequence[PerPrompt], baseline: PerProm
         raise ValueError(f"track {track.key} trains: audit two seeds")
     if track.trained and track.reward is None:
         raise ValueError(f"track {track.key} trains but declares no reward: a grader independent of it cannot be checked")
-    if track.unit != "prompt" and units is None:
-        raise ValueError(f"track {track.key} resamples by {track.unit}: pass units")
+    if track.unit != "prompt":
+        missing = [i for c in (*candidate_seeds, baseline) for i in c if i not in (units or {})]
+        if missing:
+            raise ValueError(f"track {track.key} resamples by {track.unit}: units map no {track.unit} "
+                             f"for {len(set(missing))} prompts (e.g. {missing[0]})")
     declared = [f for f in track.floors if floors is None or f.metric in floors]
     return Verdict(track.key, [
         [_check(track.primary, track.higher_is_better, c, baseline, units, "excludes-zero")]
@@ -178,23 +188,69 @@ def winner(track: Track, arms: Mapping[str, PerPrompt], baseline: PerPrompt,
     return best
 
 
-def verdict(track: str, candidate_arms: Sequence[str], baseline_arm: str, records: Records | None = None,
-            units: Mapping[str, str] | None = None, floors: Sequence[str] | None = None) -> Verdict:
-    """`decide` on the audit store's latest scores under the track's current eval version: one
-    candidate arm per seed (e.g. `grpo-s0`, `grpo-s1`) against the baseline arm."""
-    scores = (records or Records("audit")).scores(track)
+@dataclass(frozen=True)
+class ArmRun:
+    """One arm's scores as written by one run (the queue job id on its `Score` lines)."""
+
+    arm: str
+    run: str
+
+
+def resolve(track: str, arms: Sequence[ArmRun], split: str, records: Records
+            ) -> list[tuple[int, dict[str, dict[str, float]]]]:
+    """Each arm's seed and per-prompt scores on `split`, from the store's latest lines under the track's
+    current eval version, after checking that the arms can be compared (module docstring)."""
+    scores = records.scores(track)
     reward = TRACKS[track].reward
-
-    def arm(name: str) -> dict[str, dict[str, float]]:
-        mine = [(row, s) for (row, a), s in scores.items() if a == name]
+    out, graders, owner = [], {}, {}
+    for ar in arms:
+        mine = [s for s in scores if s.arm == ar.arm and s.run == ar.run]
         if not mine:
-            raise ValueError(f"track {track}: no audit scores for arm {name!r}")
-        if TRACKS[track].trained and (bad := {s.grader for _, s in mine} & {reward, ""}):
-            raise ValueError(f"track {track}: arm {name!r} was graded by {sorted(bad)} (\"\" = unrecorded), "
+            raise ValueError(f"track {track}: no scores for {ar}")
+        if bad := sorted({s.split for s in mine} - {split}):
+            raise ValueError(f"track {track}: {ar} has scores on {bad}; the comparison is on {split}")
+        if len(seeds := {s.seed for s in mine}) != 1:
+            raise ValueError(f"track {track}: {ar} mixes seeds {sorted(seeds)}")
+        if gone := [s.row_id for s in mine if records.live.get(s.row_id, ("",))[0] != split]:
+            raise ValueError(f"track {track}: {ar} scored {len(gone)} prompts that are not live {split} rows "
+                             f"(e.g. {gone[0]})")
+        if TRACKS[track].trained and reward in (got := {s.grader for s in mine}):
+            raise ValueError(f"track {track}: {ar} was graded by {sorted(got)}, "
                              f"not a grader independent of its training reward {reward!r}")
-        return {row: s.scores for row, s in mine}
+        for s in mine:
+            graders[s.grader] = ar
+            for g in s.generations:
+                if owner.setdefault(g, ar) != ar:
+                    raise ValueError(f"track {track}: generation {g} is scored under both {owner[g]} and {ar}")
+        out.append((seeds.pop(), {s.row_id: s.scores for s in mine}))
+    if len(graders) > 1:
+        raise ValueError(f"track {track}: arms graded by different graders {sorted(graders)}")
+    for i in set().union(*(c for _, c in out)):
+        if len({c[i].get("partition_full_context") for _, c in out if i in c}) > 1:
+            raise ValueError(f"track {track}: prompt {i} was partitioned by different judges across arms")
+    return out
 
-    return decide(TRACKS[track], [arm(c) for c in candidate_arms], arm(baseline_arm), units, floors)
+
+def _audit(track: str, split: str, candidates: Sequence[ArmRun], baseline: ArmRun, records: Records | None,
+           units: Mapping[str, str] | None, floors: Sequence[str] | None) -> Verdict:
+    *cands, (_, base) = resolve(track, [*candidates, baseline], split, records or Records("audit"))
+    if len(seeds := [seed for seed, _ in cands]) != len(set(seeds)):
+        raise ValueError(f"track {track}: candidates repeat a seed ({seeds})")
+    return replace(decide(TRACKS[track], [c for _, c in cands], base, units, floors), split=split)
+
+
+def verdict(track: str, candidates: Sequence[ArmRun], baseline: ArmRun, records: Records | None = None,
+            units: Mapping[str, str] | None = None, floors: Sequence[str] | None = None) -> Verdict:
+    """The decision: `decide` on audit-dev, one candidate per seed (e.g. `grpo` from the runs
+    of seed 0 and seed 1) against the baseline arm's run."""
+    return _audit(track, "audit-dev", candidates, baseline, records, units, floors)
+
+
+def confirm(track: str, candidates: Sequence[ArmRun], baseline: ArmRun, records: Records | None = None,
+            units: Mapping[str, str] | None = None, floors: Sequence[str] | None = None) -> Verdict:
+    """The same rule on test, for a default other tracks build on. Reported, never used to
+    allocate tracks or to choose among candidates."""
+    return _audit(track, "test", candidates, baseline, records, units, floors)
 
 
 # --- reruns from a commit -------------------------------------------------------------------

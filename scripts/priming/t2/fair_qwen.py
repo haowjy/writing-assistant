@@ -8,16 +8,15 @@ from pathlib import Path
 
 import numpy as np
 
-from .fair_data import prepare
-from .fair_review import POST, checked_loop, exact, own_examples, select, cohorts
-from .jepa import _pin
-from .jepa_bands import _mask_metadata
-from .matrix import file_stamp, log, write_json
-from .qwen_rerank import MODELS, SOURCES, _loglik, _read, zscore
-from .review_baselines import Counts
-from .review_examples import read
-from .review_protocol import BANDS, vocabulary
-from .review_qwen import WEIGHTS
+from writing_assistant.priming.tags.fair_data import prepare
+from writing_assistant.priming.tags.fair_review import POST, checked_loop, exact, own_examples, select, cohorts
+from writing_assistant.priming.tags.jepa import _pin
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import file_stamp, log, write_json, read_json
+from writing_assistant.priming.tags.qwen_rerank import MODELS, SOURCES, _loglik, _read, zscore
+from writing_assistant.priming.tags.review_baselines import Counts
+from writing_assistant.priming.tags.review_protocol import BANDS, vocabulary
+from writing_assistant.priming.tags.review_qwen import WEIGHTS
 
 MODEL = "qwen3-8b"
 HEADERS = {s: spec[1] for s, spec in SOURCES.items()} | {"tvtropes": "TV Tropes story tags:"}
@@ -82,7 +81,7 @@ def score(source, matrix, out, split, rows, pool_file):
     done = target / "complete.json"
     if done.exists():
         return
-    vocab = read(matrix / split / "vocab.json")
+    vocab = read_json(matrix / split / "vocab.json")
     tok = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
         repo, revision=revision, local_files_only=True, dtype=torch.bfloat16,
@@ -108,7 +107,7 @@ def score(source, matrix, out, split, rows, pool_file):
                 part = tags[start:start + 2048]
                 lp = likelihood(header, part)
                 write_json(shard, {t: [float(v), len(piece(t))] for t, v in zip(part, lp, strict=True)})
-            cached.update(read(shard))
+            cached.update(read_json(shard))
         write_json(prior, cached)
     for start in range(0, len(rows), CHUNK):
         shard = target / f"{start:06d}.npy"
@@ -143,7 +142,7 @@ def rerank(out, split, rows, support, names):
     path = out / f"{split}-qwen"
     if not (path / "complete.json").exists():
         raise ValueError(f"score the whole candidate pool first: {path}")
-    prior = read(path / "prior.json")
+    prior = read_json(path / "prior.json")
     result = {name: [] for name in names}
     for start in range(0, len(rows), CHUNK):
         shard = np.load(path / f"{start:06d}.npy")
@@ -172,7 +171,7 @@ def rerank(out, split, rows, support, names):
 
 
 def run(step, source, matrix, out, fit, val, split):
-    sel = read(out / "baseline-selection.json")
+    sel = read_json(out / "baseline-selection.json")
     vocab = vocabulary(matrix)
     support = dict(zip(fit[0].tolist(), fit[2].tolist(), strict=True))
     path = out / f"{split}-union.jsonl.gz"
@@ -194,7 +193,7 @@ def run(step, source, matrix, out, fit, val, split):
         _pin(config, selected)
         write_json(out / "qwen-validation.json", results)
     else:
-        selected = read(config)
+        selected = read_json(config)
         bar = sel["bar"]
         ranked = rerank(out, split, rows, support, dict.fromkeys(chain.from_iterable(x.values() for x in selected.values())))
         ranked.update(Counts(*fit).rank(rows, dict.fromkeys(bar.values())))

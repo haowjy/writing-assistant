@@ -5,8 +5,8 @@ it reads (which surface and subrole), which pinned models, what it produces unde
 `CP/preflight/<name>/`, what decides it, and its estimated cost, charged to its owner's budget. A
 definition with an `argv` is a harness command the queue can run as is; one without names
 the procedure the preflight lane implements against these inputs, once the manifest gives it
-cal-check and train prompts (LUAR, StyleDistance, WQRM and the 70B guard judge also need model
-code the shared base does not have yet).
+cal-check and train prompts. LUAR, StyleDistance and WQRM are in `harness/style.py`; the 70B
+guard judge has no code yet.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass
 
 from writing_assistant.priming.harness.queue import Job
+from writing_assistant.priming.harness.scorers import GRADER
 
 
 @dataclass(frozen=True)
@@ -103,10 +104,10 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
 # test groups (95 unique groups across 100 rows in manifest m5) x 64, temperature 1.0, top-p 1.0,
 # 4096 tokens, thinking on and stripped, Jina v5 embedder, DeBERTa partition. Confirmed by raw
 # diversity only: 12.3 +- 1.6 (reference) and 20.6 +- 1.8 (untrained CP); anything else is a
-# local adaptation (quality here is Skywork-V2-Llama-3.1-8B, not the paper's 235B judge).
+# local adaptation (quality here is the grader, `scorers.GRADER`, not the paper's 235B judge).
 TABLE1 = Preflight(
     "table1-repro", "auditor", "audit surface: NoveltyBench curated (95 unique groups / 100 rows in m5, test; logged)",
-    ("cp-qwen3-8b", "jina-v5-small", "partition", "skywork-v2-llama-8b"),
+    ("cp-qwen3-8b", "jina-v5-small", "partition", GRADER),
     "per-prompt tables for both rows, Table 1 cells (mean +- 95%)",
     "reproduced if both rows' raw diversity CIs overlap the paper's; else labelled a local adaptation",
     40.0, argv=("job", "table1", "--dir", "{dir}", "--count", "95"))

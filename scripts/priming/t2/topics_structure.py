@@ -7,7 +7,7 @@ Evaluates every structure on the frozen evaluator (`eval.py`) with strict train-
 from __future__ import annotations
 
 from argparse import ArgumentParser
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 import csv
 import json
 from pathlib import Path
@@ -17,13 +17,13 @@ from time import monotonic
 import numpy as np
 
 from writing_assistant.episode.store import DATA
-from ..contract import CP
-from .baseline import top_indices
-from .jepa import SOURCES, _pin
-from .jepa_bands import _mask_metadata
-from .matrix import log, write_json
-from .review_baselines import Counts
-from .review_protocol import (
+from writing_assistant.priming.contract import CP
+from writing_assistant.priming.tags.baseline import top_indices
+from writing_assistant.priming.tags.jepa import SOURCES, _pin
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import log, write_json
+from writing_assistant.priming.tags.review_baselines import Counts
+from writing_assistant.priming.tags.review_protocol import (
     BANDS,
     bands,
     loop_report,
@@ -31,7 +31,6 @@ from .review_protocol import (
     select,
     tally,
     vocabulary,
-    weighted_recall,
 )
 
 DEFAULT_MATRIX_ROOT = CP / "tags-v2"

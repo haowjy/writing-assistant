@@ -75,9 +75,10 @@ def select(rows: list[Row], *, source: str | Sequence[str], split: str, subroles
 
 
 def score_arm(track: str, arm: str, prompts: list[Input], outs: list[list[Generation]],
-              refs: list[list[Generation]], *, embed: Embed, equivalent: Equivalent,
+              refs: list[list[Generation]], *, run: str, seed: int, embed: Embed, equivalent: Equivalent,
               quality: Quality, fiction_equivalent: Equivalent | None = None) -> list[Score]:
-    """One Score per prompt (row id = the prompt row). With `outs is refs` this is the
+    """One Score per prompt (row id = the prompt row), tagged with `run` (the queue job id) and
+    the arm's generation `seed`. With `outs is refs` this is the
     reference row: deviation and the filtered columns are 0 by construction. `quality` is the
     grader (`scorers.grader()`). A fiction prompt (`row.meta["fiction"]`) is partitioned by
     `fiction_equivalent` when given (a full-context judge), recorded as `partition_full_context`."""
@@ -97,7 +98,8 @@ def score_arm(track: str, arm: str, prompts: list[Input], outs: list[list[Genera
         excluded += int(tbl["refs_excluded"])
         insufficient += int(tbl["refs_insufficient"])
         scores.append(Score(row_id=p.row.row_id, track=track, arm=arm, eval_version=version, scores=tbl,
-                            grader=quality.name))
+                            grader=quality.name, run=run, split=p.row.split, seed=seed,
+                            generations=[g.row.row_id for g in gens]))
     if excluded or insufficient:
         print(json.dumps({"phase": "score_arm", "track": track, "arm": arm, "prompts": len(prompts),
                           "refs_excluded": excluded, "refs_insufficient": insufficient}), flush=True)

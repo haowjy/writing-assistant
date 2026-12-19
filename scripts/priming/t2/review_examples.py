@@ -1,21 +1,17 @@
 """Inspect validation-selected v2 ranks on the frozen loop masks."""
 from argparse import ArgumentParser
-import json
 import re
 
 import torch
 
-from ..contract import sha256
-from . import review_qwen as qwen
-from .jepa_bands import _mask_metadata
-from .jepa_contrast import ContrastiveSet, _predictor
-from .review_baselines import Counts
-from .review_contrast import ranks
-from .review_protocol import add_paths, loop_report, paths, prepare
-
-
-def read(path):
-    return json.loads(path.read_text())
+from writing_assistant.priming.contract import sha256
+from writing_assistant.priming.tags import review_qwen as qwen
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.jepa_contrast import ContrastiveSet, _predictor
+from writing_assistant.priming.tags.review_baselines import Counts
+from writing_assistant.priming.tags.review_contrast import ranks
+from writing_assistant.priming.tags.matrix import read_json
+from writing_assistant.priming.tags.review_protocol import add_paths, loop_report, paths, prepare
 
 
 def contrast(out, fit, name):
@@ -72,21 +68,21 @@ def examples(root, matrix_root):
     for source, cap in (("ao3", 200_000), ("tvtropes", 20_000)):
         matrix, out, fit, _ = prepare(source, cap, matrix_root=matrix_root, run_dir=root)
         rows = _mask_metadata(matrix)
-        labels = read(matrix / "loop-dev/vocab.json")
-        config = read(out / "baseline-selected.json")
+        labels = read_json(matrix / "loop-dev/vocab.json")
+        config = read_json(out / "baseline-selected.json")
         names = {settings["seen"]: family for family, settings in config["families"].items()}
         ranked = Counts(*fit).rank(rows, names)
         bar = config["bar"]["seen"]
-        name = read(out / "contrast-selected.json")["seen"]
+        name = read_json(out / "contrast-selected.json")["seen"]
         ranked[name] = ranks(contrast(out, fit, name), rows)
         if (out / "qwen-selected.json").exists():
-            choices = [x["seen"].split("/")[1] for x in read(out / "qwen-selected.json")["families"].values()]
+            choices = [x["seen"].split("/")[1] for x in read_json(out / "qwen-selected.json")["families"].values()]
             cached, scores = qwen_scores(source, root / "qwen-loop", rows)
             ranked.update({f"qwen3-8b/{k}": v for k, v in qwen.fused(cached, scores, choices).items()})
         # Reconcile the full replay with the saved reports before publishing individual trials.
         actual = loop_report(matrix, rows, ranked)
         for p in out.glob("*-loop-dev.json"):
-            saved = read(p)["recall"]
+            saved = read_json(p)["recall"]
             for k in saved.keys() & ranked.keys():
                 if saved[k] != actual["recall"][k]:
                     raise ValueError(f"replay differs from {p.name}: {k}")
@@ -104,7 +100,7 @@ def examples(root, matrix_root):
         kinds = out / "hit-kinds-labelled.json"
         if kinds.exists():
             portable = {(e["group"], e["tag_id"])
-                        for bands in read(kinds).values() for b in bands.values()
+                        for bands in read_json(kinds).values() for b in bands.values()
                         for e in b["all_hits"] if e["kind"] == "idea"}
             for i in order:
                 if i in selected:

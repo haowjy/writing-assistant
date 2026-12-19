@@ -64,8 +64,12 @@ never overwritten.
   its conditioning books in `train/fit`. Only train books move (8 reward-reference rows change
   subrole; 8 conditioning rows move to loop-dev, one loop-reference and one loop-target work per
   seen author); nothing leaves audit-dev or enters train. Safe because no PG-19 book had been
-  trained on, rewarded against or scored: every training run under `CP/jobs/` used scratch data
-  in `/tmp` and no export receipt existed (checked 2026-12-19).
+  trained on or used as a training reward: every training run under `CP/jobs/` used scratch data
+  in `/tmp` and no export receipt existed (checked 2026-12-19). PG-19 books were scored, by the
+  preflight probes (`preflight-av-ceiling-floor`, the flattery probe's part C and
+  `preflight2-within-book-{121,102}`); under m6 the records reader quarantines the 160 flattery-probe
+  generations from reward-reference books as `moved`. The reason string in `REASSIGN` was
+  corrected after m6 was built, so `CP/manifest/m6/report.json` still holds the older wording.
 - **Disappeared parent rows:** Parent rows absent from the current build's inputs are counted by
   split in `report.json["lineage"]["missing_parent_rows_by_split"]` (and total in
   `missing_parent_rows`).

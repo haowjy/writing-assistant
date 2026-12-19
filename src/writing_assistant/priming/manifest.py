@@ -69,8 +69,9 @@ PARENT_CONFLICT_RULE = "strictest_split_drops_looser"
 # Sources whose own (split, subrole) replaces the parent's in one named build, with why that is
 # safe. Applies to that manifest only: the next build inherits the result like any other.
 REASSIGN: dict[str, dict[str, str]] = {
-    "m6": {"pg19": "PG-19 roles gain a reward-ref subrole and loop-dev books; no PG-19 book was "
-                   "trained on, rewarded against or scored through m5"},
+    "m6": {"pg19": "PG-19 roles gain a reward-ref subrole and loop-dev books; through m5 no PG-19 book "
+                   "was trained on or used as a training reward (preflight probes scored some; the "
+                   "records reader quarantines those generations as moved)"},
 }
 _MANIFEST_NAME = re.compile(r"m(\d+)")
 SOURCES: dict[str, Callable[[Path], tuple[Receipt, list[Item]]]] = {

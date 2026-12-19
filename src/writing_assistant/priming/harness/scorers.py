@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
-import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -196,14 +196,20 @@ class RewardModel:
 # --- local LLM judges ---------------------------------------------------------------------
 
 class _Endpoint:
-    """Synchronous calls to one models.toml chat endpoint, concurrent up to its `concurrency`."""
+    """Blocking calls to one models.toml chat endpoint, concurrent up to its `concurrency`.
+
+    The calls run on this endpoint's own event loop in a daemon thread, so `ask` works from
+    plain code and from code already inside a running loop (an `asyncio.run` job that grades
+    after generating); a second loop driven in the caller's thread raises there."""
 
     def __init__(self, endpoint: str) -> None:
         from writing_assistant.llm.client import LLMClient
 
-        self.endpoint, self.loop, self.client = endpoint, asyncio.new_event_loop(), LLMClient(MODELS_TOML)
+        self.endpoint, self.client = endpoint, LLMClient(MODELS_TOML)
         self.context = int(self.client.endpoints[endpoint].get("context_window", 32768))
-        atexit.register(lambda: self.loop.run_until_complete(self.client.aclose()))
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, name=f"endpoint-{endpoint}", daemon=True).start()
+        atexit.register(lambda: asyncio.run_coroutine_threadsafe(self.client.aclose(), self.loop).result())
 
     def ask(self, users: Sequence[str], *, system: str = "", max_tokens: int) -> list[str]:
         pre = [{"role": "system", "content": system}] if system else []
@@ -213,7 +219,7 @@ class _Endpoint:
                                                            temperature=0.0, max_tokens=max_tokens) for u in users))
             return [r.response for r in recs]
 
-        return self.loop.run_until_complete(run())
+        return asyncio.run_coroutine_threadsafe(run(), self.loop).result()
 
 
 def _last_json(text: str) -> Any:

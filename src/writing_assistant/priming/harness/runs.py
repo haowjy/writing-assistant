@@ -32,12 +32,12 @@ from typing import Any
 import httpx
 
 from writing_assistant.priming.contract import Decoder, Recipe
-from writing_assistant.priming.harness.evaluate import score_arm, select
+from writing_assistant.priming.harness.evaluate import select
 from writing_assistant.priming.harness.generate import PRIMER_TEMPLATE_ID, RESPONSE_TEMPLATE_ID, Generator, Input
 from writing_assistant.priming.harness.metrics import mean_ci
 from writing_assistant.priming.harness.queue import die_with_parent
 from writing_assistant.priming.harness.records import Records
-from writing_assistant.priming.harness.shards import Shards
+from writing_assistant.priming.harness.shards import Shards, atomic
 
 # The paper's evaluation decoding (Section 4): temperature 1.0, top-p 1.0, 4096 tokens, thinking on.
 EVAL_DECODER = Decoder(temperature=1.0, top_p=1.0, max_tokens=4096)
@@ -158,7 +158,7 @@ async def main(a: argparse.Namespace, models_toml: Path) -> int:
         return 0
     if a.cmd == "rm-bridge":
         return rm_bridge(a.dir, prompts, refs)
-    return table1(a.dir, a.surface, prompts, refs, primed)
+    return table1(a.dir, a.surface, a.seed, prompts, refs, primed)
 
 
 def spearman(a, b) -> float:
@@ -237,7 +237,7 @@ def rm_bridge(out: Path, prompts: list[Input], refs) -> int:
     return 0
 
 
-def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
+def table1(out: Path, surface, seed: int, prompts: list[Input], refs, primed) -> int:
     import gc
 
     import numpy as np
@@ -245,24 +245,33 @@ def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
 
     from writing_assistant.priming.harness.metrics import prompt_table
     from writing_assistant.priming.harness.records import Score
-    from writing_assistant.priming.harness.scorers import DebertaEquivalence, JinaEmbedder, grader
+    from writing_assistant.priming.harness.scorers import GRADER, DebertaEquivalence, JinaEmbedder, grader
     from writing_assistant.priming.harness.tracks import TRACKS
 
     records, shards = Records(surface), Shards(out)
     rows = {"reference": refs, "cp-untrained": primed}
 
     # Stage scorers one family at a time, each saved before the next loads, so a local reward-model
-    # grader never shares 24 GB VRAM with Jina+DeBERTa and a killed run resumes per stage.
-    quality = grader()
-    grader_name = quality.name
-    for arm, gens in rows.items():
-        if not shards.done(f"quality.{arm}"):
-            t = time.monotonic()
-            shards.write(f"quality.{arm}", [quality(p.text, [g.response for g in gs]) for p, gs in zip(prompts, gens)])
-            print(json.dumps({"phase": f"quality.{arm}", "seconds": round(time.monotonic() - t)}), flush=True)
-    del quality
-    gc.collect()
-    torch.cuda.empty_cache()
+    # grader never shares 24 GB VRAM with Jina+DeBERTa. Grading is a shard per prompt and arm
+    # (a judge takes ~30 s a response), under the grader the job pinned on its first run.
+    shards.run(["grader"], lambda _: GRADER)
+    grader_name = shards.read("grader")
+    pending = [f"quality.{arm}.{i:04d}" for arm in rows for i in range(len(prompts))
+               if not shards.done(f"quality.{arm}.{i:04d}")]
+    if pending:
+        t = time.monotonic()
+        quality = grader(grader_name)
+
+        def grade(name: str) -> list[float]:
+            _, arm, i = name.split(".")
+            return quality(prompts[int(i)].text, [g.response for g in rows[arm][int(i)]])
+
+        shards.run(pending, grade)
+        print(json.dumps({"phase": "quality", "shards": len(pending), "seconds": round(time.monotonic() - t)}),
+              flush=True)
+        del quality
+        gc.collect()
+        torch.cuda.empty_cache()
 
     emb_dir = out / "emb"
     emb_dir.mkdir(exist_ok=True)
@@ -272,14 +281,14 @@ def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
         jina = JinaEmbedder()
         for arm in need_emb:
             flat = [g.response for gs in rows[arm] for g in gs]
-            arr = jina(flat).reshape(len(prompts), len(rows[arm][0]), -1)
-            np.save(emb_dir / f"{arm}.npy", arr)
+            with atomic(emb_dir / f"{arm}.npy") as f:
+                np.save(f, jina(flat).reshape(len(prompts), len(rows[arm][0]), -1))
         print(json.dumps({"phase": "jina", "seconds": round(time.monotonic() - t)}), flush=True)
         del jina
         gc.collect()
         torch.cuda.empty_cache()
 
-    q_by_arm = {arm: shards.read(f"quality.{arm}") for arm in rows}
+    q_by_arm = {arm: [shards.read(f"quality.{arm}.{i:04d}") for i in range(len(prompts))] for arm in rows}
     e_by_arm = {arm: np.load(emb_dir / f"{arm}.npy") for arm in rows}
     version = TRACKS["1"].eval_version
     eq = DebertaEquivalence()
@@ -291,7 +300,8 @@ def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
             tbl = prompt_table(texts, e_by_arm[arm][i], q_by_arm[arm][i],
                                rtexts, e_by_arm["reference"][i], q_by_arm["reference"][i], eq)
             records.score([Score(row_id=p.row.row_id, track="1", arm=arm, eval_version=version, scores=tbl,
-                                  grader=grader_name)])
+                                  grader=grader_name, run=out.name, split=p.row.split, seed=seed,
+                                  generations=[g.row.row_id for g in rows[arm][i]])])
             return tbl
         shards.run([f"reference.{i:04d}", f"cp-untrained.{i:04d}"], work)
     del eq

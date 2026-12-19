@@ -60,8 +60,8 @@ so `table1` and `auditor` drop them.
   within-prompt Spearman on cal-check, `CP/jobs/preflight-skywork-spearman/README.md`); the
   quality column of every per-prompt table comes from `scorers.grader()` (`GRADER`), which
   refuses the training reward. Each `Score` records its grader, `Track.reward` declares what a
-  trained track optimises, and `auditor.verdict` refuses a trained track's arm graded by that
-  reward or by an unrecorded grader (lines written before graders were recorded). `10-av`
+  trained track optimises, and the auditor refuses a trained track's arm graded by that
+  reward. `10-av`
   leaves its reward undeclared, so the auditor refuses it: as planned it trains on a WQRM gate
   and is floored by WQRM.
 - The training reward is not validated for fiction (`REWARD_VALIDATED = False`). It resists surface
@@ -108,7 +108,12 @@ so `table1` and `auditor` drop them.
 - In the Table 1 reproduction the grader stands in for the paper's Qwen3-235B judge, so quality
   and the filtered columns are a local adaptation; raw diversity alone confirms Table 1. The
   reproduction is deferred (not run); `runs.table1` stages grader, Jina and DeBERTa one at a
-  time, each saved before the next loads.
+  time, each saved before the next loads. Grading is one shard per prompt and arm (a judge
+  takes ~30 s a response), under the grader the job pinned in its `grader` shard on its first
+  run, so a resumed job never mixes graders when `GRADER` changes.
+- LLM judges (`LLMJudge`, `LLMEquivalence`) call their endpoint on a private event loop in a
+  daemon thread: jobs are `asyncio.run(...)` and grade after generating, inside the running
+  loop, where driving a second loop in the same thread raises.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
 - Preflight and calibration jobs (`refs`, `rm-bridge`) default to
@@ -142,10 +147,21 @@ so `table1` and `auditor` drop them.
   reads: job id, purpose, splits read.
 - A gate needs `auditor.MIN_UNITS` (20) bootstrap units: the percentile bootstrap's one-sided
   false-positive rate is 24.7% with 2 families and 3.4% with 20 (nominal 2.5%). Smaller slices
-  (bench-1a audit-dev: 2 families; NoveltyBench test: 9 fiction prompts) get `describe`. `auditor.verdict` takes the per-arm scores from the
-  audit store to `decide`.
+  (bench-1a audit-dev: 2 families; NoveltyBench test: 9 fiction prompts) get `describe`. A track
+  that resamples by family or group needs a unit for every prompt; an empty or partial map is
+  refused, not read as prompt resampling.
+- A comparison names each arm by the run that scored it (`ArmRun(arm, run)`; run = queue job
+  id). `auditor.resolve` takes those `Score` lines from the audit store and refuses lines from
+  another split, prompts not live on that split in the manifest, a run with two seeds,
+  candidates sharing a seed, a generation scored under two arms, and arms with different
+  graders or partition judges. `verdict` decides on audit-dev; `confirm` applies the same rule
+  on test and labels the `Verdict` `split="test"`: it confirms a default, never allocates.
 
 ## Records and the live manifest
+
+Every `Score` line carries its run (queue job id), the prompt's split, the arm's generation seed
+and the generation ids scored; a line without them does not validate. No score line had been
+written before these fields existed (2026-12-19: no `scores.jsonl` in either store).
 
 A record keeps the split and subrole its prompt had when it was generated. `Records` checks
 each generation's manifest-row parents against the live surface and never serves one whose

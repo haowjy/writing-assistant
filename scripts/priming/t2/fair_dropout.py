@@ -4,15 +4,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .fair_data import prepare
-from .fair_l3ae import FINE_POST, collab_precision, combined, observations, rank
-from .fair_review import POST, checked_loop, exact, select
-from .jepa import _pin
-from .jepa_bands import _mask_metadata
-from .matrix import log, write_json
-from .review_examples import read
-from .review_protocol import vocabulary
-from .tag_names import atomic_numpy
+from writing_assistant.priming.tags.fair_data import prepare
+from writing_assistant.priming.tags.fair_l3ae import FINE_POST, collab_precision, combined, observations, rank
+from writing_assistant.priming.tags.fair_review import POST, checked_loop, exact, select
+from writing_assistant.priming.tags.jepa import _pin
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import log, write_json, read_json
+from writing_assistant.priming.tags.review_protocol import vocabulary
+from writing_assistant.priming.tags.tag_names import atomic_numpy
 
 RIDGES = (2500, 5000)
 DROPOUT = ((.2, 0), (.5, 0), (.8, 0), (.5, 10))
@@ -64,12 +63,12 @@ def run(matrix, out, fit, val, limit, fine):
                 if prec is None:
                     prec = precision_cache(base, label, gram, penalty)
                 w = dlae_weights(prec, penalty) if family == "dlae" else combined(prec, None, 0.)
-                cached = read(base / score.name) if fine else {}
+                cached = read_json(base / score.name) if fine else {}
                 missing = tuple(a for a in post if f"{key}/{a}" not in cached)
                 curve = exact(val, rank(w, ids, obs, support, missing, 10), voc)
                 write_json(score, cached | {f"{key}/{a}": metric for a, metric in curve.items()})
                 log(path, variant=key, validation_groups=len(val))
-            scores = read(score)
+            scores = read_json(score)
             val_metrics.update(scores)
             families[family].extend(scores)
     chosen = {family: select(val_metrics, names) for family, names in families.items()}

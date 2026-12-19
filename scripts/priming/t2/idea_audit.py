@@ -9,13 +9,12 @@ import math
 
 import numpy as np
 
-from . import fair_l3ae as f
-from .fair_data import prepare
-from .fair_review import cohorts
-from .jepa_bands import _mask_metadata
-from .matrix import write_json
-from .review_examples import read
-from .review_protocol import vocabulary
+from writing_assistant.priming.tags import fair_l3ae as f
+from writing_assistant.priming.tags.fair_data import prepare
+from writing_assistant.priming.tags.fair_review import cohorts
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import write_json, read_json
+from writing_assistant.priming.tags.review_protocol import vocabulary
 
 
 def panel(study, matrix_root, dest):
@@ -35,7 +34,7 @@ def panel(study, matrix_root, dest):
         obs = f.observations(rows, ids)
         gram = f.gram_at(out, out / f'ease-{cap}', fit, cap)
         if key == 'description':
-            d = read(out / 'l3ae-description-16384-fine-loop-dev.json')
+            d = read_json(out / 'l3ae-description-16384-fine-loop-dev.json')
             config = d['selected']['l3ae']['weighted']
             total, reg, frac, a = map(float, config.split('/'))
             p = f.precision_for(out, gram, int(total), cap)
@@ -43,7 +42,7 @@ def panel(study, matrix_root, dest):
             names /= np.linalg.norm(names, axis=1, keepdims=True)
             w = f.combined(p, f.l3ae_delta(p, p @ names, f.semantic_factors(names, reg)), total * frac)
         else:
-            d = read(out / f'ease-{cap}-fine-loop-dev.json')
+            d = read_json(out / f'ease-{cap}-fine-loop-dev.json')
             config = d['selected']['weighted']
             _, total, a = config.split('/')
             a = float(a)
@@ -97,7 +96,7 @@ def panel(study, matrix_root, dest):
 
 
 def score(study, dest):
-    d = read(dest / 'design.json')
+    d = read_json(dest / 'design.json')
     labels = {}
     with (dest / 'labels.tsv').open() as infile:
         for row in csv.DictReader(infile, delimiter='\t'):
@@ -142,7 +141,7 @@ def score(study, dest):
         r = z * ((p * (1-p) + z*z / (4*n)) / n)**.5 / (1 + z*z / n)
         return [ctr - r, ctr + r]
 
-    ao = read(study / 'ao3-hand-target-recovery.json')
+    ao = read_json(study / 'ao3-hand-target-recovery.json')
     result = {
         'labelling': Counter(labels.values()), 'unique_target_population': len(d['values']),
         'strata': {g: {'N': s['size'], 'n': len(s['tags'])} for g, s in d['sample'].items()},

@@ -12,13 +12,21 @@ Fixes all confounds identified in the assumptions review (p24068) and matches `c
 
 Curated registry structures (TV Tropes index DAG/tree, plus Thompson, Getty, LCSH audit) are
 evaluated first, before any induced or learned structure.
+
+Known defects (review p24093, 2026-12-19); the study is finished and these were not rerun:
+  - Learned scores (Lorentz, Box) fill unsupported candidates with -1e4 before
+    `_apply_post_and_rank` / `_zscore_rows` normalise over every finite entry, so any POST
+    scaling or blend of them ranks by popularity alone. Their scaled and blended rows are
+    withdrawn. Before reuse: keep an eligibility mask through normalisation, blending and
+    ranking. `fit_ease` scores fill unsupported entries with 0 likewise.
+  - The curated tree runs at propagation 0.3 and `curated_dag_full` at 0; compare the tree with
+    `curated_dag_full_2hop` (0.3), the only common setting.
 """
 
 from __future__ import annotations
 
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
-import csv
 import gzip
 import json
 import math
@@ -27,19 +35,17 @@ from time import monotonic
 
 import numpy as np
 import torch
-from torch import nn
 from torch.nn import functional as F
 
-from writing_assistant.episode.store import DATA
-from ..contract import CP
-from .baseline import MIN_COUNT, top_indices
-from .jepa_bands import _mask_metadata
-from .matrix import log, write_json
-from .review_protocol import BANDS, bands, loop_report, vocabulary, weighted_recall
-from .topics_latent import HIT_REV, HIT_REPO, BoxSet, LorentzSet, _poincare_dist_matrix
-from .topics_structure import (
+from writing_assistant.priming.contract import CP
+from writing_assistant.priming.harness.shards import atomic
+from writing_assistant.priming.tags.baseline import MIN_COUNT, top_indices
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import log, write_json
+from writing_assistant.priming.tags.review_protocol import BANDS, bands, loop_report, vocabulary, weighted_recall
+from topics_latent import HIT_REV, HIT_REPO, BoxSet, LorentzSet, _poincare_dist_matrix
+from topics_structure import (
     REGISTRY_TERMS,
-    TVTROPES_EDGES,
     load_given_dag,
     project_dag_to_tree,
 )
@@ -528,7 +534,8 @@ class FastCoocGraph:
 def fit_latent_on_works(kind: str, source: str, matrix: Path, ids: np.ndarray, baskets: WorkBaskets,
                         support: np.ndarray, val: list[dict], out_dir: Path, *,
                         dim: int = 64, use_hier: bool = False, epochs: int = 35) -> Path:
-    """Train Lorentz or Box model on per-work uncapped baskets with full-train-band early stopping."""
+    """Train a Lorentz or Box model on per-work uncapped baskets for a fixed `epochs`, saving
+    only the end (no validation or early stopping: `val` is unused; not resumable midway)."""
     out = out_dir / f"{kind}-{'hier' if use_hier else 'cooc'}-{dim}"
     out.mkdir(parents=True, exist_ok=True)
     best_path = out / "selected.pt"
@@ -675,8 +682,9 @@ def fit_latent_on_works(kind: str, source: str, matrix: Path, ids: np.ndarray, b
         if epoch % 10 == 0 or epoch == epochs:
             log(out, epoch=epoch, loss=round(loss_sum / max(batches, 1), 4), sec=round(monotonic() - t0, 2))
 
-    torch.save({"epoch": epochs, "n": n, "n_internal": n_internal, "dim": dim,
-                "kind": kind, "model": model.state_dict()}, best_path)
+    with atomic(best_path) as f:
+        torch.save({"epoch": epochs, "n": n, "n_internal": n_internal, "dim": dim,
+                    "kind": kind, "model": model.state_dict()}, f)
     return out
 
 

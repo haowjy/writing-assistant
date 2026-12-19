@@ -12,25 +12,24 @@ from __future__ import annotations
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from ..contract import CP
-from .jepa_contrast import ContrastiveSet
-from .matrix import write_json
-from .review_baselines import Counts
-from .review_protocol import prepare, vocabulary
-from .topics_latent import (
+from writing_assistant.priming.contract import CP
+from writing_assistant.priming.tags.jepa_contrast import ContrastiveSet
+from writing_assistant.priming.tags.matrix import write_json
+from writing_assistant.priming.tags.review_baselines import Counts
+from writing_assistant.priming.tags.review_protocol import prepare, vocabulary
+from topics_latent import (
     HIT_REV,
     HIT_REPO,
     BoxSet,
     LorentzSet,
     _poincare_dist_matrix,
 )
-from .topics_structure import (
+from topics_structure import (
     DEFAULT_MATRIX_ROOT,
     DEFAULT_RUN_DIR,
     REGISTRY_TERMS,

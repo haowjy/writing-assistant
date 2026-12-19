@@ -7,11 +7,11 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from ..contract import CP
-from . import eval as evaluation
-from .baseline import top_indices
-from .jepa import EVALUATOR, JEPA, _predictor
-from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
+from writing_assistant.priming.contract import CP
+from writing_assistant.priming.tags import eval as evaluation
+from writing_assistant.priming.tags.baseline import top_indices
+from writing_assistant.priming.tags.jepa import EVALUATOR, JEPA, _predictor
+from writing_assistant.priming.tags.matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
 
 
 OUT = CP / "tracks/t2/jepa/jepa-v1/tvtropes"

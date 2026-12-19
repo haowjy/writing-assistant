@@ -11,9 +11,8 @@ from .fair_data import prepare
 from .jepa import SOURCES, _pin
 from .jepa_bands import _mask_metadata
 from .jepa_contrast import ContrastiveSet, _fit
-from .matrix import log, write_json
+from .matrix import log, write_json, read_json
 from .review_baselines import Counts, EASE_LIMIT, FAMILIES
-from .review_examples import read
 from .review_protocol import BANDS, bands, loop_report, vocabulary, weighted_recall
 
 POST = (-1., -.75, -.5, -.25, 0., .25, .5, .75, 1., 1.25, 1.5)
@@ -79,7 +78,7 @@ def checked_loop(matrix, rows, ranked, vocab):
 
 
 def own_examples(matrix, rows, ranked, selection, vocab):
-    labels = read(matrix / "loop-dev/vocab.json")
+    labels = read_json(matrix / "loop-dev/vocab.json")
     band = cohorts(vocab)
     output = {}
     for family, choices in selection.items():
@@ -118,7 +117,7 @@ def baseline_report(matrix, out, fit, val):
     vocab = vocabulary(matrix)
     chosen_path = out / "baseline-selection.json"
     if chosen_path.exists():
-        chosen, model = read(chosen_path), Counts(*fit)
+        chosen, model = read_json(chosen_path), Counts(*fit)
     else:
         model, cv, chosen = baseline_selection(fit, val, vocab)
         write_json(out / "baseline-validation.json", cv)
@@ -168,7 +167,7 @@ def fit_contrast(matrix, out, fit, val, width, epochs):
         fcntl.flock(lock, fcntl.LOCK_EX)
         _pin(arm / "recipe.json", {"width": width, "epochs": epochs, "every": STEP,
                                    "seed": SEED, "steps": list(POST), "n": n})
-        history = read(history_path) if history_path.exists() else {}
+        history = read_json(history_path) if history_path.exists() else {}
 
         def check(epoch, model):
             if epoch % STEP or str(epoch) in history:
@@ -191,14 +190,14 @@ def contrast_report(matrix, out, fit, _val, widths):
 
     ids, _, support = fit
     vocab = vocabulary(matrix)
-    baseline = read(out / "baseline-selection.json")["bar"]
+    baseline = read_json(out / "baseline-selection.json")["bar"]
     scores = {}
     for width in widths:
         path = out / f"contrast-{width}"
-        history = read(path / "validation.json")
+        history = read_json(path / "validation.json")
         for epoch, curve in history.items():
             scores.update({f"{width}/{epoch}/{a}": record for a, record in curve.items()})
-        if max(map(int, history)) != read(path / "recipe.json")["epochs"]:
+        if max(map(int, history)) != read_json(path / "recipe.json")["epochs"]:
             raise ValueError(f"incomplete fit: {path}")
     choose = select(scores, list(scores))
     _pin(out / "contrast-selection.json", choose)

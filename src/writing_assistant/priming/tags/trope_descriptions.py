@@ -10,8 +10,7 @@ import numpy as np
 
 from ..contract import DATA
 from .fiction import TV_ARTICLE, TV_MEDIA, _tvt_path
-from .matrix import file_stamp, log, write_json
-from .review_examples import read
+from .matrix import file_stamp, log, write_json, read_json
 
 WORDS = 40
 SKIP_CLASSES = ("quote", "caption", "spoiler", "indent")
@@ -112,7 +111,7 @@ def main():
     a = p.parse_args()
     with np.load(a.fit_sample) as fs:
         tags = set(fs["ids"][:a.items].tolist())
-    receipt = read(a.receipt)
+    receipt = read_json(a.receipt)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     extract(a.archive, receipt["files"][a.archive.name], tags, a.out)
 

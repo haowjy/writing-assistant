@@ -8,30 +8,25 @@ from pathlib import Path
 
 import numpy as np
 
-from writing_assistant.priming.contract import CP, Generation, rank
+from writing_assistant.priming.contract import CP, rank
 from writing_assistant.priming.harness.evaluate import select
 from writing_assistant.priming.harness.metrics import DEVIATION_THRESHOLD, distances
+from writing_assistant.priming.harness.records import Records
 from writing_assistant.priming.harness.shards import Shards
 
 
-def loop_rows(split):
+def loop_rows(*splits):
     # Read and validate only the requested rows from the loop surface.
     from writing_assistant.priming.contract import Row
 
     with (CP / "surface/loop/rows.jsonl").open() as f:
-        return [Row.model_validate(d) for line in f if (d := json.loads(line))["split"] == split
+        return [Row.model_validate(d) for line in f if (d := json.loads(line))["split"] in splits
                 and d["source"] in {"pg19", "writingprompts", "noveltybench"}]
 
 
 def cached(track):
-    for file in sorted((CP / "records" / track).glob("*.jsonl")):
-        if file.name == "scores.jsonl":
-            continue
-        with file.open() as f:
-            for line in f:
-                d = json.loads(line)
-                if d["row"]["split"] == "loop-dev":
-                    yield Generation.model_validate(d)
+    # Through the records reader, so generations whose prompt the live manifest dropped or moved stay out.
+    return (g for g in Records("loop").generations(track, "analysis") if g.row.split == "loop-dev")
 
 
 def deviation(shards):
@@ -127,7 +122,7 @@ def style(shards, book_id):
     from writing_assistant.priming.harness.calibrations import PG19_ROOT, _free_cuda
     from writing_assistant.priming.harness.style import LuarEmbedder, StyleDistanceEmbedder, cosine_sim
 
-    row = next(r for r in loop_rows("train") if r.source == "pg19" and r.source_id == book_id)
+    row = next(r for r in loop_rows("train", "loop-dev") if r.source == "pg19" and r.source_id == book_id)
     book = (PG19_ROOT / "train" / f"{book_id}.txt").read_text()
     book = re.sub(r"(?m)^VOLUME [IVX]+ *$", "", book)
     book = re.split(r"(?m)^(?:A NOTE ON THE TEXT|AUTHOR'S NOTE TO )", book)[0]
@@ -206,7 +201,7 @@ def style_summary(shards):
     passage = data["passages"]
     ceiling = json.loads((CP / "jobs/preflight-av-ceiling-floor/summary.json").read_text())["encoders"]
     result = {}
-    author = next(r.meta["author"] for r in loop_rows("train") if r.row_id == data["row"])
+    author = next(r.meta["author"] for r in loop_rows("train", "loop-dev") if r.row_id == data["row"])
     for name in ("luar-mud", "styledistance"):
         result[name] = {}
         for axis, granularity in (("passage", "1v1"), ("chapter", "5v5")):

@@ -18,23 +18,21 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..contract import CP
-from .baseline import MIN_COUNT, top_indices
-from .jepa import SOURCES, _mask, _pin
-from .jepa_bands import _mask_metadata
-from .matrix import log, write_json
-from .review_baselines import Counts
-from .review_protocol import (
-    BANDS,
+from writing_assistant.priming.harness.shards import atomic
+from writing_assistant.priming.tags.baseline import MIN_COUNT, top_indices
+from writing_assistant.priming.tags.jepa import SOURCES, _mask, _pin
+from writing_assistant.priming.tags.jepa_bands import _mask_metadata
+from writing_assistant.priming.tags.matrix import log, write_json
+from writing_assistant.priming.tags.review_baselines import Counts
+from writing_assistant.priming.tags.review_protocol import (
     bands,
     loop_report,
     prepare,
     select,
     tally,
     vocabulary,
-    weighted_recall,
 )
-from .topics_structure import (
+from topics_structure import (
     DEFAULT_MATRIX_ROOT,
     DEFAULT_RUN_DIR,
     _zscore_positive,
@@ -583,7 +581,8 @@ def encode_hit(source: str, groups: int = 20_000, *, device_str: str = "auto",
             pooled = (hidden * mask).sum(1) / mask.sum(1).clamp(min=1.0)
             vecs.append(pooled.cpu().numpy().astype(np.float32))
     mat = np.concatenate(vecs, axis=0)
-    np.savez_compressed(emb_path, ids=np.array(all_ids), embeddings=mat)
+    with atomic(emb_path) as f:
+        np.savez_compressed(f, ids=np.array(all_ids), embeddings=mat)
     _pin(out / "config.json", {"repo": HIT_REPO, "rev": HIT_REV, "count": len(all_ids), "dim": int(mat.shape[1])})
     log(out, step="encoded_hit", count=len(all_ids), device=str(device))
     return out
