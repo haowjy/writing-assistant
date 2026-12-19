@@ -104,8 +104,9 @@ Rows reach a trainer only through `harness/export.py`: train-split stock generat
 
 ## Trainer (`priming/train/`)
 
-Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; README in
-`CP/jobs/smoke-train-sft/`): SFT trains and resumes from its last checkpoint; GRPO runs.
+Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; READMEs in
+`CP/jobs/smoke-train-*/`): SFT trains and resumes from its last checkpoint; GRPO runs with
+thinking off; out-of-memory halving went 512 -> 256 -> 128 with accumulation 1 -> 2 -> 4.
 - Models load from the pinned local snapshot path: given a Hub name, Unsloth swaps in its own
   `unsloth/...` re-upload (another revision, not cached).
 - Qwen3 thinks by default; GRPO sets `enable_thinking` from the run (off unless asked), or a
@@ -113,4 +114,5 @@ Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; README in
 - Each run keeps its own datasets cache (`<out>/datasets-cache`): part of the shared HF cache is
   root-owned.
 - `Run.model` is `repo@<40-hex revision>` or a local directory (a trained checkpoint).
-- Not exercised yet: the out-of-memory batch halving, and a run on Qwen3-8B in 4-bit.
+- Not exercised yet: GRPO's halving, and a run on Qwen3-8B in 4-bit. Unsloth is frugal: 64
+  sequences of 2,048 tokens on the 0.6B fit in 24 GB, so start a run's batch high.
