@@ -31,7 +31,7 @@ from pathlib import Path
 
 from writing_assistant.episode.store import DATA
 from writing_assistant.makers.taxonomy import Term
-from writing_assistant.priming.contract import CP, Receipt, normalize, sha256
+from writing_assistant.priming.contract import CP, TAG_EDGES, Receipt, normalize, sha256, split_by_edges
 
 RAW = CP / "registry" / "raw"
 RECEIPTS = CP / "registry" / "receipts"
@@ -238,12 +238,17 @@ _GAMETAG = re.compile(rf"\(\d+,{_STR},(?:NULL|{_STR}),{_STR},'[^']*'\)")
 
 
 def ifdb_terms(min_games: int = 2) -> tuple[list[Term], Counter]:
-    """IFDB's game tags as source `ifdb/tags`: spellings merged by `normalize` (the most-used one
-    named), tags on fewer than `min_games` games dropped. Streams the SQL from the zip."""
+    """IFDB's game tags as source `ifdb/tags`: built from IFDB train-split games only (matching
+    `tags-v2/games/ifdb` series+author groups), spellings merged by `normalize` (the most-used one
+    named), tags on fewer than `min_games` train games dropped. Streams the SQL from the zip."""
+    from writing_assistant.priming.tags.games import ifdb_groups
+
     skipped: Counter = Counter()
     games: dict[str, set[str]] = defaultdict(set)
     spellings: dict[str, Counter] = defaultdict(Counter)
     zpath = RAW / "ifdb" / IFDB_URL.rsplit("/", 1)[-1]
+    groups = ifdb_groups(zpath)
+    train_games = {gid for gid, grp in groups.items() if split_by_edges(f"ifdb:{grp}", TAG_EDGES) == "train"}
     with zipfile.ZipFile(zpath) as z, z.open("ifdb-archive.sql") as raw:
         inside = False  # the dump puts one row per line under `INSERT INTO `gametags` VALUES`
         for line in io.TextIOWrapper(raw, encoding="utf-8", errors="replace"):
@@ -254,6 +259,9 @@ def ifdb_terms(min_games: int = 2) -> tuple[list[Term], Counter]:
             if line.rstrip().endswith(";"):
                 inside = False
             for game, _user, tag in _GAMETAG.findall(line):
+                if game not in train_games:
+                    skipped["ifdb/tags:non-train game"] += 1
+                    continue
                 tag = tag.replace("\\'", "'").replace('\\"', '"').replace("\\\\", "\\").strip()
                 if not tag:
                     skipped["ifdb/tags:empty"] += 1
@@ -264,7 +272,7 @@ def ifdb_terms(min_games: int = 2) -> tuple[list[Term], Counter]:
     out = []
     for key, gs in sorted(games.items()):
         if len(gs) < min_games:
-            skipped[f"ifdb/tags:on fewer than {min_games} games"] += 1
+            skipped[f"ifdb/tags:on fewer than {min_games} train games"] += 1
             continue
         tag = spellings[key].most_common(1)[0][0]
         out.append(Term(term_id=f"ifdb/tags:{sha256(key)[:12]}", source="ifdb/tags", path=["tag", tag], term=tag,

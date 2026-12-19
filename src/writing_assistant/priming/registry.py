@@ -282,6 +282,50 @@ def _local_receipts(terms: list[Term], skipped: Counter) -> None:
                      notes="Polti from the 1921 translation's headings; tones, traditions, frictions from taxonomy.py"))
 
 
+def _ontology_notes(terms: list[Term]) -> list[dict]:
+    """Note curated external ontologies in the registry that contain terms unseen in the
+    corresponding tag matrix's train split (including held-out-only terms), and confirm
+    IFDB folksonomy terms are train-only."""
+    tags_root = CP / "tags-v2" if (CP / "tags-v2").is_dir() else CP / "tags"
+    specs = [
+        ("ifdb/tags", tags_root / "games/ifdb", "folksonomy",
+         "Built from IFDB train-split games only (no held-out-only folksonomy terms)."),
+        ("tvtropes/tvtropes_index_edges", tags_root / "tvtropes", "curated ontology",
+         "Curated external TV Tropes index; contains held-out-only tropes not seen in TV Tropes train. "
+         "Disclose if evaluating unseen-tag recall on models that read the registry."),
+        ("wikidata/vg_genre", tags_root / "games/wikidata", "curated ontology",
+         "Curated external Wikidata genre ontology; contains held-out-only genres not seen in Wikidata train. "
+         "Disclose if evaluating unseen-tag recall on models that read the registry."),
+    ]
+    by_src: dict[str, list[Term]] = defaultdict(list)
+    for x in terms:
+        by_src[x.source].append(x)
+    notes = []
+    for src, mat_dir, kind, note in specs:
+        entry: dict = {"source": src, "kind": kind, "note": note}
+        all_vocab_p = mat_dir / "vocab.json"
+        train_vocab_p = mat_dir / "train" / "vocab.json"
+        if all_vocab_p.is_file() and train_vocab_p.is_file():
+            all_vocab = json.loads(all_vocab_p.read_text(encoding="utf-8"))
+            train_vocab = json.loads(train_vocab_p.read_text(encoding="utf-8"))
+            heldout_only_ids = set(all_vocab) - set(train_vocab)
+            heldout_only_names = {normalize(all_vocab[k]["term"]) for k in heldout_only_ids}
+            if src == "wikidata/vg_genre":
+                reg_ids = {x.term_id.rsplit(":", 1)[-1] for x in by_src[src]}
+                overlap = len(reg_ids & heldout_only_ids)
+            elif src == "tvtropes/tvtropes_index_edges":
+                reg_names = {normalize(x.term) for x in by_src[src]}
+                overlap = len(reg_names & heldout_only_names)
+            else:
+                reg_names = {normalize(x.term) for x in by_src[src]}
+                overlap = len(reg_names & heldout_only_names)
+            entry["tags_root"] = tags_root.name
+            entry["heldout_only_in_matrix"] = len(heldout_only_ids)
+            entry["heldout_only_in_registry"] = overlap
+        notes.append(entry)
+    return notes
+
+
 def coverage(terms: list[Term], skipped: Counter) -> dict:
     """Per source: terms, branches, edges, skipped by reason. Per sampler facet in the repaired
     arm: the sources it reads and their terms. Preflight: what a strict arm would refuse."""
@@ -306,6 +350,7 @@ def coverage(terms: list[Term], skipped: Counter) -> dict:
             for key, keep in t.entries(pool, t.REPAIRED) for b in (t._branches(key, keep, t.REPAIRED),)}
     return {"built_at": datetime.now(UTC).isoformat(timespec="seconds"), "importer": commit(),
             "terms": len(terms), "sources": dict(sorted(sources.items())), "facets": facets,
+            "ontology_notes": _ontology_notes(terms),
             "preflight": {"repaired": t.preflight(t.REPAIRED), "old": t.preflight(t.OLD)}}
 
 
@@ -314,9 +359,14 @@ def _coverage_md(r: dict) -> str:
              f"{r['terms']} terms. Preflight, repaired arm strict: "
              + ("pass" if not r["preflight"]["repaired"] else "FAIL: " + "; ".join(r["preflight"]["repaired"])),
              "", "Old arm strict would refuse: " + ("; ".join(r["preflight"]["old"]) or "nothing"), "",
-             "## Sources", "", "Roots: terms with no parent id (a tree's top, or a parent that is a heading with no",
-             "row of its own, as in Thompson's ranges and PeriodO's authorities).", "",
-             "| Source | Terms | Branches | Edges | Roots | Skipped |", "|---|---:|---:|---:|---:|---|"]
+             "## Held-out term policy (folksonomy vs curated ontologies)", ""]
+    for n in r.get("ontology_notes", ()):
+        extra = (f" ({n['heldout_only_in_registry']} of {n['heldout_only_in_matrix']} held-out-only matrix terms "
+                 f"present in registry, checked against `{n['tags_root']}`)") if "heldout_only_in_registry" in n else ""
+        lines.append(f"- **`{n['source']}`** ({n['kind']}): {n['note']}{extra}")
+    lines += ["", "## Sources", "", "Roots: terms with no parent id (a tree's top, or a parent that is a heading with no",
+              "row of its own, as in Thompson's ranges and PeriodO's authorities).", "",
+              "| Source | Terms | Branches | Edges | Roots | Skipped |", "|---|---:|---:|---:|---:|---|"]
     lines += [f"| {s} | {c['terms']} | {c['branches']} | {c['edges']} | {c['roots']} | "
               + "; ".join(f"{k}: {v}" for k, v in c["skipped"].items()) + " |" for s, c in r["sources"].items()]
     lines += ["", "## Sampler facets (repaired arm)", "", "| Facet | Source | Terms | Branches |", "|---|---|---:|---:|"]

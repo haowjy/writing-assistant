@@ -22,7 +22,7 @@ FICTION = {
 def build_fiction(source):
     archive, url, revision, licence, attribution = FICTION[source]
     path = DATA / archive
-    out = CP / "tags" / source
+    out = CP / "tags-v2" / source
     out.mkdir(parents=True, exist_ok=True)
     files = {path.name: file_stamp(path)}
     labels = {}
@@ -38,9 +38,9 @@ def build_fiction(source):
         rows = tvtropes(path, vocab_file, labels, out)
     receipt = Receipt(source=source, url=url, revision=revision, licence=licence, attribution=attribution,
                       fetched_at=datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
-                      files=files, importer=importer(), private=True, schema_version="2" if source == "ao3" else "3",
+                      files=files, importer=importer(), private=True, schema_version="3" if source == "ao3" else "4",
                       purpose={"local": True, "eval": True, "train": True, "release": False},
-                      notes="Local Track 2 tag-set fitting/evaluation only; no underlying text retained.")
+                      notes="Local Track 2 tag-set fitting/evaluation (v2 regrouped); no underlying text retained.")
     publish(out, receipt, rows, labels, train_group_support)
     if source == "ao3":
         from .dates import ao3_dates
@@ -66,7 +66,7 @@ def main():
             from .games import build_games
             build_games(args.source)
     except Exception as error:
-        target = CP / "tags" / (args.source if args.source in FICTION else "games")
+        target = CP / "tags-v2" / (args.source if args.source in FICTION else "games")
         target.mkdir(parents=True, exist_ok=True)
         log(target, status="error", source=args.source, error=str(error))
         raise

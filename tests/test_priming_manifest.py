@@ -18,7 +18,8 @@ def _item(source, sid, upstream, text, claim="train", **meta):
 
 def _assign(items):
     texts = {i.norm_sha256: normalize(i.text) for i in items}
-    return manifest.assign(items, near_duplicates(texts))
+    a, _ = manifest.assign_verified(items, near_duplicates(texts))
+    return a
 
 
 def test_unicode_and_repost_matches_never_cross_splits():
@@ -34,13 +35,28 @@ def test_unicode_and_repost_matches_never_cross_splits():
         # A chat that NoveltyBench's WildChat half also took, under other text.
         _item("noveltybench", "WildChat-abc", "wildchat:abc", "Write a poem about rain.", claim="dev", part="wildchat"),
         _item("infinite-chats", "abc", "wildchat:abc", "write a poem about rain please, in five lines"),
+        # A two-typo edit that breaks 5-shingles must still be caught and dropped from train.
+        _item("noveltybench", "WildChat-cth", "wildchat:cth1",
+              "Could you run me a text adventure version of Call of Cthulhu?", claim="dev", part="wildchat"),
+        _item("infinite-chats", "cth2", "wildchat:cth2",
+              "could you run me a text aventure version of call of cthulu?"),
+        # A WildChat same-user template family must not span dev and train.
+        _item("noveltybench", "WildChat-mar1", "wildchat:mar1",
+              "Create a completely different origin for Elixir from Marvel Comics. Include key years, such as birth and death years.",
+              claim="dev", part="wildchat"),
+        _item("infinite-chats", "mar2", "wildchat:mar2",
+              "Create a completely different origin for Mimic from Marvel Comics. Include key years, such as birth and death years."),
         _item("writingprompts", "z9", "wp:z9", "An unrelated premise about a lighthouse keeper's last night on duty."),
     ]
     a = _assign(items)
     split = {r.row_id: r.split for r in a.rows}
     assert split["noveltybench:curated-1"] == "test"
-    assert {d["row_id"] for d in a.dropped} == {"writingprompts:a1", "writingprompts:a2", "infinite-chats:abc"}
+    assert {d["row_id"] for d in a.dropped} == {
+        "writingprompts:a1", "writingprompts:a2", "infinite-chats:abc",
+        "infinite-chats:cth2", "infinite-chats:mar2",
+    }
     assert split["noveltybench:WildChat-abc"] in ("loop-dev", "audit-dev")
+    assert a.report["heldout_exact_check"]["leaks_remaining"] == 0
     nb = {o["row_id"]: o for o in a.overlap}["noveltybench:curated-1"]["writingprompts"]
     assert nb["exact"] == ["writingprompts:a1"] and nb["group"] == ["writingprompts:a1", "writingprompts:a2"]
 
@@ -77,10 +93,12 @@ def test_an_author_under_an_alias_is_kept_out_of_every_fit():
     meta += [{"id": "90", "title": "Scenes of Clerical Life by Mary Ann Evans"},
              {"id": "91", "title": "Sketches by Boz"},
              {"id": "92", "title": "No Thoroughfare by Charles Dickens and Wilkie Collins"},
+             {"id": "93", "title": "Essays of George Eliot"},
+             {"id": "94", "title": "Dickens' Stories About Children Every Child Can Read"},
              {"id": "99", "title": "Unrelated by Someone Else"}]
     records, _ = pg19.allocate(meta, panel)
     by_id = {r["pg_id"]: r for r in records}
-    assert {by_id[i]["split"] for i in ("90", "91", "92")} == {"audit-dev"}
+    assert {by_id[i]["split"] for i in ("90", "91", "92", "93", "94")} == {"audit-dev"}
     assert all(r["split"] == "audit-dev" for r in records if "eliot" in r["author"])
     assert "99" not in by_id
 

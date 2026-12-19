@@ -4,8 +4,8 @@ Roles go to whole works (every edition listed with a work shares its group), bef
 passage is cut. Seen authors: one reward-reference and the conditioning books are train/fit;
 one audit-reference and one audit-target are audit-dev. Unseen authors are audit-dev
 entirely (an exemplar, an audit-reference, audit-targets), so no fit sees them. Every other
-PG-19 book whose author line matches a panel author's alias pattern (pen names, coauthors,
-misspellings; matching is deliberately loose) is `locked` in audit-dev: no fit or reward
+PG-19 book whose title matches a panel author's alias pattern (pen names, coauthors,
+misspellings, titles without `" by "`; matching is deliberately loose) is `locked` in audit-dev: no fit or reward
 may use it, which also covers anthologies and collections that repeat a panel work.
 """
 
@@ -84,8 +84,8 @@ def allocate(metadata: list[dict], panel=PANEL) -> tuple[list[dict], dict[str, i
     for m in metadata:
         if m["id"] in placed:
             continue
-        line = author_line(m["title"])
-        hit = [a for a, (_, pattern, _) in panel.items() if re.search(pattern, line)]
+        title = normalize(m["title"])
+        hit = [a for a, (_, pattern, _) in panel.items() if re.search(pattern, title)]
         if hit:
             out.append({"pg_id": m["id"], "author": "+".join(hit), "panel": "locked", "work": f"locked-{m['id']}",
                         "role": "locked", "split": "audit-dev", "subrole": "", "title": m["title"]})
