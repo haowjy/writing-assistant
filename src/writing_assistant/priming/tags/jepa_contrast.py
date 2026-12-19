@@ -35,16 +35,19 @@ class ContrastiveSet(nn.Module):
         self.attend = nn.Linear(dim, dim)
         self.project = nn.Sequential(nn.Linear(2 * dim, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim))
 
-    def forward(self, visible):
+    def encode(self, visible):
         values = self.tags(visible)
         valid = visible != 0
-        mean = values.sum(dim=1) / valid.sum(dim=1, keepdim=True)
+        mean = values.sum(dim=1) / valid.sum(dim=1, keepdim=True).clamp_min(1)
         # The mean only supplies a contextual attention query and residual.
         # Which tag gets weight depends on the whole visible set.
         score = (values * self.attend(mean)[:, None]).sum(dim=-1) * self.scale
-        weights = score.masked_fill(~valid, -torch.inf).softmax(dim=1)
+        weights = score.masked_fill(~valid, torch.finfo(score.dtype).min).softmax(dim=1)
         pooled = (values * weights[:, :, None]).sum(dim=1)
-        query = F.normalize(self.project(torch.cat((mean, pooled), dim=1))) * 8
+        return torch.cat((mean, pooled), dim=1)
+
+    def forward(self, visible):
+        query = F.normalize(self.project(self.encode(visible))) * 8
         return torch.cat((query, torch.ones_like(query[:, :1])), dim=1)
 
 
