@@ -558,3 +558,9 @@ text under `CP`, not a file to commit. Pass it as `--description-json` to
 catalog and train-fold grid. Missing introductions fall back to the tag
 name and are counted. Lead text may still include incidental references
 to works; this is not a guarantee of work-anonymous semantic input.
+
+For the final basket comparison, `contrast_ablation fit --plateau` resumes
+the completed uncapped-work and capped-union checkpoints with no epoch cap.
+It stops on the same validation patience rule; `report --plateau` keeps the
+result separate from the bounded diagnostic. Widened linear studies wait for
+those two receipts before the 16,384-item EASE/name/description sequence.
