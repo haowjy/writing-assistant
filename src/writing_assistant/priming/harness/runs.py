@@ -238,19 +238,63 @@ def rm_bridge(out: Path, prompts: list[Input], refs) -> int:
 
 
 def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
-    from writing_assistant.priming.harness.scorers import DebertaEquivalence, JinaEmbedder, RewardModel
+    import gc
 
-    embed, equivalent, quality = JinaEmbedder(), DebertaEquivalence(), RewardModel()
+    import numpy as np
+    import torch
+
+    from writing_assistant.priming.harness.metrics import prompt_table
+    from writing_assistant.priming.harness.records import Score
+    from writing_assistant.priming.harness.scorers import DebertaEquivalence, JinaEmbedder, RewardModel
+    from writing_assistant.priming.harness.tracks import TRACKS
+
     records, shards = Records(surface), Shards(out)
     rows = {"reference": refs, "cp-untrained": primed}
+
+    # Stage scorers one family at a time so Skywork-8B (~16 GB) never shares 24 GB VRAM with Jina+DeBERTa.
+    for arm, gens in rows.items():
+        if not shards.done(f"quality.{arm}"):
+            t = time.monotonic()
+            rm = RewardModel(batch=4)
+            shards.write(f"quality.{arm}", [rm(p.text, [g.response for g in gs]) for p, gs in zip(prompts, gens)])
+            print(json.dumps({"phase": f"quality.{arm}", "seconds": round(time.monotonic() - t)}), flush=True)
+            del rm
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    emb_dir = out / "emb"
+    emb_dir.mkdir(exist_ok=True)
+    need_emb = [arm for arm in rows if not (emb_dir / f"{arm}.npy").exists()]
+    if need_emb:
+        t = time.monotonic()
+        jina = JinaEmbedder()
+        for arm in need_emb:
+            flat = [g.response for gs in rows[arm] for g in gs]
+            arr = jina(flat).reshape(len(prompts), len(rows[arm][0]), -1)
+            np.save(emb_dir / f"{arm}.npy", arr)
+        print(json.dumps({"phase": "jina", "seconds": round(time.monotonic() - t)}), flush=True)
+        del jina
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    q_by_arm = {arm: shards.read(f"quality.{arm}") for arm in rows}
+    e_by_arm = {arm: np.load(emb_dir / f"{arm}.npy") for arm in rows}
+    version = TRACKS["1"].eval_version
+    eq = DebertaEquivalence()
     for i, p in enumerate(prompts):
         def work(name: str, i=i, p=p) -> dict:
             arm = name.split(".")[0]
-            s = score_arm("1", arm, [p], [rows[arm][i]], [refs[i]], embed=embed, equivalent=equivalent,
-                          quality=quality)
-            records.score(s)
-            return s[0].scores
+            texts = [g.response for g in rows[arm][i]]
+            rtexts = [g.response for g in refs[i]]
+            tbl = prompt_table(texts, e_by_arm[arm][i], q_by_arm[arm][i],
+                               rtexts, e_by_arm["reference"][i], q_by_arm["reference"][i], eq)
+            records.score([Score(row_id=p.row.row_id, track="1", arm=arm, eval_version=version, scores=tbl)])
+            return tbl
         shards.run([f"reference.{i:04d}", f"cp-untrained.{i:04d}"], work)
+    del eq
+    gc.collect()
+    torch.cuda.empty_cache()
+
     table: dict[str, Any] = {arm: {} for arm in rows}
     for arm in rows:
         cols = [shards.read(f"{arm}.{i:04d}") for i in range(len(prompts))]
