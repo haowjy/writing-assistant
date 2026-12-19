@@ -16,7 +16,11 @@ The game sources each have their own matrix under `tags-v2/games/`; their build 
 baseline can also be called by source name. Steam consumes only a supplied `inbox/steam/apps.jsonl` and its receipt.
 The source matrix waits until all IDs in the frozen top-25,000 `app_list.json`
 are present in either `apps.jsonl` or `skipped.jsonl`, then pins the receipt and
-inputs, excludes out-of-list apps, and retains vote counts keyed by tag ID. The importer pilot
+inputs, excludes out-of-list apps, groups apps by series via pinned Wikidata P1733/P179
+exports (`tags-v2/games/wikidata-input/game_steam_p1733.tsv` and `game_series_p179.tsv`)
+plus a conservative name-stem fallback (trailing sequel/edition markers and multi-word
+colon subtitles that never bridge distinct Wikidata series), and retains vote counts keyed
+by tag ID. The importer pilot
 under `tags/games/steam/pilot-181/` is not a source matrix or a loop surface.
 BoardGameGeek is vocabulary-only and always logged absent here.
 Wikidata reads the pinned QLever P136 export and receipt in

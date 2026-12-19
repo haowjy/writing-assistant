@@ -17,6 +17,27 @@ GAME_ROOT = CP / "tags-v2/games"
 IFDB = REGISTRY / "raw/ifdb/ifdb-archive-20261201.zip"
 P136 = REGISTRY / "raw/wikidata/game_genre_p136.tsv"
 STEAM_RANK_LIMIT = 25_000
+STEAM_MIN_STEM = 4
+STEAM_TRADEMARKS = re.compile(r"[®™©]")
+STEAM_EDITION_TAIL = re.compile(
+    r"(?:\s*[-–—:]\s*|\s+)(?:"
+    r"(?:definitive|enhanced|remastered|special|complete|ultimate|deluxe|anniversary|gold|goty|"
+    r"game of the year|collector'?s?|standard|digital|extended|classic|legacy|steam|windows)\s+(?:edition|collection|cut)|"
+    r"game of the year|director'?s\s+cut|(?:hd\s+)?remaster(?:ed)?|remake|redux|reloaded|reforged|resynced|"
+    r"hd|vr|prologue|"
+    r"\((?:19|20)\d{2}\)|\((?:classic|remastered|hd)\)"
+    r")$",
+    re.I,
+)
+STEAM_SEQUEL_TAIL = re.compile(
+    r"(?:\s*[-–—:]\s*|\s+)(?:"
+    r"(?:part|episode|ep\.?|chapter|vol\.?|volume|season|book|act)\s*(?:\d+|[ivx]+)|"
+    r"(?:2k\d{2}|(?:19|20)\d{2})|"
+    r"(?:[1-9]\d?)|"
+    r"(?:ii|iii|iv|vi|vii|viii|ix|xi|xii)"
+    r")$",
+    re.I,
+)
 IFDB_ANON = frozenset({"", "anonymous", "unknown", "various", "various authors", "n/a", "none"})
 IFDB_ANTHOLOGY_AUTHORS = 10
 VALUES = re.compile(r"\((?:[^()'\\]+|'(?:[^'\\]|\\.)*')*\)")
@@ -55,8 +76,108 @@ def wikidata(path, labels, series_path=None):
             yield game, group, genre
 
 
-def _steam_apps(path, skips_path, labels, target):
+def _steam_sequel_stem(name: str) -> tuple[str, bool]:
+    raw = STEAM_TRADEMARKS.sub("", name).strip()
+    s = raw
+    prev = None
+    while s != prev:
+        prev = s
+        s = STEAM_EDITION_TAIL.sub("", s).strip()
+        s = STEAM_SEQUEL_TAIL.sub("", s).strip()
+    stem = normalize(s)
+    return stem, stem != normalize(raw)
+
+
+def _steam_colon_stem(name: str) -> str:
+    raw = STEAM_TRADEMARKS.sub("", name).strip()
+    if ":" not in raw:
+        return ""
+    stem, _ = _steam_sequel_stem(raw.split(":", 1)[0].strip())
+    return stem
+
+
+def steam_groups(apps: dict[str, str], p1733_path=None, p179_path=None) -> dict[str, str]:
+    """Map each Steam appid to its series group root (without the `steam:` prefix).
+
+    Primary grouping uses Wikidata P1733 (Steam app ID -> game QID) and P179 (part of series).
+    A conservative name-stem fallback (trailing sequel/edition markers, plus multi-word colon
+    subtitles) merges series Wikidata misses while refusing to bridge distinct Wikidata series.
+    """
+    p179: dict[str, set[str]] = defaultdict(set)
+    if p179_path is not None and p179_path.is_file():
+        with p179_path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                g = row["game_qid"].rsplit("/", 1)[-1]
+                s = row["series_qid"].rsplit("/", 1)[-1]
+                if re.fullmatch(r"Q\d+", g) and re.fullmatch(r"Q\d+", s):
+                    p179[g].add(s)
+
+    cc = Components(apps)
+    app_series: dict[str, set[str]] = defaultdict(set)
+    if p1733_path is not None and p1733_path.is_file():
+        with p1733_path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                aid = row["appid"].strip()
+                if aid not in apps:
+                    continue
+                g = row["game_qid"].rsplit("/", 1)[-1]
+                if not re.fullmatch(r"Q\d+", g):
+                    continue
+                cc.union(aid, f"q:{g}")
+                sers = set(p179.get(g, ()))
+                s = row.get("series_qid", "").rsplit("/", 1)[-1]
+                if re.fullmatch(r"Q\d+", s):
+                    sers.add(s)
+                for ser in sers:
+                    cc.union(aid, f"s:{ser}")
+                    app_series[aid].add(ser)
+
+    root_series: dict[str, set[str]] = defaultdict(set)
+    for aid in apps:
+        if sers := app_series.get(aid):
+            root_series[cc.find(aid)].update(sers)
+
+    seq_buckets: dict[str, list[tuple[str, bool]]] = defaultdict(list)
+    col_buckets: dict[str, list[str]] = defaultdict(list)
+    stems: dict[str, str] = {}
+    for aid, name in sorted(apps.items()):
+        st, stripped = _steam_sequel_stem(name)
+        stems[aid] = st
+        if len(st) >= STEAM_MIN_STEM:
+            seq_buckets[st].append((aid, stripped))
+        cs = _steam_colon_stem(name)
+        if len(cs) >= STEAM_MIN_STEM and len(cs.split()) >= 2:
+            col_buckets[cs].append(aid)
+    for aid, st in stems.items():
+        if st in col_buckets and aid not in col_buckets[st]:
+            col_buckets[st].append(aid)
+
+    def _safe_merge(members: list[str]) -> None:
+        roots = {cc.find(a) for a in members}
+        if len(roots) < 2:
+            return
+        sers = set().union(*(root_series.get(r, ()) for r in roots))
+        if len(sers) > 1:
+            return
+        base = members[0]
+        for a in members[1:]:
+            cc.union(base, a)
+        root_series[cc.find(base)] = sers
+
+    for _, items in sorted(seq_buckets.items()):
+        if len(items) >= 2 and any(stripped for _, stripped in items):
+            _safe_merge([aid for aid, _ in items])
+    for _, members in sorted(col_buckets.items()):
+        if len(members) >= 2:
+            _safe_merge(members)
+
+    return {aid: cc.find(aid) for aid in apps}
+
+
+def _steam_apps(path, skips_path, labels, target, p1733_path=None, p179_path=None):
     seen = set()
+    rows = []
+    names = {}
     with path.open("rb") as f:
         for line in f:
             row = json.loads(line)
@@ -79,7 +200,11 @@ def _steam_apps(path, skips_path, labels, target):
                 tag_id = str(tag["tagid"])
                 labels[tag_id] = tag["name"]
                 votes[tag_id] = int(tag["count"])
-            yield Work(work, f"steam:{work}", list(votes), votes)
+            names[work] = row.get("name", "")
+            rows.append((work, votes))
+    groups = steam_groups(names, p1733_path=p1733_path, p179_path=p179_path)
+    for work, votes in rows:
+        yield Work(work, f"steam:{groups[work]}", list(votes), votes)
     with skips_path.open("rb") as f:
         for line in f:
             row = json.loads(line)
@@ -132,15 +257,25 @@ def build_steam():
     upstream = json.loads(upstream_path.read_text())
     target = {str(row["appid"]) for row in json.loads(pinned_target.read_text())["apps"]}
     now = datetime.fromtimestamp(pinned.stat().st_mtime, UTC).isoformat()
+    wd_input = GAME_ROOT / "wikidata-input"
+    p1733 = wd_input / "game_steam_p1733.tsv"
+    p179 = wd_input / "game_series_p179.tsv"
     files = {p.name: file_stamp(p) for p in (pinned, pinned_target, upstream_path, out / "skipped.snapshot.jsonl")}
+    if p1733.is_file():
+        files[p1733.name] = file_stamp(p1733)
+    if p179.is_file():
+        files[p179.name] = file_stamp(p179)
     receipt = Receipt(source="steam-store-web", url=upstream.get("url", "https://store.steampowered.com/"),
                       revision=f"top {STEAM_RANK_LIMIT} apps {files[pinned.name]['sha256']}", fetched_at=now,
                       licence=upstream.get("licence", "Steam store data; private project use only"),
                       attribution=upstream.get("attribution", "Valve and Steam users"),
-                      files=files, importer=importer(), private=True,
-                      purpose={"local": True, "train": True, "eval": True, "release": False})
+                      files=files, importer=importer(), private=True, schema_version="2",
+                      purpose={"local": True, "train": True, "eval": True, "release": False},
+                      notes="Local Steam work×tag facts (v2 series-grouped via Wikidata P1733/P179 + conservative name-stem fallback); vote counts retained, no descriptions or user IDs.")
     labels = {}
-    publish(out, receipt, _steam_apps(pinned, out / "skipped.snapshot.jsonl", labels, target), labels)
+    publish(out, receipt, _steam_apps(pinned, out / "skipped.snapshot.jsonl", labels, target,
+                                      p1733_path=p1733 if p1733.is_file() else None,
+                                      p179_path=p179 if p179.is_file() else None), labels)
 
 
 def _mysql_value(field):
