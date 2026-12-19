@@ -64,10 +64,10 @@ so `table1` and `auditor` drop them.
   reward or by an unrecorded grader (lines written before graders were recorded). `10-av`
   leaves its reward undeclared, so the auditor refuses it: as planned it trains on a WQRM gate
   and is floored by WQRM.
-- The training reward is validated for the idea tracks (`REWARD_VALIDATED`): it resists surface
+- The training reward is not validated for fiction (`REWARD_VALIDATED = False`). It resists surface
   hacks (`CP/jobs/preflight-flattery-probe/README.md`, 2026-12-19: prefers the flattery / list /
   padded rewrite 5.0% / 18.3% / 8.3% vs Flattery/Fluff/Fog v0.2's 89.5% list / 60.1% verbose).
-  **Caveat:** it has zero within-prompt agreement with WQRM on fiction (rho = -0.035) and prefers
+  But it has zero within-prompt agreement with WQRM on fiction (rho = -0.035) and prefers
   stock Qwen3-8B over PG-19 literature (AUC 0.127). Track 10 uses `harness/style.py`
   (`WqrmScorer`, PG-19 human-vs-model AUC 0.994; `LuarEmbedder` 5v5 floor 0.880 / ceiling 0.909;
   `StyleDistanceEmbedder` 5v5 floor 0.942 / ceiling 0.975;
