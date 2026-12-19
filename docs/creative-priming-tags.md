@@ -7,7 +7,8 @@ CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build ao3
 CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build goodreads
 CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build tvtropes
 CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build games
-CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run python -m writing_assistant.priming.tags baseline ao3
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run python -m writing_assistant.priming.tags baseline ao3 \
+  --matrix-root "$WA_DATA/creative-priming/v0/tags-v2"
 ```
 
 The commands use `WA_DATA/creative-priming/v0/tags-v2/` (v2 regrouped matrices; v1 stays untouched under `tags/`), beneath the normal data root.
