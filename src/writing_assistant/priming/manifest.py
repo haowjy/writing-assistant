@@ -19,7 +19,7 @@ Assignment (data plan, "Split and lineage contract" 2-4, 7):
 
 Readers get a surface, never the manifest: `CP/surface/loop/` (train and loop-dev rows, tag
 shards for those splits) and `CP/surface/audit/` (audit-dev and test). `read("audit")`
-needs `auditor=True` and logs each use to `CP/audit-uses.jsonl`.
+needs `auditor=True` and logs each use (queue job, splits read) to `CP/audit-uses.jsonl`.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from writing_assistant.episode.store import append_jsonl
 from writing_assistant.priming import contract
 from writing_assistant.priming.contract import (
     AUDIT_SPLITS, CP, LOOP_SPLITS, SALT, Receipt, Row, allowed_ancestor, normalize, rank, split_by_edges,
@@ -402,16 +403,23 @@ def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
     return counts
 
 
-def read(surface: Surface, *, auditor: bool = False, purpose: str = "", root: Path = CP) -> list[Row]:
-    """The rows one surface holds. The audit surface is the auditor's only, and every read
-    of it is logged."""
+def read(surface: Surface, *, auditor: bool = False, purpose: str = "", splits: Iterable[str] = (),
+         root: Path = CP) -> list[Row]:
+    """The rows one surface holds, only those in `splits` if given. The audit surface is the
+    auditor's only, and every read of it is logged with the queue job that made it (if any)
+    and the splits it read."""
+    path = root / "surface" / surface / "rows.jsonl"
     if surface == "audit":
         if not auditor or not purpose:
             raise Forbidden("the audit surface is the auditor's: pass auditor=True and a purpose")
-        with (root / "audit-uses.jsonl").open("a") as f:
-            f.write(_dump({"at": datetime.now(UTC).isoformat(timespec="seconds"), "pid": os.getpid(),
-                           "argv": sys.argv, "purpose": purpose}) + "\n")
     elif surface != "loop":
         raise ValueError(f"no surface {surface!r}")
-    path = root / "surface" / surface / "rows.jsonl"
-    return [Row.model_validate_json(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = [Row.model_validate_json(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    if splits := frozenset(splits):
+        rows = [r for r in rows if r.split in splits]
+    if surface == "audit":
+        append_jsonl(root / "audit-uses.jsonl", [{
+            "at": datetime.now(UTC).isoformat(timespec="seconds"), "pid": os.getpid(),
+            "job": os.environ.get("CP_JOB_ID", ""), "argv": sys.argv, "purpose": purpose,
+            "splits": sorted({r.split for r in rows})}])
+    return rows
