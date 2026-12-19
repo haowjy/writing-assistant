@@ -129,16 +129,16 @@ class StyleDistanceEmbedder:
 
 
 class WqrmScorer:
-    """`Salesforce/WQRM` paragraph-level writing quality reward model (ModernBERT-large +
+    """Salesforce WQRM-family paragraph scorer (ModernBERT-large +
     regression head from `heads.pth`, scaled to 0-10 as in `WQRM_inference.py`)."""
 
-    def __init__(self, device: str | None = None, batch: int = 16, max_length: int = 2048) -> None:
+    def __init__(self, device: str | None = None, batch: int = 16, max_length: int = 2048, *, name: str = "wqrm") -> None:
         import torch
         import torch.nn as nn
         from huggingface_hub import hf_hub_download
         from transformers import AutoModel, AutoTokenizer
 
-        pin = MODELS["wqrm"]
+        pin = MODELS[name]
         self.torch, self.device, self.batch, self.max_length = torch, device or _device(), batch, max_length
         self.tok = AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision)
         self.nlu = AutoModel.from_pretrained(pin.repo, revision=pin.revision)
