@@ -581,3 +581,14 @@ its self-weight is immaterial because visible tags are never guesses.
 The paper's low-rank recommendation experiments do not establish a gain on
 this exact reconstruction task. Run the original grid first; `--fine-post`
 reuses its cached solves and prior validation metrics.
+
+Read the semantic report's `paired_vs_wide_ease` alongside
+`paired_vs_ease`. The former lets pure EASE choose its own ridge and
+popularity setting on the train fold, at the same candidate cap; the
+latter controls for the semantic fit's ridge. A gain against the
+matched-ridge control alone can be real without beating the strongest
+pure EASE. For descriptions, `paired_vs_name` compares to the finished
+name run on those same groups. These group-resampled intervals do not
+measure variation between training seeds or account for the exploratory
+choice to use the finer popularity grid. All scores are exact
+completion, not a measure of idea quality or usefulness to writers.
