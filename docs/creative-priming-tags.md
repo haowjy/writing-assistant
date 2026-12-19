@@ -48,9 +48,11 @@ errors. Rebuild in a fresh version directory if the input or parsing rules chang
 - Goodreads rows are editions; present work IDs win (fallback: unambiguous ISBN,
   normalized title + exact author IDs, or edition ID). Works are then grouped by
   canonical primary author (excluding Anonymous/Unknown placeholder IDs) and
-  parenthetical title series `(Series, #N)` (multi-author anthology series with
-  ≥2 distinct authors keep their series together without bridging unrelated
-  authors).
+  parenthetical title series `(Series, #N)` or `(Series #N)` (optional comma).
+  Every work stays attached to its canonical primary author; series shared by
+  ≥3 distinct canonical authors (publisher lines and generic titles) are dropped
+  from cross-author linking so they stay scoped to each author without detaching
+  works or chaining unrelated authors.
   Administrative, reading-year, ownership and format shelves are removed by
   fixed rules. Candidate and target shelves must then appear in at least 75
   distinct train work groups. Goodreads has no unseen cohort under this

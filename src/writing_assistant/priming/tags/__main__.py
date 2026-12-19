@@ -37,11 +37,19 @@ def build_fiction(source):
         vocab_file = DATA / "taxonomy/tvtropes/tvtropes_pages.csv"
         files[vocab_file.name] = file_stamp(vocab_file)
         rows = tvtropes(path, vocab_file, labels, out)
+    schema_version = {"ao3": "3", "tvtropes": "4", "goodreads": "5"}[source]
+    notes = (
+        "Local Track 2 tag-set fitting/evaluation (v2 regrouped; rebuilt in place after p24060 "
+        "to accept comma-less '(Series #N)' titles and keep works attached to canonical authors "
+        "while dropping >=3-author series from cross-author linking); no underlying text retained."
+        if source == "goodreads" else
+        "Local Track 2 tag-set fitting/evaluation (v2 regrouped); no underlying text retained."
+    )
     receipt = Receipt(source=source, url=url, revision=revision, licence=licence, attribution=attribution,
                       fetched_at=datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
-                      files=files, importer=importer(), private=True, schema_version="3" if source == "ao3" else "4",
+                      files=files, importer=importer(), private=True, schema_version=schema_version,
                       purpose={"local": True, "eval": True, "train": True, "release": False},
-                      notes="Local Track 2 tag-set fitting/evaluation (v2 regrouped); no underlying text retained.")
+                      notes=notes)
     publish(out, receipt, rows, labels, train_group_support)
     if source == "ao3":
         from .dates import ao3_dates

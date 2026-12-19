@@ -21,8 +21,8 @@ AO3_TYPES = {"Rating", "ArchiveWarning", "Category", "Freeform"}
 AO3_FREEFORMS_FOR_GROUP = 5
 GOODREADS_MIN_WORKS = 75
 GOODREADS_ANON_AUTHORS = frozenset({"5158478", "5481957"})  # Anonymous / Unknown placeholder author_ids
-GOODREADS_ANTHOLOGY_AUTHORS = 2  # multi-author series stay grouped without chaining unrelated authors
-GOODREADS_SERIES = re.compile(r"\(([^()]+),\s*#[^()]+\)\s*$")
+GOODREADS_MAX_SERIES_AUTHORS = 2  # >=3-author series (publisher lines, generic names) stay scoped to each author
+GOODREADS_SERIES = re.compile(r"\(([^()]+?),?\s*#[^()]+\)\s*$")
 TV_CREATOR_MAX_WORKS = 30
 TV_SLUG_STRIP = re.compile(
     r"(?:(?:19|20)\d{2}|(?:Part|Vol|Volume|Season|Series|Episode|Book|Chapter|Act|Movie)?\d+|"
@@ -167,19 +167,19 @@ def goodreads(path):
         if auth := canonical_author.get(wk):
             for s in sers:
                 series_authors[s].add(auth)
-    anthologies = {s for s, auths in series_authors.items() if len(auths) >= GOODREADS_ANTHOLOGY_AUTHORS}
+    dropped_series = {s for s, auths in series_authors.items() if len(auths) > GOODREADS_MAX_SERIES_AUTHORS}
     del series_authors
 
     cc = Components()
     for wk in all_works:
         cc.find(wk)
-        sers = work_series.get(wk, ())
-        for s in sers:
-            cc.union(wk, f"s:{s}")
-        if (auth := canonical_author.get(wk)) and not any(s in anthologies for s in sers):
+        for s in work_series.get(wk, ()):
+            if s not in dropped_series:
+                cc.union(wk, f"s:{s}")
+        if auth := canonical_author.get(wk):
             cc.union(wk, f"a:{auth}")
     group_of = {wk: f"goodreads:group:{cc.find(wk)}" for wk in all_works}
-    del cc, all_works, canonical_author, work_series, anthologies
+    del cc, all_works, canonical_author, work_series, dropped_series
 
     for row in _books(path):
         book = row["book_id"]
