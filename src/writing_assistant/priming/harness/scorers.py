@@ -7,7 +7,7 @@ revision in `MODELS`; a scorer that loads another revision is a different eval v
 Grading is separate from the training reward. Trainers optimise `TRAINING_REWARD`; the quality
 column of every per-prompt table comes from `GRADER` (`grader()`), which may never be a model a
 track trained against (the paper trained on Skywork-8B and graded with a Qwen3-235B judge,
-Section 4). Which grader is settled by the preflight lane's validation; both are provisional.
+Section 4). Which grader is open until one passes a blind check on fiction; both are provisional.
 
 Distinct clusters on fiction read whole stories. NoveltyBench v1.0's DeBERTa classifier reads
 the first 128 tokens of each response (its README, "Note on classifier input length"; 95% of
@@ -155,7 +155,7 @@ TRAINING_REWARD = "skywork-v2-llama-8b"
 REWARD_VALIDATED = False
 # The grader of every table's quality column: a `MODELS` key (a reward model) or
 # `judge:<models.toml endpoint>` (`LLMJudge`). Never `TRAINING_REWARD`. Provisional: the paper's
-# evaluation judge form on the largest local judge, until the preflight lane validates a grader.
+# evaluation judge form on the largest local judge, until a grader passes a blind check on fiction.
 GRADER = "judge:qwen3-32b-mini"
 GRADER_VALIDATED = False
 # The fiction partition's judge (`LLMEquivalence`), a models.toml endpoint. Provisional likewise.

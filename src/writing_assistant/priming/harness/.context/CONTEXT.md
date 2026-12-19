@@ -78,7 +78,9 @@ so `table1` and `auditor` drop them.
   alongside Skywork, as two separate measures. It uses the same paragraph scoring code as
   `Salesforce/WQRM`, but the checkpoint and its scores are not interchangeable with the
   WQRM calibration above. Neither score is used as a training reward in this test.
-- The grader is provisional (`GRADER_VALIDATED`); the preflight lane's validation picks it.
+- The grader is provisional (`GRADER_VALIDATED`). No candidate is validated yet: the Mac mini Qwen3-14B judge
+  takes ~33 s a response and the Qwen3-32B story judge flips 19 of 90 calls when the order is swapped
+  (`docs/creative-priming-preflight2.md`). A grader is adopted only after it passes a blind check on fiction.
   The placeholder, `judge:qwen3-32b-mini`, is the paper's Figure 17 judge (six universal components, mean, 0-100)
   on the Mac mini: on Qwen3-14B there it took ~33 s per response at 4 in flight, far too slow
   for Table 1's 12,800 responses. `tracks.QUALITY` expresses its noninferiority margin in
