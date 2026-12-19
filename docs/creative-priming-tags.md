@@ -350,3 +350,23 @@ fold improves one axis without reducing the other. For example on AO3
 `(409,36), (361,62), (283,85), (165,85)`; asymmetric cosine β=.25
 gives `(396,57)` (`review-v1/ao3/200000/validation-frontiers.tsv`). Increasing the popularity penalty can trade away
 head recall without buying anything in the torso and tail combined.
+
+### Exact-copy sensitivity on v0
+
+Without changing selection or retraining, remove a frozen evaluator trial if
+its representative work’s `tag_sha256` occurs in any train row. Keep all
+other representative choices, masks, and selected rankings unchanged.
+This removes 911/5,000 AO3 trials (605 had two tags) and 169/1,182 IFDB
+trials (77 had two tags); these are evaluator trials, not rates over all
+works in each source. See `CP/tracks/t2/review-v1/{ao3,ifdb}/exact-copy-groups.json`.
+
+The largest observed hit count among the already validation-selected
+configurations stays with the same baseline in every band. Some lower
+ranks change, especially IFDB torso. For example, 4B Qwen PMI alone moves
+from behind kNN β=.25 (241 vs 250 torso hits) to ahead (210 vs 201),
+while EASE λ10 is still first (327). At AO3 2M the tail comparison
+changes from 17 contrastive vs 121 popularity-adjusted hits to 15 vs 115,
+out of 591 rather than 606 targets. This simple filter does not address
+near-duplicates or shared series. Reproduction and before/after tables:
+`CP/tracks/t2/review-v1/replay_exact_copies.py` and the corresponding
+`*-exact-copy-audit.json` files.
