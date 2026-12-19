@@ -168,7 +168,7 @@ def fit(root, out, matrix, val, anchor, variant, continuation=None):
 def report(root, matrix, anchor, variants, continuation=None):
     vocab = vocabulary(matrix)
     rows = _mask_metadata(matrix)
-    scores = {}
+    scores, ranks_by_variant = {}, {}
     for variant in variants:
         arm = root / variant
         done = read(arm / "finished.json")
@@ -186,10 +186,29 @@ def report(root, matrix, anchor, variants, continuation=None):
             a = float(exp)
             predictions[name] = contrast_ranks(model, ids[:n], support[:n], rows, (a,))[a]
         evaluation = checked_loop(matrix, rows, predictions, vocab)
+        ranks_by_variant[variant] = {b: predictions[name] for b, name in chosen.items()}
         scores[variant] = {"finish": done, "selected": chosen,
                            "metrics": {b: evaluation[name][b] for b, name in chosen.items()},
                            "coverage_oracle": reach(rows, ids[:n], vocab),
                            "input_diagnostics": read(arm / "input-diagnostics.json")}
+    band = cohorts(vocab)
+    vocabulary_labels = read(matrix / "loop-dev/vocab.json")
+    for name, selected_ranks in ranks_by_variant.items():
+        examples = scores[name]["examples"] = {}
+        for b in ("torso", "tail"):
+            hits = []
+            for i, (row, ranks) in enumerate(zip(rows, selected_ranks[b], strict=True)):
+                comparison = {t for other, other_ranks in ranks_by_variant.items() if other != name
+                              for t in other_ranks[b][i][:10]}
+                for t in row["masked"]:
+                    if band.get(t) == b and t in ranks[:10] and t not in comparison:
+                        hits.append((row["group"], t, ranks.index(t) + 1, row["visible"]))
+            order = sorted(hits, key=lambda h: sha256(f"contrast-diagnosis-example-v1:{h[0]}:{h[1]}"))
+            examples[b] = [
+                {"group": g, "tag": vocabulary_labels[t]["term"], "rank": rank,
+                 "visible": [vocabulary_labels[v]["term"] for v in visible]}
+                for g, t, rank, visible in order[:2]
+            ]
     complete = {"work", "union32"} if continuation else set(MODES)
     suffix = "" if set(variants) == complete else "-" + "-".join(variants)
     write_json(root / f"loop-dev{suffix}.json", scores)
