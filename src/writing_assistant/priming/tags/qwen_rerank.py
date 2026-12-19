@@ -268,6 +268,12 @@ def report(source):
     band = {t: "head" if i < head else "torso" if i < torso else "tail" for i, t in enumerate(ordered)}
     n_shards = math.ceil(len(rows) / SHARD)
     rankings = {"conditional": [row["candidates"] for row in rows]}
+    # Control for qwen-pmi: does dividing out popularity alone, with no LM, find the same tags?
+    rankings["count-pmi"] = [
+        [row["candidates"][i] for i in np.argsort(
+            -(np.log(np.maximum(row["count"], 1e-12)) - np.log([train[t]["train_support"] for t in row["candidates"]])),
+            kind="stable")]
+        for row in rows]
     for name in MODELS:
         if not all((out / name / f"shard-{s:04d}.npy").exists() for s in range(n_shards)):
             continue
@@ -286,10 +292,12 @@ def report(source):
     result = evaluation.evaluate(matrix, {name: predictor(name) for name in rankings})
     bands = ("head", "torso", "tail", "unseen")
     counts = {b: Counter() for b in bands}
-    gained, lost = Counter(), Counter()
-    examples = {name: [] for name in rankings if name != "conditional"}
+    # "new": a hit neither counting ranking (conditional, count-pmi) has in its top 10.
+    new, lost = {b: Counter() for b in bands}, Counter()
+    examples = {name: [] for name in rankings if "/" in name}
     for i, row in enumerate(rows):
-        base = set(row["candidates"][:10])
+        conditional = set(row["candidates"][:10])
+        counting = conditional | set(rankings["count-pmi"][i][:10])
         for tag in row["masked"]:
             b = band.get(tag, "unseen")
             counts[b]["targets"] += 1
@@ -298,17 +306,18 @@ def report(source):
             for name, ranks in rankings.items():
                 hit = tag in ranks[i][:10]
                 counts[b][name] += hit
-                if name == "conditional":
+                lost[name] += tag in conditional and not hit
+                if "/" not in name or not hit or tag in counting:
                     continue
-                gained[name] += hit and tag not in base
-                lost[name] += tag in base and not hit
-                if hit and tag not in base and b != "head" and len(examples[name]) < 5:
+                new[b][name] += 1
+                if sum(e["band"] == b for e in examples[name]) < 3:
                     examples[name].append({
                         "group": row["group"], "band": b, "hidden_hit": labels[tag]["term"],
                         "rank": ranks[i].index(tag) + 1,
-                        "counting_rank": row["candidates"].index(tag) + 1,
+                        "conditional_rank": row["candidates"].index(tag) + 1,
                         "visible": [labels[t]["term"] for t in row["visible"]],
-                        "counting_top10": [labels[t]["term"] for t in row["candidates"][:10]],
+                        "conditional_top10": [labels[t]["term"] for t in row["candidates"][:10]],
+                        "count_pmi_top10": [labels[t]["term"] for t in rankings["count-pmi"][i][:10]],
                         "top10": [labels[t]["term"] for t in ranks[i][:10]],
                     })
     seen = bands[:3]
@@ -316,8 +325,8 @@ def report(source):
         assert sum(counts[b][name] for b in seen) / result["target_counts"]["seen"] == result["recall"][name]["seen"]["10"]
     result["bands"] = {b: dict(c) for b, c in counts.items()}
     result["band_sizes"] = {"head": head, "torso": torso - head, "tail": len(ordered) - torso}
-    result["gained_vs_counting@10"] = dict(gained)
-    result["lost_vs_counting@10"] = dict(lost)
+    result["new_vs_counting@10"] = {b: dict(c) for b, c in new.items()}
+    result["lost_vs_conditional@10"] = dict(lost)
     result["examples"] = examples
     result["counting"] = json.loads((out / "counting.json").read_text())["recall"]
     result["pool"] = POOL

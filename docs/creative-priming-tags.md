@@ -92,9 +92,12 @@ group (AO3: the 200,000-group sample JEPA round 1 fit, so the counting row equal
 that round's; IFDB: the frozen `baseline-v2` fit) and reranks them by the log-likelihood
 of `" <tag>,"` after a plain tag list (`Archive of Our Own fanfiction tags: A, B,`),
 alone, minus the same tag's likelihood with no visible tags (`qwen-pmi`), or added to
-the log counting score. No chat template; no parameter is tuned. Every ranking goes
-through the frozen evaluator; the report adds hits per full-train frequency band and
-the ceiling (hidden tags anywhere in the pool of 50).
+the log counting score. No chat template; no parameter is tuned. A control,
+`count-pmi`, reranks the same pool by log counting score minus log full-train
+support: dividing out popularity with no LM. Every ranking goes through the frozen
+evaluator; the report adds hits per full-train frequency band, the ceiling (hidden
+tags anywhere in the pool of 50), and the hits an LM ranking finds that neither
+`conditional` nor `count-pmi` has in its top 10.
 
 ```sh
 PY=<checkout with the train extra>/.venv/bin/python   # torch + transformers
