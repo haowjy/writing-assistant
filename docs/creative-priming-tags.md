@@ -460,73 +460,75 @@ idea out of 80 targets sampled per band; none of the selected methods hit
 that one tail idea. The sample cannot establish comparative tail idea
 recall. The v2 audit also includes selected hit lists and visible contexts.
 
-## Round 3: ideas, tag names, and competing guesses
+## Corrected Track 2 comparison
 
-`CP/tracks/t2/review-v2/EXAMPLES.md` shows the visible and hidden tags and each
-available method's ten guesses. It separates the fixed-hash sample from works
-selected because a learned model recovered an idea the overall baseline missed.
+`CP/tracks/t2/review-v2/EXAMPLES.md` shows the visible and hidden tags and ten
+guesses per available method. It separates the fixed-hash sample from works
+selected because a learned method found an idea the overall baseline missed.
+Those examples explain the old run; they are not evidence for the revised
+protocol below.
 
-Round 3 uses the existing v2 train fold and frozen loop-dev masks. Keep
-`--matrix-root` explicit. Fit each arm on the corresponding v2 fit sample, then run the exact report.
-The tag-kind job is independent. GPU jobs go through
-`harness.queue.Queue` with owner `track="2"`; keep `HF_HUB_OFFLINE=1`.
+The corrected outputs go under `CP/tracks/t2/protocol-fix/`. Train groups
+still control the split and the hash sample, but every selected work now
+contributes its own uncapped basket. No franchise union invents co-occurrences
+between different works. The revised fold reserves one fifth of train groups
+by a fixed hash and masks up to 5,000 eligible validation groups. Both validation
+and loop-dev use full-train support to define the frequency bands. TV Tropes
+and IFDB are projected onto filtered read surfaces without rewriting `tags-v2`.
+The projection logs its exclusions, preserves parent work/group/split IDs, and
+uses the frozen evaluator again after removing the excluded tags. It is a
+conservative metadata filter, not a classifier of every remaining tag.
+
+A report gives exact recall and the fraction of the work-level ceiling
+recovered: `hits / sum(min(10, hidden targets on that work))`. The ceiling for
+a band assumes all ten guesses could go to that band, so the band ceilings
+are not additive. Candidate-specific ceilings for capped EASE, L³AE, and Qwen's
+proposal set are separate. A closed-vocabulary method cannot hit an unseen
+tag, so its seen-selected setting also maximizes overall validation recall.
+Use the hand-labelled sample only to describe idea hits; the machine labelers
+did not pass their blind checks.
 
 ```sh
 CP="$WA_DATA/creative-priming/v0"
-V2="$CP/tracks/t2/review-v2"
-R3="$CP/tracks/t2/round3"
+FIX="$CP/tracks/t2/protocol-fix"
 PKG=writing_assistant.priming.tags
-
-# AO3 uses 200000; TV Tropes uses 20000.
-source=ao3 cap=200000
-uv run --extra train python -m "$PKG.tag_kinds" "$source" \
-  --matrix-root "$CP/tags-v2" --out "$V2/kinds"
-for arm in control names guesses-2 guesses-4; do
-  uv run --extra train python -m "$PKG.review_round3" "$source" "$cap" "$arm" \
-    --matrix-root "$CP/tags-v2" --review "$V2" --out "$R3"
-done
-CUDA_VISIBLE_DEVICES= uv run --extra train python -m "$PKG.round3_report" "$source" "$cap" \
-  --matrix-root "$CP/tags-v2" --review "$V2" --out "$R3"
-uv run --extra train python -m "$PKG.round3_near" "$R3/$source/$cap/near-input.json" \
-  --out "$R3/$source/$cap/near"
+source=tvtropes cap=20000
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_review" \
+  baselines "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_l3ae" \
+  fit "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_l3ae" \
+  report "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
 ```
 
-`tag_kinds` uses tag names only. Qwen3-4B chooses a label by next-token score
-among six definitions; it does not see predictions, support counts, or work
-contexts. Use `--sample` to draw a stratified blind hand sample and `--gold` to
-check completed hand labels. TV Tropes media indexes, production notes and
-similar labels are not portable story ideas. The idea score counts hidden
-train-seen tags labelled as ideas, without filtering the guesses. TV Tropes's
-primary idea view weights targets by inverse square root of train support;
-AO3's primary view uses the middle band. Unseen targets are counted in
-overall recall, but not in the idea or frequency slices. The six-way labeler
-failed its blind idea check; do not use its vocabulary labels for a decision.
-Use `round3_report --ideas` only after an acceptable independent label check.
-Training checkpoints do not depend on the idea labels.
+[L³AE](https://arxiv.org/html/2508.13500v1) uses the same candidate cap as EASE.
+It uses Jina v5 small on tag names instead of the paper's product-text encoder.
+The semantic inverse uses a solve in the embedding dimension; the collaborative
+solve keeps total ridge strength fixed at the train-fold choice for EASE.
+The report compares with both the ordinary baselines and paired EASE with
+the same population post-scaling search, so an exponent alone is not credited
+as a gain from semantic distillation.
 
-The name arm learns a projection and per-tag correction to the cached,
-frozen Jina v5 small name embedding. It borrows the target-side text encoder
-idea from [CLIP](https://proceedings.mlr.press/v139/radford21a.html), not CLIP's symmetric loss. The many-guess arms use separate
-output heads; for each hidden tag only its highest-scoring head receives a
-positive pull. Negative tags penalize their highest score too, so training
-and ranking use the same maximum across heads. This borrows the winning
-prediction rule from [Competitive Flow Matching](https://arxiv.org/abs/2611.07055),
-not its image velocity model
-or guidance scheme. The control is a single query with no name embeddings.
+The revised Qwen scorer, `fair_qwen`, pools top candidates from the
+train-selected conditional, popularity, kNN, BM25 and EASE settings. Run
+`pool`, `score`, then `report` with `--split train` before doing the same on
+`--split loop-dev`. The search includes token-normalized scoring, a
+popularity adjustment, and a same-pool baseline. The candidate oracle says how
+many hidden tags a perfect reranker could get using that pool. Use owner
+`track="2"` for any GPU stage and keep `HF_HUB_OFFLINE=1`.
 
-`selection.json` names the settings picked separately for each target from
-the train-fold results. `loop-dev.json` scores those settings once on loop-dev.
-Old contrastive arms are limited to their saved checkpoints; the old Qwen arms
-use the original scored pools. `--previous-only` re-scores saved v2 arms
-without expecting Round 3 fits. `guess-heads.json` counts which heads won
-for hidden tags (including misses), which heads owned hits, and what each
-head guessed on the same works. Near-match labels come from Qwen3-4B, not
-Jina or a trained retrieval head; run `round3_near --gold PATH` once before
-grading to draw a blind sample, then again after completing the labels and
-running the judge to compare them. Near-match outcomes are per guess, not
-extra exact hits, and the judge shares a model family with the old Qwen arm. The 4B pilot missed
-too many related instances and mistook shared names for synonyms. The separate
-`--check-thinking --gold PATH` trial uses Qwen3-8B with thinking enabled on a
-fresh hand sample. It reports each class's precision and recall and their
-balanced accuracy across supported classes; an unparseable or cut-off answer
-is ungraded, not unrelated.
+After the linear comparison, `fair_review contrast-fit` can refit the
+existing contrastive architecture on work baskets. Its validation curve pairs
+each saved checkpoint with a log-support adjustment; `contrast-report`
+selects width, epoch and adjustment separately per target before scoring
+loop-dev. Do not reuse a v2 checkpoint as though it were fitted on the new
+validation partition. The separate tag-name and competing-query prototypes
+are paused; old-protocol CPU checkpoints in `round3/cpu-tvtropes` are not
+revised comparison results.
+
+`round3_near` makes a separate blind near-match audit. The weak 4B judge is
+not a decision metric. The `--check-thinking --gold PATH` trial uses Qwen3-8B
+with thinking enabled and a fresh hand sample biased toward plausible matches.
+It reports precision and recall by grade, and balanced accuracy across grades
+represented in the hand sample. Cut-off and unparseable answers are ungraded,
+not unrelated. None of these grades converts a retrieval miss to an exact hit.
