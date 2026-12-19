@@ -6,6 +6,11 @@ The vocabularies live under `DATA / "taxonomy"` and are read at run time: they a
 in that branch, so a branch with thousands of terms does not drown out one with ten. A source
 that is absent (tests, another machine) falls back to a few built-in paths.
 
+That is the old arm, pinned for creative-priming comparisons (`priming/old_sampler_snapshot.json`;
+change it only on purpose). The repaired arm (`arm=REPAIRED`) reads the same pools from the
+canonical registry `priming/registry.py` builds, with the absent facet files replaced through
+`REPAIRS`, and in strict mode raises `MissingSource` rather than fall back.
+
 `world_prime` primes a new world (`seed.py`); `draws` gives the taxonomy preview situation hints without
 replacement. Both depend only on the seed and the files on disk.
 
@@ -17,7 +22,9 @@ The standalone seeder can draw names from one culture or look them up with
 from __future__ import annotations
 
 import csv
+import json
 import math
+import os
 import random
 import re
 import unicodedata
@@ -33,8 +40,46 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from writing_assistant.episode.store import DATA
 
-ROOT = DATA / "taxonomy"
+# WA_TAXONOMY_ROOT points the old arm at a pinned copy of its inputs (`CP/old-sampler/`, written
+# by `priming.registry snapshot --write`), so later edits under `taxonomy/` cannot move it.
+# Read once at import: every reader below is cached.
+ROOT = Path(os.environ.get("WA_TAXONOMY_ROOT") or DATA / "taxonomy")
+# The repaired arm's one table, written by `priming/registry.py`.
+REGISTRY = DATA / "creative-priming" / "v0" / "registry" / "terms.jsonl"
 TermPath = tuple[str, ...]
+
+
+class Term(BaseModel):
+    """One registry row: a term in one source's tree."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    term_id: str  # "<source>:<the source's own id>", or a path hash where the source has none
+    source: str  # registry source key, e.g. "scholarly/thompson", "loc/lcgft_fiction_subtrees"
+    path: list[str]  # branch, ..., term: the source's own hierarchy, ending with `term`
+    term: str
+    gloss: str = ""
+    parent_ids: list[str] = Field(default_factory=list)  # the path's parent first; resolved ids only
+    licence: str
+    purpose: dict[str, bool]
+
+
+@dataclass(frozen=True)
+class Arm:
+    """Which vocabulary a draw reads. The old arm reads ROOT's files and falls back to built-in
+    paths; the repaired arm reads the registry, through `REPAIRS`. `strict` raises on a missing or
+    empty source instead of falling back (for the repaired arm: instead of the old arm's paths)."""
+
+    repaired: bool = False
+    strict: bool = False
+
+
+OLD = Arm()
+REPAIRED = Arm(repaired=True, strict=True)
+
+
+class MissingSource(LookupError):
+    pass
 
 
 def _first(cell: str | None) -> str:
@@ -258,6 +303,22 @@ _ROLL_POOLS = STORY_POOLS | {
     "conflict": CONFLICT,
 }
 _ANY_POOLS = (*WORLD_POOLS.items(), *STORY_POOLS.items())
+
+# AFS Ethnographic Thesaurus branches that describe practices, not peoples: the repaired culture
+# facet draws customs and periods from sourced trees instead of national labels.
+AFS_CULTURE = ("foodways", "ritual", "belief", "social dynamics", "migration and settlement",
+               "verbal arts and literature", "performance", "dance", "transmission", "work")
+# The repaired arm: the registry sources that stand in for an old source (absent files whose
+# fallbacks were the only terms). Any other source is read from the registry under its own key.
+REPAIRS: dict[str, _Pool] = {
+    "world/thompson_motif_index": (("scholarly/thompson", None),),
+    "world/myth_and_folklore": (("scholarly/atu", None), ("scholarly/thompson", ("A. Mythological motifs",))),
+    "world/cultures": (("scholarly/periodo", None), ("scholarly/afs", AFS_CULTURE)),
+    "world/fictional_traditions": (("editorial/fictional_traditions", None),),
+    "world/social_friction": (("editorial/social_friction", None),),
+    "plots/polti": (("editorial/polti", None),),
+    "story/tones": (("editorial/tones", None),),
+}
 # Name tables with a culture per name; the counted lists (US, England and Wales) add the common
 # modern names. A cast is drawn from the cultured tables unless `culture` names another.
 CULTURED = ("names/normalized/wikidata-given-names", "names/normalized/wikidata-family-names",
@@ -280,11 +341,36 @@ def discovered() -> dict[str, Source]:
 
 
 @cache
-def paths(key: str) -> tuple[TermPath, ...]:
-    """Sorted distinct paths of a source, or its fallback when the file is absent."""
+def registry() -> dict[str, tuple[TermPath, ...]]:
+    """The registry's sorted distinct paths by source; empty when it has not been built."""
+    if not REGISTRY.is_file():
+        return {}
+    out: dict[str, set[TermPath]] = defaultdict(set)
+    with REGISTRY.open(encoding="utf-8") as f:
+        for line in f:
+            term = Term.model_validate_json(line)
+            out[term.source].add(tuple(term.path))
+    return {k: tuple(sorted(v)) for k, v in out.items()}
+
+
+@cache
+def paths(key: str, arm: Arm = OLD) -> tuple[TermPath, ...]:
+    """Sorted distinct paths of a source, or its fallback when the file is absent.
+
+    The repaired arm reads `key` from the registry and, lenient, falls back to the old arm's
+    paths; a strict arm raises `MissingSource` wherever another would fall back.
+    """
+    if arm.repaired:
+        if found := registry().get(key, ()):
+            return found
+        if arm.strict:
+            raise MissingSource(f"{key}: no terms in {REGISTRY}")
+        return paths(key)
     source = SOURCES.get(key) or Source(f"{key}.csv")
     file = ROOT / source.path
     if not file.is_file():
+        if arm.strict:
+            raise MissingSource(f"{key}: {file} is absent")
         return tuple(sorted(set(source.fallback)))
     counts: Counter[TermPath] = Counter()
     with file.open(newline="", encoding="utf-8") as f:
@@ -300,27 +386,62 @@ def on_disk(key: str) -> bool:
 
 
 @cache
-def _branches(key: str, keep: tuple[str, ...] | None) -> dict[str, tuple[TermPath, ...]]:
+def _branches(key: str, keep: tuple[str, ...] | None, arm: Arm = OLD) -> dict[str, tuple[TermPath, ...]]:
     out: dict[str, list[TermPath]] = {}
-    for path in paths(key):
+    for path in paths(key, arm):
         if keep is None or path[0] in keep:
             out.setdefault(path[0], []).append(path)
+    if arm.strict and not out:
+        raise MissingSource(f"{key}: none of the branches {keep}")
     return {b: tuple(ps) for b, ps in out.items()}
 
 
-def terms(key: str, keep: tuple[str, ...] | None = None) -> tuple[str, ...]:
-    return tuple(sorted({p[-1] for ps in _branches(key, keep).values() for p in ps}))
+def entries(pool: _Pool, arm: Arm = OLD) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
+    """The (source, branches) a pool reads in an arm; the old arm reads the pool as written.
+
+    A lenient repaired arm keeps an old entry whose repair found nothing, and `paths` then
+    gives it the old arm's terms.
+    """
+    if not arm.repaired:
+        return pool
+    out = []
+    for key, keep in pool:
+        repaired = REPAIRS.get(key, ((key, keep),))
+        if arm.strict or any(_branches(*e, arm) for e in repaired):
+            out += repaired
+        else:
+            out.append((key, keep))
+    return tuple(out)
 
 
-def sample(rng: random.Random, pool: _Pool) -> dict:
+def preflight(arm: Arm) -> list[str]:
+    """Every source a facet would draw from that is missing or empty in `arm`, read strictly."""
+    strict = Arm(arm.repaired, strict=True)
+    problems = []
+    for pool in (*WORLD_POOLS.values(), *_ROLL_POOLS.values(), *((e[1:],) for e in DRAWN)):
+        for entry in entries(pool, strict):
+            try:
+                _branches(*entry, strict)
+            except MissingSource as e:
+                problems.append(str(e))
+    return sorted(set(problems))
+
+
+def terms(key: str, keep: tuple[str, ...] | None = None, arm: Arm = OLD) -> tuple[str, ...]:
+    """Every term a pool entry offers; in the repaired arm, from every source that repairs it."""
+    return tuple(sorted({p[-1] for e in entries(((key, keep),), arm)
+                         for ps in _branches(*e, arm).values() for p in ps}))
+
+
+def sample(rng: random.Random, pool: _Pool, arm: Arm = OLD) -> dict:
     """Source, then branch, then term: `{"term", "source", "path"}` (the path ends with the term)."""
-    key, keep = rng.choice([entry for entry in pool if _branches(*entry)])
-    branches = _branches(key, keep)
+    key, keep = rng.choice([entry for entry in entries(pool, arm) if _branches(*entry, arm)])
+    branches = _branches(key, keep, arm)
     path = rng.choice(branches[rng.choice(sorted(branches))])
     return {"term": path[-1], "source": key, "path": list(path)}
 
 
-def roll_inspiration(kind: str = "any", count: int = 3) -> dict:
+def roll_inspiration(kind: str = "any", count: int = 3, arm: Arm = OLD) -> dict:
     """Roll 1–6 optional ideas. Keep, drop, or remix them; they aren't canon.
 
     Kinds: any, culture, social_friction, motif (Thompson), polti (dramatic situations),
@@ -338,7 +459,7 @@ def roll_inspiration(kind: str = "any", count: int = 3) -> dict:
         if len(picked) >= count:
             break
         item_kind, pool = rng.choice(pool_items)
-        draw = sample(rng, pool)
+        draw = sample(rng, pool, arm)
         term = str(draw["term"])
         key = term.casefold()
         if key in seen:
@@ -523,7 +644,7 @@ class Work(BaseModel):
 
 def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] = (),
                 pre_existing: Work | None = None, culture: str | None = None, *,
-                draw_names: bool = True) -> dict:
+                draw_names: bool = True, arm: Arm = OLD) -> dict:
     """Draw up to six distinct hints, allowing several from the same facet.
 
     Modes keep their labels for callers. They draw from the same pools; even a grounded story
@@ -545,7 +666,7 @@ def world_prime(seed: int, mode: str = "original", inspirations: Sequence[Work] 
     # Redraw duplicate terms without turning this sparse sample into a scan of the sources.
     while len(facets) < count:
         facet = rng.choice(buckets)
-        item = sample(rng, pools[facet])
+        item = sample(rng, pools[facet], arm)
         term = item["term"].casefold()
         if term not in seen:
             seen.add(term)
@@ -587,8 +708,9 @@ DRAWN = (
 )
 
 
-def draws(kinds: Sequence[str], count: int, seed: int, *, attempts: int = 1) -> Iterator[tuple[str, str]]:
-    facets = [*FACETS, *((name, terms(key, keep)) for name, key, keep in DRAWN)]
+def draws(kinds: Sequence[str], count: int, seed: int, *, attempts: int = 1,
+          arm: Arm = OLD) -> Iterator[tuple[str, str]]:
+    facets = [*FACETS, *((name, terms(key, keep, arm)) for name, key, keep in DRAWN)]
     rng = random.Random(seed)
     # Sample product indices, not the Cartesian product (the on-disk lists can be large).
     space = math.prod(len(ts) for _, ts in facets)
