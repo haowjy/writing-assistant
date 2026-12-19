@@ -467,8 +467,8 @@ available method's ten guesses. It separates the fixed-hash sample from works
 selected because a learned model recovered an idea the overall baseline missed.
 
 Round 3 uses the existing v2 train fold and frozen loop-dev masks. Keep
-`--matrix-root` explicit. First label the train vocabulary, then fit each arm
-on the corresponding v2 fit sample, then run the report. GPU jobs go through
+`--matrix-root` explicit. Fit each arm on the corresponding v2 fit sample, then run the exact report.
+The tag-kind job is independent. GPU jobs go through
 `harness.queue.Queue` with owner `track="2"`; keep `HF_HUB_OFFLINE=1`.
 
 ```sh
@@ -499,7 +499,10 @@ similar labels are not portable story ideas. The idea score counts hidden
 train-seen tags labelled as ideas, without filtering the guesses. TV Tropes's
 primary idea view weights targets by inverse square root of train support;
 AO3's primary view uses the middle band. Unseen targets are counted in
-overall recall, but not in the idea or frequency slices.
+overall recall, but not in the idea or frequency slices. The six-way labeler
+failed its blind idea check; do not use its vocabulary labels for a decision.
+Use `round3_report --ideas` only after an acceptable independent label check.
+Training checkpoints do not depend on the idea labels.
 
 The name arm learns a projection and per-tag correction to the cached,
 frozen Jina v5 small name embedding. It borrows the target-side text encoder
@@ -521,4 +524,9 @@ head guessed on the same works. Near-match labels come from Qwen3-4B, not
 Jina or a trained retrieval head; run `round3_near --gold PATH` once before
 grading to draw a blind sample, then again after completing the labels and
 running the judge to compare them. Near-match outcomes are per guess, not
-extra exact hits, and the judge shares a model family with the old Qwen arm.
+extra exact hits, and the judge shares a model family with the old Qwen arm. The 4B pilot missed
+too many related instances and mistook shared names for synonyms. The separate
+`--check-thinking --gold PATH` trial uses Qwen3-8B with thinking enabled on a
+fresh hand sample. It reports each class's precision and recall and their
+balanced accuracy across supported classes; an unparseable or cut-off answer
+is ungraded, not unrelated.

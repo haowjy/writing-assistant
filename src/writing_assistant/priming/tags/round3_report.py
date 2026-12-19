@@ -16,7 +16,27 @@ from .review_baselines import Counts, FAMILIES
 from .review_contrast import DIMS, ranks
 from .review_examples import contrast, qwen_scores, read
 from .review_protocol import bands, loop_report, prepare, vocabulary
-from .review_round3 import ARMS, CHECKS, Model, metrics, predict
+from .review_round3 import ARMS, CHECKS, Model, predict
+
+
+def metrics(rows, ranks, support, kinds):
+    band = bands(support)
+    result = {name: [0, 0] for name in ("overall", "head", "torso", "tail", "unseen")}
+    if kinds is not None:
+        result.update({name: [0, 0] for name in ("idea/head", "idea/torso", "idea/tail", "idea/weighted")})
+    for r, rank in zip(rows, ranks, strict=True):
+        top = set(rank[:10])
+        for tag in r["masked"]:
+            b = band.get(tag, "unseen")
+            hit = tag in top
+            entries = [("overall", 1), (b, 1)]
+            if kinds is not None and b != "unseen" and kinds.get(tag) == "idea":
+                entries += [("idea/" + b, 1), ("idea/weighted", support[tag] ** -.5)]
+            for name, w in entries:
+                result[name][0] += hit * w
+                result[name][1] += w
+    return {name: {"hits": h, "targets": d, "recall": h / d if d else None}
+            for name, (h, d) in result.items()}
 
 
 def chose(scores, candidates):
@@ -52,12 +72,23 @@ def existing(source, cap, out, fit, val, review, validation_scores):
     return families, replay
 
 
-def report(source, cap, matrix_root, review, root, previous_only):
+def load_arm(out, choice):
+    arm, _, epoch = choice.partition("/")
+    use_names, k = ARMS[arm]
+    n = read(out / arm / "recipe.json")["n"]
+    names = torch.from_numpy(np.load(out / "names-vectors/vectors.npy")) if use_names else None
+    model = Model(n, k, names)
+    model.load_state_dict(torch.load(out / arm / f"epoch-{epoch}.pt", map_location="cpu", weights_only=True))
+    return model.eval(), n, k
+
+
+
+def report(source, cap, matrix_root, review, root, arms, ideas):
     matrix, old, fit, val = prepare(source, cap, matrix_root=matrix_root, run_dir=review)
     ids, _, support = fit
     full = vocabulary(matrix)
-    kind = read(review / "kinds" / source / "labels.json")
-    if set(full) != set(kind):
+    kind = read(review / "kinds" / source / "labels.json") if ideas else None
+    if kind is not None and set(full) != set(kind):
         raise ValueError("label and matrix vocabularies differ")
     train_score = partial(metrics, support=dict(zip(ids.tolist(), support.tolist(), strict=True)), kinds=kind)
     loop_score = partial(metrics, support={t: v["train_support"] for t, v in full.items()}, kinds=kind)
@@ -67,14 +98,15 @@ def report(source, cap, matrix_root, review, root, previous_only):
     families, replay = existing(source, cap, old, fit, val, review, valid)
     scores = {k: train_score(val, v) for k, v in valid.items()}
     del valid
-    if not previous_only:
-        for arm in ARMS:
-            history = read(out / arm / "validation.json")
-            if set(map(int, history)) != set(CHECKS):
-                raise ValueError(f"incomplete fit: {arm}")
-            families[arm] = [f"{arm}/{e}" for e in CHECKS]
-            scores.update({f"{arm}/{e}": history[str(e)] for e in CHECKS})
-        families["many guesses"] = families["guesses-2"] + families["guesses-4"]
+    for arm in arms:
+        families[arm] = [f"{arm}/{e}" for e in CHECKS]
+        for name in families[arm]:
+            model, n, _ = load_arm(out, name)
+            rank, _ = predict(model, ids[:n], val)
+            scores[name] = train_score(val, rank)
+    guesses = [name for arm in arms if arm.startswith("guesses-") for name in families[arm]]
+    if guesses:
+        families["many guesses"] = guesses
     selected = {family: chose(scores, names) for family, names in families.items()}
     write_json(out / "selection.json", selected)
     write_json(out / "validation-metrics.json", scores)
@@ -83,15 +115,10 @@ def report(source, cap, matrix_root, review, root, previous_only):
     ranked = replay(rows, choices)
     head_info = {}
     for choice in choices:
-        arm, _, epoch = choice.partition("/")
-        if arm not in ARMS:
+        if choice.partition("/")[0] not in ARMS:
             continue
-        use_names, k = ARMS[arm]
-        n = read(out / arm / "recipe.json")["n"]
-        names = torch.from_numpy(np.load(out / "names-vectors/vectors.npy")) if use_names else None
-        model = Model(n, k, names)
-        model.load_state_dict(torch.load(out / arm / f"epoch-{epoch}.pt", map_location="cpu", weights_only=True))
-        ranked[choice], heads = predict(model.eval(), ids[:n], rows, detail=k > 1)
+        model, n, k = load_arm(out, choice)
+        ranked[choice], heads = predict(model, ids[:n], rows, detail=k > 1)
         if heads:
             head_info[choice] = heads
     frozen = loop_report(matrix, rows, ranked)
@@ -123,7 +150,8 @@ def report(source, cap, matrix_root, review, root, previous_only):
             tags, winner, hits, top = Counter(), Counter(), Counter(), {}
             for i, h in enumerate(heads):
                 for tag, head in h["target_heads"].items():
-                    tags[(head, kind[tag])] += 1
+                    if kind is not None:
+                        tags[(head, kind[tag])] += 1
                     winner[head] += 1
                 for t, head in zip(ranked[choice][i][:10], h["rank_heads"][:10], strict=True):
                     hits[head] += t in rows[i]["masked"]
@@ -145,9 +173,9 @@ def report(source, cap, matrix_root, review, root, previous_only):
 
 def describe(out, source, cap, rows, results, ranked, labels, full, kind):
     cohort = bands({t: v["train_support"] for t, v in full.items()})
-    primary = "idea/weighted" if source == "tvtropes" else "idea/torso"
+    primary = ("idea/weighted" if source == "tvtropes" else "idea/torso") if kind is not None else "overall"
     sections = {
-        primary: "Story ideas beyond popularity",
+        **({primary: "Story ideas beyond popularity"} if kind is not None else {}),
         "overall": "All hidden tags",
         "head": "Most common tags",
         "torso": "Middle-frequency tags",
@@ -162,8 +190,9 @@ def describe(out, source, cap, rows, results, ranked, labels, full, kind):
         "not the strongest in hindsight on loop-dev. Exact match is not a usefulness rating.",
         "Support sets the bands: the most frequent 1% of train tags, the rest of the highest 10%, "
         "and all remaining train-seen tags. An unseen target counts toward overall, not the bands.",
-        "An idea score counts only hidden tags labelled ideas. The list of guesses is unchanged, "
-        "so a meta guess can still crowd an idea off the list.", "",
+        ("An idea score counts only hidden tags labelled ideas. The list of guesses is unchanged, "
+         "so a meta guess can still crowd an idea off the list." if kind is not None else
+         "This run reports exact recall only, not a score for story ideas."), "",
     ]
     for target, heading in sections.items():
         text.extend([f"## {heading}", ""])
@@ -204,7 +233,7 @@ def describe(out, source, cap, rows, results, ranked, labels, full, kind):
             left, right = (base, name) if reverse else (name, base)
             for i, row in enumerate(rows):
                 l, r = ranked[left][i][:10], ranked[right][i][:10]
-                found = next((t for t in row["masked"] if kind.get(t) == "idea"
+                found = next((t for t in row["masked"] if (kind is None or kind.get(t) == "idea")
                               and t in l and t not in r
                               and (primary != "idea/torso" or cohort.get(t) == "torso")), None)
                 if found:
@@ -231,9 +260,11 @@ def main():
     p.add_argument("--review", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--previous-only", action="store_true")
+    p.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    p.add_argument("--ideas", action="store_true", help="include the idea slice after validating the labeler")
     a = p.parse_args()
     torch.set_num_threads(2)
-    report(a.source, a.cap, a.matrix_root, a.review, a.out, a.previous_only)
+    report(a.source, a.cap, a.matrix_root, a.review, a.out, [] if a.previous_only else a.arms, a.ideas)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,8 @@ from ..harness.scorers import JinaEmbedder, MODELS
 from .baseline import MIN_COUNT
 from .jepa import SOURCES, _mask, _pin
 from .jepa_contrast import BATCH, NEGATIVES, ContrastiveSet
-from .matrix import file_stamp, log, write_json
-from .review_examples import read
-from .review_protocol import bands, prepare, vocabulary
+from .matrix import file_stamp, log
+from .review_protocol import prepare, vocabulary
 
 ARMS = {"control": (False, 1), "names": (True, 1), "guesses-2": (False, 2), "guesses-4": (False, 4)}
 DIM, SEED, EPOCHS = 64, 17, 40
@@ -44,14 +43,14 @@ class Model(ContrastiveSet):
         return vec, bias
 
 
-def name_vectors(terms, out):
+def name_vectors(terms, out, device):
     path = out / "vectors.npy"
     out.mkdir(exist_ok=True)
     _pin(out / "config.json", {"revision": MODELS["jina-v5-small"].revision,
-                              "task": "text-matching", "max_length": 128,
+                              "task": "text-matching", "max_length": 128, "device": device,
                               "terms_hash": sha256("\0".join(terms))})
     if not path.exists():
-        embed = JinaEmbedder(device="cuda", batch=128, max_length=128)
+        embed = JinaEmbedder(device=device, batch=128, max_length=128)
         values = []
         for i in range(0, len(terms), 2048):
             shard = out / f"{i:07d}.npy"
@@ -112,25 +111,6 @@ def predict(model, ids, rows, *, detail=False):
     return ranks, ownership
 
 
-def metrics(rows, ranks, support, kinds):
-    band = bands(support)
-    result = {name: [0, 0] for name in ("overall", "head", "torso", "tail", "unseen",
-                                        "idea/head", "idea/torso", "idea/tail", "idea/weighted")}
-    for r, rank in zip(rows, ranks, strict=True):
-        top = set(rank[:10])
-        for tag in r["masked"]:
-            b = band.get(tag, "unseen")
-            hit = tag in top
-            entries = [("overall", 1), (b, 1)]
-            if b != "unseen" and kinds.get(tag) == "idea":
-                entries += [("idea/" + b, 1), ("idea/weighted", support[tag] ** -.5)]
-            for name, w in entries:
-                result[name][0] += hit * w
-                result[name][1] += w
-    return {name: {"hits": h, "targets": d, "recall": h / d if d else None}
-            for name, (h, d) in result.items()}
-
-
 def train(works, support, model, out, check, device):
     embeddings = [model.tags.weight, model.targets.weight]
     sparse = torch.optim.SparseAdam(embeddings, lr=.03)
@@ -187,39 +167,30 @@ def train(works, support, model, out, check, device):
 
 
 def fit(source, cap, arm, matrix_root, review, out_root, device):
-    matrix, _, (ids, baskets, support), val = prepare(source, cap, matrix_root=matrix_root, run_dir=review)
+    matrix, _, (ids, baskets, support), _ = prepare(source, cap, matrix_root=matrix_root, run_dir=review)
     out = out_root / source / str(cap)
     out.mkdir(parents=True, exist_ok=True)
     with (out / "fit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return fit_arm(matrix, out, ids, baskets, support, val, arm, review / "kinds" / source / "labels.json", device)
+        return fit_arm(matrix, out, ids, baskets, support, arm, device)
 
 
-def fit_arm(matrix, out, ids, baskets, support, val, arm, kind_path, device):
+def fit_arm(matrix, out, ids, baskets, support, arm, device):
     use_names, k = ARMS[arm]
     n = int(np.count_nonzero(support >= MIN_COUNT))
     vocab = vocabulary(matrix)
     arm_dir = out / arm
     arm_dir.mkdir(exist_ok=True)
     _pin(arm_dir / "recipe.json", {"n": n, "q": k, "dim": DIM, "seed": SEED, "device": device,
-                                   "epochs": EPOCHS, "source": file_stamp(Path(__file__))["sha256"],
-                                   "kinds": file_stamp(kind_path)["sha256"]})
-    names = name_vectors([vocab[t]["term"] for t in ids[:n]], out / "names-vectors") if use_names else None
+                                   "epochs": EPOCHS, "source": file_stamp(Path(__file__))["sha256"]})
+    names = name_vectors([vocab[t]["term"] for t in ids[:n]], out / "names-vectors", device) if use_names else None
     torch.manual_seed(SEED)
     model = Model(n, k, names).to(device)
-    kinds = read(kind_path)
-    train_support = dict(zip(ids.tolist(), support.tolist(), strict=True))
-    history_path = arm_dir / "validation.json"
-    history = read(history_path) if history_path.exists() else {}
 
     def check(epoch, current):
-        key = str(epoch)
-        if epoch not in CHECKS or key in history:
-            return
-        rank, _ = predict(current, ids[:n], val)
-        history[key] = metrics(val, rank, train_support, kinds)
-        save(arm_dir / f"epoch-{epoch}.pt", current.state_dict())
-        write_json(history_path, history)
+        path = arm_dir / f"epoch-{epoch}.pt"
+        if epoch in CHECKS and not path.exists():
+            save(path, current.state_dict())
 
     kept = np.where(baskets <= n, baskets, 0)
     kept = kept[np.count_nonzero(kept, axis=1) >= 2]
