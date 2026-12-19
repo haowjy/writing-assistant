@@ -74,8 +74,8 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "the local 8B replaces the paper's 70B primer judge if it agrees with the 70B and the human cases", 1.0,
         runs_on="3090 + Mac mini"),
     Preflight(
-        "av-ceiling-floor", "base", "PG-19 role locks: seen-author reward-reference vs audit-reference books; "
-        "cross-author pairs", ("luar-mud", "styledistance"),
+        "av-ceiling-floor", "base", "loop surface, PG-19 roles: seen-author reward-reference (train/reward-ref) vs "
+        "loop-reference books (loop-dev); cross-author pairs", ("luar-mud", "styledistance"),
         "same-author (human ceiling) and cross-author (floor) similarity distributions",
         "AV similarity is calibrated between floor and ceiling before AV-GRPO uses it", 0.5),
     Preflight(

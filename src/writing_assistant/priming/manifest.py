@@ -60,12 +60,18 @@ from writing_assistant.priming.sources import (
     FICTION_RULE, PRIORITY, Item, bench_tasks, importer, infinite_chats, noveltybench, pg19, writingprompts,
 )
 
-NAME = "m5"
+NAME = "m6"
 # Strictest (most protected) (split, subrole) wins when a merged component spans multiple parent
 # assignments; rows from looser parent assignments are dropped so no row ever moves.
 SPLIT_PRIORITY: dict[str, int] = {"test": 0, "audit-dev": 1, "loop-dev": 2, "train": 3}
-SUBROLE_PRIORITY: dict[str, int] = {"": 0, "label-holdout": 1, "cal-check": 2, "cal-fit": 3, "fit": 4}
+SUBROLE_PRIORITY: dict[str, int] = {"": 0, "label-holdout": 1, "cal-check": 2, "reward-ref": 3, "cal-fit": 4, "fit": 5}
 PARENT_CONFLICT_RULE = "strictest_split_drops_looser"
+# Sources whose own (split, subrole) replaces the parent's in one named build, with why that is
+# safe. Applies to that manifest only: the next build inherits the result like any other.
+REASSIGN: dict[str, dict[str, str]] = {
+    "m6": {"pg19": "PG-19 roles gain a reward-ref subrole and loop-dev books; no PG-19 book was "
+                   "trained on, rewarded against or scored through m5"},
+}
 _MANIFEST_NAME = re.compile(r"m(\d+)")
 SOURCES: dict[str, Callable[[Path], tuple[Receipt, list[Item]]]] = {
     "infinite-chats": infinite_chats.load,
@@ -221,10 +227,14 @@ def _largest_remainder(sizes: dict[tuple, int], total: int) -> dict[tuple, int]:
     return out
 
 
-def assign(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None = None) -> Assignment:
+def assign(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None = None,
+           reassign: Mapping[str, str] | None = None) -> Assignment:
     """Groups, splits and subroles for imported items, given the near-duplicate edges between
     their normalized texts (keyed by norm_sha256) and an optional parent manifest whose splits
-    are preserved."""
+    are preserved, except for textless rows of a source in `reassign` (source -> reason), which
+    take their source's assignment and are counted in the report."""
+    reassign = reassign or {}
+    reassigned: Counter[str] = Counter()
     ids = Counter(i.row_id for i in items)
     if dupes := [k for k, n in ids.items() if n > 1]:
         raise ValueError(f"duplicate row ids: {dupes[:5]}")
@@ -353,7 +363,9 @@ def assign(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None 
         if it.text is None:
             if parent is not None and (pa := parent.row_assignment(it) or parent.group_assignment(it)) is not None:
                 p_split, p_subrole, p_gid = pa
-                if (it.split, it.subrole) != (p_split, p_subrole):
+                if (it.split, it.subrole) != (p_split, p_subrole) and it.source in reassign:
+                    reassigned[f"{it.source}:{_split_label(p_split, p_subrole)}->{_split_label(it.split, it.subrole)}"] += 1
+                elif (it.split, it.subrole) != (p_split, p_subrole):
                     dropped.append({
                         "row_id": it.row_id,
                         "group_id": p_gid,
@@ -370,9 +382,10 @@ def assign(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None 
     rows.sort(key=lambda r: r.row_id)
     dropped.sort(key=lambda d: d["row_id"])
     overlap = _overlap(texts, edges, members, cc)
-    return Assignment(rows, dropped, overlap,
-                      _report(items, rows, dropped, edges, overlap, members, len(norm_of),
-                              parent=parent, inherited_groups=len(inherited_gids), new_groups=len(kept) - len(inherited_gids)))
+    report = _report(items, rows, dropped, edges, overlap, members, len(norm_of),
+                     parent=parent, inherited_groups=len(inherited_gids), new_groups=len(kept) - len(inherited_gids))
+    report["lineage"]["reassigned"] = {"reasons": dict(reassign), "rows": dict(sorted(reassigned.items()))}
+    return Assignment(rows, dropped, overlap, report)
 
 
 def _overlap(texts: list[Item], edges: list[Edge], members: dict, cc: Components) -> list[dict]:
@@ -514,15 +527,15 @@ def _merge_edges(base: list[Edge], extra: Iterable[Edge]) -> list[Edge]:
     return sorted(by_pair.values())
 
 
-def assign_verified(items: list[Item], edges: list[Edge], *,
-                    parent: ParentSplits | None = None, max_passes: int = 5) -> tuple[Assignment, list[Edge]]:
+def assign_verified(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None = None,
+                    reassign: Mapping[str, str] | None = None, max_passes: int = 5) -> tuple[Assignment, list[Edge]]:
     """Run `assign` and verify every held-out prompt against train with an exact inverted index
     (no LSH blind spot), re-assigning if any new near-duplicate or WildChat template edge is found."""
     wc_keys = _wildchat_keys(items)
     cur_edges = list(edges)
     added = 0
     for passes in range(1, max_passes + 1):
-        a = assign(items, cur_edges, parent=parent)
+        a = assign(items, cur_edges, parent=parent, reassign=reassign)
         heldout = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split != "train" and "text" in r.meta}
         train = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split == "train" and "text" in r.meta}
         found = exact_heldout_edges(heldout, train, wildchat_keys=wc_keys)
@@ -594,7 +607,7 @@ def build(name: str = NAME, root: Path = CP, *, parent: str | None = "latest", i
         receipts[src], got = _stage_source(stage, src, load, root)
         items += got
     edges = _stage_edges(stage, items)
-    a, edges = assign_verified(items, edges, parent=parent_splits)
+    a, edges = assign_verified(items, edges, parent=parent_splits, reassign=REASSIGN.get(name))
     if out.exists():
         shutil.rmtree(out)
     _write(out / "rows.jsonl", (r.model_dump_json() for r in a.rows))

@@ -48,13 +48,24 @@ never overwritten.
 - **Merge conflict rule (`strictest_split_drops_looser`):** If a dedup or grouping change
   merges groups with differing parent `(split, subrole)` assignments, the merged component takes
   the strictest parent assignment (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` >
-  `train/cal-check` > `train/cal-fit` > `train/fit`) and every differing parent member is dropped
+  `train/cal-check` > `train/reward-ref` > `train/cal-fit` > `train/fit`) and every differing parent member is dropped
   as `parent_conflict:<looser><stricter>` regardless of its claim (recorded in `dropped.jsonl`,
   `report.json["lineage"]["parent_conflict_dropped"]`, and `report.json["dropped"]`). No row
   ever moves between splits or train subroles in either direction.
 - **Textless rows (PG-19, bench-1a):** If a textless row's source `(split, subrole)` disagrees
   with its parent assignment, it is dropped as `parent_conflict:<parent>!=<source>` rather than
-  silently overridden.
+  silently overridden, unless `manifest.REASSIGN` names that source for the manifest being built,
+  with the reason the move is safe: then the row takes its source's assignment and is counted in
+  `report.json["lineage"]["reassigned"]`. The entry applies to that one build.
+- **m6 (parent m5): PG-19 roles.** In m5 the conditioning and reward-reference books shared
+  `train/fit`, so the lineage check could not keep a book a model fits on out of what its reward
+  compares against, and PG-19 had no loop-dev book. m6 gives each seen author a reward-reference
+  in `train/reward-ref`, a loop-reference and a loop-target in `loop-dev`, and keeps the rest of
+  its conditioning books in `train/fit`. Only train books move (8 reward-reference rows change
+  subrole; 8 conditioning rows move to loop-dev, one loop-reference and one loop-target work per
+  seen author); nothing leaves audit-dev or enters train. Safe because no PG-19 book had been
+  trained on, rewarded against or scored: every training run under `CP/jobs/` used scratch data
+  in `/tmp` and no export receipt existed (checked 2026-12-19).
 - **Disappeared parent rows:** Parent rows absent from the current build's inputs are counted by
   split in `report.json["lineage"]["missing_parent_rows_by_split"]` (and total in
   `missing_parent_rows`).

@@ -85,10 +85,10 @@ def test_export_refuses_a_forbidden_ancestor_anywhere_in_the_lineage(target, anc
 
 def test_an_author_under_an_alias_is_kept_out_of_every_fit():
     panel = {
-        "dickens": ("seen", r"\bdickens\b|\bboz\b", {f"w{i}": [str(i)] for i in range(1, 5)}),
+        "dickens": ("seen", r"\bdickens\b|\bboz\b", {f"w{i}": [str(i)] for i in range(1, 7)}),
         "eliot": ("unseen", r"\beliot\b|\bmary ann(e)? evans\b", {f"v{i}": [str(10 + i)] for i in range(1, 5)}),
     }
-    meta = [{"id": str(i), "title": f"Novel {i} by Charles Dickens"} for i in range(1, 5)]
+    meta = [{"id": str(i), "title": f"Novel {i} by Charles Dickens"} for i in range(1, 7)]
     meta += [{"id": str(10 + i), "title": f"Book {i} by George Eliot"} for i in range(1, 5)]
     meta += [{"id": "90", "title": "Scenes of Clerical Life by Mary Ann Evans"},
              {"id": "91", "title": "Sketches by Boz"},
@@ -101,6 +101,10 @@ def test_an_author_under_an_alias_is_kept_out_of_every_fit():
     assert {by_id[i]["split"] for i in ("90", "91", "92", "93", "94")} == {"audit-dev"}
     assert all(r["split"] == "audit-dev" for r in records if "eliot" in r["author"])
     assert "99" not in by_id
+    # The book a reward compares against is never one a model fits on, and Track 10 has loop-dev books.
+    roles = {(r["split"], r["subrole"]) for r in records if r["author"] == "dickens"}
+    assert {("train", "fit"), ("train", "reward-ref"), ("loop-dev", "")} <= roles
+    assert not manifest.allowed_ancestor(("train", "fit"), ("train", "reward-ref"))
 
 
 def test_same_world_sibling_tasks_share_a_split():
@@ -244,6 +248,10 @@ def test_parent_inheritance_preserves_splits_subroles_and_drops_conflicts():
     assert len(f.dropped) == 1 and f.dropped[0]["row_id"] == "pg19:999"
     assert f.dropped[0]["reason"] == "parent_conflict:train/fit!=audit-dev"
     assert f.report["lineage"]["parent_conflict_dropped"] == 1
+    # ... unless the build names the source as reassigned (m6's PG-19 roles): then it moves, and is counted.
+    f2 = manifest.assign([pg_f], [], parent=p_f, reassign={"pg19": "why"})
+    assert [(r.split, r.group_id) for r in f2.rows] == [("audit-dev", "pg19:gaskell:ruth")]
+    assert f2.report["lineage"]["reassigned"]["rows"] == {"pg19:train/fit->audit-dev": 1}
 
     # Subrole merge: parent train/fit merged with parent train/label-holdout -> label-holdout wins, fit drops.
     fit_id = next(f"f{k}" for k in range(1000)

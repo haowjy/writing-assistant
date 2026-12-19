@@ -18,9 +18,11 @@ and source importers (`sources/`). Harness and trainer notes live in
 - `manifest.assign()` treats parent `(split, subrole)` assignments as the primary input before
   claim priority. When dedup or grouping merges differing parent assignments,
   `strictest_split_drops_looser` (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` >
-  `train/cal-check` > `train/cal-fit` > `train/fit`) keeps the strictest assignment and drops
+  `train/cal-check` > `train/reward-ref` > `train/cal-fit` > `train/fit`) keeps the strictest assignment and drops
   differing parent members (and any new member stricter than the inherited split, or any textless
-  row whose source split/subrole disagrees with its parent) as `parent_conflict`. Disappeared
+  row whose source split/subrole disagrees with its parent) as `parent_conflict`. The one way to
+  move a textless source's rows is a `manifest.REASSIGN` entry for the manifest being built,
+  with the reason it is safe (m6 moved PG-19 roles; `docs/creative-priming-manifest.md`). Disappeared
   parent rows are counted by split in `report.json["lineage"]["missing_parent_rows_by_split"]`.
 - `wa-bench cp-manifest check --name <N>` reads `"parent"` from `<N>/MANIFEST.json` and
   rebuilds beside `<N>` with that exact parent (not `latest`, which would otherwise resolve to

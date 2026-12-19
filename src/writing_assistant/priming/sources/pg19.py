@@ -1,9 +1,12 @@
 """PG-19 author and book roles for Track 10 (data plan, "Split and lineage contract" 6).
 
 Roles go to whole works (every edition listed with a work shares its group), before any
-passage is cut. Seen authors: one reward-reference and the conditioning books are train/fit;
-one audit-reference and one audit-target are audit-dev. Unseen authors are audit-dev
-entirely (an exemplar, an audit-reference, audit-targets), so no fit sees them. Every other
+passage is cut. Seen authors: the conditioning books are train/fit; one reward-reference is
+train/reward-ref, so a lineage check keeps what a model fits on out of what its reward compares
+against; one loop-reference and one loop-target are loop-dev, for Track 10 to iterate on
+without touching audit books; one audit-reference and one audit-target are audit-dev. Unseen
+authors are audit-dev entirely (an exemplar, an audit-reference, audit-targets), so no fit or
+loop sees them. Every other
 PG-19 book whose title matches a panel author's alias pattern (pen names, coauthors,
 misspellings, titles without `" by "`; matching is deliberately loose) is `locked` in audit-dev: no fit or reward
 may use it, which also covers anthologies and collections that repeat a panel work.
@@ -49,9 +52,13 @@ PANEL: dict[str, tuple[str, str, dict[str, list[str]]]] = {
         "treasure-island": ["120"], "kidnapped": ["421", "56562"], "the-black-arrow": ["848", "32954"],
         "jekyll-and-hyde": ["43", "42"]}),
 }
-MIN_WORKS = 4
-SEEN_ROLES = ("reward-reference", "audit-reference", "audit-target")  # the rest: conditioning
+# Works in rank order take these roles; the first three kept their books when the loop roles
+# were added (manifest m6).
+SEEN_ROLES = ("reward-reference", "audit-reference", "audit-target", "loop-reference", "loop-target")  # rest: conditioning
 UNSEEN_ROLES = ("exemplar", "audit-reference")  # the rest: audit-target
+MIN_WORKS = {"seen": len(SEEN_ROLES) + 1, "unseen": len(UNSEEN_ROLES) + 1}
+ROLE_SPLIT = {"conditioning": ("train", "fit"), "reward-reference": ("train", "reward-ref"),
+              "loop-reference": ("loop-dev", ""), "loop-target": ("loop-dev", "")}  # the rest: audit-dev
 
 
 def author_line(title_by_author: str) -> str:
@@ -65,20 +72,20 @@ def allocate(metadata: list[dict], panel=PANEL) -> tuple[list[dict], dict[str, i
     out, counts, placed = [], {"input": len(metadata)}, set()
     for author, (which, pattern, works) in panel.items():
         alias = re.compile(pattern)
-        if len(works) < MIN_WORKS:
-            raise ValueError(f"{author}: {len(works)} works, need {MIN_WORKS}")
+        if len(works) < MIN_WORKS[which]:
+            raise ValueError(f"{author}: {len(works)} works, need {MIN_WORKS[which]}")
         order = sorted(works, key=lambda w: rank(f"pg19:{author}:{w}"))
         fixed = SEEN_ROLES if which == "seen" else UNSEEN_ROLES
         rest = "conditioning" if which == "seen" else "audit-target"
         for i, work in enumerate(order):
             role = fixed[i] if i < len(fixed) else rest
-            split = "train" if role in ("conditioning", "reward-reference") else "audit-dev"
+            split, subrole = ROLE_SPLIT.get(role, ("audit-dev", ""))
             for pg in works[work]:
                 m = by_id.get(pg)
                 if m is None or not alias.search(author_line(m["title"])):
                     raise ValueError(f"{author}/{work}: PG {pg} missing or not by {author}: {m}")
                 out.append({"pg_id": pg, "author": author, "panel": which, "work": work, "role": role,
-                            "split": split, "subrole": "fit" if split == "train" else "", "title": m["title"]})
+                            "split": split, "subrole": subrole, "title": m["title"]})
                 placed.add(pg)
             counts[f"works:{which}"] = counts.get(f"works:{which}", 0) + 1
     for m in metadata:
