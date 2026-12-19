@@ -14,7 +14,7 @@ import sys
 import numpy as np
 
 from writing_assistant.priming import manifest
-from writing_assistant.priming.contract import CP, DATA, sha256
+from writing_assistant.priming.contract import CP, DATA, cache_key, norm_sha256, sha256
 from writing_assistant.priming.harness.calibrations import VS_TEMPLATE, VS_TEMPLATE_ID, _free_cuda
 from writing_assistant.priming.harness.evaluate import select
 from writing_assistant.priming.harness.generate import RESPONSE_TEMPLATE, RESPONSE_TEMPLATE_ID, Generator, Input
@@ -27,6 +27,15 @@ from writing_assistant.priming.harness.style import WqrmScorer
 
 DRAWS = ("ease", "uniform", "cross")
 ARMS = ("direct", "vs", *DRAWS)
+REQUIRED = ("use0", "use1", "use2-uniform", "use3", "use2-ease", "use2-cross")
+REQUIRED_TEMPLATE = """Write the story requested below. Build every listed idea into the plot: each idea must affect what happens, not just be mentioned. Do not discuss the instructions.
+
+Prompt:
+{original_prompt}
+
+Ideas:
+{ideas}"""
+REQUIRED_TEMPLATE_ID = f"draws-required@{sha256(REQUIRED_TEMPLATE)[:12]}"
 K = 16
 GUIDANCE = "Incorporate or adapt these concrete story ideas if they fit:\n"
 TV = CP / "tracks/t2/protocol-fix/tvtropes/20000"
@@ -38,7 +47,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def make_plan():
+def make_plan(*, required=False):
     rows = manifest.read("loop", splits=["loop-dev"])
     panel = select(rows, source=("writingprompts", "noveltybench"), split="loop-dev", count=60, stratify="fiction")
     prompts = [p for p in panel if p.row.meta.get("fiction")]
@@ -101,41 +110,67 @@ def make_plan():
             scores = precision[seed, eligible] / denominator + prior
             scores[eligible.index(seed)] = -np.inf
             related = eligible[int(scores.argmax())]
-            for arm, other in zip(DRAWS, (related, uniform, distant)):
-                samples[arm].append([
+            chosen = dict(zip(DRAWS, ((seed, related), (seed, uniform), (seed, distant))))
+            if required:
+                third = rng.choice([i for i in eligible if i not in (seed, uniform)])
+                chosen.update(zip(REQUIRED, ((), (seed,), chosen["uniform"], (seed, uniform, third),
+                                             chosen["ease"], chosen["cross"])))
+            for arm, draws in chosen.items():
+                samples.setdefault(arm, []).append([
                     {"tag": str(ids[i]), "term": labels[ids[i]]["term"], "registry": registry[terms[i]]}
-                    for i in (seed, other)
+                    for i in draws
                 ])
         plan[p.row.row_id] = samples
     return prompts, {"selection": selection, "eligible": len(eligible), "draws": plan}
 
 
-async def generate(out, prompts, plan):
+def writer_calls(recipe, prompts, plan, arm):
+    if arm in ("refs", "direct", "vs"):
+        if arm == "vs":
+            recipe = recipe.model_copy(update={"primer": "vs:untrained", "template": VS_TEMPLATE_ID})
+            prompts = [Input(p.row, VS_TEMPLATE.format(original_prompt=p.text)) for p in prompts]
+        offset = K if arm == "direct" else 0
+        return recipe, "1" if arm == "vs" else "refs", [(p, s + offset) for p in prompts for s in range(K)]
+    required = arm in REQUIRED
+    recipe = recipe.model_copy(update={
+        "primer": f"draws:{arm}", "template": REQUIRED_TEMPLATE_ID if required else RESPONSE_TEMPLATE_ID,
+    })
+    calls = []
+    for p in prompts:
+        for s, ideas in enumerate(plan[p.row.row_id][arm]):
+            labels = "\n".join("- " + idea["term"] for idea in ideas)
+            if required:
+                prompt = REQUIRED_TEMPLATE.format(original_prompt=p.text, ideas=labels or "(None)")
+            else:
+                prompt = RESPONSE_TEMPLATE.format(original_prompt=p.text, creative_prep=GUIDANCE + labels)
+            calls.append((Input(p.row, prompt, meta={"arm": arm, "ideas": ideas}), s))
+    return recipe, "1", calls
+
+
+def cells(flat):
+    return [flat[i:i + K] for i in range(0, len(flat), K)]
+
+
+async def generate(out, prompts, plan, *, reuse=False):
     from writing_assistant.llm.client import LLMClient
 
     endpoint = "cp-qwen3-8b"
     client = LLMClient(MODELS_TOML)
-    gen = Generator(client, endpoint, Records("loop"), seed=0)
+    records = Records("loop")
+    gen = Generator(client, endpoint, records, seed=0)
     recipe = stock(client.endpoints[endpoint])
+    old = ("refs", *ARMS)
+    groups = {}
     try:
+        if reuse:
+            for arm in old:
+                writer, track, calls = writer_calls(recipe, prompts, plan, arm)
+                cache = records.cached(track, writer)
+                groups[arm] = cells([cache[cache_key(writer, norm_sha256(p.text), gen.seed, s)] for p, s in calls])
         with served(client, endpoint, out / "server.log"):
-            groups = {"refs": await gen.references(recipe, prompts, K)}
-            # Hold the direct candidates out of the stock pool used to judge them.
-            direct = await gen.calls(recipe, [(p, s + K) for p in prompts for s in range(K)], track="refs")
-            groups["direct"] = [direct[j:j + K] for j in range(0, len(direct), K)]
-            vs = recipe.model_copy(update={"primer": "vs:untrained", "template": VS_TEMPLATE_ID})
-            groups["vs"] = await gen.run(vs, [Input(p.row, VS_TEMPLATE.format(original_prompt=p.text))
-                                              for p in prompts], K, track="1")
-            for arm in DRAWS:
-                writer = recipe.model_copy(update={"primer": f"draws:{arm}", "template": RESPONSE_TEMPLATE_ID})
-                calls = []
-                for p in prompts:
-                    for s, ideas in enumerate(plan[p.row.row_id][arm]):
-                        guidance = GUIDANCE + "\n".join("- " + idea["term"] for idea in ideas)
-                        text = RESPONSE_TEMPLATE.format(original_prompt=p.text, creative_prep=guidance)
-                        calls.append((Input(p.row, text, meta={"arm": arm, "ideas": ideas}), s))
-                flat = await gen.calls(writer, calls, track="1")
-                groups[arm] = [flat[j:j + K] for j in range(0, len(flat), K)]
+            for arm in REQUIRED if reuse else old:
+                writer, track, calls = writer_calls(recipe, prompts, plan, arm)
+                groups[arm] = cells(await gen.calls(writer, calls, track=track))
     finally:
         await client.aclose()
     print(gen.stats, flush=True)
@@ -175,6 +210,7 @@ def score(shards, prompts, groups):
 
 
 def summarize(shards, prompts, groups):
+    arms = tuple(a for a in groups if a != "refs")
     per_prompt = {}
     for i, prompt in enumerate(prompts):
         table = {}
@@ -214,37 +250,64 @@ def summarize(shards, prompts, groups):
     stats = {}
     for axis in ("deviation", "diversity", "distinct", "skywork", "wqrm_pre", "pass_skywork", "pass_wqrm_pre"):
         # Use the same prompt denominator across all cells for a metric.
-        data = np.array([[p[a][axis] for a in ARMS] for p in per_prompt.values()], dtype=float)
+        data = np.array([[p[a][axis] for a in arms] for p in per_prompt.values()], dtype=float)
         data = data[np.isfinite(data).all(axis=1)]
         ix = rng.integers(0, len(data), size=(10000, len(data)))
         bootstrap = data[ix].mean(axis=1)
         averages = data.mean(axis=0)
         stats[axis] = {
             "n": len(data),
-            "means": dict(zip(ARMS, averages.tolist())),
-            "paired": {f"{ARMS[b]} - {ARMS[a]}": [float(averages[b] - averages[a]),
+            "means": dict(zip(arms, averages.tolist())),
+            "paired": {f"{arms[b]} - {arms[a]}": [float(averages[b] - averages[a]),
                        *np.quantile(bootstrap[:, b] - bootstrap[:, a], [0.025, 0.975]).tolist()]
-                       for a, b in combinations(range(len(ARMS)), 2)},
+                       for a, b in combinations(range(len(arms)), 2)},
         }
     shards.write("metrics", per_prompt)
     shards.write("summary", stats)
+
+
+def reuse_scores(shards, premise, groups):
+    for arm in ("refs", *ARMS):
+        for i, cell in enumerate(groups[arm]):
+            for name in ("jina", "distinct", "skywork", "wqrm_pre"):
+                key = f"{name}.{i}-{arm}"
+                if shards.done(key):
+                    continue
+                values = read(premise / f"shards/{key}.json")
+                if [v is not None for v in values] != [bool(g.response.strip()) for g in cell]:
+                    raise ValueError(f"premise score mask doesn't match the cached generations: {key}")
+                shards.write(key, values)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--required", type=Path, metavar="PREMISE_JOB",
+                        help="run the required-use arms, reusing this premise job's generations and scores")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     shards = Shards(args.out)
-    prompts, plan = make_plan()
+    prompts, plan = make_plan(required=bool(args.required))
+    if args.required:
+        old = read(args.required / "shards/plan.json")
+        projection = plan | {"draws": {pid: {a: d[a] for a in DRAWS} for pid, d in plan["draws"].items()}}
+        if projection != old or list(projection["draws"]) != list(old["draws"]):
+            raise ValueError("premise job had a different draw plan or panel order")
     if shards.done("plan") and shards.read("plan") != plan:
         raise ValueError("planned draws changed; use a new output directory")
     if not shards.done("plan"):
         shards.write("plan", plan)
     print(f"{len(prompts)} prompts, {plan['eligible']} eligible ideas, {plan['selection']}", flush=True)
     if not args.plan_only:
-        groups = asyncio.run(generate(args.out, prompts, plan["draws"]))
+        groups = asyncio.run(generate(args.out, prompts, plan["draws"], reuse=bool(args.required)))
+        ids = {a: [[g.row.row_id for g in cell] for cell in gs] for a, gs in groups.items()}
+        if shards.done("generations") and shards.read("generations") != ids:
+            raise ValueError("generation IDs changed; use a new output directory")
+        if not shards.done("generations"):
+            shards.write("generations", ids)
+        if args.required:
+            reuse_scores(shards, args.required, groups)
         score(shards, prompts, groups)
         summarize(shards, prompts, groups)
 
