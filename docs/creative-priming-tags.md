@@ -212,9 +212,9 @@ uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank score ao3 
 uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank report ao3       # every model with all shards
 ```
 
-Outputs are under `CP/tracks/t2/qwen-rerank-v1/<source>/`. Qwen3 was likely trained
-on web pages that include AO3 work pages, so a gain on AO3 may be memorized tag lists
-rather than knowledge of what fits together.
+Outputs are under `CP/tracks/t2/qwen-rerank-v1/<source>/`. The study did not
+audit Qwen3 pretraining data; a hit does not distinguish memorization from
+generalization.
 
 ## Track 2 review: train-fold selection
 
@@ -254,7 +254,7 @@ the fold-only proposer determines the entire pool. A cached Qwen score
 not in the new pool is ignored, and a new pool candidate with no cache
 entry gets zero standardized LM adjustment (and is absent from LM-only
 rankings). The report records the score overlap; the blend is a cached-score
-test, not a fresh complete rescore. Qwen may have memorized AO3 tags.
+test, not a fresh complete rescore.
 
 Each module is run via
 `uv run --no-sync python -m writing_assistant.priming.tags.<module>` in
@@ -292,9 +292,11 @@ Do not reuse the v0 loop cache on differently grouped masks.
 
 Each column represents its own train-fold selection; these aren't a single
 ranker's counts across all four columns. The regrouped matrix version is a
-separate comparison: the original grouping leaves some same-series and
-exact tag-set overlap between train and loop-dev. These are tag recovery
-results, not a test of primer quality.
+separate comparison. These are tag recovery results, not a test of primer
+quality. The numbers and examples below come from the matching
+`baseline-loop-dev.json`, `qwen-loop-dev.json`, `contrast-loop-dev.json`
+and `contrast-*/validation.json` files under
+`CP/tracks/t2/review-v1/<source>/<fit cap>/`.
 
 | Fit | Seen recall@10 | Head hits | Torso hits | Tail hits |
 | --- | ---: | ---: | ---: | ---: |
@@ -304,6 +306,7 @@ results, not a test of primer quality.
 | AO3 2M baseline | EASE λ200 .2512 | EASE λ200 2,320 | popularity .35 365 | popularity .5 121 |
 | AO3 2M contrastive | DIM32 .1643 | DIM32 1,448 | DIM32 145 | DIM64 17 |
 | IFDB baseline | EASE λ10 .4369 | EASE λ50 773 | EASE λ10 387 | popularity .5 82 |
+| IFDB count + Qwen PMI | 8B .3759 | 0.6B 786 | 4B 256 | 4B 54 |
 
 AO3 has 7,056 head, 2,082 torso and 606 tail targets. IFDB has 1,048,
 1,037 and 655 respectively. AO3's Qwen PMI fusion found *The Summer Court
@@ -311,6 +314,12 @@ AO3 has 7,056 head, 2,082 torso and 606 tail targets. IFDB has 1,048,
 (ACoTaR)* and other visible tags; it lost to the selected full-vocabulary
 tail baseline overall. The AO3 count + raw likelihood fusion also fell
 short in all bands. The cache covered 92.9% of fold-fit proposals.
+
+On IFDB the count + PMI blend topped the selected head comparator (786
+vs 773 hits), but not plain conditional (787); no gain over the selected
+overall, torso or tail comparator. The torso selection retrieved *trans
+protagonist* at #9 given *smoochie jam* and *smoochie jam 2025* where the
+torso comparator missed. Cache overlap was 94.3%.
 
 At 2M both contrastive widths peaked in seen validation recall at epoch
 20 and stopped at 35; widening improves tail retrieval (17 at DIM64,
@@ -323,7 +332,13 @@ it still found no tail tags.
 `weighted_seen_recall@10` sums `1/sqrt(full_train_support)` over seen hits
 and divides by the same weight summed over seen targets. Unseen targets
 have no train support and stay in the frozen evaluator's unseen recall.
-No setting is selected using the new metric. For older review outputs,
+No setting is selected using the new metric. On AO3 200k the seen-selected
+Qwen PMI blend scores .0697, above the seen-selected EASE (.0436) but
+below the validation-selected popularity .35 (.1008). On IFDB the
+seen-selected blend scores .1612 versus EASE .2091. On AO3 2M, the
+tail-selected DIM64 scores .0617 vs the tail-selected popularity .5 at
+.1647 (matching `*-weighted.json` files or `weighted_seen_recall@10` in
+`*-loop-dev.json`). For older review outputs,
 `--weighted-replay` recomputes the selected ranks from their pinned inputs
 without fitting a new checkpoint or rescoring the LM.
 
@@ -333,5 +348,5 @@ non-head counts). A point is Pareto-undominated if no candidate on that
 fold improves one axis without reducing the other. For example on AO3
 200k, popularity exponents 0, .2, .35, and .5 give pairs
 `(409,36), (361,62), (283,85), (165,85)`; asymmetric cosine β=.25
-gives `(396,57)`. Increasing the popularity penalty can trade away
+gives `(396,57)` (`review-v1/ao3/200000/validation-frontiers.tsv`). Increasing the popularity penalty can trade away
 head recall without buying anything in the torso and tail combined.
