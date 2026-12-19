@@ -370,3 +370,14 @@ out of 591 rather than 606 targets. This simple filter does not address
 near-duplicates or shared series. Reproduction and before/after tables:
 `CP/tracks/t2/review-v1/replay_exact_copies.py` and the corresponding
 `*-exact-copy-audit.json` files.
+
+A qualitative audit of the original AO3 selected torso/tail hits found
+few portable ideas in the recovered tail: one in the popularity baseline
+(2M), none in the learned tail hits. The 200k 8B blend's two tail hits
+missed by the popularity comparator were a character descriptor and a
+named franchise location; the 2M contrastive model's three were character
+descriptors. Torso included some portable recoveries. This uses rough
+single-label rules (59/60 agreement on an in-corpus hand-checked sample),
+not a writer usefulness evaluation. See
+`CP/tracks/t2/review-v1/ao3/HIT-KINDS.md` and its referenced labeled hits
+and visible-context examples. There was no 2M Qwen score cache.
