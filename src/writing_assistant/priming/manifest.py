@@ -41,12 +41,14 @@ from writing_assistant.priming import contract
 from writing_assistant.priming.contract import (
     AUDIT_SPLITS, CP, LOOP_SPLITS, SALT, Receipt, Row, allowed_ancestor, normalize, rank, split_by_edges,
 )
-from writing_assistant.priming.dedup import RULES, Components, Edge, near_duplicates, tokens
+from writing_assistant.priming.dedup import (
+    RULES, Components, Edge, exact_heldout_edges, near_duplicates, tokens, wildchat_template_edges,
+)
 from writing_assistant.priming.sources import (
     FICTION_RULE, PRIORITY, Item, bench_tasks, importer, infinite_chats, noveltybench, pg19, writingprompts,
 )
 
-NAME = "m1"
+NAME = "m2"
 SOURCES: dict[str, Callable[[Path], tuple[Receipt, list[Item]]]] = {
     "infinite-chats": infinite_chats.load,
     "noveltybench": noveltybench.load,
@@ -276,11 +278,53 @@ def _stage_source(stage: Path, name: str, load, root: Path) -> tuple[Receipt, li
     return receipt, items
 
 
+def _wildchat_keys(items: list[Item]) -> frozenset[str]:
+    return frozenset(
+        i.norm_sha256 for i in items
+        if i.text is not None and (i.source == "infinite-chats" or (i.source == "noveltybench" and i.meta.get("part") == "wildchat"))
+    )
+
+
+def _merge_edges(base: list[Edge], extra: Iterable[Edge]) -> list[Edge]:
+    by_pair: dict[tuple[str, str], Edge] = {(e.a, e.b): e for e in base}
+    for e in extra:
+        by_pair.setdefault((e.a, e.b), e)
+    return sorted(by_pair.values())
+
+
+def assign_verified(items: list[Item], edges: list[Edge], *, max_passes: int = 5) -> tuple[Assignment, list[Edge]]:
+    """Run `assign` and verify every held-out prompt against train with an exact inverted index
+    (no LSH blind spot), re-assigning if any new near-duplicate or WildChat template edge is found."""
+    wc_keys = _wildchat_keys(items)
+    cur_edges = list(edges)
+    added = 0
+    for passes in range(1, max_passes + 1):
+        a = assign(items, cur_edges)
+        heldout = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split != "train" and "text" in r.meta}
+        train = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split == "train" and "text" in r.meta}
+        found = exact_heldout_edges(heldout, train, wildchat_keys=wc_keys)
+        existing = {(e.a, e.b) for e in cur_edges}
+        new = [e for e in found if (e.a, e.b) not in existing]
+        if not new:
+            a.report["heldout_exact_check"] = {
+                "passes": passes, "added_edges": added,
+                "heldout_checked": len(heldout), "train_checked": len(train), "leaks_remaining": 0,
+            }
+            return a, cur_edges
+        added += len(new)
+        cur_edges = _merge_edges(cur_edges, new)
+        log.info("heldout exact check pass=%d added=%d", passes, len(new))
+    raise RuntimeError(f"held-out exact check did not converge after {max_passes} passes")
+
+
 def _stage_edges(stage: Path, items: list[Item]) -> list[Edge]:
     path = stage / "edges.jsonl"
     if not path.exists():
         texts = {i.norm_sha256: normalize(i.text) for i in items if i.text is not None}
         edges = near_duplicates(texts)
+        wc_keys = _wildchat_keys(items)
+        wc_edges = wildchat_template_edges({k: texts[k] for k in wc_keys if k in texts})
+        edges = _merge_edges(edges, wc_edges)
         _write(path, (_dump([e.a, e.b, e.rule, e.score]) for e in edges))
         log.info("dedup texts=%d edges=%s", len(texts), _dump(Counter(e.rule for e in edges)))
     return [Edge(*json.loads(line)) for line in path.read_text().splitlines()]
@@ -309,7 +353,7 @@ def build(name: str = NAME, root: Path = CP, *, into: str | None = None) -> Path
         receipts[src], got = _stage_source(stage, src, load, root)
         items += got
     edges = _stage_edges(stage, items)
-    a = assign(items, edges)
+    a, edges = assign_verified(items, edges)
     if out.exists():
         shutil.rmtree(out)
     _write(out / "rows.jsonl", (r.model_dump_json() for r in a.rows))
@@ -366,11 +410,13 @@ def _link_tree(src: Path, dest: Path) -> None:
                 shutil.copy2(p, target)
 
 
-def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
+def surfaces(name: str = NAME, root: Path = CP, *, tags_dir: str | None = None) -> dict[str, dict[str, int]]:
     """(Re)write `root/surface/{loop,audit}/` from manifest `name` and the tag shards under
-    `root/tags/<source>/<split>/`. Each surface is replaced whole."""
+    `root/<tags_dir>/<source>/<split>/` (defaulting to `tags-v2` when present, else `tags`).
+    Each surface is replaced whole."""
     manifest = root / "manifest" / name
     rows = [Row.model_validate_json(line) for line in (manifest / "rows.jsonl").read_text(encoding="utf-8").splitlines()]
+    tags = root / tags_dir if tags_dir else (root / "tags-v2" if (root / "tags-v2").is_dir() else root / "tags")
     counts = {}
     for which, splits in SURFACE_SPLITS.items():
         new = root / "surface" / f".{which}-new"
@@ -381,7 +427,6 @@ def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
         # A source is any directory holding split shards, at any depth (games nest one deeper).
         # A dot-named directory is a build in progress and `pilot-*` a trial snapshot: neither
         # is a source.
-        tags = root / "tags"
         shards = sorted(d for d in tags.rglob("*")
                         if d.is_dir() and d.name in splits
                         and not any(p.startswith(".") or p.startswith("pilot-") for p in d.relative_to(tags).parts))
@@ -389,7 +434,7 @@ def surfaces(name: str = NAME, root: Path = CP) -> dict[str, dict[str, int]]:
             _link_tree(d, new / "tags" / d.relative_to(tags))
         meta = json.loads((manifest / "MANIFEST.json").read_text())
         _write(new / "SURFACE.json", [json.dumps({"manifest": name, "rows_sha256": meta["files"]["rows.jsonl"]["sha256"],
-                                                  "splits": sorted(splits),
+                                                  "splits": sorted(splits), "tags_root": tags.name,
                                                   "tags": [str(d.relative_to(tags)) for d in shards]}, indent=1)])
         dest = root / "surface" / which
         old = root / "surface" / f".{which}-old"
