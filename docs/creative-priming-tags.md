@@ -83,3 +83,107 @@ first three selected groups (IDs and names). Closed-vocabulary baselines cannot 
 labels; their recall is zero if the cohort is nonempty. No branch-holdout or
 cross-source transfer inference follows from these results. Pin the evaluator
 from outside the loop.
+
+## CPU tag-set JEPA experiment
+
+Run with the harness's locked `train` extra (the same PyTorch install); this experiment
+does not require CUDA. From a checkout with that extra installed:
+
+```sh
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa ifdb --run jepa-v1 --seed 17
+```
+
+Repeat for seeds 17 and 29 and sources `ifdb`, `tvtropes`, `ao3`, `goodreads` and
+`wikidata`. When the harness packaging change is not yet in the checkout, run the
+same module with its virtualenv's Python and `PYTHONPATH=src`.
+
+The fitter reads the train shards on the loop surface; the frozen evaluator alone
+uses loop-dev rows. Both arms use the same hash sample of at most 20,000 train work
+groups and cap the group union at 32 tags. Like item2vec, JEPA fits tags with support
+at least two in that sample; groups with fewer than two such tags give no training
+example. Conditional co-occurrence can also rank sampled singleton tags.
+
+This is a set adaptation of T-JEPA, not a reproduction of its tabular Transformer.
+A mean-pooled 32-dimensional tag encoder with a 64-wide MLP predictor is the smallest
+order-invariant model for a CPU trial. Each epoch randomly holds out one third of
+each set (at least one tag), and the predictor regresses the mean of those teachers'
+tag vectors. The teacher is an EMA of the online tag table and sees only the masked
+subset; the target IDs are not supplied to the predictor. Held-out singleton vectors
+are consequently in the same space as the predicted set means. The VICReg
+variance and covariance terms operate on uniform samples from the online table so
+they guard the space used at retrieval without letting frequent labels dominate the
+regularizer. Retrieval is by cosine similarity to individual teacher tag vectors
+with no popularity prior. If no visible tags were fitted, the ranking is empty.
+
+Each source caches the train sample under `CP/tracks/t2/jepa/<run>/<source>/`;
+`seed-<seed>/` holds the atomic epoch checkpoint, config, build log,
+`loop-dev.json` (recalls and three worked examples), and `blend.json`. Rerun the
+same command to continue from the last completed epoch. Changing the inputs,
+code or config requires a new run name; completed results are not rewritten.
+The blend probe compares the same 20 pairs in both models' train-only vocabularies.
+Endpoints are among the 500 most supported fitted tags, with cosine in the bottom
+quartile of endpoint-pair cosines in both spaces. It ranks the five nearest other
+tags to the midpoint of unit endpoint vectors in the EMA and item2vec input
+embedding spaces. This is a qualitative probe, not a test of primer quality.
+
+The separate AO3 scaling sweep keeps epochs fixed across data sizes (five by
+default; the 40-epoch matched runs above are a different comparison). It uses
+nested hash samples; a train-only inverted index returns the same conditional
+co-occurrence scores without precomputing unqueried pairs:
+
+```sh
+for groups in 20000 200000 2000000; do
+  CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run --extra train python \
+    -m writing_assistant.priming.tags.jepa_scale "$groups" --seed 17
+done
+```
+
+Results are under `CP/tracks/t2/jepa/ao3-scale-v1/`. The `6000000` cap is
+available for a full AO3 train sample (fewer than six million train rows).
+`writing_assistant.priming.tags.jepa_diagnostics` reloads the two TV Tropes
+checkpoints from `jepa-v1` to compare cosine retrieval with and without the SGNS
+log-support prior, audit rankings, and report per-dimension standard deviations
+and effective rank (entropy of the normalized centered singular values).
+
+After both scaling seeds finish, run
+`writing_assistant.priming.tags.jepa_bands <groups>` in the same CPU environment.
+It replays the saved checkpoints through the unchanged evaluator and checks that
+the recall equals the saved scores. The supplemental top-10 rankings and masked
+targets are saved as `rankings.jsonl.gz`; `frequency-bands.json` counts hits from
+that file. Bands are fixed across scales using full train row support, breaking
+ties by tag ID: the first 1%, the next 9%, the rest of train, and unseen.
+
+## Round 2: contrastive tag reconstruction
+
+The second round replaces latent-mean regression with discrimination: every hidden
+tag is a positive against a shared panel of 192 noise draws per batch. The noise
+distribution is proportional to square-root sampled tag support; panel labels that
+actually occur in a group's basket are not negatives for that group. The encoder's
+attention query depends on the visible set, without positional input. One set
+representation scores all candidates, but each hidden tag gets its own contrastive
+loss term. The target table is learned directly, not by EMA, so this is contrastive
+tag reconstruction rather than a second EMA JEPA. No popularity prior is added
+at inference. A fixed blend adds 0.25 times the latent reciprocal rank to the
+counting reciprocal rank, each with offset 10 and a depth of 100. Neither blend
+weights nor other settings are selected on loop-dev.
+
+Using the locked training environment, run both seeds (17 and 29), once per
+source at the default 20,000 cap (40 epochs), and for AO3 at the two larger caps
+(five epochs). For example:
+
+```sh
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa_contrast ao3 --groups 2000000 --seed 17
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 uv run --extra train python \
+  -m writing_assistant.priming.tags.jepa_bands 2000000 --contrast
+```
+
+The second command needs both seeds and also accepts `200000`. It replays all
+rankings through the same frozen evaluator, verifies recall against the original
+reports, and records up to three counting misses recovered per method and band.
+Samples, epoch checkpoints, logs and outputs are under
+`CP/tracks/t2/jepa/contrast-v1/<source>/groups-<limit>/`. This round reads only the
+train and loop-dev tag surface, not the operator inventories. Rerun the same
+command to resume the last completed epoch; use a fresh output version if inputs
+or fit settings change.
