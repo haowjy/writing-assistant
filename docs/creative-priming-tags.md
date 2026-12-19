@@ -410,3 +410,52 @@ regrouped splits, use the `review_*` commands instead.
 `review_contrast 20000 --source SOURCE` is the same train-fold-selected fit
 and report for a smaller sample; run both widths as for the two larger AO3
 caps. The default source is AO3.
+
+### Regrouped matrices (v2)
+
+Runs are in `CP/tracks/t2/review-v2`; each row below is supported by the
+matching source/fit-cap `*-loop-dev.json` and `*-selected.json`. Each
+column uses its own validation-selected configuration. v2 changes the
+trial set, so the v0/v2 counts are not a matched before/after ablation.
+The v2 LM grid is Qwen3-8B only. The 0.6B, 1.7B and 4B passes were
+omitted to fit the track budget. All selected candidates received scores
+on these new loop splits (see `coverage` in both Qwen reports).
+
+| Fit | Method | Seen recall@10 | Head hits | Torso hits | Tail hits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AO3 200k | Baseline | EASE λ50 .2356 | EASE λ1000 2,147 | popularity .2 241 | popularity .35 51 |
+| AO3 200k | Count + Qwen PMI | .2234 | 2,027 | 236 | 36 |
+| AO3 200k | Contrastive | DIM32 .1203 | 1,145 | 124 | 0 |
+| AO3 2M | Baseline | kNN β=.125 .2410 | EASE λ1000 2,275 | popularity .35 370 | popularity .5 107 |
+| AO3 2M | Contrastive | DIM32 .1572 | 1,382 | 208 | 10 |
+| IFDB 20k | Baseline | EASE λ10 .4023 | EASE λ200 365 | EASE λ10 155 | kNN β=.625 42 |
+| IFDB 20k | Count + Qwen PMI | .3469 | 352 | 91 | 24 |
+
+Neither fused Qwen method beats its comparator overall or in any band.
+Pure PMI gets 243 torso hits on AO3 vs 241 for the selected torso baseline,
+but loses overall and in the other bands. In weighted seen recall@10 the
+AO3 seen-selected blend is above seen-selected EASE (.0710 vs .0465)
+but below the torso- and tail-selected popularity configurations (.0878,
+.0937). IFDB’s seen-selected blend is below EASE (.1392 vs .1898).
+
+At AO3 2M, DIM32 peaked at epoch 25 and stopped at 40; DIM64 peaked at
+20 and stopped at 35 (seen validation recall; `contrast-*/validation.json`).
+DIM64 selected for torso and tail retrieves 10/634 tail tags, well short
+of 107 for the selected baseline. The matched 20k runs on AO3, IFDB, TV
+Tropes and Wikidata have both baseline and contrastive reports in the
+same run tree. Wikidata contrastive is an exception for the rare-weighted
+metric: .5397 vs .5135 for the seen-selected conditional comparator,
+and 16 vs 9 tail hits against the tail-selected EASE, despite lower seen
+recall. Goodreads was not rerun in this round.
+
+AO3's tag-kind audit (`review-v2/ao3/HIT-KINDS.md`) found no rule-labelled
+portable ideas in the learned tail hits. The Qwen blend recovered
+*BloodClan (Warriors)* at #6 from a visible set naming several other clans
+and *Chara (Undertale) Has Issues* at #3 with *Female Chara (Undertale)*
+visible. IFDB’s blend retrieved *sports* at #8 with *football* among the
+visible tags; the selected tail baseline missed this example
+(`ifdb/20000/qwen-loop-dev.json` in the run tree). The manually labelled
+AO3 target sample contains 30 portable torso ideas and one portable tail
+idea out of 80 targets sampled per band; none of the selected methods hit
+that one tail idea. The sample cannot establish comparative tail idea
+recall. The v2 audit also includes selected hit lists and visible contexts.
