@@ -148,7 +148,10 @@ class JinaEmbedder:
 # it prefers stock Qwen3-8B over PG-19 human literature (AUC 0.127); Track 10 uses WQRM
 # (`harness/style.py`, AUC 0.994), never Skywork.
 TRAINING_REWARD = "skywork-v2-llama-8b"
-REWARD_VALIDATED = True
+# Not validated for fiction: the flattery probe passed, but the WQRM comparison above failed
+# (no agreement, and it ranks stock model output above human literature). Tracks that train fiction
+# against it must show their gains hold under WQRM or the grader. (Tech lead, 2026-12-19.)
+REWARD_VALIDATED = False
 # The grader of every table's quality column: a `MODELS` key (a reward model) or
 # `judge:<models.toml endpoint>` (`LLMJudge`). Never `TRAINING_REWARD`. Provisional: the paper's
 # evaluation judge form on the largest local judge, until the preflight lane validates a grader.
@@ -160,8 +163,8 @@ EQUIVALENCE_JUDGE = "qwen3-32b-mini"
 
 class RewardModel:
     """A Skywork-Reward-V2 sequence classifier: the scalar reward of (prompt, response). The
-    default is the training reward (`TRAINING_REWARD`), provisional until `flattery-probe` and
-    `wqrm-calibration` run (`REWARD_VALIDATED`)."""
+    default is the training reward (`TRAINING_REWARD`), provisional (`REWARD_VALIDATED`): it
+    passed `flattery-probe` but failed `wqrm-calibration` on fiction."""
 
     def __init__(self, name: str = TRAINING_REWARD, device: str | None = None, batch: int = 8,
                  max_length: int = 16384) -> None:
