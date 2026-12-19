@@ -102,9 +102,9 @@ def overlap_noise(works, weights):
     return float(counts.mean() / weights.sum())
 
 
-def fit(root, out, matrix, val, anchor, variant):
+def fit(root, out, matrix, val, anchor, variant, continuation=None):
     mode, power = MODES[variant]
-    ids, works, support = sample(root, mode, anchor)
+    ids, works, support = sample(continuation or root, mode, anchor)
     n = int(np.count_nonzero(support >= MIN_COUNT))
     data = works.restrict(n)
     vocab = vocabulary(matrix)
@@ -113,13 +113,19 @@ def fit(root, out, matrix, val, anchor, variant):
     hist = arm / "validation.json"
     with (arm / "fit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _pin(arm / "recipe.json", {"baskets": mode, "neg_power": power, "patience": PATIENCE,
-                                   "first": FIRST, "limit": LIMIT, "width": WIDTH, "seed": SEED,
-                                   "validator": file_stamp(out / "validation.json.gz")["sha256"]})
-        if variant == "work" and not (arm / "checkpoint.pt").exists():
-            prior = out / f"contrast-{WIDTH}"
-            recipe = read(prior / "recipe.json")
-            if recipe["epochs"] != FIRST:
+        limit = None if continuation else LIMIT
+        recipe = {"baskets": mode, "neg_power": power, "patience": PATIENCE,
+                  "first": FIRST, "limit": limit, "width": WIDTH, "seed": SEED,
+                  "validator": file_stamp(out / "validation.json.gz")["sha256"]}
+        _pin(arm / "recipe.json", recipe)
+        if (continuation or variant == "work") and not (arm / "checkpoint.pt").exists():
+            prior = continuation / variant if continuation else out / f"contrast-{WIDTH}"
+            previous = read(prior / "recipe.json")
+            if continuation:
+                if previous | {"limit": None} != recipe:
+                    raise ValueError("plateau continuation changed its training recipe")
+                read(prior / "finished.json")
+            elif previous["epochs"] != FIRST:
                 raise ValueError("unexpected reference fit horizon")
             # Resume the identical optimizer, work order, held-out fold and noise law.
             for p in (*prior.glob("epoch-*.pt"), prior / "validation.json", prior / "checkpoint.pt"):
@@ -154,12 +160,12 @@ def fit(root, out, matrix, val, anchor, variant):
                 log(arm, phase="validation", epoch=epoch, groups=len(val))
             return plateau(history, epoch)
 
-        _fit(data, support[:n], arm, SEED, LIMIT, dim=WIDTH, check=check, noise_power=power)
+        _fit(data, support[:n], arm, SEED, limit, dim=WIDTH, check=check, noise_power=power)
         final = max(map(int, history))
         write_json(arm / "finished.json", {"last_epoch": final, "plateau": plateau(history, final)})
 
 
-def report(root, matrix, anchor, variants):
+def report(root, matrix, anchor, variants, continuation=None):
     vocab = vocabulary(matrix)
     rows = _mask_metadata(matrix)
     scores = {}
@@ -167,7 +173,7 @@ def report(root, matrix, anchor, variants):
         arm = root / variant
         done = read(arm / "finished.json")
         mode, _ = MODES[variant]
-        ids, _, support = sample(root, mode, anchor)
+        ids, _, support = sample(continuation or root, mode, anchor)
         n = int(np.count_nonzero(support >= MIN_COUNT))
         hist = read(arm / "validation.json")
         candidates = {f"{e}/{a}": metrics for e, grid in hist.items() for a, metrics in grid.items()}
@@ -184,7 +190,8 @@ def report(root, matrix, anchor, variants):
                            "metrics": {b: evaluation[name][b] for b, name in chosen.items()},
                            "coverage_oracle": reach(rows, ids[:n], vocab),
                            "input_diagnostics": read(arm / "input-diagnostics.json")}
-    suffix = "" if set(variants) == set(MODES) else "-" + "-".join(variants)
+    complete = {"work", "union32"} if continuation else set(MODES)
+    suffix = "" if set(variants) == complete else "-" + "-".join(variants)
     write_json(root / f"loop-dev{suffix}.json", scores)
 
 
@@ -193,18 +200,25 @@ def main():
     p.add_argument("step", choices=("prepare", "fit", "report"))
     p.add_argument("--matrix-root", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--variants", nargs="+", choices=MODES, default=list(MODES))
+    p.add_argument("--variants", nargs="+", choices=MODES)
+    p.add_argument("--plateau", action="store_true", help="continue both main basket arms until validation stops improving")
     p.add_argument("--threads", type=int, default=2)
     a = p.parse_args()
     torch.set_num_threads(a.threads)
     matrix, out, anchor, val = prepare("tvtropes", a.out, a.matrix_root, 20_000)
-    root = out / "contrast-diagnosis"
-    control_groups(matrix, root, 20_000, anchor)
+    diagnosis = out / "contrast-diagnosis"
+    control_groups(matrix, diagnosis, 20_000, anchor)
+    plateau_arms = ["work", "union32"]
+    variants = a.variants or (plateau_arms if a.plateau else list(MODES))
+    if a.plateau and set(variants) - set(plateau_arms):
+        p.error("continue only the two primary basket arms")
+    root = out / "contrast-plateau" if a.plateau else diagnosis
+    continuation = diagnosis if a.plateau else None
     if a.step == "fit":
-        for variant in a.variants:
-            fit(root, out, matrix, val, anchor, variant)
+        for variant in variants:
+            fit(root, out, matrix, val, anchor, variant, continuation)
     elif a.step == "report":
-        report(root, matrix, anchor, a.variants)
+        report(root, matrix, anchor, variants, continuation)
 
 
 if __name__ == "__main__":

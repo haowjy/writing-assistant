@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 import fcntl
+from itertools import count
 from pathlib import Path
 from resource import RUSAGE_SELF, getrusage
 from time import monotonic
@@ -55,6 +56,8 @@ class ContrastiveSet(nn.Module):
 def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None, noise_power=.5):
     if not len(works):
         raise ValueError("no groups with at least two fitted tags")
+    if epochs is None and check is None:
+        raise ValueError("uncapped fit requires a validation stop")
     torch.manual_seed(seed)
     model = ContrastiveSet(len(support), dim)
     embeddings = torch.optim.Adagrad([model.tags.weight, model.targets.weight], lr=0.15)
@@ -80,7 +83,8 @@ def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None, noise_power=
     cdf = np.cumsum(np.sqrt(support) if noise_power == .5 else support.astype(np.float64) ** noise_power)
     panels = np.full(len(support) + 1, -1, dtype=np.int64)
     lengths = works.lengths if isinstance(works, Baskets) else None
-    for epoch in range(start_epoch, epochs + 1):
+    schedule = count(start_epoch) if epochs is None else range(start_epoch, epochs + 1)
+    for epoch in schedule:
         started = monotonic()
         rng = np.random.default_rng([seed, epoch])
         metrics = torch.zeros(2)
