@@ -1,0 +1,110 @@
+"""Select Round 2 capacity and stopping on the fixed train fold, then score once."""
+from argparse import ArgumentParser
+import fcntl
+import json
+
+import numpy as np
+import torch
+
+from .baseline import MIN_COUNT
+from .jepa import _pin
+from .jepa_bands import _mask_metadata
+from .jepa_contrast import ContrastiveSet, _fit, _predictor
+from .matrix import write_json
+from .review_baselines import Counts
+from .review_protocol import add_paths, bands, loop_report, paths, prepare, select, tally
+
+DIMS = (32, 64)
+CHECK_EVERY = 5
+PATIENCE = 3
+CAP = 80
+SEED = 17
+
+
+def ranks(predict, rows):
+    return [predict(row["visible"], 20) for row in rows]
+
+
+def fit(groups, dim, cap=CAP, **inputs):
+    matrix, root, (ids, baskets, support), val = prepare("ao3", groups, **inputs)
+    out = root / f"contrast-{dim}"
+    out.mkdir(exist_ok=True)
+    with (out / "fit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _pin(out / "config.json", {"dim": dim, "seed": SEED, "cap": cap, "patience": PATIENCE,
+                                  "check_every": CHECK_EVERY, "torch": str(torch.__version__)})
+        train = dict(zip(ids.tolist(), support.tolist()))
+        band = bands(train)
+        n = int(np.count_nonzero(support >= MIN_COUNT))
+        path = out / "validation.json"
+        history = json.loads(path.read_text()) if path.exists() else {}
+        best_path = out / "selected.pt"
+
+        def check(epoch, model):
+            if epoch % CHECK_EVERY:
+                return False
+            key = str(epoch)
+            if key not in history:
+                pred = ranks(_predictor(ids[:n], model), val)
+                history[key] = tally(val, band, {key: pred})
+                if best_epoch() == epoch:
+                    tmp = best_path.with_suffix(".tmp")
+                    torch.save({"epoch": epoch, "n": n, "model": model.state_dict()}, tmp)
+                    tmp.replace(best_path)
+                write_json(path, history)
+            return epoch - best_epoch() >= CHECK_EVERY * PATIENCE
+
+        def best_epoch():
+            return max(sorted(map(int, history)),
+                       key=lambda ep: sum(history[str(ep)][b][str(ep)] for b in ("head", "torso", "tail")))
+
+        kept = np.where(baskets <= n, baskets, 0)
+        usable = kept[np.count_nonzero(kept, axis=1) >= 2]
+        usable.sort(axis=1)
+        _fit(np.ascontiguousarray(usable[:, ::-1]), support[:n], out, SEED, cap, dim=dim, check=check)
+        return best_epoch()
+
+
+def report(groups, **inputs):
+    matrix, out, (ids, baskets, support), val = prepare("ao3", groups, **inputs)
+    band = bands(dict(zip(ids.tolist(), support.tolist())))
+    models = {}
+    for dim in DIMS:
+        state = torch.load(out / f"contrast-{dim}/selected.pt", weights_only=True)
+        history = json.loads((out / f"contrast-{dim}/validation.json").read_text())
+        last = max(map(int, history))
+        cap = json.loads((out / f"contrast-{dim}/config.json").read_text())["cap"]
+        if last != cap and last - state["epoch"] < CHECK_EVERY * PATIENCE:
+            raise ValueError(f"DIM {dim} validation run is still in progress")
+        model = ContrastiveSet(state["n"], dim).eval()
+        model.load_state_dict(state["model"])
+        models[f"dim-{dim}"] = _predictor(ids[:state["n"]], model)
+    selection = select(tally(val, band, {k: ranks(p, val) for k, p in models.items()}), list(models))
+    _pin(out / "contrast-selected.json", selection)
+    if not (out / "contrast-loop-dev.json").exists():
+        bar = json.loads((out / "baseline-selected.json").read_text())["bar"]
+        rows = _mask_metadata(matrix)
+        ranked = Counts(ids, baskets, support).rank(rows, dict.fromkeys(bar.values()))
+        ranked.update({k: ranks(models[k], rows) for k in dict.fromkeys(selection.values())})
+        comparison = list(dict.fromkeys((n, bar[b]) for b, n in selection.items()))
+        write_json(out / "contrast-loop-dev.json", loop_report(matrix, rows, ranked, examples=comparison))
+
+
+def main():
+    p = ArgumentParser()
+    p.add_argument("groups", type=int, choices=(200_000, 2_000_000))
+    p.add_argument("--dim", type=int, choices=DIMS)
+    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--cap", type=int, choices=range(20, 81, 5), default=CAP)
+    add_paths(p)
+    a = p.parse_args()
+    inputs = paths(p, a)
+    torch.set_num_threads(a.threads)
+    if a.dim:
+        fit(a.groups, a.dim, a.cap, **inputs)
+    else:
+        report(a.groups, **inputs)
+
+
+if __name__ == "__main__":
+    main()

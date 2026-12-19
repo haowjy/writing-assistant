@@ -3,7 +3,7 @@
 Conditional co-occurrence proposes its top POOL tags; each Qwen3 size scores every candidate
 by the log-likelihood of `" <tag>,"` after a tag list holding the visible tags, and the pool
 is reranked by that score alone, by it minus the candidate's likelihood with no visible tags
-(LM association), or by either added to the log counting score. All rankings go through the
+(LM association), or by combining their within-pool z-scores with those of log counting. All rankings go through the
 frozen evaluator. Steps, each resumable: `candidates` (CPU), `score` (GPU, one shard of
 groups at a time), `report` (CPU).
 """
@@ -12,18 +12,18 @@ from argparse import ArgumentParser
 from collections import Counter
 import gzip
 import hashlib
-import heapq
 import json
 import math
 from pathlib import Path
 
 import numpy as np
 
-from ..contract import CP, sha256
+from ..contract import CP
 from . import eval as evaluation
+from .baseline import top_indices
 from .jepa_bands import _mask_metadata
 from .jepa_scale import conditional_scores
-from .matrix import log, read_rows, write_json
+from .matrix import log, write_json
 
 EVALUATOR = "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"
 OUT = CP / "tracks/t2/qwen-rerank-v1"
@@ -40,7 +40,6 @@ MODELS = {
     "qwen3-4b": ("Qwen/Qwen3-4B", "1cfa9a7208912126459214e8b04321603b3df60c"),
     "qwen3-8b": ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218"),
 }
-VARIANTS = ("qwen", "qwen-pmi", "count+qwen", "count+qwen-pmi")
 
 
 def _counting(source):
@@ -76,23 +75,6 @@ def _counting(source):
     return ids, score
 
 
-def _top(score, observed, k):
-    # The frozen baselines' order: score, then sample popularity (index), at the cutoff too.
-    score = score.copy()
-    score[observed] = -np.inf
-    n = min(len(score) - len(observed), k)
-    cutoff = np.partition(score, -n)[-n]
-    high = np.flatnonzero(score > cutoff)
-    ties = np.flatnonzero(score == cutoff)[:n - len(high)]
-    return sorted(np.concatenate((high, ties)), key=lambda i: (-score[i], i))
-
-
-def _trials(matrix):
-    # The evaluator exports masks for only three groups; jepa_bands replays its selection.
-    # `candidates` checks the replay against the evaluator's own calls.
-    return _mask_metadata(matrix)
-
-
 def _check_evaluator():
     if hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest() != EVALUATOR:
         raise ValueError("Track 2 evaluator changed")
@@ -113,7 +95,7 @@ def candidates(source):
         log(out, status="candidates exist")
         return
     ids, score = _counting(source)
-    trials = _trials(matrix)
+    trials = _mask_metadata(matrix)
     calls = Counter()
 
     def counting(visible, k):
@@ -122,7 +104,7 @@ def candidates(source):
             raise ValueError("mask replay differs from frozen evaluator")
         calls["conditional"] += 1
         total, observed = score(visible)
-        pool = _top(total, observed, POOL)
+        pool = top_indices(total.copy(), observed, POOL)
         row["candidates"] = [ids[i] for i in pool]
         row["count"] = [float(total[i]) for i in pool]
         return row["candidates"][:k]
@@ -182,14 +164,15 @@ def _loglik(model, sequences, device, budget):
     return totals
 
 
-def score(source, name, device, shards, budget):
+def score(source, name, device, shards, budget, *, root=OUT, split="loop-dev", matrix=None):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    out = OUT / source / name
+    out = root / source / name
     out.mkdir(parents=True, exist_ok=True)
-    rows = _read(OUT / source / "candidates.jsonl.gz")
-    labels = json.loads((CP / SOURCES[source][0] / "loop-dev/vocab.json").read_text())
+    rows = _read(root / source / "candidates.jsonl.gz")
+    matrix = matrix if matrix is not None else CP / SOURCES[source][0]
+    labels = json.loads((matrix / split / "vocab.json").read_text())
     repo, revision = MODELS[name]
     tok = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -227,10 +210,15 @@ def score(source, name, device, shards, budget):
     log(out, status="scored", model=repo, revision=revision)
 
 
+def zscore(values):
+    sd = values.std()
+    return (values - values.mean()) / sd if sd else np.zeros_like(values)
+
+
 def _orders(row, ll, prior):
     count = np.log(np.maximum(np.array(row["count"]), 1e-12))
     pmi = ll - np.array([prior[t] for t in row["candidates"]])
-    scores = {"qwen": ll, "qwen-pmi": pmi, "count+qwen": count + ll, "count+qwen-pmi": count + pmi}
+    scores = {"qwen": ll, "qwen-pmi": pmi, "count+qwen": zscore(count) + zscore(ll), "count+qwen-pmi": zscore(count) + zscore(pmi)}
     # Stable: equal scores keep counting's order.
     return {v: [row["candidates"][i] for i in np.argsort(-s, kind="stable")] for v, s in scores.items()}
 
@@ -261,14 +249,19 @@ def report(source):
         for i, row in enumerate(rows):
             for variant, order in _orders(row, ll[i], prior).items():
                 rankings.setdefault(f"{name}/{variant}", []).append(order)
-    by_visible = {}
-    for i, row in enumerate(rows):
-        by_visible.setdefault(tuple(row["visible"]), i)
+    calls = Counter()
 
     def predictor(name):
-        return lambda visible, k: rankings[name][by_visible[visible]][:k]
+        def predict(visible, k):
+            i = calls[name]
+            if tuple(rows[i]["visible"]) != visible:
+                raise ValueError("mask replay differs from frozen evaluator")
+            calls[name] += 1
+            return rankings[name][i][:k]
+        return predict
 
     result = evaluation.evaluate(matrix, {name: predictor(name) for name in rankings})
+    assert all(calls[n] == len(rows) for n in rankings)
     bands = ("head", "torso", "tail", "unseen")
     counts = {b: Counter() for b in bands}
     # "new": a hit neither counting ranking (conditional, count-pmi) has in its top 10.
@@ -309,7 +302,7 @@ def report(source):
     result["examples"] = examples
     result["counting"] = json.loads((out / "counting.json").read_text())["recall"]
     result["pool"] = POOL
-    write_json(out / "report.json", result)
+    write_json(out / "report-zscore.json", result)
     log(out, status="report", models=[n for n in MODELS if f"{n}/qwen" in rankings],
         seen10={n: r["seen"]["10"] for n, r in result["recall"].items()})
 

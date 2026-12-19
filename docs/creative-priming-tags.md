@@ -195,8 +195,10 @@ Does a stock Qwen3 know which tags go together beyond what counting finds?
 group (AO3: the 200,000-group sample JEPA round 1 fit, so the counting row equals
 that round's; IFDB: the frozen `baseline-v2` fit) and reranks them by the log-likelihood
 of `" <tag>,"` after a plain tag list (`Archive of Our Own fanfiction tags: A, B,`),
-alone, minus the same tag's likelihood with no visible tags (`qwen-pmi`), or added to
-the log counting score. No chat template; no parameter is tuned. A control,
+alone, minus the same tag's likelihood with no visible tags (`qwen-pmi`), or fused
+with log counting using within-row z-scores. No chat template. The original report
+added raw scores and is historical; the legacy report command writes a separate
+fixed-weight `report-zscore.json`. Use the review protocol below for selected results. A control,
 `count-pmi`, reranks the same pool by log counting score minus log full-train
 support: dividing out popularity with no LM. Every ranking goes through the frozen
 evaluator; the report adds hits per full-train frequency band, the ceiling (hidden
@@ -213,3 +215,75 @@ uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank report ao3
 Outputs are under `CP/tracks/t2/qwen-rerank-v1/<source>/`. Qwen3 was likely trained
 on web pages that include AO3 work pages, so a gain on AO3 may be memorized tag lists
 rather than knowledge of what fits together.
+
+## Track 2 review: train-fold selection
+
+Plain conditional is a reference, not the bar. The comparator candidates are
+full fitted vocabulary conditional, asymmetric item cosine, BM25-weighted
+conditional, a popularity-adjusted conditional, and EASE. Asymmetric cosine
+uses `C(o,t) / (support(o)^(1-beta) * support(t)^beta)` and sums over visible
+tags. BM25 uses binary term frequency, visible-tag IDF, and basket length
+normalization (k1=1.2, b=.75, fixed); EASE uses the exact binary co-occurrence
+Gram matrix within the 4,096 most supported fitted tags. Its bounded fit and
+candidate scope avoid allocating the square of the entire AO3 vocabulary.
+
+The fold is the groups whose first 32 SHA-256 bits of
+`track2-validation-v1:<group>` are 0 modulo 10. All of those groups are
+excluded before hash-sampling fit baskets. Up to 1,000 held-out groups are
+scored with the frozen evaluator's representative-work, group order and
+mask rules. Fold band membership uses fit group support; final reporting
+uses the unchanged full-train row-support bands. Validation chooses the
+highest recall@10 in each band and in seen overall (ties go to the first
+declared candidate). Only validation curves include unselected choices.
+Loop-dev is replayed in evaluator order, not keyed by visible set.
+
+`review_baselines SOURCE GROUPS` runs the baseline curves.
+`review_contrast GROUPS --dim DIM` resumes one CPU fit (AO3 200k/2M,
+dimensions 32/64), checks seen validation recall every five epochs, and
+stops after three checks without a new best (80-epoch ceiling). Its selected
+checkpoint is the earliest best validation checkpoint. Run the same command
+without `--dim` after both fits to select dimensions and report on loop-dev.
+The plateau criterion concerns reconstruction recall, not optimization loss.
+
+`review_qwen candidates SOURCE` builds fold-only proposals. Queue
+`review_qwen score SOURCE MODEL` under track 2; it scores the validation
+fold only. `review_qwen report SOURCE MODEL ...` selects Qwen model and
+fusion weight from validation curves and reports them once on loop-dev.
+It reuses only the cached v1 LM scores, not the cached counting scores:
+the fold-only proposer determines the entire pool. A cached Qwen score
+not in the new pool is ignored, and a new pool candidate with no cache
+entry gets zero standardized LM adjustment (and is absent from LM-only
+rankings). The report records the score overlap; the blend is a cached-score
+test, not a fresh complete rescore. Qwen may have memorized AO3 tags.
+
+Each module is run via
+`uv run --no-sync python -m writing_assistant.priming.tags.<module>` in
+the locked training environment. The inputs, validation curves, selections,
+and final evaluation artifacts are under `CP/tracks/t2/review-v1/`.
+
+For another matrix version, pass its tags root and a fresh output directory to
+every command. For example, with absolute `MATRIX` and `RUN` paths and the
+training environment already installed:
+
+```sh
+tagrun() { module=$1; shift; uv run --no-sync python -m "writing_assistant.priming.tags.$module" "$@"; }
+# CPU: choose per-band baseline settings; both contrastive fits must finish before reporting.
+tagrun review_baselines ao3 200000 --matrix-root "$MATRIX" --run-dir "$RUN"
+for dim in 32 64; do
+  tagrun review_contrast 200000 --dim "$dim" --cap 60 --matrix-root "$MATRIX" --run-dir "$RUN"
+done
+tagrun review_contrast 200000 --matrix-root "$MATRIX" --run-dir "$RUN"
+
+# CPU, then queue the score command under track2 (the example scopes v2 to Qwen3-8B).
+tagrun review_qwen candidates ao3 --matrix-root "$MATRIX" --run-dir "$RUN"
+tagrun review_qwen score ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
+tagrun review_qwen select ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
+# Only start selected loop scoring if it fits the remaining queue budget.
+tagrun review_qwen loop-candidates ao3 --matrix-root "$MATRIX" --run-dir "$RUN"
+tagrun review_qwen loop-score ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
+tagrun review_qwen report ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
+```
+
+Repeat with `ifdb 20000` for the IFDB baseline and `ifdb` for Qwen; use
+`ao3 2000000` and `2000000` for the larger baseline and contrastive fit.
+Do not reuse the v0 loop cache on differently grouped masks.

@@ -18,12 +18,12 @@ from .matrix import file_stamp, log, write_json
 SIZES = (20_000, 200_000, 2_000_000, 6_000_000)
 
 
-def _sample(matrix, out, limit):
+def _sample(matrix, out, limit, **selection):
     path = out / "sample.npz"
     if not path.exists():
         started = monotonic()
         log(out, status="sampling", limit=limit)
-        groups = sample_train_groups(matrix, limit)
+        groups = sample_train_groups(matrix, limit, **selection)
         counts = Counter(tag for tags in groups for tag in tags)
         ids = sorted(counts, key=lambda t: (-counts[t], t))
         index = {tag: i for i, tag in enumerate(ids, 1)}

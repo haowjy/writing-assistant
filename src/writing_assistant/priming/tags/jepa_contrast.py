@@ -24,14 +24,15 @@ SIZES = (FIT_GROUPS, 200_000, 2_000_000)
 
 
 class ContrastiveSet(nn.Module):
-    def __init__(self, n):
+    def __init__(self, n, dim=DIM):
         super().__init__()
-        self.tags = nn.Embedding(n + 1, DIM, padding_idx=0, sparse=True)
-        self.targets = nn.Embedding(n + 1, DIM + 1, padding_idx=0, sparse=True)
+        self.scale = dim ** -0.5
+        self.tags = nn.Embedding(n + 1, dim, padding_idx=0, sparse=True)
+        self.targets = nn.Embedding(n + 1, dim + 1, padding_idx=0, sparse=True)
         nn.init.normal_(self.targets.weight[1:, :-1], std=0.1)
         nn.init.zeros_(self.targets.weight[:, -1])
-        self.attend = nn.Linear(DIM, DIM)
-        self.project = nn.Sequential(nn.Linear(2 * DIM, 64), nn.GELU(), nn.Linear(64, DIM))
+        self.attend = nn.Linear(dim, dim)
+        self.project = nn.Sequential(nn.Linear(2 * dim, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim))
 
     def forward(self, visible):
         values = self.tags(visible)
@@ -39,18 +40,18 @@ class ContrastiveSet(nn.Module):
         mean = values.sum(dim=1) / valid.sum(dim=1, keepdim=True)
         # The mean only supplies a contextual attention query and residual.
         # Which tag gets weight depends on the whole visible set.
-        score = (values * self.attend(mean)[:, None]).sum(dim=-1) * DIM ** -0.5
+        score = (values * self.attend(mean)[:, None]).sum(dim=-1) * self.scale
         weights = score.masked_fill(~valid, -torch.inf).softmax(dim=1)
         pooled = (values * weights[:, :, None]).sum(dim=1)
         query = F.normalize(self.project(torch.cat((mean, pooled), dim=1))) * 8
         return torch.cat((query, torch.ones_like(query[:, :1])), dim=1)
 
 
-def _fit(works, support, out, seed, epochs):
+def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
     if not len(works):
         raise ValueError("no groups with at least two fitted tags")
     torch.manual_seed(seed)
-    model = ContrastiveSet(len(support))
+    model = ContrastiveSet(len(support), dim)
     embeddings = torch.optim.Adagrad([model.tags.weight, model.targets.weight], lr=0.15)
     encoder = torch.optim.AdamW([*model.attend.parameters(), *model.project.parameters()], lr=0.003)
     checkpoint = out / "checkpoint.pt"
@@ -62,6 +63,10 @@ def _fit(works, support, out, seed, epochs):
         encoder.load_state_dict(state["encoder"])
         start_epoch = state["epoch"] + 1
         log(out, status="resumed", epoch=state["epoch"])
+
+    if check is not None and start_epoch > 1 and check(start_epoch - 1, model.eval()):
+        return model
+    model.train()
 
     # Binary noise contrast: at optimum a candidate's score estimates log
     # P(hidden tag | visible) / q(tag), up to an additive query constant.
@@ -107,6 +112,9 @@ def _fit(works, support, out, seed, epochs):
         tmp.replace(checkpoint)
         log(out, epoch=epoch, seconds=round(monotonic() - started, 3),
             positive_loss=float(metrics[0] / batches), negative_loss=float(metrics[1] / batches))
+        if check is not None and check(epoch, model.eval()):
+            break
+        model.train()
     return model.eval()
 
 

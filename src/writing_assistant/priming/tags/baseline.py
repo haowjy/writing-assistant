@@ -20,7 +20,7 @@ EPOCHS = 5
 MIN_COUNT = 2
 
 
-def sample_train_groups(path, limit=FIT_GROUPS):
+def sample_train_groups(path, limit=FIT_GROUPS, *, exclude=lambda group: False):
     # Maintain a bottom-k hash sample of groups, unioning edition tags. The acceptance
     # threshold only decreases, so every finally selected group has all its rows.
     selected = {}
@@ -29,6 +29,8 @@ def sample_train_groups(path, limit=FIT_GROUPS):
         if not row["tags"]:
             continue
         group = row["group"]
+        if exclude(group):
+            continue
         if group in selected:
             selected[group].update(map(sys.intern, row["tags"]))
             continue
@@ -136,7 +138,7 @@ def _fit_and_score(path, out):
     else:
         works = sample_train_groups(path)
         if not works:
-            raise ValueError(f"no train works: {source}")
+            raise ValueError(f"no train works: {path}")
         support_counts = Counter(t for tags in works for t in tags)
         ids = sorted(support_counts, key=lambda t: (-support_counts[t], t))
         index = {tag: i for i, tag in enumerate(ids)}

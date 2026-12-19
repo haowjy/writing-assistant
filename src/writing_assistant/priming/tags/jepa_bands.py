@@ -17,19 +17,21 @@ from .jepa_scale import _conditional
 from .matrix import file_stamp, read_rows, write_json
 
 
-def _mask_metadata(matrix):
+def _mask_metadata(matrix, split="loop-dev", *, include=lambda group: True, limit=evaluation.MAX_GROUPS):
     # The frozen evaluator does not export masks beyond its first three examples.
     # Recover metadata separately; replay below checks the order and all hit totals.
     version = evaluation.VERSION
     best = {}
-    for row in read_rows(matrix, "loop-dev"):
+    for row in read_rows(matrix, split):
         if len(row["tags"]) < 2:
             continue
         group = row["group"]
+        if not include(group):
+            continue
         rank = sha256(f"{version}:example:{row['work']}")
         if group not in best or rank < best[group][0]:
             best[group] = rank, row["tags"]
-    groups = heapq.nsmallest(evaluation.MAX_GROUPS, best, key=lambda g: sha256(f"{version}:group:{g}"))
+    groups = heapq.nsmallest(limit, best, key=lambda g: sha256(f"{version}:group:{g}"))
     trials = []
     for group in groups:
         ordered = sorted(best[group][1], key=lambda tag: sha256(f"{version}:mask:{group}:{tag}"))
@@ -145,7 +147,8 @@ def run(groups, contrast=False):
     assert counts["unseen"]["targets"] == replay["target_counts"]["unseen"]
     for name in names:
         assert sum(counts[b][name] for b in seen) / replay["target_counts"]["seen"] == replay["recall"][name]["seen"]["10"]
-        assert counts["unseen"][name] / replay["target_counts"]["unseen"] == replay["recall"][name]["unseen"]["10"]
+        unseen = replay["target_counts"]["unseen"]
+        assert (counts["unseen"][name] / unseen if unseen else None) == replay["recall"][name]["unseen"]["10"]
     write_json(out / "frequency-bands.json", {"counts": counts, "train_tag_counts": {
         "head": head, "torso": torso - head, "tail": len(ordered) - torso}, "examples": examples})
     print(json.dumps(counts))
