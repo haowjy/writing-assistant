@@ -101,8 +101,9 @@ class Track:
 
 
 # Quality is the grader's (`scorers.GRADER`, provisional until the preflight lane validates
-# one), never the training reward. Margin is in baseline within-prompt SD units (provisional
-# 0.25 SD; to be calibrated in `spread-and-sizing`, not hard-coded in raw points).
+# one), never the training reward. Margin is in baseline within-prompt SD units, provisional
+# until calibrated on the grader's own scale: `spread-and-sizing` (2026-12-19) sized 0.25 SD on
+# Skywork-8B (1.28 pts, pooled RMS SD 5.136, thinking on), the training reward, not the grader.
 QUALITY = Floor("quality", "noninferior", 0.25, unit="within_prompt_sd", calibrated=False)
 UPTAKE = Floor("term_uptake", "at_least", 0.5)  # bound arms only; an unbound arm reports it
 DISTINCT = Floor("filtered_distinct", "noninferior", 1.0)

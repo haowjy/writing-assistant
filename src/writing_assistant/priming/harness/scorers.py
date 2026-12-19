@@ -141,10 +141,14 @@ class JinaEmbedder:
 
 
 # The training reward: Skywork-V2-Llama-3.1-8B after the 4B failed the 0.8 within-prompt
-# Spearman gate; provisional (unvalidated on fiction) until `flattery-probe` and
-# `wqrm-calibration` pass.
+# Spearman gate. Validated for the idea tracks by `flattery-probe` and `wqrm-calibration`
+# (2026-12-19, `CP/jobs/preflight-flattery-probe/README.md`): it prefers the flattery / list /
+# padded rewrite 5.0% / 18.3% / 8.3% of the time vs Flattery/Fluff/Fog's v0.2 89.5% (list) /
+# 60.1% (verbose). Caveat: zero within-prompt agreement with WQRM on fiction (rho = -0.035), and
+# it prefers stock Qwen3-8B over PG-19 human literature (AUC 0.127); Track 10 uses WQRM
+# (`harness/style.py`, AUC 0.994), never Skywork.
 TRAINING_REWARD = "skywork-v2-llama-8b"
-REWARD_VALIDATED = False
+REWARD_VALIDATED = True
 # The grader of every table's quality column: a `MODELS` key (a reward model) or
 # `judge:<models.toml endpoint>` (`LLMJudge`). Never `TRAINING_REWARD`. Provisional: the paper's
 # evaluation judge form on the largest local judge, until the preflight lane validates a grader.

@@ -1,0 +1,17 @@
+{
+  "p000": {"label": "E", "reason": "Both researchers investigate the ghost's lost history and publicly restore her reputation; different artifacts and names."},
+  "p001": {"label": "D", "reason": "Mei performs a private reconciliation rite for a ghost; Eleanor recovers a wartime artifact during a public memorial and preserves it."},
+  "p005": {"label": "E", "reason": "Both plotted outlines have Chuck and friends earn the right to use a golden bone and forego personal gain to save the factory."},
+  "p013": {"label": "E", "reason": "Both interactive scenes pivot from the refund to a warning about recovering erased memories and leave the girl with an unmade choice."},
+  "p038": {"label": "D", "reason": "One Sans depletes the town's condiment supply and leaves to find more; the other only finishes the bottle and unveils his backup essence."},
+  "p070": {"label": "D", "reason": "One death leaves Emily unable to reconcile with her adoptive father; the other leads to a plan to find her birth mother."},
+  "p002": {"label": "X", "reason": "Two comparative essays on hypothetical armies rather than enacted events."},
+  "p003": {"label": "X", "reason": "Two essays ranking actors' hypothetical armies."},
+  "p006": {"label": "X", "reason": "Two short Christmas verses with no individual plot."},
+  "p008": {"label": "X", "reason": "Two supportive conversational replies without a story."},
+  "p018": {"label": "X", "reason": "Two explanatory answers about the feasibility of attacking a ceiling fan."},
+  "p022": {"label": "X", "reason": "Two hypothesis-ranking answers with examples, not enacted mysteries."},
+  "p029": {"label": "X", "reason": "Two lists of haiku."},
+  "p035": {"label": "X", "reason": "Two songs with thematic rather than plotted arcs."},
+  "p083": {"label": "X", "reason": "Two supportive replies in metaphor, not a story."}
+}

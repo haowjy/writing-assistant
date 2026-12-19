@@ -58,6 +58,27 @@ def main(argv: list[str] | None = None) -> int:
     jf.add_argument("--dir", required=True, type=Path)
     jf.add_argument("--shards", type=int, default=10)
     jf.add_argument("--seconds", type=float, default=1.0)
+
+    js = j.add_parser("spread-and-sizing")
+    js.add_argument("--dir", required=True, type=Path)
+    js.add_argument("--count", type=int, default=60)
+    js.add_argument("--n", type=int, default=16)
+    js.add_argument("--endpoint", default="cp-qwen3-8b")
+    js.add_argument("--seed", type=int, default=0)
+
+    jq = j.add_parser("quality-validation")
+    jq.add_argument("--dir", required=True, type=Path)
+    jq.add_argument("--count", type=int, default=60)
+    jq.add_argument("--agree-count", type=int, default=30)
+    jq.add_argument("--thinking", choices=("on", "off"), default="on")
+    jq.add_argument("--endpoint", default="cp-qwen3-8b")
+    jq.add_argument("--seed", type=int, default=0)
+
+    ja = j.add_parser("av-ceiling-floor")
+    ja.add_argument("--dir", required=True, type=Path)
+    ja.add_argument("--passages-per-work", type=int, default=20)
+    ja.add_argument("--seed", type=int, default=0)
+
     for name in ("refs", "rm-bridge", "table1"):
         t1 = name == "table1"
         g = j.add_parser(name)
@@ -117,6 +138,18 @@ def main(argv: list[str] | None = None) -> int:
 
         print(json.dumps(fake(a.dir, a.shards, a.seconds)), flush=True)
         return 0
+    if a.cmd == "spread-and-sizing":
+        from writing_assistant.priming.harness.calibrations import run_spread_and_sizing
+
+        return asyncio.run(run_spread_and_sizing(a, MODELS_TOML))
+    if a.cmd == "quality-validation":
+        from writing_assistant.priming.harness.calibrations import run_quality_validation
+
+        return asyncio.run(run_quality_validation(a, MODELS_TOML))
+    if a.cmd == "av-ceiling-floor":
+        from writing_assistant.priming.harness.calibrations import run_av_ceiling_floor
+
+        return run_av_ceiling_floor(a)
     from writing_assistant.priming.harness import runs
 
     return asyncio.run(runs.main(a, MODELS_TOML))

@@ -1,0 +1,64 @@
+[
+  {
+    "id": "lighthouse", "label": "E",
+    "a": "Mara found the lighthouse dark. The lamp gears had jammed, so she climbed the iron stairs carrying a mirror. She used moonlight to flash the warning pattern and a fishing boat changed course before it reached the reef.",
+    "b": "The fishermen were halfway onto the reef when a glimmer from shore sent them turning out to sea. They thought the lamp had held, but up in the dead lantern room Mara was still angling a mirror to catch the moon. The broken gear had never moved."
+  },
+  {
+    "id": "orchard", "label": "E",
+    "a": "Kel steals a peach from the mayor's orchard to feed his sister. Caught by the gardener, he agrees to work every Saturday until he repays the theft. When the mayor sees his work, she makes the orchard open for hungry children.",
+    "b": "The mayor unlocks the orchard for every hungry child. It began when a groundskeeper found Kel taking fruit for his sister. Rather than turn him in, the man made him earn the peach with weekend shifts, and the mayor noticed how faithfully the boy came."
+  },
+  {
+    "id": "river", "label": "E",
+    "a": "Alice lies to her brother that the frozen river will hold. It cracks under him. She crawls out with a ladder and pulls him free, then admits she had seen open water earlier that morning.",
+    "b": "Leon remembers his sister confessing on the riverbank. Before she sent him across she already knew about the melt. The ice gave, and she only brought him back by sliding a ladder along the river and crawling up it to his coat."
+  },
+  {
+    "id": "ferry", "label": "E",
+    "a": "The mayor forbids the last ferry from sailing. Amira learns the quarantine notice is forged. She broadcasts the forgery on the ferry radio and sails with the stranded workers, forcing the harbor police to escort them home instead of arresting them.",
+    "b": "When the harbor police brought the stranded laborers home, they followed a boat they'd been ordered to seize. The mayor's quarantine paper was a fake; Amira had read the evidence aloud on the ferry wireless and left port while the whole town was listening."
+  },
+  {
+    "id": "foundry", "label": "E",
+    "a": "Dev is secretly dropping imperfect bells into the river. His apprentice hears one ring underwater and traces the sound to the others, revealing the cover-up. Instead of firing Dev the foreman makes him teach the apprentice how to cast them properly.",
+    "b": "For his punishment Dev had to show the child how to pour a flawless bell. The apprentice had followed the underwater ringing from one ruined bell to the next until he found where Dev had hidden them. The foreman kept both workers."
+  },
+  {
+    "id": "tunnel", "label": "E",
+    "a": "To take his blind father to the dance, Niko puts bells on a handrail through the station. At the last bell his father grasps his hand and asks him to lead the first dance.",
+    "b": "At the dance the son had to lead. His father, who couldn't see, had found the hall by following the handrail Niko had fitted with little bells through the station, then asked Niko to stand beside him on the floor."
+  },
+  {
+    "id": "watch", "label": "D",
+    "prefix": "The watch had stopped at three. Iona left it on the kitchen table and went back to the hallway. The mat was wet at the edges. She waited while the radiator knocked six times and stopped. The envelope her aunt had left was still in the pocket of the green coat. She put the kettle on before she opened it. The first page was a receipt for the watch repair; behind it was a second page, folded almost to nothing. She laid it flat under the butter dish and read it while the kettle came to a boil. Outside a courier was wheeling his bike across the gravel. He raised a hand to the window, then stopped to pull a stone out of his tire. Iona turned off the stove. ",
+    "a": "It was her aunt's confession to a fire. Iona took it to the police, who released the man convicted years before.",
+    "b": "It was a set of instructions to rewind the last hour. Iona followed them and this time reached her aunt before the ambulance left."
+  },
+  {
+    "id": "gate", "label": "D",
+    "prefix": "Sal was the first one at the gate in the morning. He had his lunch in a white plastic bag and his gloves pushed into his back pocket. His boots left little dry marks on the iron even though the rain had been steady for hours. The yard was empty except for the trailer the company had promised to move last Thursday. He set his lunch by the wall and leaned on the gate. A cart came down the road and someone shouted a name he didn't know. The sound of a motor turned over behind the trailer and then fell silent. Sal took his gloves out of his pocket. By the time the other workers arrived he already knew what he was going to say to them. ",
+    "a": "He showed them the payroll receipts and led a walkout until management paid what it owed.",
+    "b": "He showed them the bees nesting in the trailer and got the company to let a beekeeper relocate them instead of spraying."
+  },
+  {
+    "id": "flood", "label": "D",
+    "a": "Kira ruins the radio so no rescue boat can cross in a storm. Her brother drowns looking for her. She tells the inquest what she did.",
+    "b": "Kira fixes the only radio left after the storm. Her brother calls in from a drifting rooftop and she guides a rescue boat to him."
+  },
+  {
+    "id": "crown", "label": "D",
+    "a": "The prince wins the tournament but throws away the crown to free the woman he was expected to marry. The court lets her return to her village.",
+    "b": "The prince loses the tournament to the seamstress in disguise. She takes the crown and abolishes the tournament so the court cannot offer her village as a prize."
+  },
+  {
+    "id": "rail", "label": "D",
+    "a": "A station porter finds a case under a bench. He returns it to a violinist, who gives him a seat in her concert that night.",
+    "b": "A porter takes a forgotten violin and learns to play it at night. After months he performs to earn enough to quit his job, then leaves the case at the station for the next worker."
+  },
+  {
+    "id": "bridge", "label": "D",
+    "a": "The siblings argue about rebuilding their bridge. The younger sister discovers it will flood the marsh, so they turn the unused beams into rafts.",
+    "b": "The siblings rebuild their bridge. The older brother hides the damaged beams to keep the work on schedule; the bridge collapses and cuts off the village until winter."
+  }
+]

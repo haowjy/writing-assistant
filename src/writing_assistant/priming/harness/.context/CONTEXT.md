@@ -63,26 +63,52 @@ so `table1` and `auditor` drop them.
   trained track optimises, and `auditor.verdict` refuses a trained track's arm graded by that
   reward or by an unrecorded grader (lines written before graders were recorded). `10-av`
   leaves its reward undeclared, so the auditor refuses it: as planned it trains on a WQRM gate
-  and is floored by WQRM. Both reward and grader are provisional (`REWARD_VALIDATED`,
-  `GRADER_VALIDATED`); the preflight lane's validation picks the grader. The placeholder,
-  `judge:qwen3-32b-mini`, is the paper's Figure 17 judge (six universal components, mean, 0-100)
+  and is floored by WQRM.
+- The training reward is validated for the idea tracks (`REWARD_VALIDATED`): it resists surface
+  hacks (`CP/jobs/preflight-flattery-probe/README.md`, 2026-12-19: prefers the flattery / list /
+  padded rewrite 5.0% / 18.3% / 8.3% vs Flattery/Fluff/Fog v0.2's 89.5% list / 60.1% verbose).
+  **Caveat:** it has zero within-prompt agreement with WQRM on fiction (rho = -0.035) and prefers
+  stock Qwen3-8B over PG-19 literature (AUC 0.127). Track 10 uses `harness/style.py`
+  (`WqrmScorer`, PG-19 human-vs-model AUC 0.994; `LuarEmbedder` 5v5 floor 0.880 / ceiling 0.909;
+  `StyleDistanceEmbedder` 5v5 floor 0.942 / ceiling 0.975;
+  `CP/jobs/preflight-av-ceiling-floor/README.md`). The `av-ceiling-floor` job reads the loop
+  surface's train PG-19 books only (reward-reference vs conditioning for the ceiling); it ran
+  under m5, before m6 moved 8 conditioning books to loop-dev.
+- The grader is provisional (`GRADER_VALIDATED`); the preflight lane's validation picks it.
+  The placeholder, `judge:qwen3-32b-mini`, is the paper's Figure 17 judge (six universal components, mean, 0-100)
   on the Mac mini: on Qwen3-14B there it took ~33 s per response at 4 in flight, far too slow
   for Table 1's 12,800 responses. `tracks.QUALITY` expresses its noninferiority margin in
-  baseline within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`).
+  baseline within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`):
+  `spread-and-sizing` sized 0.25 SD on Skywork-8B (1.28 pts, pooled RMS SD 5.136,
+  `CP/jobs/preflight-spread-and-sizing/README.md`), the training reward's scale, not the grader's.
 - Distinct clusters on fiction use a full-context judge. NoveltyBench v1.0's DeBERTa reads the
   first 128 tokens of each response; 95% of our stock responses are longer (review `p24069`).
   `scorers.LLMEquivalence` asks NoveltyBench v1.1's equivalence definition of one response
   against the current class heads, behind the same `metrics.Equivalent` interface;
   `evaluate.score_arm(fiction_equivalent=...)` uses it for prompts with `meta["fiction"]` and
   records `partition_full_context`. DeBERTa stays for the rest and for Table 1 (published
-  numbers). v1.1 itself partitions a set in one call; ours is one call per response.
+  numbers). v1.1 itself partitions a set in one call; ours is one call per response. Neither is
+  validated as a whole-story keep rule: on 90 loop-dev pairs Qwen3-32B and DeBERTa disagreed on
+  29 of 78 binary calls, and a spot-check found Qwen right on 4-5 of 6 narrative calls
+  (`docs/creative-priming-preflight2.md`, `scripts/priming/preflight2_judge.py`).
 - Deviation is the expected distance to the nearest of `metrics.DEVIATION_REFS` (4) references
   drawn from the valid ones, computed exactly from all of them. The paper's nearest of 64 falls
   as the reference count grows, and empty references leave 4..8 per prompt here, so a plain
   minimum would let the reference count decide survivors: on 20 loop-dev prompts (160 untrained
   primed responses, 14 references each) 10.0% passed 0.2 against 4 references and 5.6% against
   14; the fixed-4 form gives 9.4% from 8 references and 8.75% from 14
-  (`CP/checks/base-fixes-2026-12-19/README.md`). Every prompt needs 4 valid references.
+  (`CP/checks/base-fixes-2026-12-19/README.md`). Every prompt needs 4 valid references. The
+  preflight probe (`scripts/priming/preflight2.py deviation`) measured the same drift with the
+  plain minimum on three arms (Verbalized Sampling 29.4/25.4/21.8% at 4/8/16 references) and
+  proposed freezing 8 references; the fixed-4 expected minimum replaced that proposal.
+- Thinking stays **ON** with a **4,096-token cap** for evaluation (`preflight-spread-and-sizing`:
+  turning thinking off failed the arm-order gate with Kendall tau = 0.667 on `filtered_distinct`
+  and 0.333 on `distinct`; at 4,096 with thinking on, p99 is 3,777 tokens and cap-hit rate is
+  0.68%).
+- In the Table 1 reproduction the grader stands in for the paper's Qwen3-235B judge, so quality
+  and the filtered columns are a local adaptation; raw diversity alone confirms Table 1. The
+  reproduction is deferred (not run); `runs.table1` stages grader, Jina and DeBERTa one at a
+  time, each saved before the next loads.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
 - Preflight and calibration jobs (`refs`, `rm-bridge`) default to
