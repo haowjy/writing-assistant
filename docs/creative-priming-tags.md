@@ -532,3 +532,29 @@ with thinking enabled and a fresh hand sample biased toward plausible matches.
 It reports precision and recall by grade, and balanced accuracy across grades
 represented in the hand sample. Cut-off and unparseable answers are ungraded,
 not unrelated. None of these grades converts a retrieval miss to an exact hit.
+
+The TV Tropes follow-up holds the revised masks and fit groups fixed.
+`contrast_ablation fit` compares the uncapped work reference, capped
+per-work baskets, capped franchise unions, and uncapped works with uniform
+negatives. The reference resumes its existing checkpoint. Every arm selects
+checkpoint and log-support adjustment on the same train fold; the finish
+receipt distinguishes a plateau from the epoch cap. `contrast_ablation report`
+scores the finished arms only. The contrastive diagnosis precedes any new
+neural arm.
+
+For the wider linear comparison, run `fair_l3ae wider-ease --items 16384`
+first, then `fit` and `report` with the same cap. The wider EASE scan locks
+the pure, unadjusted ridge per target before the semantic fit, and both
+the semantic arm and paired pure EASE can select a popularity exponent.
+The exact CPU solve caches precision matrices under the run directory to
+reuse across name and description studies. This costs disk space; it does
+not turn the capped method into a full-vocabulary retriever.
+
+`trope_descriptions` streams the receipt-pinned local archive and collects
+bounded lead paragraphs before example lists, skipping quoted blocks,
+captions and links to individual media works. The result is private source
+text under `CP`, not a file to commit. Pass it as `--description-json` to
+`fair_l3ae fit` and `report` to compare descriptions with names on the same
+catalog and train-fold grid. Missing introductions fall back to the tag
+name and are counted. Lead text may still include incidental references
+to works; this is not a guarantee of work-anonymous semantic input.
