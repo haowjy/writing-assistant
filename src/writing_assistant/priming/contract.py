@@ -40,9 +40,11 @@ SALT = "creative-priming/v0"
 Split = Literal["train", "loop-dev", "audit-dev", "test"]
 SPLITS: tuple[Split, ...] = ("train", "loop-dev", "audit-dev", "test")
 # Train subroles; every train row has one, no other row does. cal-check and label-holdout
-# validate what fit and cal-fit produced, so nothing flows between subroles.
-Subrole = Literal["fit", "cal-fit", "cal-check", "label-holdout", ""]
-SUBROLES: tuple[Subrole, ...] = ("fit", "cal-fit", "cal-check", "label-holdout")
+# validate what fit and cal-fit produced, so nothing flows between subroles. reward-ref holds
+# what a reward compares against (PG-19 reward-reference books), kept apart from what a model
+# is fitted on so a trained model is never rewarded for copying its own training text.
+Subrole = Literal["fit", "cal-fit", "cal-check", "label-holdout", "reward-ref", ""]
+SUBROLES: tuple[Subrole, ...] = ("fit", "cal-fit", "cal-check", "label-holdout", "reward-ref")
 # Who may read a split: loops and trainers see train and loop-dev; the auditor sees the rest.
 LOOP_SPLITS = frozenset({"train", "loop-dev"})
 AUDIT_SPLITS = frozenset({"audit-dev", "test"})
