@@ -52,7 +52,7 @@ class ContrastiveSet(nn.Module):
         return torch.cat((query, torch.ones_like(query[:, :1])), dim=1)
 
 
-def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
+def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None, noise_power=.5):
     if not len(works):
         raise ValueError("no groups with at least two fitted tags")
     torch.manual_seed(seed)
@@ -77,7 +77,7 @@ def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
     # P(hidden tag | visible) / q(tag), up to an additive query constant.
     # q proportional to sqrt(support) softens popularity without making
     # frequent negatives as scarce as uniform sampling would.
-    cdf = np.cumsum(np.sqrt(support))
+    cdf = np.cumsum(np.sqrt(support) if noise_power == .5 else support.astype(np.float64) ** noise_power)
     panels = np.full(len(support) + 1, -1, dtype=np.int64)
     lengths = works.lengths if isinstance(works, Baskets) else None
     for epoch in range(start_epoch, epochs + 1):
