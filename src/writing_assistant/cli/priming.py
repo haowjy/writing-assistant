@@ -1,6 +1,6 @@
 """`wa-bench cp-manifest`: the creative-priming split manifest (`priming/manifest.py`).
 
-    cp-manifest build [--name N] [--parent P]  import, dedup, assign (preserving P's splits; default: newest); write CP/manifest/N once, then the surfaces
+    cp-manifest build [--name N] [--parent P]  import, dedup, assign (preserving P's splits; default: highest m<N>); write CP/manifest/N once, then the surfaces
     cp-manifest check [--name N]               rebuild N beside itself with its recorded parent and compare bytes
     cp-manifest surfaces [--name N]            rewrite CP/surface/{loop,audit} (after new tag shards)
 """
@@ -17,7 +17,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     b = cmd.add_parser("build")
     b.add_argument("--name", default=None)
     b.add_argument("--parent", default="latest",
-                   help="parent manifest whose splits are preserved (default: newest; 'none' for a fresh root)")
+                   help="parent manifest whose splits are preserved (default: highest m<N>; 'none' for a fresh root)")
     for name in ("check", "surfaces"):
         c = cmd.add_parser(name)
         c.add_argument("--name", default=None)

@@ -10,15 +10,18 @@ and source importers (`sources/`). Harness and trainer notes live in
 
 - Never rebuild a manifest without a parent unless you are intentionally starting a brand-new
   root split (`--parent none`). `wa-bench cp-manifest build --name <N>` defaults to
-  `--parent latest` (the newest built manifest under `CP/manifest/`).
+  `--parent latest` (the highest-numbered built `m<N>` manifest under `CP/manifest/`).
 - The active lineage is anchored at `m3` (`dedup-v1`, `fiction-kw-v1`). `m1 -> m2` and
   `m2 -> m3` were pre-lineage rebuilds that reshuffled held-out splits before any experiment
-  read held-out prompts; from `m4` onward, every build preserves its parent's splits.
-- When dedup or grouping merges groups from different parent splits, `manifest.assign()` applies
-  `strictest_split_drops_looser` (`test` > `audit-dev` > `loop-dev` > `train`): the merged
-  component keeps the strictest parent split and drops rows from looser parent splits as
-  `parent_conflict:<looser><stricter>`, so no row ever crosses between `loop-dev` and
-  `audit-dev`/`test`.
+  read held-out prompts; from `m5` onward, every build preserves its parent's splits, train
+  subroles, and group ids.
+- `manifest.assign()` treats parent `(split, subrole)` assignments as the primary input before
+  claim priority. When dedup or grouping merges differing parent assignments,
+  `strictest_split_drops_looser` (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` >
+  `train/cal-check` > `train/cal-fit` > `train/fit`) keeps the strictest assignment and drops
+  differing parent members (and any new member stricter than the inherited split, or any textless
+  row whose source split/subrole disagrees with its parent) as `parent_conflict`. Disappeared
+  parent rows are counted by split in `report.json["lineage"]["missing_parent_rows_by_split"]`.
 - `wa-bench cp-manifest check --name <N>` reads `"parent"` from `<N>/MANIFEST.json` and
   rebuilds beside `<N>` with that exact parent (not `latest`, which would otherwise resolve to
   `<N>` itself).

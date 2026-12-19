@@ -7,18 +7,18 @@
 ## Commands (CPU only)
 
 ```bash
-# Build a new manifest version inheriting splits from the newest built manifest (default),
+# Build a new manifest version inheriting splits from the highest m<N> manifest (default),
 # then rewrite surface/{loop,audit}/:
-CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest build --name m5
+CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest build --name m6
 
 # Name the parent explicitly (or pass --parent none for a fresh root with no parent):
-CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest build --name m4 --parent m3
+CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest build --name m5 --parent m3
 
 # Rebuild a manifest beside itself using the parent recorded in MANIFEST.json and compare bytes:
-CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest check --name m4
+CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest check --name m5
 
 # Rewrite surface/{loop,audit}/ from a built manifest (e.g. after rebuilding tag shards):
-CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest surfaces --name m4
+CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest surfaces --name m5
 ```
 
 ## Lineage and split preservation
@@ -26,29 +26,41 @@ CUDA_VISIBLE_DEVICES= uv run wa-bench cp-manifest surfaces --name m4
 The manifest lineage is anchored at `m3` (`dedup-v1`, `fiction-kw-v1`). Built manifests are
 never overwritten.
 
-- **Default parent:** `build()` defaults to `parent="latest"`, which selects the newest built
-  manifest under `CP/manifest/` (having a `MANIFEST.json`, ignoring dot-prefixed temp dirs).
-  The resolved parent is recorded in both `MANIFEST.json` (`"parent"`) and `report.json`
-  (`"parent"` and `"lineage"`).
-- **Existing groups keep their split:** Every item or group present in the parent manifest
-  inherits its parent split. Label changes (such as a new `fiction` rule) or added sources
-  never reshuffle existing `loop-dev`, `audit-dev`, `test`, or `train` assignments.
-- **New groups:** Only groups not present in the parent are assigned fresh, using the same
-  stratification among themselves (`dev` alternates `loop-dev` / `audit-dev` within
-  `fiction x length` by `rank(group_id)`; WritingPrompts-only `train` groups top up the
-  600-group reserve within `tag x year` by `rank(group_id)`; remaining new groups go to
-  `train` with a subrole from `SUBROLE_EDGES`).
+- **Default parent:** `build()` defaults to `parent="latest"`, which selects the highest-numbered
+  built `m<N>` manifest under `CP/manifest/` (having a `MANIFEST.json`; non-`m<N>` diagnostic
+  dirs are ignored and mtime is not used). The resolved parent is recorded in both
+  `MANIFEST.json` (`"parent"`) and `report.json` (`"parent"` and `"lineage"`).
+- **Parent assignments are primary:** For each merged text component, parent `(split, subrole)`
+  assignments are collected over every member before any claim drop. Every surviving group
+  present in the parent keeps its parent `split`, `subrole`, and `group_id`. Label changes
+  (such as a new `fiction` rule) or added sources never reshuffle existing `loop-dev`,
+  `audit-dev`, `test`, or `train` (including train subrole) assignments.
+- **New members in an inherited group:** A new member whose claim is stricter than the inherited
+  split (e.g. a new `dev` prompt colliding with a parent `train` group) is dropped as
+  `parent_conflict:new_<claim>><split>` (never demoted to train or given a fresh held-out split).
+  A new member whose claim is looser than the surviving parent's claim is dropped as
+  `conflict:<claim><<parent_claim>`.
+- **New groups:** Claim priority (`test` > `dev` > `train`) and fresh assignment apply only to
+  groups with no parent members, using the same stratification among themselves (`dev` alternates
+  `loop-dev` / `audit-dev` within `fiction x length` by `rank(group_id)`; WritingPrompts-only
+  `train` groups top up the 600-group reserve within `tag x year` by `rank(group_id)`; remaining
+  new groups go to `train` with a subrole from `SUBROLE_EDGES`).
 - **Merge conflict rule (`strictest_split_drops_looser`):** If a dedup or grouping change
-  merges groups that the parent assigned to different splits, the merged component takes the
-  strictest parent split (`test` > `audit-dev` > `loop-dev` > `train`) and every row from a
-  looser parent split is dropped (`dropped.jsonl` with
-  `reason="parent_conflict:<looser><stricter>"`, counted in
-  `report.json["lineage"]["parent_conflict_dropped"]` and `report.json["dropped"]`). No row
-  ever moves between `loop-dev` and `audit-dev`/`test` (or any other pair of splits) in either
-  direction.
-- **Un-merged groups:** Because inheritance looks up each row's `row_id` before falling back to
-  `upstream`, splitting a previously merged parent group keeps both halves in their parent
-  split rather than reassigning one half fresh.
+  merges groups with differing parent `(split, subrole)` assignments, the merged component takes
+  the strictest parent assignment (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` >
+  `train/cal-check` > `train/cal-fit` > `train/fit`) and every differing parent member is dropped
+  as `parent_conflict:<looser><stricter>` regardless of its claim (recorded in `dropped.jsonl`,
+  `report.json["lineage"]["parent_conflict_dropped"]`, and `report.json["dropped"]`). No row
+  ever moves between splits or train subroles in either direction.
+- **Textless rows (PG-19, bench-1a):** If a textless row's source `(split, subrole)` disagrees
+  with its parent assignment, it is dropped as `parent_conflict:<parent>!=<source>` rather than
+  silently overridden.
+- **Disappeared parent rows:** Parent rows absent from the current build's inputs are counted by
+  split in `report.json["lineage"]["missing_parent_rows_by_split"]` (and total in
+  `missing_parent_rows`).
+- **Un-merged groups:** Because inheritance looks up each row's `row_id` first, splitting a
+  previously merged parent group keeps both halves in their parent `(split, subrole)` without
+  colliding on `group_id`.
 - **Reproducibility check:** `cp-manifest check` reads `"parent"` from the built manifest's
   `MANIFEST.json`, rebuilds into `.check-<name>` with that same parent, compares every file's
   size and SHA-256, and deletes `.check-<name>`.

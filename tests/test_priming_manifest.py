@@ -5,8 +5,8 @@ import json
 import pytest
 
 from writing_assistant.priming import manifest
-from writing_assistant.priming.contract import Recipe, Row, cache_key, normalize
-from writing_assistant.priming.dedup import near_duplicates
+from writing_assistant.priming.contract import Recipe, Row, cache_key, normalize, split_by_edges
+from writing_assistant.priming.dedup import Edge, near_duplicates
 from writing_assistant.priming.sources import Item, bench_tasks, pg19, text_hashes
 
 
@@ -158,3 +158,151 @@ def test_surfaces_split_rows_and_tag_shards_and_audit_reads_are_logged(tmp_path)
     assert not (tmp_path / "audit-uses.jsonl").exists()
     assert {r.split for r in manifest.read("audit", auditor=True, purpose="t", root=tmp_path)} == {"audit-dev", "test"}
     assert json.loads((tmp_path / "audit-uses.jsonl").read_text())["purpose"] == "t"
+
+
+def test_parent_inheritance_preserves_splits_subroles_and_drops_conflicts():
+    def it(src, sid, up, norm, claim="train", **meta):
+        base = {"tag": "WP", "year": "2015"} if src == "writingprompts" else {"fiction": True, "part": "wildchat"}
+        return Item(source=src, source_id=sid, upstream=up, raw_sha256=norm, norm_sha256=norm,
+                    claim=claim, text=f"text {norm}", meta={**base, **meta})
+
+    # Case A: parent test WP (claim train) + new NB dev -> WP stays test, NB stays in test (never loop-dev).
+    wp_a = it("writingprompts", "w1", "wp:w1", "n1", "train")
+    nb_a = it("noveltybench", "nb1", "nb:1", "n2", "dev")
+    p_a = manifest.ParentSplits("m3", by_row={"writingprompts:w1": "test"}, by_group={"wp:w1": "test"})
+    a = manifest.assign([wp_a, nb_a], [Edge("n1", "n2", "seq", 0.9)], parent=p_a)
+    assert {r.row_id: (r.split, r.group_id) for r in a.rows} == {
+        "writingprompts:w1": ("test", "wp:w1"),
+        "noveltybench:nb1": ("test", "wp:w1"),
+    }
+    assert a.dropped == []
+
+    # Case B: parent train IC + new NB dev -> IC stays train with its subrole; NB dev drops as parent_conflict.
+    ic_b = it("infinite-chats", "c1", "ic:1", "n3", "train")
+    nb_b = it("noveltybench", "nb2", "nb:2", "n4", "dev")
+    p_b = manifest.ParentSplits("m3", by_row={"infinite-chats:c1": "train"}, by_group={"ic:1": "train"},
+                                subrole_by_row={"infinite-chats:c1": "cal-fit"})
+    b = manifest.assign([ic_b, nb_b], [Edge("n3", "n4", "seq", 0.9)], parent=p_b)
+    assert [(r.row_id, r.split, r.subrole, r.group_id) for r in b.rows] == [
+        ("infinite-chats:c1", "train", "cal-fit", "ic:1"),
+    ]
+    assert len(b.dropped) == 1 and b.dropped[0]["row_id"] == "noveltybench:nb2"
+    assert b.dropped[0]["reason"] == "parent_conflict:new_dev>train/cal-fit"
+    assert b.report["lineage"]["parent_conflict_dropped"] == 1
+
+    # Case C: parent test WP (claim train) + parent loop-dev NB (claim dev) -> test wins, NB drops as parent_conflict.
+    wp_c = it("writingprompts", "w3", "wp:w3", "n5", "train")
+    nb_c = it("noveltybench", "nb3", "nb:3", "n6", "dev")
+    p_c = manifest.ParentSplits(
+        "m3",
+        by_row={"writingprompts:w3": "test", "noveltybench:nb3": "loop-dev"},
+        by_group={"wp:w3": "test", "nb:3": "loop-dev"},
+    )
+    c = manifest.assign([wp_c, nb_c], [Edge("n5", "n6", "seq", 0.9)], parent=p_c)
+    assert [(r.row_id, r.split, r.group_id) for r in c.rows] == [("writingprompts:w3", "test", "wp:w3")]
+    assert len(c.dropped) == 1 and c.dropped[0]["row_id"] == "noveltybench:nb3"
+    assert c.dropped[0]["reason"] == "parent_conflict:loop-dev<test"
+    assert c.report["lineage"]["parent_conflict_dropped"] == 1
+
+    # Case D: three-split chain train - loop-dev - test -> test survives, looser two drop as parent_conflict.
+    d1, d2, d3 = it("writingprompts", "a", "wp:a", "na"), it("writingprompts", "b", "wp:b", "nb"), it("writingprompts", "c", "wp:c", "nc")
+    p_d = manifest.ParentSplits(
+        "m3",
+        by_row={"writingprompts:a": "train", "writingprompts:b": "loop-dev", "writingprompts:c": "test"},
+        by_group={"wp:a": "train", "wp:b": "loop-dev", "wp:c": "test"},
+        subrole_by_row={"writingprompts:a": "fit"},
+    )
+    d = manifest.assign([d1, d2, d3], [Edge("na", "nb", "seq", 0.9), Edge("nb", "nc", "seq", 0.9)], parent=p_d)
+    assert [(r.row_id, r.split) for r in d.rows] == [("writingprompts:c", "test")]
+    assert {x["row_id"]: x["reason"] for x in d.dropped} == {
+        "writingprompts:a": "parent_conflict:train/fit<test",
+        "writingprompts:b": "parent_conflict:loop-dev<test",
+    }
+    assert d.report["lineage"]["parent_conflict_dropped"] == 2
+
+    # Case E: new train member with smaller upstream joins parent train row -> parent group_id and subrole stay fixed.
+    old_e = it("writingprompts", "zz", "wp:zz", "nz")
+    sr_old = split_by_edges("wp:zz", manifest.SUBROLE_EDGES, manifest.SUBROLE_SALT)
+    other_up = next(f"wp:aa{k}" for k in range(200)
+                    if split_by_edges(f"wp:aa{k}", manifest.SUBROLE_EDGES, manifest.SUBROLE_SALT) != sr_old)
+    new_e = it("writingprompts", other_up.split(":")[1], other_up, "nn")
+    p_e = manifest.ParentSplits("m3", by_row={"writingprompts:zz": "train"}, by_group={"wp:zz": "train"},
+                                subrole_by_row={"writingprompts:zz": sr_old})
+    e = manifest.assign([old_e, new_e], [Edge("nz", "nn", "seq", 0.9)], parent=p_e)
+    assert {r.row_id: (r.split, r.subrole, r.group_id) for r in e.rows} == {
+        "writingprompts:zz": ("train", sr_old, "wp:zz"),
+        new_e.row_id: ("train", sr_old, "wp:zz"),
+    }
+
+    # Case F: textless PG-19 row whose source split disagrees with parent -> dropped with record, never silently overridden.
+    pg_f = Item(source="pg19", source_id="999", upstream="pg19:gaskell:ruth", raw_sha256="x", norm_sha256="x",
+                split="audit-dev", subrole="", meta={"role": "audit-target"})
+    p_f = manifest.ParentSplits("m3", by_row={"pg19:999": "train"}, by_group={"pg19:gaskell:ruth": "train"},
+                                subrole_by_row={"pg19:999": "fit"})
+    f = manifest.assign([pg_f], [], parent=p_f)
+    assert f.rows == []
+    assert len(f.dropped) == 1 and f.dropped[0]["row_id"] == "pg19:999"
+    assert f.dropped[0]["reason"] == "parent_conflict:train/fit!=audit-dev"
+    assert f.report["lineage"]["parent_conflict_dropped"] == 1
+
+    # Subrole merge: parent train/fit merged with parent train/label-holdout -> label-holdout wins, fit drops.
+    fit_id = next(f"f{k}" for k in range(1000)
+                  if split_by_edges(f"wp:f{k}", manifest.SUBROLE_EDGES, manifest.SUBROLE_SALT) == "fit")
+    hold_id = next(f"h{k}" for k in range(1000)
+                   if split_by_edges(f"wp:h{k}", manifest.SUBROLE_EDGES, manifest.SUBROLE_SALT) == "label-holdout")
+    p_sr = manifest.ParentSplits(
+        "m3",
+        by_row={f"writingprompts:{fit_id}": "train", f"writingprompts:{hold_id}": "train"},
+        by_group={f"wp:{fit_id}": "train", f"wp:{hold_id}": "train"},
+        subrole_by_row={f"writingprompts:{fit_id}": "fit", f"writingprompts:{hold_id}": "label-holdout"},
+    )
+    sr_res = manifest.assign(
+        [it("writingprompts", fit_id, f"wp:{fit_id}", "x1"), it("writingprompts", hold_id, f"wp:{hold_id}", "x2")],
+        [Edge("x1", "x2", "seq", 0.9)],
+        parent=p_sr,
+    )
+    assert [(r.row_id, r.split, r.subrole, r.group_id) for r in sr_res.rows] == [
+        (f"writingprompts:{hold_id}", "train", "label-holdout", f"wp:{hold_id}"),
+    ]
+    assert len(sr_res.dropped) == 1 and sr_res.dropped[0]["row_id"] == f"writingprompts:{fit_id}"
+    assert sr_res.dropped[0]["reason"] == "parent_conflict:train/fit<train/label-holdout"
+    assert sr_res.report["lineage"]["parent_conflict_dropped"] == 1
+
+    # Disappeared parent rows are counted by split in report.lineage.
+    p_miss = manifest.ParentSplits(
+        "m3",
+        by_row={"writingprompts:w1": "test", "noveltybench:gone1": "audit-dev", "writingprompts:gone2": "train"},
+        by_group={"wp:w1": "test", "nb:gone1": "audit-dev", "wp:gone2": "train"},
+    )
+    miss = manifest.assign([wp_a], [], parent=p_miss)
+    assert miss.report["lineage"]["missing_parent_rows"] == 2
+    assert miss.report["lineage"]["missing_parent_rows_by_split"] == {"audit-dev": 1, "train": 1}
+
+    # Un-merged parent group: two rows sharing a parent group_id without an edge both keep their parent split/subrole.
+    u1, u2 = it("writingprompts", "u1", "wp:u1", "nu1"), it("writingprompts", "u2", "wp:u2", "nu2")
+    p_un = manifest.ParentSplits(
+        "m3",
+        by_row={"writingprompts:u1": "train", "writingprompts:u2": "train"},
+        by_group={"wp:u1": "train"},
+        subrole_by_row={"writingprompts:u1": "cal-check", "writingprompts:u2": "cal-check"},
+        group_by_row={"writingprompts:u1": "wp:u1", "writingprompts:u2": "wp:u1"},
+    )
+    un = manifest.assign([u1, u2], [], parent=p_un)
+    assert {r.row_id: (r.split, r.subrole, r.group_id) for r in un.rows} == {
+        "writingprompts:u1": ("train", "cal-check", "wp:u1"),
+        "writingprompts:u2": ("train", "cal-check", "wp:u2"),
+    }
+
+
+def test_latest_manifest_picks_highest_m_number_not_mtime(tmp_path):
+    import os
+
+    for name, mtime in (("m2", 3000), ("m10", 1000), ("m9", 2000), ("diag-build", 9000)):
+        d = tmp_path / "manifest" / name
+        d.mkdir(parents=True)
+        mf = d / "MANIFEST.json"
+        mf.write_text("{}\n")
+        os.utime(mf, (mtime, mtime))
+
+    assert manifest.latest_manifest(tmp_path) == "m10"
+    assert manifest.latest_manifest(tmp_path, exclude="m10") == "m9"
