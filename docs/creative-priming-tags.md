@@ -498,14 +498,21 @@ IFDB), testing curated registry hierarchies first (`CP/tracks/t2/topics-v2/READM
 - Curated registry trees: zero-shot HiT orders parent closer than random on 79.6% of
   Thompson (39,821 edges), 88.2% of Getty AAT (45,296 edges), and 96.8% of LCSH (44,190
   edges).
-- On `protocol-fix` TV Tropes (85,342 seen targets, oracle ceiling 37,119), `ease8192:200`
-  with `POST` `a=-1.0` jumps to 4,378 seen (5.13%, 11.79% oracle), 1,422 torso, 188 tail,
-  and 0.0202 weighted recall. No structure blend cleanly beats `ease8192/a=-1.0` on torso
-  or weighted recall (`curated_dag_full+flat` ties overall at 4,378 with +145 more head
-  hits). Standalone, `curated_dag_full` (2,208 seen, 270 tail) still beats its strict
-  single-parent tree projection `curated_tree` (953 seen, 165 tail) by 2.32×, and
-  `graph_cooc` (2,835 seen, 174 tail) beats `tree_induced` (1,975 seen, 51 tail) by +43.5%
-  overall and 3.4× on tail.
-- On `protocol-fix` IFDB (959 idea-filtered targets), `graph_cooc+flat` beats
-  `ease4096:50/a=-1.0` on overall (320 vs 319), tail (35 vs 26; standalone `graph_cooc`
-  37 vs `popularity:0.5` bar 30), and weighted recall (0.2009 vs 0.1887).
+- On `protocol-fix` TV Tropes (85,342 seen targets, oracle ceiling 37,119), against Round 3's
+  strongest per-band bars (`ease16384/200/0.0` = 4,456 seen; `l3ae-16384` = 3,335 head, 0.0252
+  weighted; `ease8192/200/-0.025` = 1,493 torso; `ease8192/50/-0.1` = 657 tail, `ease8192/10/-0.25`
+  = 519 coarse), **no topic-structure method or blend beats the flat/autoencoder bars in any band**
+  (`curated_dag_full` gets 270 tail with zero co-occurrence; `curated_dag_full+flat` gets 4,378
+  seen / 1,286 torso / 179 tail / 0.0195 weighted). What stands is the within-structure ranking:
+  multi-parent `curated_dag_full` (2,208 seen, 270 tail) beats its strict single-parent tree
+  projection `curated_tree` (953 seen, 165 tail) by 2.32×, and `graph_cooc` (2,835 seen, 174 tail)
+  beats `tree_induced` (1,975 seen, 51 tail) by +43.5% overall and 3.4× on tail. Leakage audit of
+  `tvtropes_index_edges.csv` confirms 126,930/126,930 edges are `Main/` namespace index/trope pages
+  only (0 overlap with the 6,625 `loop-dev` work IDs; `tvtropes_pages.csv` `count` is never read).
+- On `protocol-fix` IFDB (959 idea-filtered targets across 622 `loop-dev` works), paired 95%
+  bootstrap CIs over works show `graph_cooc+flat` vs `ease4096:50/a=-1.0` is within noise on
+  overall (320 vs 319, diff `+1 [-8, +10]`) and weighted recall (0.2009 vs 0.1887, diff
+  `+0.0123 [-0.0071, +0.0339]`); on tail, `graph_cooc` (37) and `graph_cooc+flat` (35) beat
+  `ease4096:50/a=-1.0` (26, CI `[+3, +20]` / `[+2, +17]`) and `popularity:0.5` (30, CI `[+1, +12]`
+  at `alpha=0.5`), but do not clear Round 3's strongest IFDB tail method `knn:0.625` (32, CI
+  `[-2, +10]`).
