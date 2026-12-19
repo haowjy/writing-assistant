@@ -69,7 +69,8 @@ def session(out, matrix, fit, device, text=None, limit=EASE_LIMIT):
     details = read(text)["descriptions"] if text is not None else {}
     terms = [f"{labels[t]['term']}: {details[t]}" if t in details else labels[t]["term"] for t in ids]
     _, vector_out = locations(out, text, limit)
-    vectors = name_vectors(terms, vector_out, device)
+    prefix = locations(out, text, EASE_LIMIT)[1] if limit > EASE_LIMIT else None
+    vectors = name_vectors(terms, vector_out, device, prefix=prefix)
     names = vectors[1:].numpy().astype(np.float64)
     return names / np.linalg.norm(names, axis=1, keepdims=True)
 

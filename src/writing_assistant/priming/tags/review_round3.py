@@ -14,6 +14,7 @@ from .baseline import MIN_COUNT
 from .jepa import SOURCES, _mask, _pin
 from .jepa_contrast import BATCH, NEGATIVES, ContrastiveSet
 from .matrix import file_stamp, log
+from .review_examples import read
 from .review_protocol import prepare, vocabulary
 
 ARMS = {"control": (False, 1), "names": (True, 1), "guesses-2": (False, 2), "guesses-4": (False, 4)}
@@ -43,18 +44,30 @@ class Model(ContrastiveSet):
         return vec, bias
 
 
-def name_vectors(terms, out, device):
+def name_vectors(terms, out, device, prefix=None):
     path = out / "vectors.npy"
     out.mkdir(exist_ok=True)
-    _pin(out / "config.json", {"revision": MODELS["jina-v5-small"].revision,
-                              "task": "text-matching", "max_length": 128, "device": device,
-                              "terms_hash": sha256("\0".join(terms))})
+    setup = {"revision": MODELS["jina-v5-small"].revision,
+             "task": "text-matching", "max_length": 128, "device": device}
+    _pin(out / "config.json", setup | {"terms_hash": sha256("\0".join(terms))})
     if not path.exists():
-        embed = JinaEmbedder(device=device, batch=128, max_length=128)
+        embed = None
         values = []
-        for i in range(0, len(terms), 2048):
+        begin = 0
+        if prefix is not None and (prefix / "vectors.npy").exists():
+            cached = np.load(prefix / "vectors.npy", mmap_mode="r")
+            n = len(cached) - 1
+            if 0 < n < len(terms) and read(prefix / "config.json") == (
+                setup | {"terms_hash": sha256("\0".join(terms[:n]))}
+            ):
+                values.append(cached[1:])
+                begin = n
+                log(out, reused_prefix=n, total=len(terms))
+        for i in range(begin, len(terms), 2048):
             shard = out / f"{i:07d}.npy"
             if not shard.exists():
+                if embed is None:
+                    embed = JinaEmbedder(device=device, batch=128, max_length=128)
                 z = embed(terms[i:i + 2048])
                 if len(z) != len(terms[i:i + 2048]) or not np.isfinite(z).all():
                     raise ValueError("invalid tag-name embeddings")
