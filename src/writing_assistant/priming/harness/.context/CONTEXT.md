@@ -41,9 +41,12 @@ it, `{weights}` in `serve` becomes the local snapshot path, and a job refuses a 
 on the port whose `/v1/models` `root` is not that path. Changing the writer is one edit to that
 entry (download the snapshot first; jobs run with `HF_HUB_OFFLINE=1`).
 
-With thinking on and a 4,096-token cap (the paper's evaluation setting), about 3.5% of stock
-generations stop at the cap inside the thinking span and have an empty answer. They are kept
-(that is the protocol); `row.meta["finish"] == "length"` marks them.
+With thinking on and a 4,096-token cap (the paper's evaluation setting), about 1.3–3.5% of
+stock generations stop at the cap inside the thinking span and have an empty answer. They are
+kept in the cache (`row.meta["finish"] == "length"`), but `metrics.prompt_table` excludes empty
+references before computing the quality bar, reference SD and deviation, logs the count, and
+flags prompts with fewer than `MIN_VALID_REFS` (4) valid references (`refs_insufficient = 1.0`)
+so `table1` and `auditor` drop them.
 
 ## Metrics: where they follow the paper and where they don't
 
@@ -52,12 +55,20 @@ generations stop at the cap inside the thinking span and have an empty answer. T
   real text (scores identical to 4 decimals). The tokenizer is `microsoft/deberta-v3-large`
   (pinned), which the similarity repo does not ship.
 - Jina v5 is called with task `text-matching`; the paper does not say which adapter it used.
-- Quality is Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55 within-prompt
-  Spearman on cal-check; `CP/jobs/preflight-skywork-spearman/README.md`). In the reproduction it
-  stands in for the paper's Qwen3-235B judge, so
-  quality and the filtered columns are a local adaptation; raw diversity alone confirms Table 1.
+- Quality defaults to Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55
+  within-prompt Spearman and 0.42 within-prompt R² on cal-check;
+  `CP/jobs/preflight-skywork-spearman/README.md`), but **8B is provisional**
+  (`scorers.QUALITY_SCORER_VALIDATED = False`) until `flattery-probe` and `wqrm-calibration`
+  validate it on fiction. `tracks.QUALITY` expresses its noninferiority margin in baseline
+  within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`, calibrated in
+  `spread-and-sizing`). In the Table 1 reproduction it stands in for the paper's Qwen3-235B
+  judge, so quality and the filtered columns are a local adaptation; raw diversity alone
+  confirms Table 1.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
+- Preflight and calibration jobs (`refs`, `rm-bridge`) default to
+  `--source writingprompts,infinite-chats` (divided evenly) so WritingPrompts fiction premises
+  are included alongside Infinite-Chats.
 
 ## Queue
 
@@ -105,8 +116,11 @@ Rows reach a trainer only through `harness/export.py`: train-split stock generat
 ## Trainer (`priming/train/`)
 
 Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; READMEs in
-`CP/jobs/smoke-train-*/`): SFT trains and resumes from its last checkpoint; GRPO runs with
-thinking off; out-of-memory halving went 512 -> 256 -> 128 with accumulation 1 -> 2 -> 4.
+`CP/jobs/smoke-train-*/`): SFT trains, resumes from its last checkpoint, and halves on OOM
+(512 -> 256 -> 128); GRPO runs with thinking off and 0% truncation on primer-length prompts
+(`smoke-train-grpo-fit`), and recovers from a generation-time OOM by shrinking
+`generation_batch_size = lcm(batch, num_generations)` alongside `batch`
+(`smoke-train-grpo-oom-halving`: 512 -> 256 with accumulation 1 -> 2).
 - Models load from the pinned local snapshot path: given a Hub name, Unsloth swaps in its own
   `unsloth/...` re-upload (another revision, not cached).
 - Qwen3 thinks by default; GRPO sets `enable_thinking` from the run (off unless asked), or a
@@ -114,5 +128,5 @@ thinking off; out-of-memory halving went 512 -> 256 -> 128 with accumulation 1 -
 - Each run keeps its own datasets cache (`<out>/datasets-cache`): part of the shared HF cache is
   root-owned.
 - `Run.model` is `repo@<40-hex revision>` or a local directory (a trained checkpoint).
-- Not exercised yet: GRPO's halving, and a run on Qwen3-8B in 4-bit. Unsloth is frugal: 64
-  sequences of 2,048 tokens on the 0.6B fit in 24 GB, so start a run's batch high.
+- Not exercised yet: a run on Qwen3-8B in 4-bit. Unsloth is frugal: 64 sequences of 2,048 tokens
+  on the 0.6B fit in 24 GB, so start a run's batch high.

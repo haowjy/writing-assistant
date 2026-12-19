@@ -65,7 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         g.add_argument("--seed", type=int, default=0)
         g.add_argument("--surface", choices=("loop", "audit"), default="audit" if t1 else "loop")
         g.add_argument("--split", default="test" if t1 else None, help="default: train, or audit-dev on the audit surface")
-        g.add_argument("--source", default="noveltybench" if t1 else "infinite-chats")
+        g.add_argument("--source", default="noveltybench" if t1 else "writingprompts,infinite-chats",
+                       help="comma-separated manifest sources (divided evenly)")
         g.add_argument("--subroles", default="fit", help="train split only")
         g.add_argument("--stratify", default="" if t1 else "fiction")
 

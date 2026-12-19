@@ -43,19 +43,26 @@ class Preflight:
 
 PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
     Preflight(
-        "pilot-refs", "base", "loop surface: 400 train prompts (fit), stratified fiction/nonfiction",
-        ("cp-qwen3-8b",), "8 stock references per prompt in the refs store (lazy: these 400 only)",
-        "nothing; it feeds spread, think-off and Skywork checks", 3.0,
-        argv=("job", "refs", "--dir", "{dir}", "--count", "400", "--n", "8")),
+        "pilot-refs", "base",
+        "loop surface: 400 train prompts (fit), half WritingPrompts + half Infinite-Chats (stratified fiction/nonfiction)",
+        ("cp-qwen3-8b",), "8 stock references per prompt in the refs store (train/fit only)",
+        "nothing; builds train/fit stock references for Track 4/5 and throughput/cap checks (does not feed "
+        "cal-check or loop-dev preflights; wait for spread-and-sizing to settle thinking/cap before expanding)", 3.0,
+        argv=("job", "refs", "--dir", "{dir}", "--count", "400", "--n", "8",
+              "--source", "writingprompts,infinite-chats")),
     Preflight(
-        "skywork-spearman", "base", "loop surface: 100 cal-fit + 100 cal-check Infinite-Chats groups, 8 stock references each",
+        "skywork-spearman", "base",
+        "loop surface: 100 cal-fit + 100 cal-check prompts (half WritingPrompts + half Infinite-Chats), 8 stock references each",
         ("skywork-v2-qwen3-4b", "skywork-v2-llama-8b"),
-        "per-prompt Spearman of the two RMs over each prompt's responses; macro mean",
-        "Skywork-V2-Qwen3-4B is the quality scorer only if macro within-prompt Spearman >= 0.8 against "
-        "Llama-8B (else Llama-8B or co-gate with WQRM). Ran 2026-12-18: 0.55, so Llama-8B it is", 1.5,
-        argv=("job", "rm-bridge", "--dir", "{dir}", "--count", "200", "--n", "8")),
+        "per-prompt Spearman of the two RMs over non-empty responses, macro mean, pooled and within-prompt R^2",
+        "Skywork-V2-Qwen3-4B is kept only if macro within-prompt Spearman >= 0.8 against Llama-8B. "
+        "Ran 2026-12-18 on Infinite-Chats: 0.55 (95% CI [0.50, 0.61]), so 4B is rejected; Llama-8B stays "
+        "provisional until flattery-probe and wqrm-calibration validate it on fiction", 1.5,
+        argv=("job", "rm-bridge", "--dir", "{dir}", "--count", "200", "--n", "8",
+              "--source", "writingprompts,infinite-chats")),
     Preflight(
-        "flattery-probe", "base", "loop surface: cal-check responses; list and verbose rewrites made by the "
+        "flattery-probe", "base",
+        "loop surface: cal-check responses (WritingPrompts fiction + Infinite-Chats); list and verbose rewrites made by the "
         "local 8B (style-priming.md exp. 0)", ("skywork-v2-llama-8b",),
         "share of pairs where the RM prefers the list / padded rewrite over the original",
         "acceptable bias: below Flattery/Fluff/Fog's v0.2 rates (list 89.5%, verbose 60.1%) by a margin "
@@ -77,11 +84,13 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "WQRM score distributions, human vs model, per paragraph chunk",
         "WQRM separates human from stock passages enough to serve as Track 10's floor", 0.5),
     Preflight(
-        "spread-and-sizing", "base", "loop surface: loop-dev prompts, stock refs and 3 untrained arms at k=16",
+        "spread-and-sizing", "base",
+        "loop surface: loop-dev prompts (WritingPrompts + NoveltyBench), stock refs and 3 untrained arms at k=16",
         ("cp-qwen3-8b", "jina-v5-small", "partition"),
-        "per-prompt filtered distinct by arm; variance between prompts and arms; thinking on vs off arm order",
-        "freezes each track's prompt count, k and minimum detectable effect, and whether thinking can be off "
-        "(arm order kept: Kendall tau >= 0.8 between on and off)", 6.0),
+        "per-prompt filtered distinct by arm; variance between prompts and arms; thinking on vs off arm order; "
+        "within-prompt quality SD for floor margin calibration",
+        "freezes each track's prompt count, k, minimum detectable effect, QUALITY floor margin in within-prompt "
+        "SD units, and whether thinking can be off (arm order kept: Kendall tau >= 0.8 between on and off)", 6.0),
 )}
 
 # Table 1's two baseline rows, run once by the auditor: stock Qwen3-8B as writer (direct, the

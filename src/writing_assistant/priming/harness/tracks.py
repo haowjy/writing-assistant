@@ -45,12 +45,19 @@ HARNESS_VERSION = source_hash("contract.py", "harness/generate.py", "harness/run
 @dataclass(frozen=True)
 class Floor:
     """`noninferior`: the paired 95% CI of (candidate - baseline) has its low end above -margin
-    (signs flipped for a lower-is-better metric). `at_least`: the candidate's mean is >= value."""
+    (signs flipped for a lower-is-better metric). `at_least`: the candidate's mean is >= value.
+
+    `unit="within_prompt_sd"` expresses a `noninferior` margin in units of the baseline's pooled
+    within-prompt SD (`refs_<metric>_sd`), so the floor does not depend on an arbitrary RM scale.
+    `calibrated=False` marks a provisional margin awaiting `spread-and-sizing` calibration.
+    """
 
     metric: str
     rule: Literal["noninferior", "at_least"]
     value: float
     higher_is_better: bool = True
+    unit: Literal["raw", "within_prompt_sd"] = "raw"
+    calibrated: bool = True
 
 
 @dataclass(frozen=True)
@@ -84,9 +91,12 @@ class Track:
         return source_hash(*self.eval_code)
 
 
-# Quality is Skywork-Reward-V2-Llama-3.1-8B: the 4B failed the portfolio's gate (within-prompt
-# Spearman 0.55 vs 0.8 on cal-check, preflight 2026-12-18). Margin in its reward units, v0.
-QUALITY = Floor("quality", "noninferior", 1.0)
+# Quality scorer is provisional: Skywork-Reward-V2-Llama-3.1-8B stays the default after the 4B
+# failed the 0.8 within-prompt Spearman gate (0.55 on Infinite-Chats cal-check, 2026-12-18),
+# but Llama-8B itself is unvalidated on fiction until `flattery-probe` and `wqrm-calibration`
+# run (`scorers.QUALITY_SCORER_VALIDATED`). Margin is in baseline within-prompt SD units
+# (provisional 0.25 SD; to be calibrated in `spread-and-sizing`, not hard-coded in raw points).
+QUALITY = Floor("quality", "noninferior", 0.25, unit="within_prompt_sd", calibrated=False)
 UPTAKE = Floor("term_uptake", "at_least", 0.5)  # bound arms only; an unbound arm reports it
 DISTINCT = Floor("filtered_distinct", "noninferior", 1.0)
 WQRM = Floor("wqrm", "noninferior", 0.1)
