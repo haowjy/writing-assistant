@@ -486,3 +486,26 @@ Key results on `tvtropes/20000` (86,805 seen story-trope targets):
 - Zero-shot HiT (`Hierarchy-Transformers/HiT-MiniLM-L12-WordNetNoun`) is the only method
   with non-zero cold-start unseen recall on IFDB (`0.0213`) and orders 79.6% of sampled
   Thompson Motif-Index parent edges closer than random motifs (64.8% child norm > parent).
+
+### Revised work-basket protocol (`topics-v2`, supersedes `topics-v1`)
+
+`priming/tags/topics_fair.py` re-runs the comparison directly on `cp-t2-round3`'s
+`CP/tracks/t2/protocol-fix/` inputs (per-work uncapped baskets, metadata-projected
+matrices, 5,000-group full-train-band validation, oracle-normalized recall, matched `POST`
+log-support scaling for every model, and `ease8192:200` on TV Tropes / `ease4096:50` on
+IFDB), testing curated registry hierarchies first (`CP/tracks/t2/topics-v2/README.md` and
+`curated-registry-audit.json`):
+- Curated registry trees: zero-shot HiT orders parent closer than random on 79.6% of
+  Thompson (39,821 edges), 88.2% of Getty AAT (45,296 edges), and 96.8% of LCSH (44,190
+  edges).
+- On `protocol-fix` TV Tropes (85,342 seen targets, oracle ceiling 37,119), `ease8192:200`
+  with `POST` `a=-1.0` jumps to 4,378 seen (5.13%, 11.79% oracle), 1,422 torso, 188 tail,
+  and 0.0202 weighted recall. No structure blend cleanly beats `ease8192/a=-1.0` on torso
+  or weighted recall (`curated_dag_full+flat` ties overall at 4,378 with +145 more head
+  hits). Standalone, `curated_dag_full` (2,208 seen, 270 tail) still beats its strict
+  single-parent tree projection `curated_tree` (953 seen, 165 tail) by 2.32×, and
+  `graph_cooc` (2,835 seen, 174 tail) beats `tree_induced` (1,975 seen, 51 tail) by +43.5%
+  overall and 3.4× on tail.
+- On `protocol-fix` IFDB (959 idea-filtered targets), `graph_cooc+flat` beats
+  `ease4096:50/a=-1.0` on overall (320 vs 319), tail (35 vs 26; standalone `graph_cooc`
+  37 vs `popularity:0.5` bar 30), and weighted recall (0.2009 vs 0.1887).
