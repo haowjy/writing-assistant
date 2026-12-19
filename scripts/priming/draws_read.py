@@ -44,15 +44,24 @@ async def judge(client, shards, case, packet):
     if not packet["answer"].strip():
         ratings = [{"label": "absent", "quote": "", "why": ""} for _ in packet["candidates"]]
     else:
+        count = len(packet["candidates"])
+        item = {"type": "object", "additionalProperties": False,
+                "required": ["label", "quote", "why"],
+                "properties": {"label": {"enum": list(LABELS)}, "quote": {"type": "string"},
+                               "why": {"type": "string"}}}
+        schema = {"type": "object", "additionalProperties": False, "required": ["ratings"],
+                  "properties": {"ratings": {"type": "array", "minItems": count,
+                                             "maxItems": count, "items": item}}}
         call = await client.chat(
             [{"role": "system", "content": RUBRIC},
              {"role": "user", "content": json.dumps(packet, ensure_ascii=False)}],
             endpoint=ENDPOINT, temperature=0, max_tokens=700,
-            params={"response_format": {"type": "json_object"}},
+            params={"response_format": {"type": "json_schema",
+                                        "json_schema": {"name": "idea_use", "strict": True, "schema": schema}}},
         )
         ratings = json.loads(call.response)["ratings"]
         if len(ratings) != len(packet["candidates"]) or any(r["label"] not in LABELS for r in ratings):
-            raise ValueError(f"{case}: invalid labels")
+            raise ValueError(f"{case}: invalid labels: {call.response[:500]}")
         for row in ratings:
             # A model can paraphrase instead of copying. Preserve the rating but expose it
             # for review; only exact quotes can be used as evidence in the report.
