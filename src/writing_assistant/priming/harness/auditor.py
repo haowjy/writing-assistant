@@ -135,7 +135,10 @@ def winner(track: Track, arms: Mapping[str, PerPrompt], baseline: PerPrompt,
     """The best arm by primary mean, if it wins against the baseline and beats the runner-up
     by the same paired rule (single-seed arms, e.g. Track 1's sweep)."""
     sign = 1.0 if track.higher_is_better else -1.0
-    ranked = sorted(arms, key=lambda a: -sign * np.mean([v[track.primary] for v in arms[a].values()]))
+    def score(a: str) -> float:
+        return float(np.mean([v[track.primary] for i, v in arms[a].items()
+                              if not v.get("refs_insufficient") and not baseline[i].get("refs_insufficient")]))
+    ranked = sorted(arms, key=lambda a: -sign * score(a))
     best = ranked[0]
     if not decide(track, [arms[best]], baseline, units).won:
         return None
