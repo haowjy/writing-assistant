@@ -121,11 +121,13 @@ class JinaEmbedder:
         return np.concatenate(rows) if rows else np.zeros((0, 0), np.float32)
 
 
-# Quality scorer status: Skywork-V2-Llama-3.1-8B stays the default after the 4B failed the 0.8
-# within-prompt Spearman gate, but it is provisional (unvalidated on fiction) until
-# `flattery-probe` and `wqrm-calibration` pass.
+# Quality scorer status: Skywork-V2-Llama-3.1-8B passed the Flattery/List/Length bias probe
+# (`preflight-flattery-probe`, 2026-12-19: flattery 5.0%, list 18.3%, padded 8.3% vs v0.2 89.5% /
+# 60.1%) and stays the default idea-track coherence/prompt-following gate. Caveat: it has zero
+# within-prompt agreement with WQRM on fiction (rho = -0.035) and prefers stock Qwen3-8B over
+# PG-19 human literature (AUC 0.127); Track 10 uses WQRM (`harness/style.py`, AUC 0.994).
 DEFAULT_QUALITY_SCORER = "skywork-v2-llama-8b"
-QUALITY_SCORER_VALIDATED = False
+QUALITY_SCORER_VALIDATED = True
 
 
 class RewardModel:

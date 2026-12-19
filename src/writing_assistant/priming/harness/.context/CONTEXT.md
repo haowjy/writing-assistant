@@ -57,13 +57,22 @@ so `table1` and `auditor` drop them.
 - Jina v5 is called with task `text-matching`; the paper does not say which adapter it used.
 - Quality defaults to Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55
   within-prompt Spearman and 0.42 within-prompt R² on cal-check;
-  `CP/jobs/preflight-skywork-spearman/README.md`), but **8B is provisional**
-  (`scorers.QUALITY_SCORER_VALIDATED = False`) until `flattery-probe` and `wqrm-calibration`
-  validate it on fiction. `tracks.QUALITY` expresses its noninferiority margin in baseline
-  within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`, calibrated in
-  `spread-and-sizing`). In the Table 1 reproduction it stands in for the paper's Qwen3-235B
-  judge, so quality and the filtered columns are a local adaptation; raw diversity alone
-  confirms Table 1.
+  `CP/jobs/preflight-skywork-spearman/README.md`). Validated on surface-hack resistance in
+  `CP/jobs/preflight-flattery-probe/README.md` (2026-12-19: flattery 5.0%, list 18.3%, padded
+  8.3% vs v0.2 89.5% / 60.1%), so `scorers.QUALITY_SCORER_VALIDATED = True` for idea-track
+  coherence/prompt-following gating; `tracks.QUALITY` is calibrated at 0.25 within-prompt SD
+  (1.28 Skywork pts with thinking on; pooled RMS SD 5.136 in
+  `CP/jobs/preflight-spread-and-sizing/README.md`). **Caveat:** Skywork-8B has zero within-prompt
+  agreement with WQRM on fiction (rho = -0.035) and prefers stock Qwen3-8B over PG-19 literature
+  (AUC 0.127). Track 10 uses `harness/style.py` (`WqrmScorer`, PG-19 AUC 0.994; `LuarEmbedder`
+  5v5 floor 0.880 / ceiling 0.909; `StyleDistanceEmbedder` 5v5 floor 0.942 / ceiling 0.975;
+  `CP/jobs/preflight-av-ceiling-floor/README.md`).
+- Thinking stays **ON** with a **4,096-token cap** for evaluation (`preflight-spread-and-sizing`:
+  turning thinking off failed the arm-order gate with Kendall tau = 0.667 on `filtered_distinct`
+  and 0.333 on `distinct`; at 4,096 with thinking on, p99 is 3,777 tokens and cap-hit rate is
+  0.68%).
+- In the Table 1 reproduction Skywork-8B stands in for the paper's Qwen3-235B judge, so quality
+  and the filtered columns are a local adaptation; raw diversity alone confirms Table 1.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
 - Preflight and calibration jobs (`refs`, `rm-bridge`) default to

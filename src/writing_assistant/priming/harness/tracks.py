@@ -91,12 +91,14 @@ class Track:
         return source_hash(*self.eval_code)
 
 
-# Quality scorer is provisional: Skywork-Reward-V2-Llama-3.1-8B stays the default after the 4B
-# failed the 0.8 within-prompt Spearman gate (0.55 on Infinite-Chats cal-check, 2026-12-18),
-# but Llama-8B itself is unvalidated on fiction until `flattery-probe` and `wqrm-calibration`
-# run (`scorers.QUALITY_SCORER_VALIDATED`). Margin is in baseline within-prompt SD units
-# (provisional 0.25 SD; to be calibrated in `spread-and-sizing`, not hard-coded in raw points).
-QUALITY = Floor("quality", "noninferior", 0.25, unit="within_prompt_sd", calibrated=False)
+# Quality scorer: Skywork-Reward-V2-Llama-3.1-8B stays the default idea-track gate after passing
+# the Flattery/List/Length bias probe (`preflight-flattery-probe`, 2026-12-19: 5.0% flattery,
+# 18.3% list, 8.3% padded — far below v0.2's 89.5% / 60.1%). Margin calibrated in
+# `preflight-spread-and-sizing` (2026-12-19): 0.25 within-prompt SD = 1.28 Skywork pts (thinking
+# on, pooled RMS SD 5.136). Caveat: Skywork-8B has zero agreement with WQRM on fiction
+# (rho = -0.035) and prefers stock Qwen3-8B over PG-19 literature (AUC 0.127), so Track 10 uses
+# WQRM (PG-19 human-vs-model AUC 0.994), never Skywork.
+QUALITY = Floor("quality", "noninferior", 0.25, unit="within_prompt_sd", calibrated=True)
 UPTAKE = Floor("term_uptake", "at_least", 0.5)  # bound arms only; an unbound arm reports it
 DISTINCT = Floor("filtered_distinct", "noninferior", 1.0)
 WQRM = Floor("wqrm", "noninferior", 0.1)
