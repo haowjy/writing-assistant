@@ -187,3 +187,29 @@ Samples, epoch checkpoints, logs and outputs are under
 train and loop-dev tag surface, not the operator inventories. Rerun the same
 command to resume the last completed epoch; use a fresh output version if inputs
 or fit settings change.
+
+## Qwen3 rerank of counting's candidates
+
+Does a stock Qwen3 know which tags go together beyond what counting finds?
+`priming/tags/qwen_rerank.py` takes conditional co-occurrence's top 50 per loop-dev
+group (AO3: the 200,000-group sample JEPA round 1 fit, so the counting row equals
+that round's; IFDB: the frozen `baseline-v2` fit) and reranks them by the log-likelihood
+of `" <tag>,"` after a plain tag list (`Archive of Our Own fanfiction tags: A, B,`),
+alone, minus the same tag's likelihood with no visible tags (`qwen-pmi`), or added to
+the log counting score. No chat template; no parameter is tuned. A control,
+`count-pmi`, reranks the same pool by log counting score minus log full-train
+support: dividing out popularity with no LM. Every ranking goes through the frozen
+evaluator; the report adds hits per full-train frequency band, the ceiling (hidden
+tags anywhere in the pool of 50), and the hits an LM ranking finds that neither
+`conditional` nor `count-pmi` has in its top 10.
+
+```sh
+uv sync --extra train   # torch + transformers; then `uv run --no-sync`, which keeps them
+uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank candidates ao3   # CPU, also ifdb
+uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank score ao3 qwen3-8b   # GPU; resumes by 250-group shard
+uv run --no-sync python -m writing_assistant.priming.tags.qwen_rerank report ao3       # every model with all shards
+```
+
+Outputs are under `CP/tracks/t2/qwen-rerank-v1/<source>/`. Qwen3 was likely trained
+on web pages that include AO3 work pages, so a gain on AO3 may be memorized tag lists
+rather than knowledge of what fits together.
