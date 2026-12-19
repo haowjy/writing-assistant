@@ -13,8 +13,8 @@ from .fiction import TV_ARTICLE, TV_MEDIA, _tvt_path
 from .matrix import file_stamp, log, write_json
 from .review_examples import read
 
-WORDS = 70
-SKIP_CLASSES = ("quote", "caption", "spoiler")
+WORDS = 40
+SKIP_CLASSES = ("quote", "caption", "spoiler", "indent")
 
 
 class Intro(HTMLParser):
@@ -55,7 +55,9 @@ class Intro(HTMLParser):
         if tag == "p" and self.paragraph is not None:
             paragraph = re.sub(r"\s+", " ", "".join(self.paragraph)).strip()
             self.paragraph = None
-            if len(paragraph.split()) >= 8:
+            if re.match(r"^examples(?: of| include|:)", paragraph, re.I):
+                self.stopped = True
+            if not self.stopped and len(paragraph.split()) >= 8:
                 self.text.extend(paragraph.split())
                 if len(self.text) >= WORDS:
                     self.stopped = True
@@ -90,6 +92,8 @@ def extract(archive, expected, tags, out):
                 log(out.parent, pages=len(visited), descriptions=len(descriptions), requested=len(tags))
             if visited == tags:
                 break
+    if not descriptions:
+        raise ValueError("no trope introductions found")
     stats = {"requested": len(tags), "pages_found": len(visited), "introductions": len(descriptions),
              "name_only": len(tags) - len(descriptions),
              "median_description_words": float(np.median([len(t.split()) for t in descriptions.values()]))}
