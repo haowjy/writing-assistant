@@ -15,7 +15,7 @@ from .matrix import write_json
 from .review_baselines import Counts, FAMILIES
 from .review_contrast import DIMS, ranks
 from .review_examples import contrast, qwen_scores, read
-from .review_protocol import bands, prepare, vocabulary
+from .review_protocol import bands, loop_report, prepare, vocabulary
 from .review_round3 import ARMS, CHECKS, Model, metrics, predict
 
 
@@ -90,11 +90,19 @@ def report(source, cap, matrix_root, review, root, previous_only):
         n = read(out / arm / "recipe.json")["n"]
         names = torch.from_numpy(np.load(out / "names-vectors/vectors.npy")) if use_names else None
         model = Model(n, k, names)
-        model.load_state_dict(torch.load(out / arm / f"epoch-{epoch}.pt", weights_only=True))
+        model.load_state_dict(torch.load(out / arm / f"epoch-{epoch}.pt", map_location="cpu", weights_only=True))
         ranked[choice], heads = predict(model.eval(), ids[:n], rows, detail=k > 1)
         if heads:
             head_info[choice] = heads
+    frozen = loop_report(matrix, rows, ranked)
     tested = {name: loop_score(rows, rank) for name, rank in ranked.items()}
+    for name, scores in tested.items():
+        bands_seen = ("head", "torso", "tail")
+        for cohort, band_names in (("seen", bands_seen), ("unseen", ("unseen",))):
+            hits = sum(scores[b]["hits"] for b in band_names)
+            total = sum(scores[b]["targets"] for b in band_names)
+            if (hits / total if total else None) != frozen["recall"][name][cohort]["10"]:
+                raise ValueError(f"Round 3 differs from frozen exact recall: {name}, {cohort}")
     results = {family: {target: {"configuration": name, **tested[name][target]}
                         for target, name in d.items()} for family, d in selected.items()}
     write_json(out / "loop-dev.json", results)
