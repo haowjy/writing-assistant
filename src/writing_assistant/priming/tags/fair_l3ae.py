@@ -1,9 +1,12 @@
 """L³AE: a tag-name semantic regularizer on the matched work-basket EASE fit."""
 from argparse import ArgumentParser
 from collections import defaultdict
+import json
 from pathlib import Path
 
 import numpy as np
+
+from ..contract import sha256
 
 from .baseline import top_indices
 from .fair_data import prepare
@@ -179,21 +182,35 @@ def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT, fine=False
     write_json(path / "validation-metrics.json", scores | control_scores)
 
 
-def paired_intervals(rows, ranked, selected, vocab):
+def group_hits(rows, ranked, selected, vocab):
     band = cohorts(vocab)
-    rng = np.random.default_rng(17)
-    outcomes = {}
+    counts = {}
     for target in ("seen", "head", "torso", "tail"):
-        col = selected["l3ae"][target]
-        ref = selected["paired-ease"][target]
         trials = [{t for t in r["masked"] if (t in band if target == "seen" else band.get(t) == target)}
                   for r in rows]
-        delta = np.array([len(trial.intersection(a[:10])) - len(trial.intersection(b[:10]))
-                          for trial, a, b in zip(trials, ranked[col], ranked[ref], strict=True)])
-        denom = np.array(list(map(len, trials)))
+        counts[target] = {"targets": list(map(len, trials))}
+        for method in ("l3ae", "paired-ease"):
+            ranks = ranked[selected[method][target]]
+            counts[target][method] = [len(trial.intersection(top[:10]))
+                                      for trial, top in zip(trials, ranks, strict=True)]
+    identity = sha256(json.dumps([(r["group"], r["visible"], r["masked"]) for r in rows]))
+    return {"masks": identity, "counts": counts}
+
+
+def paired_intervals(first, second, ref):
+    if first["masks"] != second["masks"]:
+        raise ValueError("paired models scored different masks")
+    rng = np.random.default_rng(17)
+    outcomes = {}
+    for target, counts in first["counts"].items():
+        comparator = second["counts"][target]
+        if counts["targets"] != comparator["targets"]:
+            raise ValueError("paired models scored different targets")
+        delta = np.array(counts["l3ae"]) - np.array(comparator[ref])
+        denom = np.array(counts["targets"])
         samples = []
         for _ in range(20):
-            indices = rng.integers(0, len(rows), size=(100, len(rows)))
+            indices = rng.integers(0, len(denom), size=(100, len(denom)))
             per_draw = denom[indices].sum(axis=1)
             hits = delta[indices].sum(axis=1)
             samples.extend((hits[per_draw > 0] / per_draw[per_draw > 0]).tolist())
@@ -203,7 +220,6 @@ def paired_intervals(rows, ranked, selected, vocab):
             "resampling_unit": "loop-dev group", "draws": 2000,
         }
     return outcomes
-
 
 
 def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
@@ -239,10 +255,18 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
                 a = float(exponent)
                 ranked[name] = rank(combined(precision, None, 0.), ids, obs, support, (a,))[a]
     selected = chosen | {"ease": base["ease"], "bar": base["bar"]}
-    result = {"metrics": checked_loop(matrix, rows, ranked, vocab), "selected": selected,
+    metrics = checked_loop(matrix, rows, ranked, vocab)
+    paired = group_hits(rows, ranked, selected, vocab)
+    write_json(path / "loop-group-hits.json", paired)
+    result = {"metrics": metrics, "selected": selected,
               "candidate_oracle": {"l3ae_and_ease": reach(rows, ids, vocab)},
-              "paired_vs_ease": paired_intervals(rows, ranked, selected, vocab),
+              "paired_vs_ease": paired_intervals(paired, paired, "paired-ease"),
               "examples": own_examples(matrix, rows, ranked, selected, vocab)}
+    if text is not None:
+        name_label = locations(out, None, limit)[0] + ("-fine" if fine else "")
+        prior = out / name_label / "loop-group-hits.json"
+        if prior.exists():
+            result["paired_vs_name"] = paired_intervals(paired, read(prior), "l3ae")
     write_json(out / f"{label}-loop-dev.json", result)
     log(path, phase="loop-dev", methods=len(ranked), groups=len(rows))
 
