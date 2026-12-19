@@ -1,21 +1,32 @@
 """The immutable, lineage-aware split manifest and its two read surfaces.
 
-`build(name)` imports every source, dedups the prompt texts, assigns groups to splits and
-subroles, and writes `CP/manifest/<name>/` once (a built name is never rewritten; `check`
-rebuilds it elsewhere and compares bytes). Work in progress lives in
+`build(name, parent="latest")` imports every source, dedups the prompt texts, assigns groups to
+splits and subroles, and writes `CP/manifest/<name>/` once (a built name is never rewritten;
+`check` rebuilds it elsewhere with the same parent and compares bytes). Work in progress lives in
 `CP/manifest/.build-<name>/stage/`, so a killed build resumes from the sources it finished.
 
 Assignment (data plan, "Split and lineage contract" 2-4, 7):
 
 - Items whose upstream group, normalized text or a verified near duplicate connect form one
-  group. Its id is the upstream id of its highest-priority member; its claim the most
-  protected (`test` > `dev` > `train`). Members claiming less than their group are dropped,
-  so a conflicting training group leaves whole.
-- `test` groups are test. `dev` groups (NoveltyBench WildChat) alternate loop-dev / audit-dev
-  in rank order within fiction x length strata. Of the groups made only of WritingPrompts
-  premises, 600 are reserved by rank within tag x year strata, interleaved 2:5:5 into test,
-  loop-dev and audit-dev. Every other group is train, with a subrole by `SUBROLE_EDGES`.
-- Sources that fix their own split (bench tasks, PG-19 roles) are not compared.
+  group.
+- When a parent manifest is named (default: the highest-numbered `m<N>` manifest under
+  `CP/manifest/`), parent assignments are the primary input: for each merged group, parent
+  `(split, subrole)` assignments are collected over every member before any claim drop.
+  If any member has a parent assignment, the strictest parent `(split, subrole)` wins
+  (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` > `train/cal-check` >
+  `train/cal-fit` > `train/fit`), every member with a differing parent assignment is dropped
+  as `parent_conflict`, and the group keeps its parent `group_id` and `subrole`. New members
+  joining an inherited group are dropped if their claim is stricter than the inherited split
+  (`parent_conflict:new_<claim>><split>`) or looser than the surviving parent's claim
+  (`conflict:<claim><<parent_claim>`).
+- Claim priority (`test` > `dev` > `train`) and fresh assignment apply only to groups with no
+  parent members: `test` groups are test; `dev` groups (NoveltyBench WildChat) alternate
+  loop-dev / audit-dev in rank order within fiction x length strata; WritingPrompts-only train
+  groups top up the 600-group reserve by rank within tag x year strata, interleaved 2:5:5 into
+  test, loop-dev and audit-dev; every other new group is train, with a subrole by `SUBROLE_EDGES`.
+- Sources that fix their own split (bench tasks, PG-19 roles) are not compared by dedup. If a
+  textless row's source `(split, subrole)` disagrees with its parent assignment, it is dropped
+  as `parent_conflict` rather than silently overridden.
 
 Readers get a surface, never the manifest: `CP/surface/loop/` (train and loop-dev rows, tag
 shards for those splits) and `CP/surface/audit/` (audit-dev and test). `read("audit")`
@@ -27,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 from collections import Counter, defaultdict
@@ -48,7 +60,13 @@ from writing_assistant.priming.sources import (
     FICTION_RULE, PRIORITY, Item, bench_tasks, importer, infinite_chats, noveltybench, pg19, writingprompts,
 )
 
-NAME = "m2"
+NAME = "m5"
+# Strictest (most protected) (split, subrole) wins when a merged component spans multiple parent
+# assignments; rows from looser parent assignments are dropped so no row ever moves.
+SPLIT_PRIORITY: dict[str, int] = {"test": 0, "audit-dev": 1, "loop-dev": 2, "train": 3}
+SUBROLE_PRIORITY: dict[str, int] = {"": 0, "label-holdout": 1, "cal-check": 2, "cal-fit": 3, "fit": 4}
+PARENT_CONFLICT_RULE = "strictest_split_drops_looser"
+_MANIFEST_NAME = re.compile(r"m(\d+)")
 SOURCES: dict[str, Callable[[Path], tuple[Receipt, list[Item]]]] = {
     "infinite-chats": infinite_chats.load,
     "noveltybench": noveltybench.load,
@@ -72,6 +90,115 @@ class Forbidden(Exception):
 
 # --- assignment (pure) -------------------------------------------------------------------
 
+def _split_rank(split: str, subrole: str) -> tuple[int, int]:
+    return (SPLIT_PRIORITY[split], SUBROLE_PRIORITY[subrole])
+
+
+def _split_label(split: str, subrole: str) -> str:
+    return f"{split}/{subrole}" if subrole else split
+
+
+def _claim_stricter_than_split(claim: str, split: str) -> bool:
+    if claim == "test":
+        return split != "test"
+    if claim == "dev":
+        return split == "train"
+    return False
+
+
+@dataclass(frozen=True)
+class ParentSplits:
+    """Split, subrole, and group-id assignments loaded from a parent manifest."""
+
+    name: str
+    by_row: dict[str, str]
+    by_group: dict[str, str]
+    subrole_by_row: dict[str, str] = field(default_factory=dict)
+    subrole_by_group: dict[str, str] = field(default_factory=dict)
+    group_by_row: dict[str, str] = field(default_factory=dict)
+
+    def split_of_item(self, item: Item) -> str | None:
+        if (s := self.by_row.get(item.row_id)) is not None:
+            return s
+        return self.by_group.get(item.upstream)
+
+    def row_assignment(self, item: Item) -> tuple[str, str, str] | None:
+        """Return `(split, subrole, group_id)` if `item.row_id` was in the parent manifest."""
+        if (split := self.by_row.get(item.row_id)) is None:
+            return None
+        gid = self.group_by_row.get(item.row_id, item.upstream)
+        if split == "train":
+            subrole = (
+                self.subrole_by_row.get(item.row_id)
+                or self.subrole_by_group.get(gid)
+                or split_by_edges(gid, SUBROLE_EDGES, SUBROLE_SALT)
+            )
+        else:
+            subrole = ""
+        return (split, subrole, gid)
+
+    def group_assignment(self, item: Item) -> tuple[str, str, str] | None:
+        """Return `(split, subrole, group_id)` if `item.upstream` was a group in the parent."""
+        if (split := self.by_group.get(item.upstream)) is None:
+            return None
+        gid = item.upstream
+        if split == "train":
+            subrole = self.subrole_by_group.get(gid) or split_by_edges(gid, SUBROLE_EDGES, SUBROLE_SALT)
+        else:
+            subrole = ""
+        return (split, subrole, gid)
+
+
+def load_parent(name: str, root: Path = CP) -> ParentSplits:
+    """Load row and group split/subrole assignments from an existing built manifest."""
+    path = root / "manifest" / name / "rows.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(f"parent manifest {name!r} not found at {path}")
+    by_row: dict[str, str] = {}
+    by_group: dict[str, str] = {}
+    subrole_by_row: dict[str, str] = {}
+    subrole_by_group: dict[str, str] = {}
+    group_by_row: dict[str, str] = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            rid, gid, split, subrole = d["row_id"], d["group_id"], d["split"], d.get("subrole", "")
+            if (prev := by_group.get(gid)) is not None and (prev, subrole_by_group.get(gid, "")) != (split, subrole):
+                raise ValueError(
+                    f"parent manifest {name!r} has conflicting assignments for group {gid!r}: "
+                    f"{_split_label(prev, subrole_by_group.get(gid, ''))} vs {_split_label(split, subrole)}"
+                )
+            by_row[rid] = split
+            by_group[gid] = split
+            group_by_row[rid] = gid
+            if subrole:
+                subrole_by_row[rid] = subrole
+                subrole_by_group[gid] = subrole
+    return ParentSplits(
+        name=name,
+        by_row=by_row,
+        by_group=by_group,
+        subrole_by_row=subrole_by_row,
+        subrole_by_group=subrole_by_group,
+        group_by_row=group_by_row,
+    )
+
+
+def latest_manifest(root: Path = CP, *, exclude: str | None = None) -> str | None:
+    """Highest-numbered built `m<N>` manifest under `root/manifest/`, or None if none exist."""
+    base = root / "manifest"
+    if not base.is_dir():
+        return None
+    built = [
+        (int(m.group(1)), d.name)
+        for d in base.iterdir()
+        if d.is_dir() and d.name != exclude and (m := _MANIFEST_NAME.fullmatch(d.name)) and (d / "MANIFEST.json").is_file()
+    ]
+    return max(built)[1] if built else None
+
+
 @dataclass
 class Assignment:
     rows: list[Row]
@@ -94,9 +221,10 @@ def _largest_remainder(sizes: dict[tuple, int], total: int) -> dict[tuple, int]:
     return out
 
 
-def assign(items: list[Item], edges: list[Edge]) -> Assignment:
+def assign(items: list[Item], edges: list[Edge], *, parent: ParentSplits | None = None) -> Assignment:
     """Groups, splits and subroles for imported items, given the near-duplicate edges between
-    their normalized texts (keyed by norm_sha256)."""
+    their normalized texts (keyed by norm_sha256) and an optional parent manifest whose splits
+    are preserved."""
     ids = Counter(i.row_id for i in items)
     if dupes := [k for k, n in ids.items() if n > 1]:
         raise ValueError(f"duplicate row ids: {dupes[:5]}")
@@ -112,43 +240,107 @@ def assign(items: list[Item], edges: list[Edge]) -> Assignment:
 
     rows: list[Row] = []
     dropped: list[dict] = []
-    kept: dict[str, list[Item]] = {}  # group id -> kept members, highest priority first
-    for group in members.values():
-        group.sort(key=lambda i: (PRIORITY[i.claim], i.upstream, i.row_id))
-        top = group[0]
-        gid = top.upstream
-        for it in group:
-            if PRIORITY[it.claim] > PRIORITY[top.claim]:
-                dropped.append({"row_id": it.row_id, "group_id": gid, "reason": f"conflict:{it.claim}<{top.claim}",
-                                "by": top.row_id})
-        kept[gid] = [i for i in group if i.claim == top.claim]
-
+    kept: dict[str, list[Item]] = {}  # group id -> kept members, representative first
     split_of: dict[str, str] = {}
+    subrole_of: dict[str, str] = {}
+    inherited_gids: set[str] = set()
+
+    # Stage 1: resolve each text component with parent assignments as the primary input.
+    # Components are collected before finalizing group_ids so an un-merged parent group never
+    # collides on its parent group_id.
+    pending: list[tuple[tuple, str, list[Item], list[tuple[Item, str]], tuple[str, str] | None]] = []
+    for group in members.values():
+        parent_info = {i.row_id: parent.row_assignment(i) for i in group} if parent is not None else {}
+        if parent is not None and not any(parent_info.values()):
+            parent_info = {i.row_id: parent.group_assignment(i) for i in group}
+        parent_members = [(i, info) for i in group if (info := parent_info.get(i.row_id)) is not None]
+
+        if parent_members:
+            win_split, win_subrole = min(
+                ((s, sr) for _, (s, sr, _) in parent_members),
+                key=lambda pair: _split_rank(*pair),
+            )
+            win_label = _split_label(win_split, win_subrole)
+            surviving_parent = sorted(
+                ((i, pgid) for i, (s, sr, pgid) in parent_members if (s, sr) == (win_split, win_subrole)),
+                key=lambda pair: (PRIORITY[pair[0].claim], pair[1], pair[0].upstream, pair[0].row_id),
+            )
+            rep, rep_pgid = surviving_parent[0]
+            top_parent_claim = rep.claim
+
+            comp_drops: list[tuple[Item, str]] = [
+                (i, f"parent_conflict:{_split_label(s, sr)}<{win_label}")
+                for i, (s, sr, _) in parent_members
+                if (s, sr) != (win_split, win_subrole)
+            ]
+            surviving_new: list[Item] = []
+            for it in sorted((i for i in group if parent_info.get(i.row_id) is None),
+                             key=lambda i: (PRIORITY[i.claim], i.upstream, i.row_id)):
+                if _claim_stricter_than_split(it.claim, win_split):
+                    comp_drops.append((it, f"parent_conflict:new_{it.claim}>{win_label}"))
+                elif PRIORITY[it.claim] > PRIORITY[top_parent_claim]:
+                    comp_drops.append((it, f"conflict:{it.claim}<{top_parent_claim}"))
+                else:
+                    surviving_new.append(it)
+            surviving = [i for i, _ in surviving_parent] + surviving_new
+            sort_key = (0 if rep.upstream == rep_pgid else 1, rep_pgid, rep.upstream, rep.row_id)
+            pending.append((sort_key, rep_pgid, surviving, comp_drops, (win_split, win_subrole)))
+        else:
+            group.sort(key=lambda i: (PRIORITY[i.claim], i.upstream, i.row_id))
+            top_claim = group[0].claim
+            surviving = [i for i in group if i.claim == top_claim]
+            comp_drops = [(i, f"conflict:{i.claim}<{top_claim}") for i in group if i.claim != top_claim]
+            rep = surviving[0]
+            sort_key = (2, rep.upstream, rep.upstream, rep.row_id)
+            pending.append((sort_key, rep.upstream, surviving, comp_drops, None))
+
+    used_gids: set[str] = set()
+    for _, pref_gid, surviving, comp_drops, inherited in sorted(pending, key=lambda t: t[0]):
+        rep = surviving[0]
+        gid = pref_gid if pref_gid not in used_gids else rep.upstream
+        used_gids.add(gid)
+        for it, reason in comp_drops:
+            dropped.append({"row_id": it.row_id, "group_id": gid, "reason": reason, "by": rep.row_id})
+        kept[gid] = surviving
+        if inherited is not None:
+            split_of[gid], subrole_of[gid] = inherited
+            inherited_gids.add(gid)
+
     norm_of = {i.norm_sha256: normalize(i.text) for i in texts}
 
     def head(gid: str) -> Item:
         return kept[gid][0]
 
-    dev = [g for g in kept if head(g).claim == "dev"]
+    dev = [g for g in kept if g not in split_of and head(g).claim == "dev"]
     order = sorted(dev, key=lambda g: (head(g).meta.get("fiction", False), _length(norm_of[head(g).norm_sha256]), rank(g)))
     for n, g in enumerate(order):
         split_of[g] = ("loop-dev", "audit-dev")[n % 2]
     for g in kept:
-        if head(g).claim == "test":
+        if g not in split_of and head(g).claim == "test":
             split_of[g] = "test"
 
-    pool = [g for g in kept if head(g).claim == "train" and all(i.source == "writingprompts" for i in kept[g])]
-    strata: dict[tuple, list[str]] = defaultdict(list)
-    for g in pool:
-        strata[(head(g).meta["tag"], head(g).meta["year"])].append(g)
-    take = _largest_remainder({k: len(v) for k, v in strata.items()}, min(WP_RESERVE, len(pool)))
-    chosen = sorted((k, rank(g), g) for k, gs in strata.items() for g in sorted(gs, key=rank)[: take[k]])
-    for n, (_, _, g) in enumerate(chosen):
-        split_of[g] = WP_PATTERN[n % len(WP_PATTERN)]
+    already_reserved = sum(
+        1 for g, s in split_of.items()
+        if s != "train" and head(g).claim == "train" and head(g).source == "writingprompts"
+    )
+    wp_need = max(0, WP_RESERVE - already_reserved)
+    pool = [g for g in kept if g not in split_of and head(g).claim == "train"
+            and all(i.source == "writingprompts" for i in kept[g])]
+    if wp_need and pool:
+        strata: dict[tuple, list[str]] = defaultdict(list)
+        for g in pool:
+            strata[(head(g).meta["tag"], head(g).meta["year"])].append(g)
+        take = _largest_remainder({k: len(v) for k, v in strata.items()}, min(wp_need, len(pool)))
+        chosen = sorted((k, rank(g), g) for k, gs in strata.items() for g in sorted(gs, key=rank)[: take[k]])
+        for n, (_, _, g) in enumerate(chosen):
+            split_of[g] = WP_PATTERN[n % len(WP_PATTERN)]
 
     for gid, group in sorted(kept.items()):
         split = split_of.get(gid, "train")
-        subrole = split_by_edges(gid, SUBROLE_EDGES, SUBROLE_SALT) if split == "train" else ""
+        if gid in subrole_of:
+            subrole = subrole_of[gid]
+        else:
+            subrole = split_by_edges(gid, SUBROLE_EDGES, SUBROLE_SALT) if split == "train" else ""
         rep = group[0].row_id
         for it in group:
             meta = {**it.meta, "text": it.text}
@@ -159,13 +351,28 @@ def assign(items: list[Item], edges: list[Edge]) -> Assignment:
                             meta=meta))
     for it in items:
         if it.text is None:
-            rows.append(Row(row_id=it.row_id, source=it.source, source_id=it.source_id, group_id=it.upstream,
+            if parent is not None and (pa := parent.row_assignment(it) or parent.group_assignment(it)) is not None:
+                p_split, p_subrole, p_gid = pa
+                if (it.split, it.subrole) != (p_split, p_subrole):
+                    dropped.append({
+                        "row_id": it.row_id,
+                        "group_id": p_gid,
+                        "reason": f"parent_conflict:{_split_label(p_split, p_subrole)}!={_split_label(it.split, it.subrole)}",
+                        "by": "parent",
+                    })
+                    continue
+                gid = p_gid
+            else:
+                gid = it.upstream
+            rows.append(Row(row_id=it.row_id, source=it.source, source_id=it.source_id, group_id=gid,
                             raw_sha256=it.raw_sha256, norm_sha256=it.norm_sha256, split=it.split,
                             subrole=it.subrole, meta=it.meta))
     rows.sort(key=lambda r: r.row_id)
     dropped.sort(key=lambda d: d["row_id"])
     overlap = _overlap(texts, edges, members, cc)
-    return Assignment(rows, dropped, overlap, _report(items, rows, dropped, edges, overlap, members, len(norm_of)))
+    return Assignment(rows, dropped, overlap,
+                      _report(items, rows, dropped, edges, overlap, members, len(norm_of),
+                              parent=parent, inherited_groups=len(inherited_gids), new_groups=len(kept) - len(inherited_gids)))
 
 
 def _overlap(texts: list[Item], edges: list[Edge], members: dict, cc: Components) -> list[dict]:
@@ -194,11 +401,26 @@ def _overlap(texts: list[Item], edges: list[Edge], members: dict, cc: Components
     return out
 
 
-def _report(items, rows, dropped, edges, overlap, members, unique) -> dict:
+def _report(items, rows, dropped, edges, overlap, members, unique, *,
+            parent: ParentSplits | None = None, inherited_groups: int = 0, new_groups: int = 0) -> dict:
     texts = [i for i in items if i.text is not None]
     norm_count = Counter(i.norm_sha256 for i in texts)
     by_row = {i.row_id: i for i in items}
+    missing_by_split: dict[str, int] = (
+        dict(sorted(Counter(split for rid, split in parent.by_row.items() if rid not in by_row).items()))
+        if parent is not None else {}
+    )
     report: dict = {
+        "parent": parent.name if parent is not None else None,
+        "lineage": {
+            "parent": parent.name if parent is not None else None,
+            "conflict_rule": PARENT_CONFLICT_RULE,
+            "inherited_groups": inherited_groups,
+            "new_groups": new_groups,
+            "parent_conflict_dropped": sum(1 for d in dropped if d["reason"].startswith("parent_conflict:")),
+            "missing_parent_rows": sum(missing_by_split.values()),
+            "missing_parent_rows_by_split": missing_by_split,
+        },
         "rules": RULES, "fiction_rule": FICTION_RULE, "subrole_edges": SUBROLE_EDGES, "wp_reserve": WP_RESERVE,
         "dedup": {
             "text_items": len(texts), "unique_norm_texts": unique,
@@ -292,14 +514,15 @@ def _merge_edges(base: list[Edge], extra: Iterable[Edge]) -> list[Edge]:
     return sorted(by_pair.values())
 
 
-def assign_verified(items: list[Item], edges: list[Edge], *, max_passes: int = 5) -> tuple[Assignment, list[Edge]]:
+def assign_verified(items: list[Item], edges: list[Edge], *,
+                    parent: ParentSplits | None = None, max_passes: int = 5) -> tuple[Assignment, list[Edge]]:
     """Run `assign` and verify every held-out prompt against train with an exact inverted index
     (no LSH blind spot), re-assigning if any new near-duplicate or WildChat template edge is found."""
     wc_keys = _wildchat_keys(items)
     cur_edges = list(edges)
     added = 0
     for passes in range(1, max_passes + 1):
-        a = assign(items, cur_edges)
+        a = assign(items, cur_edges, parent=parent)
         heldout = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split != "train" and "text" in r.meta}
         train = {r.norm_sha256: normalize(r.meta["text"]) for r in a.rows if r.split == "train" and "text" in r.meta}
         found = exact_heldout_edges(heldout, train, wildchat_keys=wc_keys)
@@ -338,13 +561,31 @@ def _setup_log(root: Path, name: str) -> None:
     log.setLevel(logging.INFO)
 
 
-def build(name: str = NAME, root: Path = CP, *, into: str | None = None) -> Path:
-    """Build manifest `name` into `root/manifest/<into or name>/`; resumes a killed build."""
+def _resolve_parent(parent: str | None, root: Path, *, exclude: str) -> ParentSplits | None:
+    if parent == "latest":
+        name = latest_manifest(root, exclude=exclude)
+    elif parent in (None, "", "none"):
+        name = None
+    else:
+        name = parent
+    return load_parent(name, root) if name is not None else None
+
+
+def build(name: str = NAME, root: Path = CP, *, parent: str | None = "latest", into: str | None = None) -> Path:
+    """Build manifest `name` into `root/manifest/<into or name>/`; resumes a killed build.
+
+    `parent` names an existing manifest whose split assignments are preserved: `"latest"`
+    (default) picks the highest-numbered built `m<N>` manifest under `root/manifest/`; `None` /
+    `"none"` builds a fresh root manifest with no parent.
+    """
     out_name = into or name
     final = root / "manifest" / out_name
     if final.exists():
         raise FileExistsError(f"{final} exists; a built manifest is never rewritten")
+    parent_splits = _resolve_parent(parent, root, exclude=out_name)
     _setup_log(root, out_name)
+    if parent_splits is not None:
+        log.info("parent %s rows=%d groups=%d", parent_splits.name, len(parent_splits.by_row), len(parent_splits.by_group))
     work = root / "manifest" / f".build-{out_name}"
     stage, out = work / "stage", work / "out"
     stage.mkdir(parents=True, exist_ok=True)
@@ -353,7 +594,7 @@ def build(name: str = NAME, root: Path = CP, *, into: str | None = None) -> Path
         receipts[src], got = _stage_source(stage, src, load, root)
         items += got
     edges = _stage_edges(stage, items)
-    a, edges = assign_verified(items, edges)
+    a, edges = assign_verified(items, edges, parent=parent_splits)
     if out.exists():
         shutil.rmtree(out)
     _write(out / "rows.jsonl", (r.model_dump_json() for r in a.rows))
@@ -365,11 +606,14 @@ def build(name: str = NAME, root: Path = CP, *, into: str | None = None) -> Path
     _write(out / "report.json", [json.dumps(a.report, sort_keys=True, indent=1)])
     files = {str(p.relative_to(out)): {"bytes": p.stat().st_size, "sha256": _file_hash(p)}
              for p in sorted(out.rglob("*")) if p.is_file()}
-    _write(out / "MANIFEST.json", [json.dumps({"name": name, "contract": contract.VERSION, "salt": SALT,
-                                               "files": files}, sort_keys=True, indent=1)])
+    _write(out / "MANIFEST.json", [json.dumps({
+        "name": name, "parent": parent_splits.name if parent_splits is not None else None,
+        "contract": contract.VERSION, "salt": SALT, "files": files,
+    }, sort_keys=True, indent=1)])
     out.rename(final)
     shutil.rmtree(work)
-    log.info("built %s rows=%d dropped=%d %s", final, len(a.rows), len(a.dropped),
+    log.info("built %s parent=%s rows=%d dropped=%d %s", final,
+             parent_splits.name if parent_splits is not None else None, len(a.rows), len(a.dropped),
              _dump(Counter(r.split for r in a.rows)))
     return final
 
@@ -381,9 +625,9 @@ def _file_hash(p: Path) -> str:
 
 
 def check(name: str = NAME, root: Path = CP) -> list[str]:
-    """Rebuild `name` beside itself and list the files whose bytes differ (empty: identical)."""
+    """Rebuild `name` beside itself with its recorded parent and list the files whose bytes differ."""
     built = json.loads((root / "manifest" / name / "MANIFEST.json").read_text())
-    probe = build(name, root, into=f".check-{name}")
+    probe = build(name, root, parent=built.get("parent"), into=f".check-{name}")
     try:
         again = json.loads((probe / "MANIFEST.json").read_text())
         names = sorted(set(built["files"]) | set(again["files"]))
