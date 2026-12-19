@@ -21,6 +21,8 @@ import numpy as np
 
 from ..contract import CP, sha256
 from . import eval as evaluation
+from .jepa_bands import _mask_metadata
+from .jepa_scale import conditional_scores
 from .matrix import log, read_rows, write_json
 
 EVALUATOR = "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"
@@ -49,24 +51,15 @@ def _counting(source):
     if source == "ao3":
         with np.load(CP / "tracks/t2/jepa/ao3-scale-v1/groups-200000/seed-17/sample.npz") as data:
             ids, baskets, support = list(data["ids"]), data["baskets"], data["support"]
-        flat = baskets.ravel()
-        nonzero = np.flatnonzero(flat)
-        rows = (nonzero[np.argsort(flat[nonzero], kind="stable")] // baskets.shape[1]).astype(np.int32)
-        offsets = np.concatenate(([0], support.cumsum()))
+        return ids, conditional_scores(ids, baskets, support)
+    base = CP / "tags/games/ifdb/baseline-v2"
+    ids = json.loads((base / "fit.json").read_text())["tags"]
+    with np.load(base / "models.npz") as data:
+        support, offsets, cols, counts = (data[k] for k in ("support", "offsets", "cols", "counts"))
 
-        def edges(o):
-            counts = np.bincount(baskets[rows[offsets[o]:offsets[o + 1]]].ravel(), minlength=len(ids) + 1)[1:]
-            col = np.flatnonzero(counts)
-            return col, counts[col].astype(np.float32) / np.float32(support[o])
-    else:
-        base = CP / "tags/games/ifdb/baseline-v2"
-        ids = json.loads((base / "fit.json").read_text())["tags"]
-        with np.load(base / "models.npz") as data:
-            support, offsets, cols, counts = (data[k] for k in ("support", "offsets", "cols", "counts"))
-
-        def edges(o):
-            edge = slice(offsets[o], offsets[o + 1])
-            return cols[edge], counts[edge] / support[o]
+    def edges(o):
+        edge = slice(offsets[o], offsets[o + 1])
+        return cols[edge], counts[edge] / support[o]
     index = {tag: i for i, tag in enumerate(ids)}
     cache = {}
 
@@ -95,23 +88,9 @@ def _top(score, observed, k):
 
 
 def _trials(matrix):
-    # The evaluator exports masks for only three groups; replay its selection here.
+    # The evaluator exports masks for only three groups; jepa_bands replays its selection.
     # `candidates` checks the replay against the evaluator's own calls.
-    version = evaluation.VERSION
-    best = {}
-    for row in read_rows(matrix, "loop-dev"):
-        if len(row["tags"]) < 2:
-            continue
-        rank = sha256(f"{version}:example:{row['work']}")
-        if row["group"] not in best or rank < best[row["group"]][0]:
-            best[row["group"]] = rank, row["tags"]
-    groups = heapq.nsmallest(evaluation.MAX_GROUPS, best, key=lambda g: sha256(f"{version}:group:{g}"))
-    trials = []
-    for group in groups:
-        ordered = sorted(best[group][1], key=lambda tag: sha256(f"{version}:mask:{group}:{tag}"))
-        cut = max(1, len(ordered) // 3)
-        trials.append({"group": group, "visible": sorted(ordered[cut:]), "masked": ordered[:cut]})
-    return trials
+    return _mask_metadata(matrix)
 
 
 def _check_evaluator():

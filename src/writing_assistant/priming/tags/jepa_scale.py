@@ -42,9 +42,11 @@ def _sample(matrix, out, limit):
         return data["ids"], data["baskets"], data["support"]
 
 
-def _conditional(ids, baskets, support):
-    # A train-only inverted index represents the exact pair counts. Cache only
-    # queried edges instead of materializing the full vocabulary squared.
+def conditional_scores(ids, baskets, support):
+    """Train-only conditional co-occurrence: visible tags -> (score per tag, observed indices).
+
+    A train-only inverted index represents the exact pair counts. Cache only
+    queried edges instead of materializing the full vocabulary squared."""
     flat = baskets.ravel()
     nonzero = np.flatnonzero(flat)
     posting_rows = (nonzero[np.argsort(flat[nonzero], kind="stable")] // baskets.shape[1]).astype(np.int32)
@@ -52,9 +54,9 @@ def _conditional(ids, baskets, support):
     index = {tag: i for i, tag in enumerate(ids)}
     edges = {}
 
-    def predict(visible, k):
+    def score(visible):
         observed = [index[tag] for tag in visible if tag in index]
-        score = np.zeros(len(ids))
+        total = np.zeros(len(ids))
         for o in observed:
             if o not in edges:
                 rows = posting_rows[offsets[o]:offsets[o + 1]]
@@ -62,8 +64,18 @@ def _conditional(ids, baskets, support):
                 col = np.flatnonzero(counts)
                 edges[o] = col, (counts[col].astype(np.float32) / np.float32(support[o]))
             col, probability = edges[o]
-            score[col] += probability
-        return [ids[i] for i in top_indices(score, observed, k)]
+            total[col] += probability
+        return total, observed
+
+    return score
+
+
+def _conditional(ids, baskets, support):
+    score = conditional_scores(ids, baskets, support)
+
+    def predict(visible, k):
+        total, observed = score(visible)
+        return [ids[i] for i in top_indices(total, observed, k)]
 
     return predict
 
