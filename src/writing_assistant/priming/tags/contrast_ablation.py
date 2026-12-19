@@ -184,7 +184,8 @@ def report(root, matrix, anchor, variants):
                            "metrics": {b: evaluation[name][b] for b, name in chosen.items()},
                            "coverage_oracle": reach(rows, ids[:n], vocab),
                            "input_diagnostics": read(arm / "input-diagnostics.json")}
-    write_json(root / "loop-dev.json", scores)
+    suffix = "" if set(variants) == set(MODES) else "-" + "-".join(variants)
+    write_json(root / f"loop-dev{suffix}.json", scores)
 
 
 def main():
