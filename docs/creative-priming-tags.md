@@ -592,3 +592,14 @@ name run on those same groups. These group-resampled intervals do not
 measure variation between training seeds or account for the exploratory
 choice to use the finer popularity grid. All scores are exact
 completion, not a measure of idea quality or usefulness to writers.
+
+The final portable-idea audit is a separate, prediction-blind survey.
+After the two fine-grid EASE runs and the wide description L³AE report,
+build it with `python -m "$PKG.idea_audit" panel --matrix-root "$CP/tags-v2"
+--study "$FIX" --out "$FIX/idea-panel"`. Give the annotator only the rubric
+and `blank.tsv`, not `design.json`. Save the annotated sheet as
+`labels.tsv`. Run the same command with `score` instead of `panel`
+to produce recall estimates and paired intervals (`--matrix-root` is not
+required when scoring). The rubric and published panel are beside the run
+output. The settings are those selected on train-fold all-tag weighted
+recall; loop-dev idea labels never select a setting.
