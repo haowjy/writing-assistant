@@ -133,7 +133,7 @@ def metrics(rows, ranks, support, kinds):
 
 def train(works, support, model, out, check, device):
     embeddings = [model.tags.weight, model.targets.weight]
-    sparse = torch.optim.Adagrad(embeddings, lr=.15)
+    sparse = torch.optim.SparseAdam(embeddings, lr=.03)
     dense = torch.optim.AdamW([p for p in model.parameters() if all(p is not q for q in embeddings)], lr=.003)
     path = out / "checkpoint.pt"
     start = 1
