@@ -116,9 +116,13 @@ def reach(rows, ids, vocab, k=10):
 
 def baseline_report(matrix, out, fit, val):
     vocab = vocabulary(matrix)
-    model, cv, chosen = baseline_selection(fit, val, vocab)
-    write_json(out / "baseline-validation.json", cv)
-    _pin(out / "baseline-selection.json", chosen)
+    chosen_path = out / "baseline-selection.json"
+    if chosen_path.exists():
+        chosen, model = read(chosen_path), Counts(*fit)
+    else:
+        model, cv, chosen = baseline_selection(fit, val, vocab)
+        write_json(out / "baseline-validation.json", cv)
+        _pin(chosen_path, chosen)
     rows = _mask_metadata(matrix)
     ranked = model.rank(rows, dict.fromkeys(chain.from_iterable(d.values() for d in chosen.values())))
     result = checked_loop(matrix, rows, ranked, vocab)
@@ -182,7 +186,7 @@ def fit_contrast(matrix, out, fit, val, width, epochs):
         _fit(baskets.restrict(n), support[:n], arm, SEED, epochs, dim=width, check=check)
 
 
-def contrast_report(matrix, out, fit, val, widths):
+def contrast_report(matrix, out, fit, _val, widths):
     import torch
 
     ids, _, support = fit
