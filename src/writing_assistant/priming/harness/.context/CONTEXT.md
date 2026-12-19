@@ -168,8 +168,9 @@ matching receipt.
   takes fixed counts by `contract.rank`, one row per group.
 - Track 2's eval version is Lane C's `priming/tags/eval.py` pinned by sha256; if that file is
   present and differs, `Track.eval_version` raises.
-- Tracks 3, 8, 9 and 10 name metric files not written yet (`harness/pairs.py`,
-  `harness/style.py`); they hash as absent until they land, which changes those versions.
+- Tracks 3, 8 and 9 name `harness/pairs.py`, not written yet; it hashes as absent until it
+  lands, which changes those versions. Track 10's `harness/style.py` (WQRM, LUAR, StyleDistance
+  scorers) landed with the preflight calibrations; no Track 10 score predates it.
 
 ## Trainer (`priming/train/`)
 
