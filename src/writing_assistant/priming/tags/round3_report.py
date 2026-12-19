@@ -15,7 +15,7 @@ from .matrix import write_json
 from .review_baselines import Counts, FAMILIES
 from .review_contrast import DIMS, ranks
 from .review_examples import contrast, qwen_scores, read
-from .review_protocol import prepare, vocabulary
+from .review_protocol import bands, prepare, vocabulary
 from .review_round3 import ARMS, CHECKS, Model, metrics, predict
 
 
@@ -95,10 +95,11 @@ def report(source, cap, matrix_root, review, root, previous_only):
         if heads:
             head_info[choice] = heads
     tested = {name: loop_score(rows, rank) for name, rank in ranked.items()}
-    write_json(out / "loop-dev.json", {family: {target: {"configuration": name, **tested[name][target]}
-                                               for target, name in d.items()}
-                                     for family, d in selected.items()})
+    results = {family: {target: {"configuration": name, **tested[name][target]}
+                        for target, name in d.items()} for family, d in selected.items()}
+    write_json(out / "loop-dev.json", results)
     labels = read(matrix / "loop-dev/vocab.json")
+    describe(out, source, cap, rows, results, ranked, labels, full, kind)
     examples = []
     for i in sorted(range(len(rows)), key=lambda j: sha256("round3-near-v1:" + rows[j]["group"]))[:32]:
         row = rows[i]
@@ -132,6 +133,86 @@ def report(source, cap, matrix_root, review, root, previous_only):
                                            for i in sample]}
         write_json(out / "guess-heads.json", detail)
     print(out)
+
+
+def describe(out, source, cap, rows, results, ranked, labels, full, kind):
+    cohort = bands({t: v["train_support"] for t, v in full.items()})
+    primary = "idea/weighted" if source == "tvtropes" else "idea/torso"
+    sections = {
+        primary: "Story ideas beyond popularity",
+        "overall": "All hidden tags",
+        "head": "Most common tags",
+        "torso": "Middle-frequency tags",
+        "tail": "Least common train-seen tags",
+    }
+    bar = results["baseline"]
+    text = [
+        f"# {source}: tag guesses on loop-dev", "",
+        f"Each method gets the same {len(rows):,} masked works and at most ten guesses per work. "
+        f"The fit cap was {cap:,} train groups; that cap is not the number of tested works.",
+        "The baseline is the strongest candidate on the separate train-fold slice for each target, "
+        "not the strongest in hindsight on loop-dev. Exact match is not a usefulness rating.",
+        "Support sets the bands: the most frequent 1% of train tags, the rest of the highest 10%, "
+        "and all remaining train-seen tags. An unseen target counts toward overall, not the bands.",
+        "An idea score counts only hidden tags labelled ideas. The list of guesses is unchanged, "
+        "so a meta guess can still crowd an idea off the list.", "",
+    ]
+    for target, heading in sections.items():
+        text.extend([f"## {heading}", ""])
+        if target == "idea/weighted":
+            text.extend(["The score is the share of hidden idea weight recovered. Each idea gets "
+                         "weight one divided by the square root of its train support, so a rare "
+                         "trope counts more than a common one.", ""])
+        if target == "idea/torso":
+            text.extend(["Only hidden tags in the middle band and labelled as ideas count here.", ""])
+        reference = bar[target]
+        for family, methods in results.items():
+            if family != "baseline" and family not in ("round2", "count+qwen-pmi", "control",
+                                                        "names", "many guesses"):
+                continue
+            m = methods[target]
+            if m["recall"] is None:
+                text.append(f"- **{family}:** no targets in this slice.")
+                continue
+            unit = " units of idea weight" if target == "idea/weighted" else " hidden tags"
+            fmt = ".2f" if target == "idea/weighted" else ",d"
+            relation = ""
+            if family != "baseline":
+                delta = 100 * (m["recall"] - reference["recall"])
+                relation = (f"; {abs(delta):.2f} percentage points "
+                            f"{'above' if delta > 0 else 'below'} the baseline" if delta else
+                            "; tied with the baseline")
+            text.append(f"- **{family}** (`{m['configuration']}`): recovered "
+                        f"{format(m['hits'], fmt)} of {format(m['targets'], fmt)}{unit} "
+                        f"({m['recall']:.2%}){relation}.")
+        text.append("")
+    text.extend(["## Same works, different guesses", ""])
+    base = bar[primary]["configuration"]
+    for family in ("round2", "count+qwen-pmi", "names", "many guesses"):
+        if family not in results:
+            continue
+        name = results[family][primary]["configuration"]
+        for reverse in (False, True):
+            left, right = (base, name) if reverse else (name, base)
+            for i, row in enumerate(rows):
+                l, r = ranked[left][i][:10], ranked[right][i][:10]
+                found = next((t for t in row["masked"] if kind.get(t) == "idea"
+                              and t in l and t not in r
+                              and (primary != "idea/torso" or cohort.get(t) == "torso")), None)
+                if found:
+                    observed = ", ".join(labels[t]["term"] for t in row["visible"])
+                    suffix = "baseline" if reverse else family
+                    other = family if reverse else "the baseline"
+                    text.append(f"- With {observed} visible, {suffix} found **{labels[found]['term']}** "
+                                f"at rank {l.index(found)+1}; {other} missed it.")
+                    break
+    text.extend(["", "See `loop-dev.json` for all methods and idea bands, and `selection.json` "
+                 "and `validation-metrics.json` for the train-fold choices. "
+                 "`near-input.json` holds a fixed-hash subset with predictions for a separate "
+                 "near-miss judge. Multi-query runs also write `guess-heads.json` with target "
+                 "winner counts and guesses from individual heads.", ""])
+    (out / "README.md").write_text("\n".join(text))
+
 
 
 def main():

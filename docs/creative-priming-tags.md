@@ -459,3 +459,66 @@ AO3 target sample contains 30 portable torso ideas and one portable tail
 idea out of 80 targets sampled per band; none of the selected methods hit
 that one tail idea. The sample cannot establish comparative tail idea
 recall. The v2 audit also includes selected hit lists and visible contexts.
+
+## Round 3: ideas, tag names, and competing guesses
+
+`CP/tracks/t2/review-v2/EXAMPLES.md` shows the visible and hidden tags and each
+available method's ten guesses. It separates the fixed-hash sample from works
+selected because a learned model recovered an idea the overall baseline missed.
+
+Round 3 uses the existing v2 train fold and frozen loop-dev masks. Keep
+`--matrix-root` explicit. First label the train vocabulary, then fit each arm
+on the corresponding v2 fit sample, then run the report. GPU jobs go through
+`harness.queue.Queue` with owner `track="2"`; keep `HF_HUB_OFFLINE=1`.
+
+```sh
+CP="$WA_DATA/creative-priming/v0"
+V2="$CP/tracks/t2/review-v2"
+R3="$CP/tracks/t2/round3"
+PKG=writing_assistant.priming.tags
+
+# AO3 uses 200000; TV Tropes uses 20000.
+source=ao3 cap=200000
+uv run --extra train python -m "$PKG.tag_kinds" "$source" \
+  --matrix-root "$CP/tags-v2" --out "$V2/kinds"
+for arm in control names guesses-2 guesses-4; do
+  uv run --extra train python -m "$PKG.review_round3" "$source" "$cap" "$arm" \
+    --matrix-root "$CP/tags-v2" --review "$V2" --out "$R3"
+done
+CUDA_VISIBLE_DEVICES= uv run --extra train python -m "$PKG.round3_report" "$source" "$cap" \
+  --matrix-root "$CP/tags-v2" --review "$V2" --out "$R3"
+uv run --extra train python -m "$PKG.round3_near" "$R3/$source/$cap/near-input.json" \
+  --out "$R3/$source/$cap/near"
+```
+
+`tag_kinds` uses tag names only. Qwen3-4B chooses a label by next-token score
+among six definitions; it does not see predictions, support counts, or work
+contexts. Use `--sample` to draw a stratified blind hand sample and `--gold` to
+check completed hand labels. TV Tropes media indexes, production notes and
+similar labels are not portable story ideas. The idea score counts hidden
+train-seen tags labelled as ideas, without filtering the guesses. TV Tropes's
+primary idea view weights targets by inverse square root of train support;
+AO3's primary view uses the middle band. Unseen targets are counted in
+overall recall, but not in the idea or frequency slices.
+
+The name arm learns a projection and per-tag correction to the cached,
+frozen Jina v5 small name embedding. It borrows the target-side text encoder
+idea from [CLIP](https://proceedings.mlr.press/v139/radford21a.html), not CLIP's symmetric loss. The many-guess arms use separate
+output heads; for each hidden tag only its highest-scoring head receives a
+positive pull. Negative tags penalize their highest score too, so training
+and ranking use the same maximum across heads. This borrows the winning
+prediction rule from [Competitive Flow Matching](https://arxiv.org/abs/2611.07055),
+not its image velocity model
+or guidance scheme. The control is a single query with no name embeddings.
+
+`selection.json` names the settings picked separately for each target from
+the train-fold results. `loop-dev.json` scores those settings once on loop-dev.
+Old contrastive arms are limited to their saved checkpoints; the old Qwen arms
+use the original scored pools. `--previous-only` re-scores saved v2 arms
+without expecting Round 3 fits. `guess-heads.json` counts which heads won
+for hidden tags (including misses), which heads owned hits, and what each
+head guessed on the same works. Near-match labels come from Qwen3-4B, not
+Jina or a trained retrieval head; run `round3_near --gold PATH` once before
+grading to draw a blind sample, then again after completing the labels and
+running the judge to compare them. Near-match outcomes are per guess, not
+extra exact hits, and the judge shares a model family with the old Qwen arm.
