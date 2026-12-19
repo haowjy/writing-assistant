@@ -41,9 +41,12 @@ it, `{weights}` in `serve` becomes the local snapshot path, and a job refuses a 
 on the port whose `/v1/models` `root` is not that path. Changing the writer is one edit to that
 entry (download the snapshot first; jobs run with `HF_HUB_OFFLINE=1`).
 
-With thinking on and a 4,096-token cap (the paper's evaluation setting), about 3.5% of stock
-generations stop at the cap inside the thinking span and have an empty answer. They are kept
-(that is the protocol); `row.meta["finish"] == "length"` marks them.
+With thinking on and a 4,096-token cap (the paper's evaluation setting), about 1.3–3.5% of
+stock generations stop at the cap inside the thinking span and have an empty answer. They are
+kept in the cache (`row.meta["finish"] == "length"`), but `metrics.prompt_table` excludes empty
+references before computing the quality bar, reference SD and deviation, logs the count, and
+flags prompts with fewer than `MIN_VALID_REFS` (4) valid references (`refs_insufficient = 1.0`)
+so `table1` and `auditor` drop them.
 
 ## Metrics: where they follow the paper and where they don't
 
@@ -52,12 +55,20 @@ generations stop at the cap inside the thinking span and have an empty answer. T
   real text (scores identical to 4 decimals). The tokenizer is `microsoft/deberta-v3-large`
   (pinned), which the similarity repo does not ship.
 - Jina v5 is called with task `text-matching`; the paper does not say which adapter it used.
-- Quality is Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55 within-prompt
-  Spearman on cal-check; `CP/jobs/preflight-skywork-spearman/README.md`). In the reproduction it
-  stands in for the paper's Qwen3-235B judge, so
-  quality and the filtered columns are a local adaptation; raw diversity alone confirms Table 1.
+- Quality defaults to Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55
+  within-prompt Spearman and 0.42 within-prompt R² on cal-check;
+  `CP/jobs/preflight-skywork-spearman/README.md`), but **8B is provisional**
+  (`scorers.QUALITY_SCORER_VALIDATED = False`) until `flattery-probe` and `wqrm-calibration`
+  validate it on fiction. `tracks.QUALITY` expresses its noninferiority margin in baseline
+  within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`, calibrated in
+  `spread-and-sizing`). In the Table 1 reproduction it stands in for the paper's Qwen3-235B
+  judge, so quality and the filtered columns are a local adaptation; raw diversity alone
+  confirms Table 1.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
+- Preflight and calibration jobs (`refs`, `rm-bridge`) default to
+  `--source writingprompts,infinite-chats` (divided evenly) so WritingPrompts fiction premises
+  are included alongside Infinite-Chats.
 
 ## Queue
 

@@ -113,10 +113,14 @@ def prompts_for(a: argparse.Namespace) -> list[Input]:
     else:
         rows = manifest.read("loop", splits=[split])
     subroles = tuple(a.subroles.split(",")) if split == "train" else ("",)
+    sources = tuple(s.strip() for s in a.source.split(",") if s.strip())
+    source_arg: str | tuple[str, ...] = sources[0] if len(sources) == 1 else sources
     if a.cmd == "rm-bridge":  # half cal-fit (to fit the bridge), half cal-check (to check it)
-        return [*select(rows, source=a.source, split=split, subroles=("cal-fit",), count=a.count // 2),
-                *select(rows, source=a.source, split=split, subroles=("cal-check",), count=a.count - a.count // 2)]
-    return select(rows, source=a.source, split=split, subroles=subroles, count=a.count, stratify=a.stratify)
+        return [*select(rows, source=source_arg, split=split, subroles=("cal-fit",), count=a.count // 2,
+                        stratify=a.stratify),
+                *select(rows, source=source_arg, split=split, subroles=("cal-check",), count=a.count - a.count // 2,
+                        stratify=a.stratify)]
+    return select(rows, source=source_arg, split=split, subroles=subroles, count=a.count, stratify=a.stratify)
 
 
 async def generate(a: argparse.Namespace, models_toml: Path, prompts: list[Input]):
@@ -199,19 +203,34 @@ def rm_bridge(out: Path, prompts: list[Input], refs) -> int:
         gc.collect()
         torch.cuda.empty_cache()
     small, big = shards.read("skywork-v2-qwen3-4b"), shards.read("skywork-v2-llama-8b")
-    result: dict = {}
+    # Exclude empty responses so cap-inside-thinking empties do not inflate Spearman or skew the bridge.
+    valid = [[j for j, g in enumerate(gs) if g.response.strip()] for gs in refs]
+    excluded_empty = sum(len(gs) - len(v) for gs, v in zip(refs, valid))
+    result: dict = {"excluded_empty": excluded_empty}
     for sub in ("cal-fit", "cal-check"):
         idx = [i for i, p in enumerate(prompts) if p.row.subrole == sub]
-        rhos = [spearman(small[i], big[i]) for i in idx]
+        rhos = [spearman([small[i][j] for j in valid[i]], [big[i][j] for j in valid[i]])
+                for i in idx if len(valid[i]) >= 2]
         rhos = [r for r in rhos if r == r]  # a prompt with tied scores has no rank correlation
-        result[sub] = {"prompts": len(idx), "macro_spearman": float(np.mean(rhos)), "defined": len(rhos)}
-    fit = [i for i, p in enumerate(prompts) if p.row.subrole == "cal-fit"]
-    chk = [i for i, p in enumerate(prompts) if p.row.subrole == "cal-check"]
-    slope, icept = np.polyfit(np.concatenate([small[i] for i in fit]), np.concatenate([big[i] for i in fit]), 1)
-    pred, true = (np.concatenate([np.polyval([slope, icept], small[i]) for i in chk]),
-                  np.concatenate([big[i] for i in chk]))
-    result["bridge"] = {"slope": float(slope), "intercept": float(icept),
-                        "check_r2": float(1 - ((true - pred) ** 2).sum() / ((true - true.mean()) ** 2).sum())}
+        result[sub] = {"prompts": len(idx), "macro_spearman": float(np.mean(rhos)) if rhos else float("nan"),
+                       "defined": len(rhos)}
+    fit = [i for i, p in enumerate(prompts) if p.row.subrole == "cal-fit" and valid[i]]
+    chk = [i for i, p in enumerate(prompts) if p.row.subrole == "cal-check" and valid[i]]
+    fit_s = np.concatenate([[small[i][j] for j in valid[i]] for i in fit])
+    fit_b = np.concatenate([[big[i][j] for j in valid[i]] for i in fit])
+    slope, icept = np.polyfit(fit_s, fit_b, 1)
+    pred = np.concatenate([np.polyval([slope, icept], [small[i][j] for j in valid[i]]) for i in chk])
+    true = np.concatenate([[big[i][j] for j in valid[i]] for i in chk])
+    pooled_r2 = float(1 - ((true - pred) ** 2).sum() / ((true - true.mean()) ** 2).sum())
+    # Within-prompt R^2 removes between-prompt mean differences (which dominate pooled R^2).
+    pred_c = np.concatenate([p_i - p_i.mean() for i in chk if len(valid[i]) >= 2
+                             for p_i in (np.polyval([slope, icept], [small[i][j] for j in valid[i]]),)])
+    true_c = np.concatenate([t_i - t_i.mean() for i in chk if len(valid[i]) >= 2
+                             for t_i in (np.asarray([big[i][j] for j in valid[i]], dtype=np.float64),)])
+    within_r2 = float(1 - ((true_c - pred_c) ** 2).sum() / (true_c ** 2).sum())
+    within_pearson_r2 = float(np.corrcoef(pred_c, true_c)[0, 1] ** 2)
+    result["bridge"] = {"slope": float(slope), "intercept": float(icept), "check_r2": pooled_r2,
+                        "within_prompt_r2": within_r2, "within_prompt_pearson_r2": within_pearson_r2}
     result["keep_4b"] = result["cal-check"]["macro_spearman"] >= 0.8
     (out / "rm-bridge.json").write_text(json.dumps(result, indent=1))
     print(json.dumps(result), flush=True)
@@ -232,13 +251,16 @@ def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
             records.score(s)
             return s[0].scores
         shards.run([f"reference.{i:04d}", f"cp-untrained.{i:04d}"], work)
-    table = {arm: {} for arm in rows}
+    table: dict[str, Any] = {arm: {} for arm in rows}
     for arm in rows:
         cols = [shards.read(f"{arm}.{i:04d}") for i in range(len(prompts))]
+        kept = [c for c in cols if not c.get("refs_insufficient")]
+        table[arm]["dropped_prompts"] = len(cols) - len(kept)
         for metric in cols[0]:
-            table[arm][metric] = mean_ci([c[metric] for c in cols])
+            table[arm][metric] = mean_ci([c[metric] for c in kept])
     (out / "table1.json").write_text(json.dumps(table, indent=1))
-    print(json.dumps({arm: {"diversity": table[arm]["diversity"], "filtered_distinct": table[arm]["filtered_distinct"]}
+    print(json.dumps({arm: {"diversity": table[arm]["diversity"], "filtered_distinct": table[arm]["filtered_distinct"],
+                            "dropped_prompts": table[arm]["dropped_prompts"]}
                       for arm in table}), flush=True)
     return 0
 

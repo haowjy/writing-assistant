@@ -121,11 +121,19 @@ class JinaEmbedder:
         return np.concatenate(rows) if rows else np.zeros((0, 0), np.float32)
 
 
+# Quality scorer status: Skywork-V2-Llama-3.1-8B stays the default after the 4B failed the 0.8
+# within-prompt Spearman gate, but it is provisional (unvalidated on fiction) until
+# `flattery-probe` and `wqrm-calibration` pass.
+DEFAULT_QUALITY_SCORER = "skywork-v2-llama-8b"
+QUALITY_SCORER_VALIDATED = False
+
+
 class RewardModel:
     """A Skywork-Reward-V2 sequence classifier: the scalar reward of (prompt, response). The
-    default, Llama-3.1-8B, is the quality scorer: the Qwen3-4B failed the gate (see tracks.QUALITY)."""
+    default, Llama-3.1-8B, is provisional (unvalidated on fiction until `flattery-probe` and
+    `wqrm-calibration` run; see `QUALITY_SCORER_VALIDATED` and `tracks.QUALITY`)."""
 
-    def __init__(self, name: str = "skywork-v2-llama-8b", device: str | None = None, batch: int = 8,
+    def __init__(self, name: str = DEFAULT_QUALITY_SCORER, device: str | None = None, batch: int = 8,
                  max_length: int = 16384) -> None:
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer

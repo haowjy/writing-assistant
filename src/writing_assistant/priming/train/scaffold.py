@@ -20,6 +20,7 @@ from __future__ import annotations
 import gc
 import importlib
 import json
+import math
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -126,6 +127,13 @@ def _rewards(names: list[str]) -> list[Callable[..., list[float]]]:
     return out
 
 
+def grpo_generation_batch_size(batch: int, num_generations: int) -> int:
+    """Smallest multiple of both `batch` and `num_generations`. Halving `batch` shrinks
+    `generation_batch_size` in lockstep down to one group (`num_generations`), preventing
+    TRL from defaulting to `batch * gradient_accumulation_steps` (which stays constant on OOM)."""
+    return math.lcm(batch, num_generations)
+
+
 def _trainer(run: Run, model, tok, data, batch: int):
     import trl
 
@@ -140,10 +148,12 @@ def _trainer(run: Run, model, tok, data, batch: int):
         return trl.DPOTrainer(model=model, ref_model=None, processing_class=tok, train_dataset=data,
                               args=trl.DPOConfig(beta=run.dpo_beta, max_length=run.max_seq_length, **common))
     # GRPO's batch counts completions; TRL needs each step's completions (per-device batch x
-    # accumulation) to be whole groups, which `effective_batch % num_generations == 0` keeps
-    # for any power-of-two halving of `batch` that divides it.
+    # accumulation) to be whole groups, and generation_batch_size must also shrink with batch so
+    # generation-time OOMs actually reduce the generate() batch instead of retrying effective_batch.
+    gen_batch = grpo_generation_batch_size(batch, run.num_generations)
     return trl.GRPOTrainer(model=model, processing_class=tok, train_dataset=data, reward_funcs=_rewards(run.rewards),
-                           args=trl.GRPOConfig(num_generations=run.num_generations, temperature=run.temperature,
+                           args=trl.GRPOConfig(num_generations=run.num_generations, generation_batch_size=gen_batch,
+                                               temperature=run.temperature,
                                                max_completion_length=run.max_completion_length, beta=run.beta,
                                                chat_template_kwargs={"enable_thinking": run.thinking}, **common))
 
@@ -181,8 +191,14 @@ def train(run: Run) -> dict[str, Any]:
             del trainer
             gc.collect()
             torch.cuda.empty_cache()
-            print(json.dumps({"oom": True, "batch": batch}), flush=True)
+            info: dict[str, Any] = {"oom": True, "batch": batch}
+            if run.kind == "grpo":
+                info["generation_batch_size"] = grpo_generation_batch_size(batch, run.num_generations)
+            print(json.dumps(info), flush=True)
         sized.write_text(json.dumps({"batch": batch}))
     sized.write_text(json.dumps({"batch": batch}))
     trainer.save_model(str(out / "final"))
-    return {"batch": batch, "steps": result.global_step, "loss": result.training_loss}
+    res: dict[str, Any] = {"batch": batch, "steps": result.global_step, "loss": result.training_loss}
+    if run.kind == "grpo":
+        res["generation_batch_size"] = grpo_generation_batch_size(batch, run.num_generations)
+    return res

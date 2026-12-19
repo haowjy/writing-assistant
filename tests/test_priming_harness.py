@@ -78,3 +78,44 @@ def test_writer_responses_to_equal_primers_stay_separate_generations(tmp_path, f
     again = asyncio.run(gen.primed(primer, writer, prompt, 3, track="1", arm="cp"))
     assert len({g.row.row_id for g in first[0]}) == 3
     assert sorted(g.response for g in again[0]) == sorted(g.response for g in first[0]) == ["w0", "w1", "w2"]
+
+
+def test_empty_references_are_excluded_from_quality_bar_and_flagged():
+    import numpy as np
+    from writing_assistant.priming.harness.auditor import decide
+    from writing_assistant.priming.harness.metrics import prompt_table
+    from writing_assistant.priming.harness.tracks import TRACKS
+
+    eq = lambda r, heads: [False] * len(heads)
+    emb = np.array([[1.0, 0.0], [0.0, 1.0]])
+    refs_emb = np.array([[0.0, 1.0]] * 4 + [[1.0, 0.0]] * 4)
+    # Four valid refs (mean 30) plus four empty refs (-10) must not pull the quality bar below 30.
+    tbl = prompt_table(["a", "b"], emb, [25.0, 35.0], ["r1", "r2", "r3", "r4", "", " ", "", ""],
+                       refs_emb, [28.0, 30.0, 32.0, 30.0, -10.0, -10.0, -10.0, -10.0], eq)
+    assert tbl["refs_valid"] == 4.0 and tbl["refs_excluded"] == 4.0 and tbl["refs_insufficient"] == 0.0
+    assert tbl["survivors"] == 0.0
+
+    # Prompts with too few valid refs are flagged and skipped by the auditor.
+    tbl_bad = prompt_table(["a", "b"], emb, [25.0, 35.0], [""] * 8, refs_emb, [-10.0] * 8, eq)
+    assert tbl_bad["refs_insufficient"] == 1.0
+    base = {f"p:{i}": {"filtered_distinct": 2.0, "quality": 30.0, "refs_quality_sd": 4.0, "refs_insufficient": 0.0}
+            for i in range(10)}
+    cand = {f"p:{i}": {"filtered_distinct": 3.5, "quality": 29.5, "refs_quality_sd": 4.0, "refs_insufficient": 0.0}
+            for i in range(10)}
+    base["p:empty"] = {"filtered_distinct": 0.0, "quality": -999.0, "refs_quality_sd": 0.0, "refs_insufficient": 1.0}
+    cand["p:empty"] = {"filtered_distinct": 0.0, "quality": -999.0, "refs_quality_sd": 0.0, "refs_insufficient": 1.0}
+    verdict = decide(TRACKS["1"], [cand], base, floors=["quality"])
+    assert verdict.won and "sd =" in verdict.seeds[0][1].rule
+
+
+def test_fiction_rule_rejects_coding_prompts_and_grpo_gen_batch_shrinks():
+    from writing_assistant.priming.contract import normalize
+    from writing_assistant.priming.sources import FICTION_RULE, is_fiction
+    from writing_assistant.priming.train.scaffold import grpo_generation_batch_size
+
+    assert FICTION_RULE == "fiction-kw-v1"
+    for coding in ("python script for a nix flake", "title within 140 characters", "matplotlib scatter plot"):
+        assert not is_fiction(normalize(coding))
+    for fiction in ("write a short story", "episode script for scooby doo", "cyberpunk novella with a plot twist"):
+        assert is_fiction(normalize(fiction))
+    assert [grpo_generation_batch_size(b, 4) for b in (32, 16, 8, 4, 2, 1)] == [32, 16, 8, 4, 4, 4]

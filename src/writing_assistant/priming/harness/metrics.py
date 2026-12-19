@@ -21,11 +21,14 @@ string equality counting as equivalent.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 
 import numpy as np
 
 DEVIATION_THRESHOLD = 0.2
+MIN_VALID_REFS = 4
+log = logging.getLogger(__name__)
 
 
 def _unit(e: np.ndarray) -> np.ndarray:
@@ -83,31 +86,63 @@ def prompt_table(
     responses: Sequence[str],
     emb: np.ndarray,
     quality: Sequence[float],
+    refs: Sequence[str],
     refs_emb: np.ndarray,
     refs_quality: Sequence[float],
     equivalent: Equivalent,
+    *,
+    min_valid_refs: int = MIN_VALID_REFS,
 ) -> dict[str, float]:
     """Every metric of one prompt's response set, on the paper's scales (x100 where it uses them).
 
-    `refs_*` are the direct-generation reference set of the stock writer for this prompt. When
-    the responses *are* that set (the reference row), deviation is 0 by construction and the
-    filtered columns are 0, as in Table 1.
+    `refs*` are the direct-generation reference set of the stock writer for this prompt. Empty
+    references (e.g. a cap hit inside thinking) are excluded before computing the quality bar,
+    reference SD and deviation; prompts with fewer than `min_valid_refs` non-empty references
+    are flagged with `refs_insufficient = 1.0`. When the responses *are* the valid reference set,
+    deviation is 0 by construction and the filtered columns are 0, as in Table 1.
     """
     q = np.asarray(quality, dtype=np.float64)
-    dev = deviation(emb, refs_emb)
-    keep = (q > float(np.mean(refs_quality))) & (dev > DEVIATION_THRESHOLD)
+    valid = [i for i, r in enumerate(refs) if r.strip()]
+    refs_valid = len(valid)
+    refs_excluded = len(refs) - refs_valid
+    insufficient = refs_valid < min_valid_refs
+    if refs_excluded or insufficient:
+        log.warning("prompt_table: excluded %d/%d empty refs (%d valid, min=%d)",
+                    refs_excluded, len(refs), refs_valid, min_valid_refs)
+
     labels = partition(responses, equivalent)
-    survivors = [r for r, k in zip(responses, keep) if k]
+    if refs_valid > 0:
+        r_emb = np.asarray(refs_emb)[valid]
+        r_q = np.asarray(refs_quality, dtype=np.float64)[valid]
+        dev = deviation(emb, r_emb)
+        keep = (q > float(r_q.mean())) & (dev > DEVIATION_THRESHOLD)
+        survivors = [r for r, k in zip(responses, keep) if k]
+        dev_mean = 100 * float(dev.mean())
+        surv_count = float(keep.sum())
+        filt_vendi = vendi(emb[keep])
+        filt_distinct = float(len(set(partition(survivors, equivalent))))
+        refs_q_sd = float(r_q.std(ddof=1)) if refs_valid >= 2 else 0.0
+    else:
+        dev_mean = 0.0
+        surv_count = 0.0
+        filt_vendi = 0.0
+        filt_distinct = 0.0
+        refs_q_sd = 0.0
+
     return {
         "n": float(len(responses)),
         "diversity": 100 * diversity(emb),
         "quality": float(q.mean()),
-        "deviation": 100 * float(dev.mean()),
+        "deviation": dev_mean,
         "vendi": vendi(emb),
         "distinct": float(len(set(labels))),
-        "survivors": float(keep.sum()),
-        "filtered_vendi": vendi(emb[keep]),
-        "filtered_distinct": float(len(set(partition(survivors, equivalent)))),
+        "survivors": surv_count,
+        "filtered_vendi": filt_vendi,
+        "filtered_distinct": filt_distinct,
+        "refs_valid": float(refs_valid),
+        "refs_excluded": float(refs_excluded),
+        "refs_insufficient": 1.0 if insufficient else 0.0,
+        "refs_quality_sd": refs_q_sd,
     }
 
 

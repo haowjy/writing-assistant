@@ -102,12 +102,17 @@ def text_hashes(text: str) -> tuple[str, str]:
 
 
 # Fiction vs non-fiction for stratifying and reporting prompts. A keyword rule, versioned:
-# NoveltyBench and WP carry no genre label.
-FICTION_RULE = "fiction-kw-v0"
+# NoveltyBench and WP carry no genre label. v1 drops bare `script`, `character(s)` and `plot`
+# (which matched coding scripts, string-length limits and data plots in Infinite-Chats) in
+# favour of unambiguous fiction phrases.
+FICTION_RULE = "fiction-kw-v1"
 _FICTION = __import__("re").compile(
-    r"\b(stor(y|ies)|poem|poems|poetry|verse|fiction|fanfic|novel|narrative|tale|fable|scene|"
-    r"screenplay|script|dialogue|chapter|characters?|plot|haiku|sonnet|limerick|lyrics|song|"
-    r"role-?play|fairy|myth|legend|once upon|protagonist|villain|hero|heroine)\b")
+    r"\b(stor(y|ies)|poem|poems|poetry|verse|fictional?|fanfic|novel(?:la)?|narrative|tale|fable|scene|"
+    r"screenplay|dialogue|chapter|haiku|sonnet|limerick|lyrics|song|monologue|"
+    r"role-?play|fairy|myth|legend|once upon|protagonist|villain|hero|heroine|"
+    r"plot\s+twists?|plotline|storyline|(?:fictional|original|main)\s+characters?|"
+    r"(?:movie|film|tv|episode|play|comedy|drama|stage)\s+script|"
+    r"(?:movie|film|story|book|novel|episode)\s+plot)\b")
 
 
 def is_fiction(norm: str) -> bool:

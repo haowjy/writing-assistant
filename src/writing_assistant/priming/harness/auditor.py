@@ -67,24 +67,50 @@ class Verdict:
         self.won = bool(self.seeds) and all(c.passed for checks in self.seeds for c in checks)
 
 
-def _check(metric: str, higher: bool, cand: PerPrompt, base: PerPrompt, units: Mapping[str, str] | None,
-           rule: str, margin: float = 0.0) -> Check:
-    ids = sorted(set(cand) & set(base))
+def _valid_ids(metric: str, cand: PerPrompt, base: PerPrompt) -> list[str]:
     if set(cand) != set(base):
         raise ValueError(f"{metric}: candidate and baseline ran on different prompts")
+    ids = sorted(i for i in cand if not cand[i].get("refs_insufficient") and not base[i].get("refs_insufficient"))
+    if not ids:
+        raise ValueError(f"{metric}: no prompts with sufficient references")
+    return ids
+
+
+def _check(metric: str, higher: bool, cand: PerPrompt, base: PerPrompt, units: Mapping[str, str] | None,
+           rule: str, margin: float = 0.0, label: str | None = None) -> Check:
+    ids = _valid_ids(metric, cand, base)
     sign = 1.0 if higher else -1.0
     m, lo, hi = paired_bootstrap([sign * cand[i][metric] for i in ids], [sign * base[i][metric] for i in ids],
                                  [units[i] for i in ids] if units else None)
     # Decided in the good direction (sign); reported in the metric's own units.
     ends = sorted((sign * lo, sign * hi))
-    return Check(metric, sign * m, ends[0], ends[1], lo > -margin if rule == "noninferior" else lo > 0, rule)
+    return Check(metric, sign * m, ends[0], ends[1], lo > -margin if rule == "noninferior" else lo > 0, label or rule)
 
 
 def _floor(f: Floor, cand: PerPrompt, base: PerPrompt, units) -> Check:
     if f.rule == "noninferior":
-        return _check(f.metric, f.higher_is_better, cand, base, units, "noninferior", f.value)
-    v = float(np.mean([cand[i][f.metric] for i in cand]))
-    return Check(f.metric, v, v, v, v >= f.value, f"at_least {f.value}")
+        margin = f.value
+        label = "noninferior"
+        if f.unit == "within_prompt_sd":
+            ids = _valid_ids(f.metric, cand, base)
+            sd_key = f"refs_{f.metric}_sd"
+            missing = [i for i in ids if sd_key not in base[i]]
+            if missing:
+                raise ValueError(f"{f.metric}: within_prompt_sd floor requires {sd_key!r} on baseline prompts")
+            sd = float(np.sqrt(np.mean([base[i][sd_key] ** 2 for i in ids])))
+            if sd <= 0.0:
+                raise ValueError(f"{f.metric}: baseline pooled within-prompt SD ({sd_key}) is zero")
+            margin = f.value * sd
+            label = f"noninferior ({f.value:g} sd = {margin:.3f})"
+        if not f.calibrated:
+            label += " [provisional]"
+        return _check(f.metric, f.higher_is_better, cand, base, units, "noninferior", margin, label=label)
+    ids = sorted(i for i in cand if not cand[i].get("refs_insufficient"))
+    if not ids:
+        raise ValueError(f"{f.metric}: no prompts with sufficient references")
+    v = float(np.mean([cand[i][f.metric] for i in ids]))
+    label = f"at_least {f.value}" + ("" if f.calibrated else " [provisional]")
+    return Check(f.metric, v, v, v, v >= f.value, label)
 
 
 def decide(track: Track, candidate_seeds: Sequence[PerPrompt], baseline: PerPrompt,
