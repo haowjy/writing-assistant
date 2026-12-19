@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from ..contract import CP
 from . import eval as evaluation
 from .baseline import FIT_GROUPS, MIN_COUNT, top_indices
+from .baskets import Baskets
 from .jepa import DIM, EVALUATOR, SOURCES, _mask, _pin
 from .jepa_scale import _conditional, _sample
 from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
@@ -78,12 +79,19 @@ def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
     # frequent negatives as scarce as uniform sampling would.
     cdf = np.cumsum(np.sqrt(support))
     panels = np.full(len(support) + 1, -1, dtype=np.int64)
+    lengths = works.lengths if isinstance(works, Baskets) else None
     for epoch in range(start_epoch, epochs + 1):
         started = monotonic()
         rng = np.random.default_rng([seed, epoch])
         metrics = torch.zeros(2)
         batches = 0
-        for rows in np.array_split(rng.permutation(len(works)), (len(works) + BATCH - 1) // BATCH):
+        order = rng.permutation(len(works))
+        if lengths is not None:
+            order = order[np.argsort(lengths[order], kind="stable")]
+        batches_in_epoch = np.array_split(order, (len(works) + BATCH - 1) // BATCH)
+        if lengths is not None:
+            rng.shuffle(batches_in_epoch)
+        for rows in batches_in_epoch:
             batch = works[rows]
             batch = batch[:, :np.count_nonzero(batch, axis=1).max()]
             visible, hidden = _mask(batch, rng)
