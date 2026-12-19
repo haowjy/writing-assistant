@@ -13,7 +13,7 @@ from .jepa_bands import _mask_metadata
 from .matrix import write_json
 from .qwen_rerank import MODELS, OUT as CACHE, POOL, SHARD, SOURCES, _read, score, zscore
 from .review_baselines import Counts
-from .review_protocol import OUT, add_paths, bands, loop_report, paths, prepare, select, tally
+from .review_protocol import OUT, add_paths, bands, loop_report, paths, prepare, select, tally, vocabulary, weighted_recall
 
 WEIGHTS = (.125, .25, .5, 1., 2.)
 SIZES = {"ao3": 200_000, "ifdb": 20_000}
@@ -90,8 +90,9 @@ def calibrate(source, models, root, out, fit):
     return config
 
 
-def report(source, matrix, out, fit, config, cache_root):
-    if (out / "qwen-loop-dev.json").exists():
+def report(source, matrix, out, fit, config, cache_root, *, weighted_replay=False):
+    path = out / "qwen-loop-dev.json"
+    if path.exists() and not weighted_replay:
         return
     counting = Counts(*fit)
     families, bar = config["families"], config["bar"]
@@ -107,6 +108,9 @@ def report(source, matrix, out, fit, config, cache_root):
         if names:
             vals = score_rows(cache_root, source, model, cache)
             ranks.update({f"{model}/{k}": v for k, v in fused(rows, vals, names).items()})
+    if path.exists():
+        write_json(out / "qwen-weighted.json", weighted_recall(rows, ranks, vocabulary(matrix)))
+        return
     result = loop_report(matrix, rows, ranks, examples=comparisons)
     result["coverage"] = {
         "scored": sum(len(set(r["candidates"]).intersection(c["candidates"])) for r, c in zip(rows, cache, strict=True)),
@@ -121,6 +125,7 @@ def main():
     p.add_argument("source", choices=SOURCES)
     p.add_argument("models", nargs="*")
     p.add_argument("--cache-root", type=Path)
+    p.add_argument("--weighted-replay", action="store_true")
     add_paths(p)
     a = p.parse_args()
     if any(m not in MODELS for m in a.models):
@@ -144,10 +149,13 @@ def main():
         for model in a.models:
             score(a.source, model, "cuda", 0, 16384, root=fresh_cache, matrix=matrix)
     else:
-        config = calibrate(a.source, a.models or list(MODELS), root, out, fit)
+        if a.step == "report" and (out / "qwen-loop-dev.json").exists():
+            config = json.loads((out / "qwen-selected.json").read_text())
+        else:
+            config = calibrate(a.source, a.models or list(MODELS), root, out, fit)
         if a.step == "report":
             cache = a.cache_root or (CACHE if a.run_dir == OUT else fresh_cache)
-            report(a.source, matrix, out, fit, config, cache)
+            report(a.source, matrix, out, fit, config, cache, weighted_replay=a.weighted_replay)
 
 
 if __name__ == "__main__":

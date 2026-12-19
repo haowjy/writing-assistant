@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 from functools import lru_cache
 from itertools import chain
+import json
 
 import numpy as np
 
@@ -9,7 +10,7 @@ from .baseline import top_indices
 from .jepa import SOURCES, _pin
 from .jepa_bands import _mask_metadata
 from .matrix import write_json
-from .review_protocol import add_paths, bands, loop_report, paths, prepare, select, tally
+from .review_protocol import add_paths, bands, loop_report, paths, prepare, select, tally, vocabulary, weighted_recall
 
 BETAS = (0., .125, .25, .375, .5, .625, .75, .875, 1.)
 ALPHAS = (0., .05, .1, .2, .35, .5, 1.)
@@ -102,9 +103,15 @@ FAMILIES = {
 }
 
 
-def run(source, groups, **inputs):
+def run(source, groups, *, weighted_replay=False, **inputs):
     matrix, out, fit, val = prepare(source, groups, **inputs)
     if (out / "baseline-loop-dev.json").exists():
+        if weighted_replay:
+            selection = json.loads((out / "baseline-selected.json").read_text())["families"]
+            names = dict.fromkeys(n for variants in selection.values() for n in variants.values())
+            rows = _mask_metadata(matrix)
+            ranks = Counts(*fit).rank(rows, names, k=10)
+            write_json(out / "baseline-weighted.json", weighted_recall(rows, ranks, vocabulary(matrix)))
         return
     counts = Counts(*fit)
     fit_band = bands(dict(zip(counts.ids.tolist(), counts.support.tolist())))
@@ -125,9 +132,10 @@ def main():
     p = ArgumentParser()
     p.add_argument("source", choices=SOURCES)
     p.add_argument("groups", type=int)
+    p.add_argument("--weighted-replay", action="store_true")
     add_paths(p)
     a = p.parse_args()
-    run(a.source, a.groups, **paths(p, a))
+    run(a.source, a.groups, weighted_replay=a.weighted_replay, **paths(p, a))
 
 
 if __name__ == "__main__":

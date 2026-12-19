@@ -82,6 +82,16 @@ def select(counts, names):
             for b, cohort in [("seen", BANDS[:3]), *((b, (b,)) for b in BANDS[:3])]}
 
 
+def weighted_recall(rows, rankings, vocab, k=10):
+    """Seen recall with inverse-square-root full-train support per target."""
+    weights = {t: v["train_support"] ** -0.5 for t, v in vocab.items()}
+    targets = [{t: weights[t] for t in r["masked"] if t in weights} for r in rows]
+    total = sum(sum(row.values()) for row in targets)
+    return {name: (sum(target.get(t, 0.) for ranking, target in zip(ranks, targets, strict=True)
+                       for t in ranking[:k]) / total if total else None)
+            for name, ranks in rankings.items()}
+
+
 def loop_report(matrix, rows, rankings, *, examples=None):
     calls = Counter()
 
@@ -105,6 +115,7 @@ def loop_report(matrix, rows, rankings, *, examples=None):
             hits = sum(counts[b][name] for b in bs)
             assert (hits / total if total else None) == result["recall"][name][cohort]["10"]
     result["bands"] = counts
+    result["weighted_seen_recall@10"] = weighted_recall(rows, rankings, vocab)
     if examples:
         labels = json.loads((matrix / "loop-dev/vocab.json").read_text())
         result["wins"] = wins(rows, band, rankings, labels, examples)

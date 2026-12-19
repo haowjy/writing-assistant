@@ -287,3 +287,51 @@ tagrun review_qwen report ao3 qwen3-8b --matrix-root "$MATRIX" --run-dir "$RUN"
 Repeat with `ifdb 20000` for the IFDB baseline and `ifdb` for Qwen; use
 `ao3 2000000` and `2000000` for the larger baseline and contrastive fit.
 Do not reuse the v0 loop cache on differently grouped masks.
+
+### Results on the original matrices (v0)
+
+Each column represents its own train-fold selection; these aren't a single
+ranker's counts across all four columns. The regrouped matrix version is a
+separate comparison: the original grouping leaves some same-series and
+exact tag-set overlap between train and loop-dev. These are tag recovery
+results, not a test of primer quality.
+
+| Fit | Seen recall@10 | Head hits | Torso hits | Tail hits |
+| --- | ---: | ---: | ---: | ---: |
+| AO3 200k baseline | EASE λ200 .2398 | EASE λ200 2,259 | popularity .35 259 | popularity .5 60 |
+| AO3 200k count + Qwen PMI | 4B .2252 | 0.6B 2,017 | 4B 216 | 8B 35 |
+| AO3 200k contrastive | DIM32 .1328 | DIM32 1,223 | DIM32 71 | DIM32 0 |
+| AO3 2M baseline | EASE λ200 .2512 | EASE λ200 2,320 | popularity .35 365 | popularity .5 121 |
+| AO3 2M contrastive | DIM32 .1643 | DIM32 1,448 | DIM32 145 | DIM64 17 |
+| IFDB baseline | EASE λ10 .4369 | EASE λ50 773 | EASE λ10 387 | popularity .5 82 |
+
+AO3 has 7,056 head, 2,082 torso and 606 tail targets. IFDB has 1,048,
+1,037 and 655 respectively. AO3's Qwen PMI fusion found *The Summer Court
+(ACoTaR)* from *The Day Court (Acotar)*, *Velaris (ACoTaR)*, *Illyrians
+(ACoTaR)* and other visible tags; it lost to the selected full-vocabulary
+tail baseline overall. The AO3 count + raw likelihood fusion also fell
+short in all bands. The cache covered 92.9% of fold-fit proposals.
+
+At 2M both contrastive widths peaked in seen validation recall at epoch
+20 and stopped at 35; widening improves tail retrieval (17 at DIM64,
+8 at DIM32). DIM64 recovered *Bad Boy Zayn Malik* at #5 from a visible set
+including *Shy Liam*, *Hurt Harry Styles*, *High School* and *Bullying*,
+which the tail comparator missed. The tail gap to the comparator remains
+large. At 200k the DIM32 selection peaked at epoch 20 and stopped at 35;
+it still found no tail tags.
+
+`weighted_seen_recall@10` sums `1/sqrt(full_train_support)` over seen hits
+and divides by the same weight summed over seen targets. Unseen targets
+have no train support and stay in the frozen evaluator's unseen recall.
+No setting is selected using the new metric. For older review outputs,
+`--weighted-replay` recomputes the selected ranks from their pinned inputs
+without fitting a new checkpoint or rescoring the LM.
+
+The validation `validation-frontiers.tsv` tables pair head hits with
+torso-plus-tail hits for every swept setting (also retaining the two
+non-head counts). A point is Pareto-undominated if no candidate on that
+fold improves one axis without reducing the other. For example on AO3
+200k, popularity exponents 0, .2, .35, and .5 give pairs
+`(409,36), (361,62), (283,85), (165,85)`; asymmetric cosine β=.25
+gives `(396,57)`. Increasing the popularity penalty can trade away
+head recall without buying anything in the torso and tail combined.

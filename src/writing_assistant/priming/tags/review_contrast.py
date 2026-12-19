@@ -12,7 +12,7 @@ from .jepa_bands import _mask_metadata
 from .jepa_contrast import ContrastiveSet, _fit, _predictor
 from .matrix import write_json
 from .review_baselines import Counts
-from .review_protocol import add_paths, bands, loop_report, paths, prepare, select, tally
+from .review_protocol import add_paths, bands, loop_report, paths, prepare, select, tally, vocabulary, weighted_recall
 
 DIMS = (32, 64)
 CHECK_EVERY = 5
@@ -65,7 +65,7 @@ def fit(groups, dim, cap=CAP, **inputs):
         return best_epoch()
 
 
-def report(groups, **inputs):
+def report(groups, *, weighted_replay=False, **inputs):
     matrix, out, (ids, baskets, support), val = prepare("ao3", groups, **inputs)
     band = bands(dict(zip(ids.tolist(), support.tolist())))
     models = {}
@@ -79,15 +79,24 @@ def report(groups, **inputs):
         model = ContrastiveSet(state["n"], dim).eval()
         model.load_state_dict(state["model"])
         models[f"dim-{dim}"] = _predictor(ids[:state["n"]], model)
-    selection = select(tally(val, band, {k: ranks(p, val) for k, p in models.items()}), list(models))
-    _pin(out / "contrast-selected.json", selection)
-    if not (out / "contrast-loop-dev.json").exists():
-        bar = json.loads((out / "baseline-selected.json").read_text())["bar"]
-        rows = _mask_metadata(matrix)
-        ranked = Counts(ids, baskets, support).rank(rows, dict.fromkeys(bar.values()))
-        ranked.update({k: ranks(models[k], rows) for k in dict.fromkeys(selection.values())})
+    report_path = out / "contrast-loop-dev.json"
+    selection_path = out / "contrast-selected.json"
+    if report_path.exists():
+        if not weighted_replay:
+            return
+        selection = json.loads(selection_path.read_text())
+    else:
+        selection = select(tally(val, band, {k: ranks(p, val) for k, p in models.items()}), list(models))
+        _pin(selection_path, selection)
+    bar = json.loads((out / "baseline-selected.json").read_text())["bar"]
+    rows = _mask_metadata(matrix)
+    ranked = {k: ranks(models[k], rows) for k in dict.fromkeys(selection.values())}
+    if report_path.exists():
+        write_json(out / "contrast-weighted.json", weighted_recall(rows, ranked, vocabulary(matrix)))
+    else:
+        ranked.update(Counts(ids, baskets, support).rank(rows, dict.fromkeys(bar.values())))
         comparison = list(dict.fromkeys((n, bar[b]) for b, n in selection.items()))
-        write_json(out / "contrast-loop-dev.json", loop_report(matrix, rows, ranked, examples=comparison))
+        write_json(report_path, loop_report(matrix, rows, ranked, examples=comparison))
 
 
 def main():
@@ -96,6 +105,7 @@ def main():
     p.add_argument("--dim", type=int, choices=DIMS)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--cap", type=int, choices=range(20, 81, 5), default=CAP)
+    p.add_argument("--weighted-replay", action="store_true")
     add_paths(p)
     a = p.parse_args()
     inputs = paths(p, a)
@@ -103,7 +113,7 @@ def main():
     if a.dim:
         fit(a.groups, a.dim, a.cap, **inputs)
     else:
-        report(a.groups, **inputs)
+        report(a.groups, weighted_replay=a.weighted_replay, **inputs)
 
 
 if __name__ == "__main__":
