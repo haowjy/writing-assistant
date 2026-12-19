@@ -136,12 +136,9 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
 # the auditor's held-out runs. A track's jobs are charged to its own budget.
 OWNERS = frozenset({"base", "auditor"})
 
-# Initial 3090 GPU-hour allowances (portfolio, "stop rule"). The queue refuses to start a job
-# whose budget is spent; `cpu` is uncapped and takes no GPU job.
+# GPU hours are logged per owner but not capped: Jimmy removed the allowances on 2026-12-19 (the 3090 is
+# local and free). The keys stay so every job is charged to an owner. `cpu` takes no GPU job.
 BUDGETS: MappingProxyType[str, float] = MappingProxyType({
-    "base": 15.0, "track1": 40.0, "track4": 40.0, "track6": 25.0, "track7": 15.0,
-    "track10": 50.0, "track9": 60.0, "track5": 100.0, "auditor": 60.0, "cpu": float("inf"),
-    # Not in the portfolio's calendar: an interim cap for the Qwen3 rerank test Jimmy approved
-    # (tech lead, 2026-12-18), pending the design lead's allowance for Track 2.
-    "track2": 3.0,
+    b: float("inf") for b in ("base", "track1", "track2", "track4", "track5", "track6", "track7", "track9",
+                              "track10", "auditor", "cpu")
 })
