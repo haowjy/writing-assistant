@@ -36,6 +36,11 @@ samples per prompt). bf16 weights in vLLM leave ~4 GB of KV on 24 GB, hence FP8;
 `cp-qwen3-8b` in models.toml; its `serve` argv starts the server when a job finds nothing on
 the port, and the job stops it before loading scorers (they share the card).
 
+The writer is pinned once, by the endpoint's `weights` (`repo@revision`): the recipe records
+it, `{weights}` in `serve` becomes the local snapshot path, and a job refuses a server already
+on the port whose `/v1/models` `root` is not that path. Changing the writer is one edit to that
+entry (download the snapshot first; jobs run with `HF_HUB_OFFLINE=1`).
+
 With thinking on and a 4,096-token cap (the paper's evaluation setting), about 3.5% of stock
 generations stop at the cap inside the thinking span and have an empty answer. They are kept
 (that is the protocol); `row.meta["finish"] == "length"` marks them.
@@ -62,6 +67,31 @@ generations stop at the cap inside the thinking span and have an empty answer. T
 - A job's process (and the vLLM server it starts) dies with the runner through
   PR_SET_PDEATHSIG, so nothing keeps the card after a kill; the next runner restarts the job.
 - Jobs run in submission order (ties by id). `Job` has no env field: wrap argv in `env K=V`.
+- A job names its owner (`track`: a track key, `base` or `auditor`); the budget follows
+  from it. `queue submit-fake` is CPU-only so trying the queue never spends a real budget.
+- JSONL files (queue log, hours, records, ledger, audit log) are appended with
+  `episode.store.append_jsonl`, which cuts a line a killed writer left unfinished before it
+  writes. It takes no lock: one runner runs one job at a time, so each file has one writer.
+
+## Auditor
+
+- `queue submit-audit TRACK COMMIT --seed S -- <job args>` exports the commit (`git archive`)
+  to `CP/audit/checkouts/<sha>/` and queues the job there with `--surface audit`, owner
+  `auditor`, one job id per seed. Only such a job gets `CP_AUDITOR=1`, and `--surface audit`
+  refuses to run without it. Table 1 (`submit-preflight table1-repro`) goes the same way.
+- Checkouts share a virtualenv per `uv.lock` hash (`CP/audit/envs/<hash>/`, through
+  `UV_PROJECT_ENVIRONMENT`): the train extra is several GB, and most audited commits change
+  no dependency. Not yet run end to end (the first audit job builds that env).
+- `CP/audit-uses.jsonl` (written by `manifest.read`) is the one record of audit and test
+  reads: job id, purpose, splits read. `auditor.verdict` takes the per-arm scores from the
+  audit store to `decide`.
+
+## Training data
+
+Rows reach a trainer only through `harness/export.py`: train-split stock generations
+(`Records.generations(track, "train")`) or train prompts, every ancestor checked with
+`manifest.check_lineage`, and a `<data>.receipt.json` naming the data's sha256 and recipes.
+`train()` refuses data without a matching receipt.
 
 ## Seams with other lanes
 
@@ -82,4 +112,5 @@ Smoke-tested on the 3090 through the queue (Qwen3-0.6B, scratch data; README in
   short completion budget never reaches an answer.
 - Each run keeps its own datasets cache (`<out>/datasets-cache`): part of the shared HF cache is
   root-owned.
+- `Run.model` is `repo@<40-hex revision>` or a local directory (a trained checkpoint).
 - Not exercised yet: the out-of-memory batch halving, and a run on Qwen3-8B in 4-bit.

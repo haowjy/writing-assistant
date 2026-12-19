@@ -2,7 +2,7 @@
 
 Portfolio, "Measured before any loop starts" and done criteria 2-4. Each definition says what
 it reads (which surface and subrole), which pinned models, what it produces under
-`CP/preflight/<name>/`, what decides it, and its estimated cost charged to a budget. A
+`CP/preflight/<name>/`, what decides it, and its estimated cost, charged to its owner's budget. A
 definition with an `argv` is a harness command the queue can run as is; one without names
 the procedure the preflight lane implements against these inputs, once the manifest gives it
 cal-check and train prompts (LUAR, StyleDistance, WQRM and the 70B guard judge also need model
@@ -20,20 +20,23 @@ from writing_assistant.priming.harness.queue import Job
 @dataclass(frozen=True)
 class Preflight:
     name: str
-    budget: str
+    track: str  # the queue owner its hours are charged to (`queue.Job.track`)
     reads: str  # surface, split and subrole
-    models: tuple[str, ...]  # keys of scorers.MODELS, or named endpoints
+    models: tuple[str, ...]  # keys of scorers.MODELS, or models.toml endpoints (the writer: cp-qwen3-8b)
     produces: str
     decides: str
     est_gpu_hours: float
+    gpu: bool = True  # uses the 3090 (the queue waits for VRAM and charges GPU hours)
     runs_on: str = "3090"
     argv: tuple[str, ...] = ()  # harness command; the queue replaces `{dir}` with the job directory
 
     def job(self) -> Job:
         if not self.argv:
             raise ValueError(f"{self.name}: no harness command yet; implement it against this definition")
+        if self.track == "auditor":
+            raise ValueError(f"{self.name}: an auditor run is queued from a commit by auditor.audit_job")
         argv = list(self.argv)
-        return Job(id=f"preflight-{self.name}", budget=self.budget, gpu=self.runs_on == "3090",
+        return Job(id=f"preflight-{self.name}", track=self.track, gpu=self.gpu,
                    argv=[sys.executable, "-m", "writing_assistant.priming.harness", *argv],
                    est_hours=self.est_gpu_hours, note=self.decides)
 
@@ -41,7 +44,7 @@ class Preflight:
 PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
     Preflight(
         "pilot-refs", "base", "loop surface: 400 train prompts (fit), stratified fiction/nonfiction",
-        ("qwen3-8b",), "8 stock references per prompt in the refs store (lazy: these 400 only)",
+        ("cp-qwen3-8b",), "8 stock references per prompt in the refs store (lazy: these 400 only)",
         "nothing; it feeds spread, think-off and Skywork checks", 3.0,
         argv=("job", "refs", "--dir", "{dir}", "--count", "400", "--n", "8")),
     Preflight(
@@ -59,7 +62,7 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "Jimmy accepts; else co-gate quality with WQRM", 0.5),
     Preflight(
         "guard-check", "base", "loop surface: ~200 cal-check primers from the pilot arms + ~30 adjudicated by Jimmy",
-        ("qwen3-8b", "Llama-3.3-70B on the Mac mini"),
+        ("cp-qwen3-8b", "Llama-3.3-70B on the Mac mini"),
         "local 8B vs 70B agreement on third-person addressing and copying; term uptake on a human-checked sample",
         "the local 8B replaces the paper's 70B primer judge if it agrees with the 70B and the human cases", 1.0,
         runs_on="3090 + Mac mini"),
@@ -75,7 +78,7 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "WQRM separates human from stock passages enough to serve as Track 10's floor", 0.5),
     Preflight(
         "spread-and-sizing", "base", "loop surface: loop-dev prompts, stock refs and 3 untrained arms at k=16",
-        ("qwen3-8b", "jina-v5-small", "partition"),
+        ("cp-qwen3-8b", "jina-v5-small", "partition"),
         "per-prompt filtered distinct by arm; variance between prompts and arms; thinking on vs off arm order",
         "freezes each track's prompt count, k and minimum detectable effect, and whether thinking can be off "
         "(arm order kept: Kendall tau >= 0.8 between on and off)", 6.0),
@@ -89,7 +92,7 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
 # Skywork-V2-Llama-3.1-8B, not the paper's 235B judge).
 TABLE1 = Preflight(
     "table1-repro", "auditor", "audit surface: NoveltyBench curated 100 (test; logged)",
-    ("qwen3-8b", "jina-v5-small", "partition", "skywork-v2-llama-8b"),
+    ("cp-qwen3-8b", "jina-v5-small", "partition", "skywork-v2-llama-8b"),
     "per-prompt tables for both rows, Table 1 cells (mean +- 95%)",
     "reproduced if both rows' raw diversity CIs overlap the paper's; else labelled a local adaptation",
-    40.0, argv=("job", "table1", "--dir", "{dir}"))
+    40.0, argv=("job", "table1", "--dir", "{dir}", "--count", "100"))

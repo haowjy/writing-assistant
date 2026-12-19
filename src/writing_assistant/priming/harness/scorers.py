@@ -4,23 +4,20 @@ Torch and transformers are the `train` extra and are imported only when a scorer
 the core and `bench` installs import this module freely. Every model is pinned to a Hub
 revision in `MODELS`; a scorer that loads another revision is a different eval version (`Track.eval_version`).
 
-The configured local embedder (any run that is not the paper reproduction) is an
-`openai-embeddings` endpoint in models.toml, called through `LLMClient.embed`; the paper's
-Jina v5 is loaded in process because its task adapter (`text-matching`) is not exposed by a
-generic embeddings server. Jina v5 is CC BY-NC 4.0: research evaluation only.
+The paper's Jina v5 is loaded in process because its task adapter (`text-matching`) is not
+exposed by a generic embeddings server. Jina v5 is CC BY-NC 4.0: research evaluation only.
+
+The writer is not pinned here: its weights are the `weights` of its models.toml endpoint,
+which the serve argv and the recipe both read (`runs.py`).
 """
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
-
-if TYPE_CHECKING:
-    from writing_assistant.llm.client import LLMClient
 
 
 @dataclass(frozen=True)
@@ -37,7 +34,6 @@ MODELS: dict[str, Pin] = {
     "qwen3-embed-0.6b": Pin("Qwen/Qwen3-Embedding-0.6B", "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3", "apache-2.0"),
     "skywork-v2-qwen3-4b": Pin("Skywork/Skywork-Reward-V2-Qwen3-4B", "fd958fef475f323f4e6b195930e3dd918485c668", "apache-2.0"),
     "skywork-v2-llama-8b": Pin("Skywork/Skywork-Reward-V2-Llama-3.1-8B", "cba2f842f3f1af2f1b2f0d35e794d789976390c5", "llama3.1"),
-    "qwen3-8b": Pin("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218", "apache-2.0"),
     "qwen3-4b": Pin("Qwen/Qwen3-4B", "1cfa9a7208912126459214e8b04321603b3df60c", "apache-2.0"),
     "qwen3-1.7b": Pin("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e", "apache-2.0"),
     "qwen3-0.6b": Pin("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca", "apache-2.0"),
@@ -123,16 +119,6 @@ class JinaEmbedder:
             e = self.model.encode(texts=list(texts[i : i + self.batch]), task="text-matching", max_length=self.max_length)
             rows.append(np.asarray(e.float().cpu() if hasattr(e, "cpu") else e, dtype=np.float32))
         return np.concatenate(rows) if rows else np.zeros((0, 0), np.float32)
-
-
-class EndpointEmbedder:
-    """The configured local embedder: an `openai-embeddings` endpoint from models.toml."""
-
-    def __init__(self, client: LLMClient, endpoint: str) -> None:
-        self.client, self.endpoint = client, endpoint
-
-    def __call__(self, texts: Sequence[str]) -> np.ndarray:
-        return asyncio.run(self.client.embed(list(texts), endpoint=self.endpoint))
 
 
 class RewardModel:

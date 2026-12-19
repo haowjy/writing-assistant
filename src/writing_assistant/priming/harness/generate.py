@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from writing_assistant.priming.contract import Generation, Recipe, Row, cache_key, norm_sha256, raw_sha256, sha256
 from writing_assistant.priming.harness.records import REFS, Records
@@ -48,6 +48,7 @@ Guidance:
 
 PRIMER_TEMPLATE_ID = f"cp-primer-fig14@{sha256(PRIMER_TEMPLATE)[:12]}"
 RESPONSE_TEMPLATE_ID = f"cp-response-fig15@{sha256(RESPONSE_TEMPLATE)[:12]}"
+Role = Literal["writer", "primer"]
 
 
 @dataclass(frozen=True)
@@ -69,20 +70,25 @@ class Generator:
     stats: dict[str, int] = field(default_factory=lambda: {"cached": 0, "generated": 0, "failed": 0})
 
     async def run(self, recipe: Recipe, inputs: list[Input], n: int, *, track: str,
-                  role: str = "writer") -> list[list[Generation]]:
+                  role: Role = "writer") -> list[list[Generation]]:
         """`n` samples of `recipe` for each input, cached ones reused; in input order."""
+        flat = await self.calls(recipe, [(inp, s) for inp in inputs for s in range(n)], track=track, role=role)
+        return [flat[i * n:(i + 1) * n] for i in range(len(inputs))]
+
+    async def calls(self, recipe: Recipe, calls: list[tuple[Input, int]], *, track: str,
+                    role: Role = "writer") -> list[Generation]:
+        """One generation per (input, sample index), in order. The sample index is part of the
+        cache key, so two calls whose inputs happen to be equal stay separate generations."""
         cache = self.records.cached(track, recipe)
-        out: list[list[Generation | None]] = [[None] * n for _ in inputs]
+        out: list[Generation | None] = [None] * len(calls)
         todo = []
-        for i, inp in enumerate(inputs):
-            h = norm_sha256(inp.text)
-            for s in range(n):
-                key = cache_key(recipe, h, self.seed, s)
-                if key in cache:
-                    out[i][s] = cache[key]
-                    self.stats["cached"] += 1
-                else:
-                    todo.append((i, s, key))
+        for i, (inp, s) in enumerate(calls):
+            key = cache_key(recipe, norm_sha256(inp.text), self.seed, s)
+            if key in cache:
+                out[i] = cache[key]
+                self.stats["cached"] += 1
+            else:
+                todo.append((i, s, key))
 
         # The client caps requests in flight per endpoint; holding the same cap here lets
         # `seconds` time the call itself, not the wait for a free slot.
@@ -93,7 +99,7 @@ class Generator:
                 await call(i, s, key)
 
         async def call(i: int, s: int, key: str) -> None:
-            inp = inputs[i]
+            inp = calls[i][0]
             t = time.monotonic()
             try:
                 rec = await self.client.chat(
@@ -114,7 +120,7 @@ class Generator:
                 recipe=recipe, seed=self.seed, sample=s, track=track, role=role, response=rec.response,
                 tokens=int(rec.usage.get("output_tokens", 0)), seconds=round(time.monotonic() - t, 3))
             self.records.append([g])
-            out[i][s] = g
+            out[i] = g
             self.stats["generated"] += 1
 
         await asyncio.gather(*(one(*t) for t in todo))
@@ -134,11 +140,13 @@ class Generator:
         primer_in = [Input(p.row, PRIMER_TEMPLATE.format(original_prompt=p.text), p.parents, {"arm": arm})
                      for p in prompts]
         primers = await self.run(primer, primer_in, k, track=track, role="primer")
-        writer_in = [Input(p.row, RESPONSE_TEMPLATE.format(original_prompt=p.text, creative_prep=g.response),
-                           (*p.parents, g.row.row_id), {"arm": arm})
-                     for p, gs in zip(prompts, primers) for g in gs]
-        flat = await self.run(writer, writer_in, 1, track=track)
-        return [[g[0] for g in flat[i * k:(i + 1) * k]] for i in range(len(prompts))]
+        # Each response keeps its primer's sample index: two primers with the same text (two
+        # empty answers, say) still give two writer generations.
+        writer_calls = [(Input(p.row, RESPONSE_TEMPLATE.format(original_prompt=p.text, creative_prep=g.response),
+                               (*p.parents, g.row.row_id), {"arm": arm}), g.sample)
+                        for p, gs in zip(prompts, primers) for g in gs]
+        flat = await self.calls(writer, writer_calls, track=track)
+        return [flat[i * k:(i + 1) * k] for i in range(len(prompts))]
 
 
 def _params(recipe: Recipe) -> dict:

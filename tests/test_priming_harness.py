@@ -1,5 +1,6 @@
 """The harness failures the portfolio names: a killed run that does not resume, a writer variant
-read as reward or training data, and a cached generation served under another writer."""
+read as reward or training data, and a cached generation served under another writer or
+merged with another sample."""
 
 from __future__ import annotations
 
@@ -65,3 +66,15 @@ def test_cached_generation_is_never_served_under_another_writer(tmp_path, fake_l
     assert [g.response for g in again[0]] == [g.response for g in first[0]] == ["one", "two"]
     assert [g.response for g in variant[0]] == ["three", "four"]
     assert len(llm.requests) == 4
+
+
+def test_writer_responses_to_equal_primers_stay_separate_generations(tmp_path, fake_llm):
+    # Two empty primers give two equal writer inputs; each response keeps its own cache key.
+    llm = fake_llm(["", "", "angle", "w0", "w1", "w2"])
+    gen = Generator(llm, "gemma-4-26b", Records("loop", tmp_path))
+    prompt = [Input(_row(), "Tell me a story.")]
+    primer, writer = STOCK.model_copy(update={"template": "p"}), STOCK.model_copy(update={"template": "w"})
+    first = asyncio.run(gen.primed(primer, writer, prompt, 3, track="1", arm="cp"))
+    again = asyncio.run(gen.primed(primer, writer, prompt, 3, track="1", arm="cp"))
+    assert len({g.row.row_id for g in first[0]}) == 3
+    assert sorted(g.response for g in again[0]) == sorted(g.response for g in first[0]) == ["w0", "w1", "w2"]

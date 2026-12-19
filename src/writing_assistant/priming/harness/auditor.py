@@ -4,27 +4,28 @@ Portfolio, "The auditor": the claimed win is rerun from the git commit on `audit
 the track's frozen baseline (not the loop's previous best). It counts when the paired 95%
 bootstrap interval over prompts (resampled by template family for bench tasks) excludes zero
 in the good direction and every floor holds; a trained candidate runs two seeds and both must
-win; a winner among several arms must beat the runner-up by the same rule. Test-split runs are
-logged in `CP/test-uses.jsonl`, and never feed track allocation.
+win; a winner among several arms must beat the runner-up by the same rule. Test-split runs
+never feed track allocation.
 
 `checkout` exports the commit's tree (`git archive`) so the rerun uses the claimed code, not
-the working tree's; `audit_job` is the queue job that runs it there.
+the working tree's; `audit_job` is the queue job that runs it there with `--surface audit`.
+Every read of the audit surface is logged by `manifest.read` in `CP/audit-uses.jsonl`, with
+the queue job id and the splits read: that file is the record of test-split use.
+`verdict` reads the per-prompt scores of the rerun arms from the audit store and decides.
 """
 
 from __future__ import annotations
 
-import json
 import subprocess
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from writing_assistant.priming.contract import CP
-from writing_assistant.priming.harness.queue import Job
-from writing_assistant.priming.harness.records import append_jsonl, now
+from writing_assistant.priming.contract import CP, sha256
+from writing_assistant.priming.harness.queue import CHECKOUTS, Job
+from writing_assistant.priming.harness.records import Records, now
 from writing_assistant.priming.harness.tracks import TRACKS, Floor, Track
 
 REPO = Path(__file__).resolve().parents[4]
@@ -118,13 +119,28 @@ def winner(track: Track, arms: Mapping[str, PerPrompt], baseline: PerPrompt,
     return best
 
 
+def verdict(track: str, candidate_arms: Sequence[str], baseline_arm: str, records: Records | None = None,
+            units: Mapping[str, str] | None = None, floors: Sequence[str] | None = None) -> Verdict:
+    """`decide` on the audit store's latest scores under the track's current eval version: one
+    candidate arm per seed (e.g. `grpo-s0`, `grpo-s1`) against the baseline arm."""
+    scores = (records or Records("audit")).scores(track)
+
+    def arm(name: str) -> dict[str, dict[str, float]]:
+        rows = {row: s.scores for (row, a), s in scores.items() if a == name}
+        if not rows:
+            raise ValueError(f"track {track}: no audit scores for arm {name!r}")
+        return rows
+
+    return decide(TRACKS[track], [arm(c) for c in candidate_arms], arm(baseline_arm), units, floors)
+
+
 # --- reruns from a commit -------------------------------------------------------------------
 
-def checkout(commit: str, root: Path | None = None) -> Path:
+def checkout(commit: str, root: Path = CHECKOUTS) -> Path:
     """The commit's tree, exported once to `CP/audit/checkouts/<sha>/` (idempotent)."""
     sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", commit], capture_output=True, text=True,
                          check=True).stdout.strip()
-    dest = (root or CP / "audit" / "checkouts") / sha
+    dest = root / sha
     if not (dest / ".complete").exists():
         dest.mkdir(parents=True, exist_ok=True)
         archive = subprocess.Popen(["git", "-C", str(REPO), "archive", sha], stdout=subprocess.PIPE)
@@ -135,23 +151,20 @@ def checkout(commit: str, root: Path | None = None) -> Path:
     return dest
 
 
-def audit_job(track: str, commit: str, argv: list[str], *, test: bool = False, vram_gb: float = 20.0,
+def audit_job(track: str, commit: str, argv: list[str], *, seed: int = 0, vram_gb: float = 20.0,
               est_hours: float = 0.0, note: str = "") -> Job:
     """A queue job that runs a harness job command (`argv` after `job`, `{dir}` the job
-    directory) inside the commit's checkout, in that checkout's own locked environment. The
-    command reads the audit surface itself (`manifest.read("audit", auditor=True, ...)`, logged
-    there); a run on `test` is also logged here when queued."""
+    directory) on the audit surface, inside the commit's checkout, with its own seed.
+
+    Environments are shared by lock file: every checkout whose `uv.lock` is the same runs in
+    `CP/audit/envs/<lock hash>`, so a commit that changes no dependency costs no new venv
+    (uv re-points the project's editable install at the checkout on each run)."""
     if track not in TRACKS:
         raise KeyError(track)
     dest = checkout(commit)
-    if test:
-        log_test_use(track, dest.name, note)
-    return Job(id=f"audit-{track}-{dest.name[:10]}-{argv[0]}", budget="auditor", cwd=str(dest),
-               argv=["uv", "run", "--frozen", "--extra", "train", "--project", str(dest), "python", "-m",
-                     "writing_assistant.priming.harness", "job", *argv],
+    env = CP / "audit" / "envs" / sha256((dest / "uv.lock").read_bytes())[:16]
+    return Job(id=f"audit-{track}-{dest.name[:10]}-{argv[0]}-s{seed}", track="auditor", cwd=str(dest),
+               argv=["env", f"UV_PROJECT_ENVIRONMENT={env}", "uv", "run", "--frozen", "--extra", "train",
+                     "--project", str(dest), "python", "-m", "writing_assistant.priming.harness", "job", *argv,
+                     "--surface", "audit", "--seed", str(seed)],
                vram_gb=vram_gb, est_hours=est_hours, note=note)
-
-
-def log_test_use(track: str, commit: str, note: str, path: Path | None = None) -> None:
-    append_jsonl(path or CP / "test-uses.jsonl",
-                 [json.dumps({"track": track, "commit": commit, "note": note, "at": now(), "argv": sys.argv})])

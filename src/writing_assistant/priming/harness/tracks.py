@@ -32,12 +32,14 @@ def source_hash(*paths: str) -> str:
     return sha256(b"".join(part(p) for p in paths))[:16]
 
 
-IDEA_EVAL = ("harness/metrics.py", "harness/scorers.py")
+IDEA_EVAL = ("harness/evaluate.py", "harness/metrics.py", "harness/scorers.py")
 # Metric code not written yet has its place here and hashes as absent until it lands:
 # `harness/pairs.py` (Jimmy's blind pairs, pair accuracy, rank stability), `harness/style.py`
 # (EQ slop rate, LUAR/StyleDistance AV similarity, WQRM).
 TRACKS_VERSION = source_hash("harness/tracks.py")
-HARNESS_VERSION = source_hash(*sorted(f"harness/{p.name}" for p in (PRIMING / "harness").glob("*.py")))
+# The code that decides what a generation or a score contains; the queue, CLI and auditor
+# don't, so editing them leaves stored records current.
+HARNESS_VERSION = source_hash("contract.py", "harness/generate.py", "harness/runs.py", *IDEA_EVAL)
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,6 @@ class Track:
     keep: Literal["paired-ci", "preregistered"]
     budget: str  # key of BUDGETS the track's GPU jobs are charged to
     trained: bool = False  # trained candidates are audited on two seeds
-    writer_variant: bool = False  # its writers are variants: never primer reward or training data
     unit: Literal["prompt", "family", "group"] = "prompt"  # bootstrap unit; bench tasks resample by template family
     eval_code: tuple[str, ...] = IDEA_EVAL  # files under priming/ that compute the primary and floors
     # Evaluators frozen by another lane: path -> full sha256. The version is computed from the
@@ -108,8 +109,7 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
     _idea("4", "offline primer training", "loop", "track4", True),
     _idea("5", "online RL (concept primer)", "planned", "track5", True),
     _idea("6", "inside the model", "probe", "track6", True),
-    Track("7", "writer diversity variants", "probe", "filtered_distinct", True, (QUALITY,), "paired-ci", "track7",
-          writer_variant=True),
+    Track("7", "writer diversity variants", "probe", "filtered_distinct", True, (QUALITY,), "paired-ci", "track7"),
     # Jimmy's blind pairs on the 20 real requests; rank stability of primer arms on a variant writer.
     Track("8", "real tasks and composed stack", "validation", "blind_pair_winrate", True,
           (Floor("rank_stability", "at_least", 0.6),), "paired-ci", "auditor", eval_code=("harness/pairs.py", *IDEA_EVAL)),
@@ -117,10 +117,14 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
           "track9", trained=True, eval_code=("harness/pairs.py", *IDEA_EVAL)),
     # Track 10 is never one scalar: FTPO and AV-GRPO are declared apart and share a budget.
     Track("10-ftpo", "anti-slop (FTPO)", "probe", "slop_rate", False, (WQRM, DISTINCT), "paired-ci", "track10",
-          trained=True, writer_variant=True, eval_code=("harness/style.py", *IDEA_EVAL)),
+          trained=True, eval_code=("harness/style.py", *IDEA_EVAL)),
     Track("10-av", "author voice (AV-GRPO)", "planned", "av_similarity", True, (WQRM, DISTINCT), "paired-ci", "track10",
-          trained=True, writer_variant=True, eval_code=("harness/style.py", *IDEA_EVAL)),
+          trained=True, eval_code=("harness/style.py", *IDEA_EVAL)),
 )})
+
+# Queue owners that are not tracks: the shared base work (references, preflights, smokes) and
+# the auditor's held-out runs. A track's jobs are charged to its own budget.
+OWNERS = frozenset({"base", "auditor"})
 
 # Initial 3090 GPU-hour allowances (portfolio, "stop rule"). The queue refuses to start a job
 # whose budget is spent; `cpu` is uncapped and takes no GPU job.

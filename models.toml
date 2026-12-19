@@ -61,8 +61,10 @@ api_key_env = ""
 local = true
 concurrency = 64
 quant = "fp8-w8a16@vllm-0.35"
-serve = ["/data/llm-engines/vllm/.venv/bin/vllm", "serve",
-         "/data/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218",
+# The writer's one pin: recipes record it, `{weights}` in `serve` becomes its local snapshot,
+# and a job refuses a server whose /v1/models root is another snapshot (priming/harness/runs.py).
+weights = "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+serve = ["/data/llm-engines/vllm/.venv/bin/vllm", "serve", "{weights}",
          "--served-model-name", "qwen3-8b", "--quantization", "fp8", "--max-model-len", "8192",
          "--gpu-memory-utilization", "0.92", "--reasoning-parser", "qwen3", "--max-num-seqs", "64",
          "--host", "127.0.0.1", "--port", "18091"]

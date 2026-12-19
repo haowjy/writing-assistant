@@ -1,26 +1,28 @@
-"""The 3090 job queue: file-backed, one job at a time, GPU hours charged per budget.
+"""The 3090 job queue: file-backed, one job at a time, GPU hours charged to the job's owner.
 
 Layout under `CP/queue/`: `jobs/<id>.json` (spec and state), `runner.lock` (held by the one
 runner), `hours.jsonl` (hours charged, a line per minute of a running job and one at its
 end), `queue.log` (events). Each job writes under `CP/jobs/<id>/` (`job.log`, its outputs).
 
 - One runner at a time: `run` takes `runner.lock` without waiting and exits if it is held.
-- Budgets: a job whose budget (`tracks.BUDGETS`) is spent is not started; a running job
-  finishes. Charged hours are wall-clock hours on the card; CPU jobs are charged to `cpu`,
-  which is uncapped and refuses GPU jobs (at submit, and at start for older job files).
+- Budgets follow the owner: a job names its `track` (a key of `TRACKS`, or `base` for the
+  shared calibration, or `auditor`), and its GPU hours go to that owner's budget
+  (`Job.budget`). A track whose budget is `cpu` cannot own a GPU job. A job whose budget is
+  spent is not started; a running job finishes. CPU jobs are recorded under `cpu`, uncapped.
 - VRAM: a GPU job starts only when `nvidia-smi` reports its `vram_gb` free; until then the
   runner waits and polls. It never stops another process.
 - Resume: a job's child dies with the runner (PR_SET_PDEATHSIG), so a killed runner leaves the
   job `running` with no process; the next runner puts it back to pending and starts it again.
-  A job resumes from what it already wrote (`jobs.Shards`), so the restart redoes at most
-  the shard in progress.
+  A job resumes from what it already wrote (`shards.Shards`, the generation cache), so the
+  restart redoes at most the work in flight.
+- A job owned by `auditor` and run from a commit checkout (`auditor.checkout`) gets
+  `CP_AUDITOR=1`; only such a job may read the audit surface (`runs.prompts_for`).
 """
 
 from __future__ import annotations
 
 import ctypes
 import fcntl
-import json
 import os
 import signal
 import subprocess
@@ -30,23 +32,25 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from writing_assistant.episode.store import append_jsonl, read_jsonl
 from writing_assistant.priming.contract import CP
-from writing_assistant.priming.harness.records import append_jsonl, now, read_jsonl
-from writing_assistant.priming.harness.tracks import BUDGETS
+from writing_assistant.priming.harness.records import now
+from writing_assistant.priming.harness.tracks import BUDGETS, OWNERS, TRACKS
 
 State = Literal["pending", "running", "done", "failed"]
 HEARTBEAT = 60.0
+CHECKOUTS = CP / "audit" / "checkouts"
 
 
 class Job(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
-    budget: str
+    track: str  # the owner: a key of TRACKS, "base" or "auditor"
     argv: list[str]  # run with cwd=`cwd`; `{dir}` is replaced by the job's output directory
-    cwd: str = ""  # a checkout (the auditor's); default: the current project
+    cwd: str = ""  # a commit checkout (the auditor's); default: the current project
     gpu: bool = True
     vram_gb: float = 20.0
     est_hours: float = 0.0
@@ -54,6 +58,24 @@ class Job(BaseModel):
     state: State = "pending"
     attempts: int = 0
     submitted: str = Field(default_factory=now)
+
+    @model_validator(mode="after")
+    def _owned(self) -> Job:
+        if self.track not in TRACKS and self.track not in OWNERS:
+            raise ValueError(f"{self.id}: unknown owner {self.track!r}")
+        if self.gpu and self.budget == "cpu":
+            raise ValueError(f"{self.id}: track {self.track} has no GPU budget")
+        return self
+
+    @property
+    def budget(self) -> str:
+        if not self.gpu:
+            return "cpu"
+        return TRACKS[self.track].budget if self.track in TRACKS else self.track
+
+    @property
+    def auditor(self) -> bool:
+        return self.track == "auditor" and bool(self.cwd) and Path(self.cwd).parent == CHECKOUTS
 
 
 class Queue:
@@ -74,14 +96,10 @@ class Queue:
 
     def submit(self, job: Job) -> bool:
         """Add a job; a job id already in the queue is left as it is (resubmitting is a no-op)."""
-        if job.budget not in BUDGETS:
-            raise KeyError(f"unknown budget {job.budget!r}")
-        if job.gpu and job.budget == "cpu":
-            raise ValueError(f"{job.id}: a GPU job is charged to a GPU budget, not 'cpu'")
         if self._path(job.id).exists():
             return False
         self._save(job)
-        self.log("submitted", job=job.id, budget=job.budget)
+        self.log("submitted", job=job.id, track=job.track, budget=job.budget)
         return True
 
     def jobs(self) -> list[Job]:
@@ -89,7 +107,10 @@ class Queue:
         return sorted(jobs, key=lambda j: (j.submitted, j.id))
 
     def requeue(self, job_id: str) -> None:
+        """Put a finished or failed job back to pending (a running one is the runner's)."""
         job = Job.model_validate_json(self._path(job_id).read_text())
+        if job.state == "running":
+            raise ValueError(f"{job_id} is running")
         job.state = "pending"
         self._save(job)
         self.log("requeued", job=job_id)
@@ -97,8 +118,8 @@ class Queue:
     # --- accounting -------------------------------------------------------------------------
 
     def charge(self, job: Job, hours: float) -> None:
-        append_jsonl(self.root / "hours.jsonl", [json.dumps({"job": job.id, "budget": job.budget, "gpu": job.gpu,
-                                                             "hours": round(hours, 6), "at": now()})])
+        append_jsonl(self.root / "hours.jsonl", [{"job": job.id, "track": job.track, "budget": job.budget,
+                                                  "gpu": job.gpu, "hours": round(hours, 6), "at": now()}])
 
     def used(self) -> dict[str, float]:
         out: dict[str, float] = {}
@@ -115,7 +136,7 @@ class Queue:
         return out
 
     def log(self, event: str, **fields) -> None:
-        append_jsonl(self.root / "queue.log", [json.dumps({"event": event, "at": now(), "pid": os.getpid(), **fields})])
+        append_jsonl(self.root / "queue.log", [{"event": event, "at": now(), "pid": os.getpid(), **fields}])
 
     # --- the runner -----------------------------------------------------------------------
 
@@ -137,14 +158,10 @@ class Queue:
         finished, noted = 0, set()
         while True:
             used = self.used()
-            for j in self.jobs():  # written before the rule, or by hand
-                if j.state == "pending" and j.gpu and j.budget == "cpu":
-                    j.state = "failed"
-                    self._save(j)
-                    self.log("refused", job=j.id, reason="gpu job on the cpu budget")
-            ready = [j for j in self.jobs() if j.state == "pending" and used.get(j.budget, 0.0) < BUDGETS[j.budget]]
-            for j in self.jobs():
-                if j.state == "pending" and j not in ready and j.id not in noted:
+            pending = [j for j in self.jobs() if j.state == "pending"]
+            ready = [j for j in pending if used.get(j.budget, 0.0) < BUDGETS[j.budget]]
+            for j in pending:
+                if j not in ready and j.id not in noted:
                     noted.add(j.id)
                     self.log("over-budget", job=j.id, budget=j.budget, used=round(used.get(j.budget, 0.0), 3))
             if not ready:
@@ -165,11 +182,21 @@ class Queue:
         job.state, job.attempts = "running", job.attempts + 1
         self._save(job)
         argv = [a.replace("{dir}", str(out)) for a in job.argv]
+        env = os.environ | {"CP_JOB_DIR": str(out), "CP_JOB_ID": job.id}
+        env.pop("CP_AUDITOR", None)
+        if job.auditor:
+            env["CP_AUDITOR"] = "1"
         self.log("started", job=job.id, attempt=job.attempts)
         start = last = time.monotonic()
         with (out / "job.log").open("a") as log:
-            child = subprocess.Popen(argv, cwd=job.cwd or None, stdout=log, stderr=subprocess.STDOUT,
-                                     env=os.environ | {"CP_JOB_DIR": str(out)}, preexec_fn=die_with_parent)
+            try:
+                child = subprocess.Popen(argv, cwd=job.cwd or None, stdout=log, stderr=subprocess.STDOUT,
+                                         env=env, preexec_fn=die_with_parent)
+            except OSError as e:  # a bad argv or cwd: this job fails, the queue goes on
+                job.state = "failed"
+                self._save(job)
+                self.log("failed", job=job.id, error=f"{type(e).__name__}: {e}")
+                return 0
             while True:
                 try:
                     rc = child.wait(timeout=HEARTBEAT)

@@ -15,9 +15,6 @@ generation and are never returned for `reward` or `train`: the reader enforces i
 
 from __future__ import annotations
 
-import fcntl
-import json
-import os
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from writing_assistant.episode.store import append_jsonl, read_jsonl
 from writing_assistant.priming.contract import CP, LOOP_SPLITS, SPLITS, Generation, Recipe
 from writing_assistant.priming.harness.tracks import HARNESS_VERSION, TRACKS
 
@@ -38,24 +36,9 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def append_jsonl(path: Path, lines: list[str]) -> None:
-    """Append whole lines under an exclusive lock and fsync: concurrent writers interleave by
-    line, and a kill leaves at most a torn last line, which `read_jsonl` skips."""
+def append(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        f.write("".join(line + "\n" for line in lines))
-        f.flush()
-        os.fsync(f.fileno())
-
-
-def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    if not path.exists():
-        return
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            if line.endswith("\n"):
-                yield json.loads(line)
+    append_jsonl(path, rows)
 
 
 class Score(BaseModel):
@@ -89,17 +72,17 @@ class Records:
         return self.root / track
 
     def append(self, gens: list[Generation]) -> None:
-        files: dict[Path, list[str]] = {}
+        files: dict[Path, list[dict[str, Any]]] = {}
         for g in gens:
             if g.row.split not in SURFACE_SPLITS[self.surface]:
                 raise PermissionError(f"{g.row.row_id}: a {g.row.split} row cannot go in the {self.surface} store")
-            files.setdefault(self._dir(g.track) / f"{g.recipe.key()[:16]}.jsonl", []).append(g.model_dump_json())
-        for path, lines in files.items():
-            append_jsonl(path, lines)
+            files.setdefault(self._dir(g.track) / f"{g.recipe.key()[:16]}.jsonl", []).append(g.model_dump(mode="json"))
+        for path, rows in files.items():
+            append(path, rows)
 
     def score(self, scores: list[Score]) -> None:
         for track in {s.track for s in scores}:
-            append_jsonl(self._dir(track) / "scores.jsonl", [s.model_dump_json() for s in scores if s.track == track])
+            append(self._dir(track) / "scores.jsonl", [s.model_dump(mode="json") for s in scores if s.track == track])
 
     def generations(self, track: str, purpose: Purpose, recipe: Recipe | None = None) -> Iterator[Generation]:
         """`reward` and `train` never see a writer variant; `train` sees train rows only (the
@@ -157,7 +140,7 @@ LEDGER = CP / "ledger.jsonl"
 def log_experiment(exp: Experiment, path: Path = LEDGER) -> None:
     if exp.track not in TRACKS:
         raise KeyError(f"unknown track {exp.track!r}")
-    append_jsonl(path, [exp.model_dump_json()])
+    append(path, [exp.model_dump(mode="json")])
 
 
 def ledger(path: Path = LEDGER) -> list[Experiment]:

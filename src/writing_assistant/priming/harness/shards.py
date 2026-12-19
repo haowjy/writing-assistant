@@ -1,20 +1,19 @@
-"""What a queued job is made of: resumable shards, and the jobs the harness can run.
+"""Resumable shards: how a queued job keeps its finished work.
 
-A job is `python -m writing_assistant.priming.harness job <name> --dir <out> [options]`; the
-queue passes `{dir}`. A job writes its outputs as shards under its directory: a finished shard
-is a file renamed into place, so a restart skips it and redoes only the shard it was killed in.
+A job writes its outputs as shards under its directory: a finished shard is a file renamed
+into place, so a restart skips it and redoes only the shard it was killed in.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from writing_assistant.priming.harness.records import append_jsonl, now
+from writing_assistant.episode.store import append_jsonl
+from writing_assistant.priming.harness.records import now
 
 
 class Shards:
@@ -30,7 +29,7 @@ class Shards:
         tmp = self.dir / f".{name}.tmp"
         tmp.write_text(json.dumps(data))
         os.replace(tmp, self.dir / f"{name}.json")
-        append_jsonl(self.log, [json.dumps({"shard": name, "at": now(), "pid": os.getpid()})])
+        append_jsonl(self.log, [{"shard": name, "at": now(), "pid": os.getpid()}])
 
     def read(self, name: str) -> Any:
         return json.loads((self.dir / f"{name}.json").read_text())
@@ -45,13 +44,3 @@ class Shards:
             self.write(name, work(name))
             counts["done"] += 1
         return counts
-
-
-def fake(out: Path, shards: int = 10, seconds: float = 1.0) -> dict[str, int]:
-    """A CPU-only stand-in for a GPU job: `shards` steps of `seconds` each. Kill it mid-run and
-    run it again to see the queue resume it from the next unwritten shard."""
-    def step(name: str) -> dict[str, Any]:
-        time.sleep(seconds)
-        return {"shard": name, "pid": os.getpid()}
-
-    return Shards(out).run([f"{i:04d}" for i in range(shards)], step)
