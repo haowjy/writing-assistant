@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 import fcntl
+from itertools import count
 from pathlib import Path
 from resource import RUSAGE_SELF, getrusage
 from time import monotonic
@@ -14,6 +15,7 @@ from torch.nn import functional as F
 from ..contract import CP
 from . import eval as evaluation
 from .baseline import FIT_GROUPS, MIN_COUNT, top_indices
+from .baskets import Baskets
 from .jepa import DIM, EVALUATOR, SOURCES, _mask, _pin
 from .jepa_scale import _conditional, _sample
 from .matrix import LEGACY_MATRIX_ROOT, file_stamp, log, write_json
@@ -35,22 +37,27 @@ class ContrastiveSet(nn.Module):
         self.attend = nn.Linear(dim, dim)
         self.project = nn.Sequential(nn.Linear(2 * dim, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim))
 
-    def forward(self, visible):
+    def encode(self, visible):
         values = self.tags(visible)
         valid = visible != 0
-        mean = values.sum(dim=1) / valid.sum(dim=1, keepdim=True)
+        mean = values.sum(dim=1) / valid.sum(dim=1, keepdim=True).clamp_min(1)
         # The mean only supplies a contextual attention query and residual.
         # Which tag gets weight depends on the whole visible set.
         score = (values * self.attend(mean)[:, None]).sum(dim=-1) * self.scale
-        weights = score.masked_fill(~valid, -torch.inf).softmax(dim=1)
+        weights = score.masked_fill(~valid, torch.finfo(score.dtype).min).softmax(dim=1)
         pooled = (values * weights[:, :, None]).sum(dim=1)
-        query = F.normalize(self.project(torch.cat((mean, pooled), dim=1))) * 8
+        return torch.cat((mean, pooled), dim=1)
+
+    def forward(self, visible):
+        query = F.normalize(self.project(self.encode(visible))) * 8
         return torch.cat((query, torch.ones_like(query[:, :1])), dim=1)
 
 
-def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
+def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None, noise_power=.5):
     if not len(works):
         raise ValueError("no groups with at least two fitted tags")
+    if epochs is None and check is None:
+        raise ValueError("uncapped fit requires a validation stop")
     torch.manual_seed(seed)
     model = ContrastiveSet(len(support), dim)
     embeddings = torch.optim.Adagrad([model.tags.weight, model.targets.weight], lr=0.15)
@@ -73,14 +80,22 @@ def _fit(works, support, out, seed, epochs, *, dim=DIM, check=None):
     # P(hidden tag | visible) / q(tag), up to an additive query constant.
     # q proportional to sqrt(support) softens popularity without making
     # frequent negatives as scarce as uniform sampling would.
-    cdf = np.cumsum(np.sqrt(support))
+    cdf = np.cumsum(np.sqrt(support) if noise_power == .5 else support.astype(np.float64) ** noise_power)
     panels = np.full(len(support) + 1, -1, dtype=np.int64)
-    for epoch in range(start_epoch, epochs + 1):
+    lengths = works.lengths if isinstance(works, Baskets) else None
+    schedule = count(start_epoch) if epochs is None else range(start_epoch, epochs + 1)
+    for epoch in schedule:
         started = monotonic()
         rng = np.random.default_rng([seed, epoch])
         metrics = torch.zeros(2)
         batches = 0
-        for rows in np.array_split(rng.permutation(len(works)), (len(works) + BATCH - 1) // BATCH):
+        order = rng.permutation(len(works))
+        if lengths is not None:
+            order = order[np.argsort(lengths[order], kind="stable")]
+        batches_in_epoch = np.array_split(order, (len(works) + BATCH - 1) // BATCH)
+        if lengths is not None:
+            rng.shuffle(batches_in_epoch)
+        for rows in batches_in_epoch:
             batch = works[rows]
             batch = batch[:, :np.count_nonzero(batch, axis=1).max()]
             visible, hidden = _mask(batch, rng)

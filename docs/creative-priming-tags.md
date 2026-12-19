@@ -459,3 +459,147 @@ AO3 target sample contains 30 portable torso ideas and one portable tail
 idea out of 80 targets sampled per band; none of the selected methods hit
 that one tail idea. The sample cannot establish comparative tail idea
 recall. The v2 audit also includes selected hit lists and visible contexts.
+
+## Corrected Track 2 comparison
+
+`CP/tracks/t2/review-v2/EXAMPLES.md` shows the visible and hidden tags and ten
+guesses per available method. It separates the fixed-hash sample from works
+selected because a learned method found an idea the overall baseline missed.
+Those examples explain the old run; they are not evidence for the revised
+protocol below.
+
+The corrected outputs go under `CP/tracks/t2/protocol-fix/`. Train groups
+still control the split and the hash sample, but every selected work now
+contributes its own uncapped basket. No franchise union invents co-occurrences
+between different works. The revised fold reserves one fifth of train groups
+by a fixed hash and masks up to 5,000 eligible validation groups. Both validation
+and loop-dev use full-train support to define the frequency bands. TV Tropes
+and IFDB are projected onto filtered read surfaces without rewriting `tags-v2`.
+The projection logs its exclusions, preserves parent work/group/split IDs, and
+uses the frozen evaluator again after removing the excluded tags. It is a
+conservative metadata filter, not a classifier of every remaining tag.
+
+A report gives exact recall and the fraction of the work-level ceiling
+recovered: `hits / sum(min(10, hidden targets on that work))`. The ceiling for
+a band assumes all ten guesses could go to that band, so the band ceilings
+are not additive. Candidate-specific ceilings for capped EASE, L³AE, and Qwen's
+proposal set are separate. A closed-vocabulary method cannot hit an unseen
+tag, so its seen-selected setting also maximizes overall validation recall.
+Use the hand-labelled sample only to describe idea hits; the machine labelers
+did not pass their blind checks.
+
+```sh
+CP="$WA_DATA/creative-priming/v0"
+FIX="$CP/tracks/t2/protocol-fix"
+PKG=writing_assistant.priming.tags
+source=tvtropes cap=20000
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_review" \
+  baselines "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_l3ae" \
+  fit "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=4 uv run --extra train python -m "$PKG.fair_l3ae" \
+  report "$source" "$cap" --matrix-root "$CP/tags-v2" --out "$FIX"
+```
+
+[L³AE](https://arxiv.org/html/2508.13500v1) uses the same candidate cap as EASE.
+It uses Jina v5 small on tag names instead of the paper's product-text encoder.
+The semantic inverse uses a solve in the embedding dimension; the collaborative
+solve keeps total ridge strength fixed at the train-fold choice for EASE.
+The report compares with both the ordinary baselines and paired EASE with
+the same population post-scaling search, so an exponent alone is not credited
+as a gain from semantic distillation.
+
+The revised Qwen scorer, `fair_qwen`, pools top candidates from the
+train-selected conditional, popularity, kNN, BM25 and EASE settings. Run
+`pool`, `score`, then `report` with `--split train` before doing the same on
+`--split loop-dev`. The search includes token-normalized scoring, a
+popularity adjustment, and a same-pool baseline. The candidate oracle says how
+many hidden tags a perfect reranker could get using that pool. Use owner
+`track="2"` for any GPU stage and keep `HF_HUB_OFFLINE=1`.
+
+After the linear comparison, `fair_review contrast-fit` can refit the
+existing contrastive architecture on work baskets. Its validation curve pairs
+each saved checkpoint with a log-support adjustment; `contrast-report`
+selects width, epoch and adjustment separately per target before scoring
+loop-dev. Do not reuse a v2 checkpoint as though it were fitted on the new
+validation partition. The separate tag-name and competing-query prototypes
+are paused; old-protocol CPU checkpoints in `round3/cpu-tvtropes` are not
+revised comparison results.
+
+`round3_near` makes a separate blind near-match audit. The weak 4B judge is
+not a decision metric. The `--check-thinking --gold PATH` trial uses Qwen3-8B
+with thinking enabled and a fresh hand sample biased toward plausible matches.
+It reports precision and recall by grade, and balanced accuracy across grades
+represented in the hand sample. Cut-off and unparseable answers are ungraded,
+not unrelated. None of these grades converts a retrieval miss to an exact hit.
+
+The TV Tropes follow-up holds the revised masks and fit groups fixed.
+`contrast_ablation fit` compares the uncapped work reference, capped
+per-work baskets, capped franchise unions, and uncapped works with uniform
+negatives. The reference resumes its existing checkpoint. Every arm selects
+checkpoint and log-support adjustment on the same train fold; the finish
+receipt distinguishes a plateau from the epoch cap. `contrast_ablation report`
+scores the finished arms only. The contrastive diagnosis precedes any new
+neural arm.
+
+For the wider linear comparison, run `fair_l3ae wider-ease --items 16384`
+first, then `fit` and `report` with the same cap. The wider EASE scan locks
+the pure, unadjusted ridge per target before the semantic fit, and both
+the semantic arm and paired pure EASE can select a popularity exponent.
+The exact CPU solve caches precision matrices under the run directory to
+reuse across name and description studies. This costs disk space; it does
+not turn the capped method into a full-vocabulary retriever.
+
+`trope_descriptions` streams the receipt-pinned local archive and collects
+bounded lead paragraphs before example lists, skipping quoted blocks,
+captions and links to individual media works. The result is private source
+text under `CP`, not a file to commit. Pass it as `--description-json` to
+`fair_l3ae fit` and `report` to compare descriptions with names on the same
+catalog and train-fold grid. Missing introductions fall back to the tag
+name and are counted. Lead text may still include incidental references
+to works; this is not a guarantee of work-anonymous semantic input.
+
+For the final basket comparison, `contrast_ablation fit --plateau` resumes
+the completed uncapped-work and capped-union checkpoints with no epoch cap.
+It stops on the same validation patience rule; `report --plateau` keeps the
+result separate from the bounded diagnostic. Widened linear studies wait for
+those two receipts before the 16,384-item EASE/name/description sequence.
+
+The 16,384-ID experiment exposed a coarse popularity-grid failure: the
+same boost that helped rare tags at 8,192 admitted almost nothing but
+new candidates at 16,384. Keep the original score, and use `--fine-post`
+for a separate exploratory train-fold grid closer to zero, for both EASE
+and its paired semantic study. Because the coarse loop-dev run was already
+seen, the fine-grid replay is not a new audit.
+
+`fair_dropout` tests larger constant ridges and the full-rank [DLAE and
+full-emphasis EDLAE formulas](https://proceedings.neurips.cc/paper_files/paper/2020/file/e33d974aae13e4d877477d51d8bafdc4-Paper.pdf).
+Their dropout-style penalty scales with the Gram diagonal, which is fit
+support for binary work/tag rows. Full-emphasis EDLAE uses the same
+zero-diagonal constraint as EASE; DLAE has different column scaling, and
+its self-weight is immaterial because visible tags are never guesses.
+The paper's low-rank recommendation experiments do not establish a gain on
+this exact reconstruction task. Run the original grid first; `--fine-post`
+reuses its cached solves and prior validation metrics.
+
+Read the semantic report's `paired_vs_wide_ease` alongside
+`paired_vs_ease`. The former lets pure EASE choose its own ridge and
+popularity setting on the train fold, at the same candidate cap; the
+latter controls for the semantic fit's ridge. A gain against the
+matched-ridge control alone can be real without beating the strongest
+pure EASE. For descriptions, `paired_vs_name` compares to the finished
+name run on those same groups. These group-resampled intervals do not
+measure variation between training seeds or account for the exploratory
+choice to use the finer popularity grid. All scores are exact
+completion, not a measure of idea quality or usefulness to writers.
+
+The final portable-idea audit is a separate, prediction-blind survey.
+After the two fine-grid EASE runs and the wide description L³AE report,
+build it with `python -m "$PKG.idea_audit" panel --matrix-root "$CP/tags-v2"
+--study "$FIX" --out "$FIX/idea-panel"`. Give the annotator only the rubric
+and `blank.tsv`, not `design.json`. Save the annotated sheet as
+`labels.tsv`. Run the same command with `score` instead of `panel`
+to produce recall estimates and paired intervals (`--matrix-root` is not
+required when scoring). The rubric and published panel are beside the run
+output. The settings are those selected on train-fold all-tag weighted
+recall; loop-dev idea labels never select a setting.
