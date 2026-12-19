@@ -4,31 +4,38 @@
   the same `out` resumes from the last one (a killed queue job, a Colab VM that was reclaimed).
 - Batch size: the per-device batch starts at `batch` and halves on CUDA out-of-memory, with
   gradient accumulation doubled so the effective batch stays the same. The size that fit is
-  written to `<out>/batch.json` and reused by a resume.
+  written to `<out>/batch.json` and reused by a resume. For GRPO the batch counts completions;
+  `effective_batch` must be whole groups of `num_generations`.
 - Card: 4-bit base weights when bf16 weights would take more than 40% of the card's memory
   (Qwen3-8B on 24 GB), bf16 LoRA otherwise.
-- Data: JSONL rows exported from the loop surface by the manifest's exporter (which checks
-  ancestors); `messages` for SFT, `prompt`/`chosen`/`rejected` for DPO, `prompt` for GRPO.
+- Data: JSONL written by `priming.harness.export` (which checks every row's ancestors) with
+  its receipt beside it; a file without a matching receipt is refused. `messages` for SFT,
+  `prompt`/`chosen`/`rejected` for DPO, `prompt` for GRPO.
 - GRPO rewards are named "module:function" (TRL reward function signature) so a track plugs
   its own reward in without touching this file.
 """
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from writing_assistant.priming.contract import sha256
+from writing_assistant.priming.harness.export import receipt_path
 
 
 class Run(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["sft", "dpo", "grpo"]
-    model: str  # "<repo>@<revision>"
+    model: str  # "<repo>@<40-hex revision>", or a local directory (a trained checkpoint)
     data: str  # JSONL path
     out: str
     track: str
@@ -54,30 +61,47 @@ class Run(BaseModel):
     dpo_beta: float = 0.1
     report_to: str = "none"
 
+    @model_validator(mode="after")
+    def _checked(self) -> Run:
+        if not Path(self.model).is_dir() and not re.fullmatch(r"[^@\s]+/[^@\s]+@[0-9a-f]{40}", self.model):
+            raise ValueError(f"model {self.model!r}: pin it as repo@<40-hex revision>")
+        if self.kind == "grpo" and self.effective_batch % self.num_generations:
+            raise ValueError("GRPO: effective_batch must be a multiple of num_generations")
+        return self
+
 
 def last_checkpoint(out: Path) -> str | None:
-    cks = sorted(out.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
-    return str(cks[-1]) if cks else None
+    """The newest checkpoint the trainer finished saving (it writes `trainer_state.json` last)."""
+    cks = sorted(out.glob("checkpoint-*/trainer_state.json"), key=lambda p: int(p.parent.name.split("-")[1]))
+    return str(cks[-1].parent) if cks else None
+
+
+def _snapshot(model: str) -> Path:
+    """A local directory: the model itself, or the pinned revision's snapshot (the cache first:
+    snapshot_download lists the repo on the Hub even for a cached commit)."""
+    if Path(model).is_dir():
+        return Path(model)
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    repo, rev = model.split("@")
+    try:
+        return Path(snapshot_download(repo, revision=rev, local_files_only=True))
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo, revision=rev))
 
 
 def _load(run: Run):
     import torch
     from unsloth import FastLanguageModel
 
-    repo, _, rev = run.model.partition("@")
-    four_bit = run.load_in_4bit
-    if four_bit is None:
-        four_bit = _weight_bytes(repo, rev) > 0.4 * torch.cuda.get_device_properties(0).total_memory
     # A local snapshot path, not the repo name: Unsloth swaps a Hub name for its own
     # `unsloth/...` re-upload, which is neither the pinned revision nor in the cache.
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
-    try:  # the cache first: snapshot_download lists the repo on the Hub even for a cached commit
-        path = snapshot_download(repo, revision=rev or None, local_files_only=True)
-    except LocalEntryNotFoundError:
-        path = snapshot_download(repo, revision=rev or None)
-    model, tok = FastLanguageModel.from_pretrained(path, max_seq_length=run.max_seq_length,
+    path = _snapshot(run.model)
+    four_bit = run.load_in_4bit
+    if four_bit is None:
+        four_bit = _weight_bytes(path) > 0.4 * torch.cuda.get_device_properties(0).total_memory
+    model, tok = FastLanguageModel.from_pretrained(str(path), max_seq_length=run.max_seq_length,
                                                    load_in_4bit=four_bit, dtype=None)
     model = FastLanguageModel.get_peft_model(
         model, r=run.lora_r, lora_alpha=run.lora_alpha, random_state=run.seed,
@@ -86,17 +110,12 @@ def _load(run: Run):
     return model, tok
 
 
-def _weight_bytes(repo: str, rev: str) -> int:
-    """bf16 weight bytes from the snapshot's safetensors (the local cache first, so it works
-    with HF_HUB_OFFLINE=1)."""
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.utils import EntryNotFoundError
-
-    try:
-        index = hf_hub_download(repo, "model.safetensors.index.json", revision=rev or None)
-        return int(json.loads(Path(index).read_text())["metadata"]["total_size"])
-    except EntryNotFoundError:
-        return Path(hf_hub_download(repo, "model.safetensors", revision=rev or None)).stat().st_size
+def _weight_bytes(path: Path) -> int:
+    """bf16 weight bytes from the snapshot's safetensors."""
+    index = path / "model.safetensors.index.json"
+    if index.exists():
+        return int(json.loads(index.read_text())["metadata"]["total_size"])
+    return sum(f.stat().st_size for f in path.glob("*.safetensors"))
 
 
 def _rewards(names: list[str]) -> list[Callable[..., list[float]]]:
@@ -120,20 +139,28 @@ def _trainer(run: Run, model, tok, data, batch: int):
     if run.kind == "dpo":
         return trl.DPOTrainer(model=model, ref_model=None, processing_class=tok, train_dataset=data,
                               args=trl.DPOConfig(beta=run.dpo_beta, max_length=run.max_seq_length, **common))
-    # GRPO's per-device batch counts completions and must divide into whole groups.
-    gen = max(run.num_generations, batch - batch % run.num_generations)
-    common |= {"per_device_train_batch_size": gen,
-               "gradient_accumulation_steps": max(1, run.effective_batch // gen)}
+    # GRPO's batch counts completions; TRL needs each step's completions (per-device batch x
+    # accumulation) to be whole groups, which `effective_batch % num_generations == 0` keeps
+    # for any power-of-two halving of `batch` that divides it.
     return trl.GRPOTrainer(model=model, processing_class=tok, train_dataset=data, reward_funcs=_rewards(run.rewards),
                            args=trl.GRPOConfig(num_generations=run.num_generations, temperature=run.temperature,
                                                max_completion_length=run.max_completion_length, beta=run.beta,
                                                chat_template_kwargs={"enable_thinking": run.thinking}, **common))
 
 
+def _receipted(data: Path) -> None:
+    receipt = receipt_path(data)
+    if not receipt.exists():
+        raise PermissionError(f"{data}: no receipt; export training data with priming.harness.export")
+    if json.loads(receipt.read_text())["sha256"] != sha256(data.read_bytes()):
+        raise PermissionError(f"{data}: changed since it was exported")
+
+
 def train(run: Run) -> dict[str, Any]:
     import torch
     from datasets import load_dataset
 
+    _receipted(Path(run.data))
     out = Path(run.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "run.json").write_text(run.model_dump_json(indent=1))
@@ -152,6 +179,7 @@ def train(run: Run) -> dict[str, Any]:
                 raise
             batch //= 2
             del trainer
+            gc.collect()
             torch.cuda.empty_cache()
             print(json.dumps({"oom": True, "batch": batch}), flush=True)
         sized.write_text(json.dumps({"batch": batch}))
