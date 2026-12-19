@@ -8,13 +8,17 @@ import re
 from zipfile import ZipFile
 
 from ..contract import CP, Receipt, normalize
+from ..dedup import Components
 from .matrix import Work, file_stamp, importer, log, publish, write_json
 
 REGISTRY = CP / "registry"
-GAME_ROOT = CP / "tags/games"
+V1_GAME_ROOT = CP / "tags/games"
+GAME_ROOT = CP / "tags-v2/games"
 IFDB = REGISTRY / "raw/ifdb/ifdb-archive-20261201.zip"
 P136 = REGISTRY / "raw/wikidata/game_genre_p136.tsv"
 STEAM_RANK_LIMIT = 25_000
+IFDB_ANON = frozenset({"", "anonymous", "unknown", "various", "various authors", "n/a", "none"})
+IFDB_ANTHOLOGY_AUTHORS = 10
 VALUES = re.compile(r"\((?:[^()'\\]+|'(?:[^'\\]|\\.)*')*\)")
 ESCAPES = re.compile(r"\\(.)", re.S)
 
@@ -30,7 +34,15 @@ def _work_sets(edges, source):
         yield Work(work, f"{source}:{group}", sorted(tags))
 
 
-def wikidata(path, labels):
+def wikidata(path, labels, series_path=None):
+    cc = Components()
+    if series_path is not None and series_path.is_file():
+        with series_path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                game = row["game_qid"].rsplit("/", 1)[-1]
+                series = row["series_qid"].rsplit("/", 1)[-1]
+                if re.fullmatch(r"Q\d+", game) and re.fullmatch(r"Q\d+", series):
+                    cc.union(game, f"series:{series}")
     with path.open(newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             game = row["game_qid"].rsplit("/", 1)[-1]
@@ -39,7 +51,8 @@ def wikidata(path, labels):
                 raise ValueError("invalid Wikidata entity id (expected QID)")
             if row.get("genre_label"):
                 labels[genre] = row["genre_label"]
-            yield game, game, genre
+            group = cc.find(game) if game in cc.parent else game
+            yield game, group, genre
 
 
 def _steam_apps(path, skips_path, labels, target):
@@ -161,7 +174,38 @@ def _sql_rows(sql, table):
             reading = not line.rstrip().endswith(b";")
 
 
+def ifdb_groups(path) -> dict[str, str]:
+    """Map each IFDB gameid to its series+author group root (without the `ifdb:` prefix).
+
+    Multi-author community anthologies (>= IFDB_ANTHOLOGY_AUTHORS distinct authors, e.g. Eamon)
+    keep their series members together without transitively bridging unrelated authors' other games.
+    """
+    game_meta: dict[str, tuple[str, str]] = {}
+    series_authors: dict[str, set[str]] = defaultdict(set)
+    with ZipFile(path) as archive:
+        with archive.open("ifdb-archive.sql") as f:
+            for row in _sql_rows(f, "games"):
+                gid = row["id"]
+                auth = "" if row["author"] in ("", "NULL") else normalize(row["author"])
+                if auth in IFDB_ANON:
+                    auth = ""
+                ser = "" if row["seriesname"] in ("", "NULL") else normalize(row["seriesname"])
+                game_meta[gid] = (auth, ser)
+                if ser and auth:
+                    series_authors[ser].add(auth)
+    anthologies = {s for s, auths in series_authors.items() if len(auths) >= IFDB_ANTHOLOGY_AUTHORS}
+    cc = Components()
+    for gid, (auth, ser) in game_meta.items():
+        cc.find(gid)
+        if ser:
+            cc.union(gid, f"s:{ser}")
+        if auth and ser not in anthologies:
+            cc.union(gid, f"a:{auth}")
+    return {gid: cc.find(gid) for gid in game_meta}
+
+
 def ifdb(path):
+    groups = ifdb_groups(path)
     with ZipFile(path) as archive:
         with archive.open("ifdb-archive.sql") as f:
             aliases = {normalize(row["blockedtag"]): normalize(row["preferredtag"])
@@ -169,7 +213,8 @@ def ifdb(path):
         with archive.open("ifdb-archive.sql") as f:
             for row in _sql_rows(f, "gametags"):
                 tag = normalize(row["tag"])
-                yield row["gameid"], row["gameid"], aliases.get(tag, tag)
+                gid = row["gameid"]
+                yield gid, groups.get(gid, gid), aliases.get(tag, tag)
 
 
 def build_games(source):
@@ -184,10 +229,15 @@ def build_games(source):
         labels = {}
         path = {"wikidata": P136, "ifdb": IFDB}[name]
         parent = REGISTRY / "receipts" / {"wikidata": "wikidata-games.json", "ifdb": "ifdb.json"}[name]
+        series_path = None
         if name == "wikidata":
-            local = GAME_ROOT / "wikidata-input"
-            if (local / "receipt.json").is_file():
-                path, parent = local / "game_genre_p136.tsv", local / "receipt.json"
+            for local in (GAME_ROOT / "wikidata-input", V1_GAME_ROOT / "wikidata-input"):
+                if (local / "game_genre_p136.tsv").is_file() and (local / "receipt.json").is_file():
+                    path, parent = local / "game_genre_p136.tsv", local / "receipt.json"
+                    break
+            p179 = GAME_ROOT / "wikidata-input/game_series_p179.tsv"
+            if p179.is_file():
+                series_path = p179
         if not path.is_file() or not parent.is_file():
             log(GAME_ROOT, source=name, status="awaiting_registry")
             continue
@@ -200,12 +250,14 @@ def build_games(source):
             if vocab is not None and vocab.exists():
                 with vocab.open(newline="", encoding="utf-8") as f:
                     labels.update({row["qid"]: row["label"] for row in csv.DictReader(f, delimiter="\t")})
-            edges = wikidata(path, labels)
+            edges = wikidata(path, labels, series_path=series_path)
         else:
             url, licence, author = ("https://ifarchive.org/if-archive/info/ifdb/ifdb-archive-20261201.zip",
                                     "CC BY 3.0 US (user-contributed tags)", "IFDB contributors")
             edges = ifdb(path)
         files = {path.name: stamp}
+        if name == "wikidata" and series_path is not None:
+            files[series_path.name] = file_stamp(series_path)
         if name == "wikidata" and vocab is not None and vocab.exists():
             files[vocab.name] = file_stamp(vocab)
         files[f"{name}:upstream-receipt"] = file_stamp(parent)
@@ -215,7 +267,7 @@ def build_games(source):
         receipt = Receipt(source=name, url=upstream.get("url", url), revision=upstream.get("revision", now),
                           fetched_at=upstream.get("fetched_at", now), files=files,
                           licence=upstream.get("licence", licence), attribution=upstream.get("attribution", author),
-                          importer=importer(), private=True,
+                          importer=importer(), private=True, schema_version="2",
                           purpose={"local": True, "eval": True, "train": True, "release": False},
-                          notes="Local game work×tag facts; no descriptions or user IDs retained.")
+                          notes="Local game work×tag facts (v2 regrouped); no descriptions or user IDs retained.")
         publish(GAME_ROOT / name, receipt, _work_sets(edges, name), labels)

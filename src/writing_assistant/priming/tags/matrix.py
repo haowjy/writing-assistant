@@ -49,6 +49,31 @@ def read_rows(out: Path, split: str):
                 yield json.loads(line)
 
 
+def _write_group_sizes(out: Path) -> dict:
+    groups: Counter = Counter()
+    for split in TAG_EDGES:
+        for r in read_rows(out, split):
+            groups[r["group"]] += 1
+    total = groups.total()
+    sizes = sorted(groups.values())
+    def q(p: float) -> int:
+        return sizes[min(len(sizes) - 1, int(p * len(sizes)))] if sizes else 0
+    summary = {
+        "works": total,
+        "groups": len(groups),
+        "multi_work_groups": sum(n > 1 for n in sizes),
+        "works_in_multi_work_groups": sum(n for n in sizes if n > 1),
+        "size_quantiles": {"p50": q(0.5), "p90": q(0.9), "p99": q(0.99), "p999": q(0.999), "max": sizes[-1] if sizes else 0},
+        "largest": [
+            {"group": g, "works": n, "share": round(n / total, 6) if total else 0.0,
+             "split": split_by_edges(g, TAG_EDGES)}
+            for g, n in groups.most_common(20)
+        ],
+    }
+    write_json(out / "group-sizes.json", summary)
+    return summary
+
+
 def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: dict[str, str],
             train_group_support: dict[str, int] | None = None) -> None:
     counts: Counter = Counter()
@@ -99,6 +124,7 @@ def publish(out: Path, receipt: Receipt, records: Iterable[Work | str], labels: 
                       "rarity": ("unseen" if not train[tag] else "rare" if train[tag] < 5 else "common")}
                 for tag in sorted(terms)
             })
+        _write_group_sizes(out)
         receipt.counts = dict(counts)
         write_json(out / "receipt.json", receipt.model_dump(mode="json"))
         log(out, status="finished", tags=len(vocab), **counts)

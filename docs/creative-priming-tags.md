@@ -10,8 +10,8 @@ CUDA_VISIBLE_DEVICES= uv run python -m writing_assistant.priming.tags build game
 CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=2 uv run python -m writing_assistant.priming.tags baseline ao3
 ```
 
-The commands use `WA_DATA/creative-priming/v0/tags/`, beneath the normal data root.
-The game sources each have their own matrix under `tags/games/`; their build and
+The commands use `WA_DATA/creative-priming/v0/tags-v2/` (v2 regrouped matrices; v1 stays untouched under `tags/`), beneath the normal data root.
+The game sources each have their own matrix under `tags-v2/games/`; their build and
 baseline can also be called by source name. Steam consumes only a supplied `inbox/steam/apps.jsonl` and its receipt.
 The source matrix waits until all IDs in the frozen top-25,000 `app_list.json`
 are present in either `apps.jsonl` or `skipped.jsonl`, then pins the receipt and
@@ -19,12 +19,16 @@ inputs, excludes out-of-list apps, and retains vote counts keyed by tag ID. The 
 under `tags/games/steam/pilot-181/` is not a source matrix or a loop surface.
 BoardGameGeek is vocabulary-only and always logged absent here.
 Wikidata reads the pinned QLever P136 export and receipt in
-`tags/games/wikidata-input/` (or a received registry export before that snapshot
-exists). IFDB uses the locally staged registry zip and its receipt.
+`tags/games/wikidata-input/` (or `tags-v2/games/wikidata-input/`) plus the pinned P179 series
+export (`tags-v2/games/wikidata-input/game_series_p179.tsv`) to group games by series. IFDB uses
+the locally staged registry zip and its receipt, grouping games by `seriesname` and `author`
+(multi-author community anthologies with ≥10 distinct authors keep their series together without
+transitively bridging unrelated authors).
 
 Each `<split>/*.jsonl.gz` is the sparse binary matrix in row-list form: the source
 work record ID, group ID, split, sorted tag IDs, and hash of that canonical set.
-The source receipt is written last; don't consume an unfinished matrix. Checkpoints
+Each source also writes `group-sizes.json` (quantiles and top-20 largest groups) alongside
+`receipt.json`. The source receipt is written last; don't consume an unfinished matrix. Checkpoints
 are atomic by shard (100,000 source records); compressed inputs replay to reach the
 next shard, but published shards aren't rewritten. `build.log` records counts and
 errors. Rebuild in a fresh version directory if the input or parsing rules change.
@@ -34,29 +38,36 @@ errors. Rebuild in a fresh version directory if the input or parsing rules chang
   Visible aliases map to canonical tags. Only Freeforms feed fit, masks or
   candidates. Rating, ArchiveWarning and Category are typed sidecar columns
   in each row, never targets, candidates or model inputs.
-  Group only exact retained tag/date/language/length/restriction signatures with at
-  least five distinct freeforms; ubiquitous rating/category sets do not group.
+  Works with at least five distinct freeforms group by their sorted canonical
+  freeform set hash (`ao3:signature:<sha256>`), dropping creation date and word
+  count so identical multi-tag sets stay in one split. Anonymized AO3 cannot
+  isolate same-author/same-series works whose tag sets differ.
   Split-local `dates/*.jsonl.gz` sidecars map each work ID to the upstream
   creation date; a resumed build can backfill these without changing the matrix.
-- Goodreads rows are editions; present work IDs win. With no work ID, use
-  unambiguous ISBN or normalized title plus exact author IDs, otherwise edition ID.
+- Goodreads rows are editions; present work IDs win (fallback: unambiguous ISBN,
+  normalized title + exact author IDs, or edition ID). Works are then grouped by
+  canonical primary author (excluding Anonymous/Unknown placeholder IDs) and
+  parenthetical title series `(Series, #N)` (multi-author anthology series with
+  ≥2 distinct authors keep their series together without bridging unrelated
+  authors).
   Administrative, reading-year, ownership and format shelves are removed by
   fixed rules. Candidate and target shelves must then appear in at least 75
-  distinct train work groups. Raw train had 83,983 shelves supported by 75
-  editions, retaining 84.5% of train shelf incidences; counting distinct train
-  works prevents edition multiplicity from qualifying a shelf. Goodreads has
-  no unseen cohort under this eligibility rule.
+  distinct train work groups. Goodreads has no unseen cohort under this
+  eligibility rule.
 - TV Tropes rows are media work-page keys. Canonical redirect destinations and
-  matching canonical slugs across media group together. Declared Franchise
+  matching canonical slugs across media group together. Declared `Franchise/`
   indexes (the middle slot of a work page’s Previous/Index/Next navigation)
   link related work IDs and aliases transitively before the split. Canonical
   work keys with more than one distinct franchise parent are quarantined as
-  crossover bridges rather than connecting otherwise separate franchises. The largest
-  families are written to `family-sizes.json` before publishing shards.
+  crossover bridges rather than connecting otherwise separate franchises.
+  v2 supplements franchise grouping with sequel/remake slug-root clustering
+  (stripping trailing years, numerals, and part/volume suffixes) and individual
+  `Creator/` indexes (≤30 works, not bridging distinct franchises). The largest
+  families are written to `family-sizes.json` (and `group-sizes.json`) before
+  publishing shards.
   Main trope links come from
   article bodies, resolved through the pinned dump vocabulary, excluding the
-  vocabulary's index-marked targets and Main media-index titles. Families with
-  different slugs are not inferred from titles or incidental links. No cross-source
+  vocabulary's index-marked targets and Main media-index titles. No cross-source
   disjointness is claimed.
 
 Train support counts binary occurrences in train **rows**, including Goodreads
