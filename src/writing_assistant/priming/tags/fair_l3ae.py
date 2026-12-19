@@ -189,7 +189,9 @@ def group_hits(rows, ranked, selected, vocab):
         trials = [{t for t in r["masked"] if (t in band if target == "seen" else band.get(t) == target)}
                   for r in rows]
         counts[target] = {"targets": list(map(len, trials))}
-        for method in ("l3ae", "paired-ease"):
+        for method in ("l3ae", "paired-ease", "wide-ease"):
+            if method not in selected:
+                continue
             ranks = ranked[selected[method][target]]
             counts[target][method] = [len(trial.intersection(top[:10]))
                                       for trial, top in zip(trials, ranks, strict=True)]
@@ -255,13 +257,24 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
                 a = float(exponent)
                 ranked[name] = rank(combined(precision, None, 0.), ids, obs, support, (a,))[a]
     selected = chosen | {"ease": base["ease"], "bar": base["bar"]}
+    if limit != EASE_LIMIT:
+        baseline = read(out / f"ease-{limit}{'-fine' if fine else ''}-loop-dev.json")["selected"]
+        selected["wide-ease"] = baseline
+        for name in dict.fromkeys(baseline.values()):
+            _, total, exponent = name.split("/")
+            a = float(exponent)
+            prec = precision_for(out, gram, int(total), limit)
+            ranked[name] = rank(combined(prec, None, 0.), ids, obs, support, (a,))[a]
     metrics = checked_loop(matrix, rows, ranked, vocab)
     paired = group_hits(rows, ranked, selected, vocab)
     write_json(path / "loop-group-hits.json", paired)
     result = {"metrics": metrics, "selected": selected,
               "candidate_oracle": {"l3ae_and_ease": reach(rows, ids, vocab)},
               "paired_vs_ease": paired_intervals(paired, paired, "paired-ease"),
-              "examples": own_examples(matrix, rows, ranked, selected, vocab)}
+              "examples": own_examples(matrix, rows, ranked,
+                                       selected | {"bar": selected.get("wide-ease", selected["bar"])}, vocab)}
+    if "wide-ease" in selected:
+        result["paired_vs_wide_ease"] = paired_intervals(paired, paired, "wide-ease")
     if text is not None:
         name_label = locations(out, None, limit)[0] + ("-fine" if fine else "")
         prior = out / name_label / "loop-group-hits.json"
