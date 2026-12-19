@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from collections import Counter
 import csv
 import json
+import re
 from pathlib import Path
 
 from ..contract import sha256
@@ -21,6 +22,45 @@ C: no meaningful match. Merely sharing a broad genre, emotional tone or a fandom
 Use only the terms provided. Reply with a single letter A, B or C.
 """
 BATCH, SHARD = 48, 480
+THINKING = "qwen3-8b"
+THINK_PROMPT = """Compare the predicted tag with the closest hidden tag. Think briefly, then answer with one letter.
+A: essentially the same specific idea, e.g. Secret Identity vs Hidden Identity.
+B: meaningfully related but different, e.g. Fake Marriage vs Marriage of Convenience.
+C: only a broad theme/tone/fandom in common, or no match. E.g. POV Katara vs Avatar Setting; Hogwarts vs Bending.
+Do not infer a scene or event that isn't in the tags. The last line must be A, B or C.
+"""
+UNSCORED = "ungraded"
+
+
+def thinking_judge():
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    repo, rev = MODELS[THINKING]
+    tok = AutoTokenizer.from_pretrained(repo, revision=rev, local_files_only=True, padding_side="left")
+    model = AutoModelForCausalLM.from_pretrained(
+        repo, revision=rev, local_files_only=True, dtype=torch.bfloat16,
+    ).to("cuda").eval()
+
+    @torch.inference_mode()
+    def grade(items):
+        answers = []
+        for start in range(0, len(items), 8):
+            texts = [tok.apply_chat_template(
+                [{"role": "system", "content": THINK_PROMPT}, {"role": "user", "content": item}],
+                tokenize=False, add_generation_prompt=True, enable_thinking=True,
+            ) for item in items[start:start + 8]]
+            encoded = tok(texts, return_tensors="pt", padding=True).to("cuda")
+            output = model.generate(**encoded, max_new_tokens=320, do_sample=False)
+            for text in tok.batch_decode(output[:, encoded.input_ids.shape[1]:], skip_special_tokens=False):
+                parts = text.partition("</think>")
+                final = parts[2].split("<|im_end|>", 1)[0].strip()
+                match = re.fullmatch(r"([ABC])\.?", final)
+                answers.append(CODES[match[1]] if match else UNSCORED)
+        return answers
+
+    return grade
+
 
 
 def items(rows):
@@ -100,22 +140,66 @@ def rate(path, out):
     (out / "README.md").write_text("\n".join(lines) + "\n")
 
 
-def audit(path, gold, labels, n):
-    unique, _ = items(read(path))
+def judge_quality(data):
+    scores = {}
+    for kind in CODES.values():
+        gold = sum(r["hand_label"] == kind for r in data)
+        guessed = sum(r["judge_label"] == kind for r in data)
+        correct = sum(r["hand_label"] == r["judge_label"] == kind for r in data)
+        scores[kind] = {"hand": gold, "judge": guessed, "correct": correct,
+                        "precision": correct / guessed if guessed else None,
+                        "recall": correct / gold if gold else None}
+    defined = [r["recall"] for r in scores.values() if r["recall"] is not None]
+    return {"n": len(data), "agreement": sum(r["hand_label"] == r["judge_label"] for r in data),
+            "balanced_accuracy": sum(defined) / len(defined) if defined else None, "by_kind": scores,
+            "ungraded": sum(r["judge_label"] == UNSCORED for r in data), "labels": data}
+
+
+def audit(path, gold, labels, n, exclude_gold=None, contrast_first=False):
+    unique, members = items(read(path))
     if not gold.exists():
+        excluded = {r["key"] for r in gold_rows(exclude_gold)} if exclude_gold else set()
+        pool = sorted(unique.keys() - excluded, key=lambda k: sha256("near-hand-v1:" + k))
+        contrast = {r[3] for m, rs in members.items() if m == "round2" or m.startswith("dim-") for r in rs}
+        preferred = [k for k in pool if k in contrast][:n // 2] if contrast_first else []
+        control = [k for k in pool if not contrast_first or k not in contrast]
+        picked = preferred + control[:n - len(preferred)]
+        if len(picked) != n:
+            raise ValueError("not enough misses in the requested hand sample")
         with gold.open("w", newline="") as f:
             writer = csv.writer(f, delimiter="\t")
             writer.writerow(["key", "prediction", "hidden", "hand_label"])
-            for key in sorted(unique, key=lambda k: sha256("near-hand-v1:" + k))[:n]:
+            for key in picked:
                 writer.writerow([key, unique[key]["prediction"], "; ".join(unique[key]["hidden"]), ""])
         return
-    truth = list(csv.DictReader(gold.open(), delimiter="\t"))
-    if any(r["hand_label"] not in CODES.values() for r in truth):
-        raise ValueError("finish the blind hand labels first")
+    truth = gold_rows(gold)
     predicted = read(labels)
     data = [{**r, "judge_label": predicted[r["key"]]} for r in truth]
-    write_json(gold.with_suffix(".json"), {"agreement": sum(r["hand_label"] == r["judge_label"] for r in data),
-                                          "n": len(data), "labels": data})
+    write_json(gold.with_suffix(".json"), judge_quality(data))
+
+
+def gold_rows(path):
+    with path.open(newline="") as f:
+        truth = list(csv.DictReader(f, delimiter="\t"))
+    if any(r["hand_label"] not in CODES.values() for r in truth):
+        raise ValueError("finish the blind hand labels first")
+    return truth
+
+
+def check_thinking(path, gold, out):
+    unique, _ = items(read(path))
+    truth = gold_rows(gold)
+    pairs = [json.dumps(unique[r["key"]], ensure_ascii=False) for r in truth]
+    out.mkdir(parents=True, exist_ok=True)
+    labels = out / "labels.json"
+    _pin(out / "recipe.json", {"model": list(MODELS[THINKING]), "prompt": THINK_PROMPT,
+                               "max_new_tokens": 320, "gold": sha256(gold.read_text())})
+    if not labels.exists():
+        answer = thinking_judge()(pairs)
+        write_json(labels, dict(zip((r["key"] for r in truth), answer, strict=True)))
+    predicted = read(labels)
+    write_json(out / "hand-agreement.json",
+               judge_quality([{**r, "judge_label": predicted[r["key"]]} for r in truth]))
 
 
 def main():
@@ -124,9 +208,16 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--gold", type=Path)
     p.add_argument("--sample", type=int, default=30)
+    p.add_argument("--exclude-gold", type=Path)
+    p.add_argument("--contrast-first", action="store_true")
+    p.add_argument("--check-thinking", action="store_true")
     a = p.parse_args()
-    if a.gold:
-        audit(a.input, a.gold, a.out / "labels.json", a.sample)
+    if a.check_thinking:
+        if not a.gold:
+            p.error("--check-thinking requires --gold")
+        check_thinking(a.input, a.gold, a.out)
+    elif a.gold:
+        audit(a.input, a.gold, a.out / "labels.json", a.sample, a.exclude_gold, a.contrast_first)
     else:
         rate(a.input, a.out)
 
