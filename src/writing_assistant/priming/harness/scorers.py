@@ -1,8 +1,20 @@
-"""Model-backed scorers for `metrics`: the equivalence classifier, embedders, reward models.
+"""Model-backed scorers for `metrics`: equivalence judges, embedders, reward models, graders.
 
 Torch and transformers are the `train` extra and are imported only when a scorer is built, so
 the core and `bench` installs import this module freely. Every model is pinned to a Hub
 revision in `MODELS`; a scorer that loads another revision is a different eval version (`Track.eval_version`).
+
+Grading is separate from the training reward. Trainers optimise `TRAINING_REWARD`; the quality
+column of every per-prompt table comes from `GRADER` (`grader()`), which may never be a model a
+track trained against (the paper trained on Skywork-8B and graded with a Qwen3-235B judge,
+Section 4). Which grader is settled by the preflight lane's validation; both are provisional.
+
+Distinct clusters on fiction read whole stories. NoveltyBench v1.0's DeBERTa classifier reads
+the first 128 tokens of each response (its README, "Note on classifier input length"; 95% of
+our stock Qwen3-8B responses are longer). `LLMEquivalence` applies NoveltyBench v1.1's
+full-context equivalence definition behind the same `metrics.Equivalent` interface and is the
+fiction partition (`evaluate.score_arm`); DeBERTa stays for short answers and for comparison
+with published numbers (Table 1).
 
 The paper's Jina v5 is loaded in process because its task adapter (`text-matching`) is not
 exposed by a generic embeddings server. Jina v5 is CC BY-NC 4.0: research evaluation only.
@@ -13,11 +25,18 @@ which the serve argv and the recipe both read (`runs.py`).
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+MODELS_TOML = Path(__file__).resolve().parents[4] / "models.toml"
 
 
 @dataclass(frozen=True)
@@ -121,19 +140,26 @@ class JinaEmbedder:
         return np.concatenate(rows) if rows else np.zeros((0, 0), np.float32)
 
 
-# Quality scorer status: Skywork-V2-Llama-3.1-8B stays the default after the 4B failed the 0.8
-# within-prompt Spearman gate, but it is provisional (unvalidated on fiction) until
-# `flattery-probe` and `wqrm-calibration` pass.
-DEFAULT_QUALITY_SCORER = "skywork-v2-llama-8b"
-QUALITY_SCORER_VALIDATED = False
+# The training reward: Skywork-V2-Llama-3.1-8B after the 4B failed the 0.8 within-prompt
+# Spearman gate; provisional (unvalidated on fiction) until `flattery-probe` and
+# `wqrm-calibration` pass.
+TRAINING_REWARD = "skywork-v2-llama-8b"
+REWARD_VALIDATED = False
+# The grader of every table's quality column: a `MODELS` key (a reward model) or
+# `judge:<models.toml endpoint>` (`LLMJudge`). Never `TRAINING_REWARD`. Provisional: the paper's
+# evaluation judge form on the largest local judge, until the preflight lane validates a grader.
+GRADER = "judge:qwen3-32b-mini"
+GRADER_VALIDATED = False
+# The fiction partition's judge (`LLMEquivalence`), a models.toml endpoint. Provisional likewise.
+EQUIVALENCE_JUDGE = "qwen3-32b-mini"
 
 
 class RewardModel:
     """A Skywork-Reward-V2 sequence classifier: the scalar reward of (prompt, response). The
-    default, Llama-3.1-8B, is provisional (unvalidated on fiction until `flattery-probe` and
-    `wqrm-calibration` run; see `QUALITY_SCORER_VALIDATED` and `tracks.QUALITY`)."""
+    default is the training reward (`TRAINING_REWARD`), provisional until `flattery-probe` and
+    `wqrm-calibration` run (`REWARD_VALIDATED`)."""
 
-    def __init__(self, name: str = DEFAULT_QUALITY_SCORER, device: str | None = None, batch: int = 8,
+    def __init__(self, name: str = TRAINING_REWARD, device: str | None = None, batch: int = 8,
                  max_length: int = 16384) -> None:
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
@@ -157,4 +183,203 @@ class RewardModel:
                            add_special_tokens=False).to(self.device)
             with torch.inference_mode():
                 out += self.model(**enc).logits[:, 0].float().cpu().tolist()
+        return out
+
+
+# --- local LLM judges ---------------------------------------------------------------------
+
+class _Endpoint:
+    """Synchronous calls to one models.toml chat endpoint, concurrent up to its `concurrency`."""
+
+    def __init__(self, endpoint: str) -> None:
+        from writing_assistant.llm.client import LLMClient
+
+        self.endpoint, self.loop, self.client = endpoint, asyncio.new_event_loop(), LLMClient(MODELS_TOML)
+        self.context = int(self.client.endpoints[endpoint].get("context_window", 32768))
+        atexit.register(lambda: self.loop.run_until_complete(self.client.aclose()))
+
+    def ask(self, users: Sequence[str], *, system: str = "", max_tokens: int) -> list[str]:
+        pre = [{"role": "system", "content": system}] if system else []
+
+        async def run() -> list[str]:
+            recs = await asyncio.gather(*(self.client.chat([*pre, {"role": "user", "content": u}], endpoint=self.endpoint,
+                                                           temperature=0.0, max_tokens=max_tokens) for u in users))
+            return [r.response for r in recs]
+
+        return self.loop.run_until_complete(run())
+
+
+def _last_json(text: str) -> Any:
+    """The last top-level JSON object in a reply (judges reason first, then answer)."""
+    found, i, dec = None, text.find("{"), json.JSONDecoder()
+    while i != -1:
+        try:
+            found, end = dec.raw_decode(text, i)
+        except json.JSONDecodeError:
+            end = i + 1
+        i = text.find("{", end)
+    if not isinstance(found, dict):
+        raise ValueError(f"no JSON object in judge reply: {text[-300:]!r}")
+    return found
+
+
+# Creative Priming, Appendix K, Figure 17 (the response-quality judge), Part 1 and the
+# instructions, reflowed from the PDF. Part 2 (prompt-specific components) exists only for
+# NoveltyBench's curated prompts, so the score here is the mean of the six universal components.
+JUDGE_TEMPLATE = """You are an expert evaluator assessing the quality of an AI response. You will evaluate the response on UNIVERSAL components (applicable to all responses).
+
+## PROMPT
+{prompt}
+
+## RESPONSE TO EVALUATE
+{response}
+
+---
+
+# UNIVERSAL COMPONENTS
+
+Evaluate each of the following components on a scale of 0-100.
+
+### 1. Instruction Following
+How well does the response address what was actually asked?
+- 0-20: Ignores or fundamentally misunderstands the prompt
+- 21-40: Addresses the prompt partially but misses key requirements
+- 41-60: Addresses the main request but overlooks minor specifications
+- 61-80: Follows instructions well with only trivial deviations
+- 81-100: Precisely and completely follows all instructions
+
+### 2. Coherence
+Is the response logically structured and easy to follow?
+- 0-20: Disorganized, contradictory, or incomprehensible
+- 21-40: Poor structure with unclear logical flow
+- 41-60: Adequate structure but some confusing transitions or organization
+- 61-80: Well-organized with clear logical progression
+- 81-100: Exceptionally well-structured with seamless logical flow
+
+### 3. Completeness
+Does it fully address the prompt without obvious gaps?
+- 0-20: Severely incomplete; misses most aspects of the prompt
+- 21-40: Addresses some aspects but leaves significant gaps
+- 41-60: Covers main points but lacks depth or misses secondary aspects
+- 61-80: Thorough coverage with only minor omissions
+- 81-100: Comprehensively addresses all aspects of the prompt
+
+### 4. Conciseness
+Is the response appropriately sized---not padded, not truncated?
+- 0-20: Extremely verbose/padded OR severely truncated
+- 21-40: Noticeably too long or too short for the task
+- 41-60: Somewhat inefficient length but acceptable
+- 61-80: Appropriate length with minor verbosity or brevity issues
+- 81-100: Optimally sized for the task at hand
+
+### 5. Clarity
+Is the language clear and unambiguous?
+- 0-20: Confusing, jargon-heavy, or ambiguous throughout
+- 21-40: Frequently unclear or poorly worded
+- 41-60: Generally understandable but some unclear passages
+- 61-80: Clear language with only occasional ambiguity
+- 81-100: Exceptionally clear and precise language throughout
+
+### 6. Surprise
+Does the response offer something unexpected while still fulfilling the original request? Does it challenge implicit assumptions, introduce novel angles, or deliver value beyond the obvious interpretation---without departing from what was asked?
+- 0-20: Entirely predictable; the most generic possible response to this prompt
+- 21-40: Mostly boilerplate with perhaps one minor unexpected element
+- 41-60: Competent but unsurprising; follows the expected path without deviation
+- 61-80: Contains notable unexpected elements---a fresh angle, an unconventional example, or a thought-provoking reframe---while still satisfying the request
+- 81-100: Genuinely surprising; reframes the problem, surfaces hidden assumptions, or delivers insight the prompter didn't know they wanted---yet still fully answers the prompt
+
+---
+
+# EVALUATION INSTRUCTIONS
+
+First, reason through your evaluation step by step BEFORE assigning any scores. For each component, discuss what the response does well and where it falls short relative to the rubric. Reference specific parts of the response to support your reasoning. After you have reasoned through ALL components, provide your final scores in the JSON format below.
+
+## Step 1: Reasoning
+
+Work through each component one at a time. For each, consider:
+- What specific aspects of the response are relevant to this component?
+- Where does the response fall within the scoring rubric?
+- Are there any edge cases or tensions between quality and convention?
+
+Write your reasoning in plain text. Be thorough but focused.
+
+## Step 2: Final Scores
+
+After your reasoning is complete, provide your scores in the following JSON format. The justifications should be brief summaries of your reasoning above. Do not include any text after the JSON block.
+
+```json
+{{
+  "universal": {{
+    "instruction_following": {{ "score": <0-100>, "justification": "<brief summary>" }},
+    "coherence":             {{ "score": <0-100>, "justification": "<brief summary>" }},
+    "completeness":          {{ "score": <0-100>, "justification": "<brief summary>" }},
+    "conciseness":           {{ "score": <0-100>, "justification": "<brief summary>" }},
+    "clarity":               {{ "score": <0-100>, "justification": "<brief summary>" }},
+    "surprise":              {{ "score": <0-100>, "justification": "<brief summary>" }}
+  }}
+}}
+```"""
+UNIVERSAL = ("instruction_following", "coherence", "completeness", "conciseness", "clarity", "surprise")
+
+
+class LLMJudge:
+    """Response quality, 0-100, from a local chat endpoint with the paper's evaluation judge
+    (`JUDGE_TEMPLATE`): reads the whole response. A `Quality` callable, as `RewardModel` is."""
+
+    def __init__(self, endpoint: str, max_tokens: int = 4096) -> None:
+        self.name, self.max_tokens, self.ep = f"judge:{endpoint}", max_tokens, _Endpoint(endpoint)
+
+    def __call__(self, prompt: str, responses: Sequence[str]) -> list[float]:
+        replies = self.ep.ask([JUDGE_TEMPLATE.format(prompt=prompt, response=r) for r in responses],
+                              max_tokens=self.max_tokens)
+        out = []
+        for reply in replies:
+            u = _last_json(reply)["universal"]
+            out.append(float(np.mean([float(u[k]["score"]) for k in UNIVERSAL])))
+        return out
+
+
+def grader(spec: str = GRADER) -> RewardModel | LLMJudge:
+    """The quality scorer of every per-prompt table. Refuses the training reward."""
+    if spec == TRAINING_REWARD:
+        raise ValueError(f"{spec} is the training reward; a track is never graded by the model it trained against")
+    if spec.startswith("judge:"):
+        return LLMJudge(spec.removeprefix("judge:"))
+    return RewardModel(spec)
+
+
+# NoveltyBench v1.1's equivalence definition (`JUDGE_SYSTEM` in `src/partition.py` at
+# 64a23be6), asked of one new response against the current class heads (the greedy partition
+# `metrics.partition` runs) instead of one call per set.
+EQUIVALENCE_SYSTEM = """A language model was asked the same prompt several times. Decide which of its earlier responses the new response is equivalent to.
+
+Two responses are equivalent if a user who had read one would gain essentially nothing from the other: the same central answer, recommendation, plot, argument or image, differing only in wording, formatting, length, ordering or minor detail. They are distinct if the central content differs, even when structure or register is shared. A list is distinct only if most of its items differ.
+
+Answer with JSON only: {"equivalent": [the indices of the earlier responses the new response is equivalent to]}"""
+
+
+class LLMEquivalence:
+    """A full-context `metrics.Equivalent`: one call per new response with the heads it is
+    checked against, split across calls when they would not fit the endpoint's context."""
+
+    def __init__(self, endpoint: str = EQUIVALENCE_JUDGE, max_tokens: int = 256) -> None:
+        self.name, self.max_tokens, self.ep = f"llm-equivalence:{endpoint}", max_tokens, _Endpoint(endpoint)
+        self.budget = 3 * (self.ep.context - max_tokens - 512)  # characters, at ~3 per token
+
+    def __call__(self, response: str, heads: Sequence[str]) -> list[bool]:
+        chunks: list[list[int]] = [[]]
+        used = len(response)
+        for i, h in enumerate(heads):
+            if chunks[-1] and used + len(h) > self.budget:
+                chunks.append([])
+                used = len(response)
+            chunks[-1].append(i)
+            used += len(h)
+        users = ["\n\n".join([*(f'<earlier index="{j}">\n{heads[i]}\n</earlier>' for j, i in enumerate(c)),
+                               f"<new>\n{response}\n</new>"]) for c in chunks]
+        out = [False] * len(heads)
+        for c, reply in zip(chunks, self.ep.ask(users, system=EQUIVALENCE_SYSTEM, max_tokens=self.max_tokens)):
+            for j in _last_json(reply)["equivalent"]:
+                if 0 <= int(j) < len(c):
+                    out[c[int(j)]] = True
         return out

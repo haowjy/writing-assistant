@@ -55,15 +55,34 @@ so `table1` and `auditor` drop them.
   real text (scores identical to 4 decimals). The tokenizer is `microsoft/deberta-v3-large`
   (pinned), which the similarity repo does not ship.
 - Jina v5 is called with task `text-matching`; the paper does not say which adapter it used.
-- Quality defaults to Skywork-V2-Llama-3.1-8B (the 4B failed the agreement gate: 0.55
-  within-prompt Spearman and 0.42 within-prompt R² on cal-check;
-  `CP/jobs/preflight-skywork-spearman/README.md`), but **8B is provisional**
-  (`scorers.QUALITY_SCORER_VALIDATED = False`) until `flattery-probe` and `wqrm-calibration`
-  validate it on fiction. `tracks.QUALITY` expresses its noninferiority margin in baseline
-  within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`, calibrated in
-  `spread-and-sizing`). In the Table 1 reproduction it stands in for the paper's Qwen3-235B
-  judge, so quality and the filtered columns are a local adaptation; raw diversity alone
-  confirms Table 1.
+- Grading is separate from the training reward (tech lead, 2026-12-19). Trainers optimise
+  `scorers.TRAINING_REWARD` (Skywork-V2-Llama-3.1-8B; the 4B failed the agreement gate: 0.55
+  within-prompt Spearman on cal-check, `CP/jobs/preflight-skywork-spearman/README.md`); the
+  quality column of every per-prompt table comes from `scorers.grader()` (`GRADER`), which
+  refuses the training reward. Each `Score` records its grader, `Track.reward` declares what a
+  trained track optimises, and `auditor.verdict` refuses a trained track's arm graded by that
+  reward or by an unrecorded grader (lines written before graders were recorded). `10-av`
+  leaves its reward undeclared, so the auditor refuses it: as planned it trains on a WQRM gate
+  and is floored by WQRM. Both reward and grader are provisional (`REWARD_VALIDATED`,
+  `GRADER_VALIDATED`); the preflight lane's validation picks the grader. The placeholder,
+  `judge:qwen3-32b-mini`, is the paper's Figure 17 judge (six universal components, mean, 0-100)
+  on the Mac mini: on Qwen3-14B there it took ~33 s per response at 4 in flight, far too slow
+  for Table 1's 12,800 responses. `tracks.QUALITY` expresses its noninferiority margin in
+  baseline within-prompt SD units (`unit="within_prompt_sd"`, `calibrated=False`).
+- Distinct clusters on fiction use a full-context judge. NoveltyBench v1.0's DeBERTa reads the
+  first 128 tokens of each response; 95% of our stock responses are longer (review `p24069`).
+  `scorers.LLMEquivalence` asks NoveltyBench v1.1's equivalence definition of one response
+  against the current class heads, behind the same `metrics.Equivalent` interface;
+  `evaluate.score_arm(fiction_equivalent=...)` uses it for prompts with `meta["fiction"]` and
+  records `partition_full_context`. DeBERTa stays for the rest and for Table 1 (published
+  numbers). v1.1 itself partitions a set in one call; ours is one call per response.
+- Deviation is the expected distance to the nearest of `metrics.DEVIATION_REFS` (4) references
+  drawn from the valid ones, computed exactly from all of them. The paper's nearest of 64 falls
+  as the reference count grows, and empty references leave 4..8 per prompt here, so a plain
+  minimum would let the reference count decide survivors: on 20 loop-dev prompts (160 untrained
+  primed responses, 14 references each) 10.0% passed 0.2 against 4 references and 5.6% against
+  14; the fixed-4 form gives 9.4% from 8 references and 8.75% from 14
+  (`CP/checks/base-fixes-2026-12-19/README.md`). Every prompt needs 4 valid references.
 - Diversity and deviation are reported x100 as in the paper's tables; the deviation threshold
   (0.2) applies before scaling.
 - Preflight and calibration jobs (`refs`, `rm-bridge`) default to
@@ -94,15 +113,28 @@ so `table1` and `auditor` drop them.
   `UV_PROJECT_ENVIRONMENT`): the train extra is several GB, and most audited commits change
   no dependency. Not yet run end to end (the first audit job builds that env).
 - `CP/audit-uses.jsonl` (written by `manifest.read`) is the one record of audit and test
-  reads: job id, purpose, splits read. `auditor.verdict` takes the per-arm scores from the
+  reads: job id, purpose, splits read.
+- A gate needs `auditor.MIN_UNITS` (20) bootstrap units: the percentile bootstrap's one-sided
+  false-positive rate is 24.7% with 2 families and 3.4% with 20 (nominal 2.5%). Smaller slices
+  (bench-1a audit-dev: 2 families; NoveltyBench test: 9 fiction prompts) get `describe`. `auditor.verdict` takes the per-arm scores from the
   audit store to `decide`.
+
+## Records and the live manifest
+
+A record keeps the split and subrole its prompt had when it was generated. `Records` checks
+each generation's manifest-row parents against the live surface and never serves one whose
+prompt was dropped or moved; the lines stay in the file, and a rerun regenerates the prompt
+under the same cache key. `python -m writing_assistant.priming.harness records check` counts
+them per recipe file (2026-12-19, refs under m5: 312 dropped, 240 moved, all written under m1).
 
 ## Training data
 
 Rows reach a trainer only through `harness/export.py`: train-split stock generations
 (`Records.generations(track, "train")`) or train prompts, every ancestor checked with
 `manifest.check_lineage`, and a `<data>.receipt.json` naming the data's sha256 and recipes.
-`train()` refuses data without a matching receipt.
+A `to_row` callback reads every other row it uses (a rejected response, a reference, the prompt
+text) through `export.Drawn`, and each one is checked too. `train()` refuses data without a
+matching receipt.
 
 ## Seams with other lanes
 

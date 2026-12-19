@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from typing import Protocol
 
 import numpy as np
 
@@ -17,7 +18,14 @@ from writing_assistant.priming.harness.metrics import Equivalent, prompt_table
 from writing_assistant.priming.harness.records import Score
 from writing_assistant.priming.harness.tracks import TRACKS
 
-Quality = Callable[[str, Sequence[str]], list[float]]
+class Quality(Protocol):
+    """(prompt, responses) -> one quality score each; `name` is recorded on every Score."""
+
+    name: str
+
+    def __call__(self, prompt: str, responses: Sequence[str], /) -> list[float]: ...
+
+
 Embed = Callable[[Sequence[str]], np.ndarray]
 
 
@@ -68,9 +76,11 @@ def select(rows: list[Row], *, source: str | Sequence[str], split: str, subroles
 
 def score_arm(track: str, arm: str, prompts: list[Input], outs: list[list[Generation]],
               refs: list[list[Generation]], *, embed: Embed, equivalent: Equivalent,
-              quality: Quality) -> list[Score]:
+              quality: Quality, fiction_equivalent: Equivalent | None = None) -> list[Score]:
     """One Score per prompt (row id = the prompt row). With `outs is refs` this is the
-    reference row: deviation and the filtered columns are 0 by construction."""
+    reference row: deviation and the filtered columns are 0 by construction. `quality` is the
+    grader (`scorers.grader()`). A fiction prompt (`row.meta["fiction"]`) is partitioned by
+    `fiction_equivalent` when given (a full-context judge), recorded as `partition_full_context`."""
     version = TRACKS[track].eval_version
     scores = []
     excluded = 0
@@ -81,10 +91,13 @@ def score_arm(track: str, arm: str, prompts: list[Input], outs: list[list[Genera
         rq = q if gens is ref else quality(p.text, ref_texts)
         e = embed(texts)
         re_ = e if gens is ref else embed(ref_texts)
-        tbl = prompt_table(texts, e, q, ref_texts, re_, rq, equivalent)
+        full = fiction_equivalent is not None and bool(p.row.meta.get("fiction"))
+        tbl = prompt_table(texts, e, q, ref_texts, re_, rq, fiction_equivalent if full else equivalent
+                           ) | {"partition_full_context": float(full)}
         excluded += int(tbl["refs_excluded"])
         insufficient += int(tbl["refs_insufficient"])
-        scores.append(Score(row_id=p.row.row_id, track=track, arm=arm, eval_version=version, scores=tbl))
+        scores.append(Score(row_id=p.row.row_id, track=track, arm=arm, eval_version=version, scores=tbl,
+                            grader=quality.name))
     if excluded or insufficient:
         print(json.dumps({"phase": "score_arm", "track": track, "arm": arm, "prompts": len(prompts),
                           "refs_excluded": excluded, "refs_insufficient": insufficient}), flush=True)

@@ -238,9 +238,10 @@ def rm_bridge(out: Path, prompts: list[Input], refs) -> int:
 
 
 def table1(out: Path, surface, prompts: list[Input], refs, primed) -> int:
-    from writing_assistant.priming.harness.scorers import DebertaEquivalence, JinaEmbedder, RewardModel
+    from writing_assistant.priming.harness.scorers import DebertaEquivalence, JinaEmbedder, grader
 
-    embed, equivalent, quality = JinaEmbedder(), DebertaEquivalence(), RewardModel()
+    # DeBERTa on every prompt: Table 1 is the comparison with published numbers.
+    embed, equivalent, quality = JinaEmbedder(), DebertaEquivalence(), grader()
     records, shards = Records(surface), Shards(out)
     rows = {"reference": refs, "cp-untrained": primed}
     for i, p in enumerate(prompts):

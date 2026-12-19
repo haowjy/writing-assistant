@@ -12,6 +12,13 @@ the working tree's; `audit_job` is the queue job that runs it there with `--surf
 Every read of the audit surface is logged by `manifest.read` in `CP/audit-uses.jsonl`, with
 the queue job id and the splits read: that file is the record of test-split use.
 `verdict` reads the per-prompt scores of the rerun arms from the audit store and decides.
+
+A percentile bootstrap over few units is anticonservative: under a symmetric null, the
+one-sided false-positive rate of the 95% gate is 24.7% with 2 template families, 9.4% with 4,
+5.2% with 10 and 3.4% with 20 (nominal 2.5%; 2,000 simulated slices of 6 prompts per family,
+half the variance between families). A gate therefore needs `MIN_UNITS` units; a smaller slice
+(bench-1a audit-dev has 2 families, NoveltyBench test 9 fiction prompts) gets `describe`, a
+per-unit summary that decides nothing.
 """
 
 from __future__ import annotations
@@ -30,15 +37,23 @@ from writing_assistant.priming.harness.tracks import TRACKS, Floor, Track
 
 REPO = Path(__file__).resolve().parents[4]
 PerPrompt = Mapping[str, Mapping[str, float]]  # prompt row id -> metric -> value
+MIN_UNITS = 20  # bootstrap units a gate needs (module docstring)
+
+
+class TooFewUnits(ValueError):
+    """A slice too small for the bootstrap gate: report it with `describe`."""
 
 
 def paired_bootstrap(cand: Sequence[float], base: Sequence[float], units: Sequence[str] | None = None,
                      n: int = 10_000, seed: int = 0) -> tuple[float, float, float]:
     """Mean of (cand - base) and its 95% percentile interval, resampling whole units (prompts,
-    or the template family each prompt belongs to) with replacement."""
+    or the template family each prompt belongs to) with replacement. Refuses fewer than
+    `MIN_UNITS` units."""
     diff = np.asarray(cand, dtype=np.float64) - np.asarray(base, dtype=np.float64)
     labels = np.asarray(units if units is not None else range(len(diff)))
     groups = [diff[labels == u] for u in dict.fromkeys(labels.tolist())]
+    if len(groups) < MIN_UNITS:
+        raise TooFewUnits(f"{len(groups)} bootstrap units, a gate needs {MIN_UNITS}: report it with describe()")
     sums = np.array([g.sum() for g in groups])
     sizes = np.array([len(g) for g in groups])
     pick = np.random.default_rng(seed).integers(0, len(groups), size=(n, len(groups)))
@@ -121,6 +136,8 @@ def decide(track: Track, candidate_seeds: Sequence[PerPrompt], baseline: PerProm
         raise ValueError(f"track {track.key} is {track.keep}: reported as run, not decided")
     if track.trained and len(candidate_seeds) < 2:
         raise ValueError(f"track {track.key} trains: audit two seeds")
+    if track.trained and track.reward is None:
+        raise ValueError(f"track {track.key} trains but declares no reward: a grader independent of it cannot be checked")
     if track.unit != "prompt" and units is None:
         raise ValueError(f"track {track.key} resamples by {track.unit}: pass units")
     declared = [f for f in track.floors if floors is None or f.metric in floors]
@@ -128,6 +145,19 @@ def decide(track: Track, candidate_seeds: Sequence[PerPrompt], baseline: PerProm
         [_check(track.primary, track.higher_is_better, c, baseline, units, "excludes-zero")]
         + [_floor(f, c, baseline, units) for f in declared]
         for c in candidate_seeds])
+
+
+def describe(track: Track, cand: PerPrompt, base: PerPrompt, units: Mapping[str, str] | None = None
+             ) -> dict[str, dict[str, float]]:
+    """A slice too small to gate: the primary's mean (candidate - baseline) per unit and over
+    all prompts, with the prompt count. Descriptive only; nothing is decided from it."""
+    ids = _valid_ids(track.primary, cand, base)
+    by_unit: dict[str, list[float]] = {}
+    for i in ids:
+        by_unit.setdefault(units[i] if units else i, []).append(cand[i][track.primary] - base[i][track.primary])
+    out = {u: {"mean_diff": float(np.mean(d)), "prompts": float(len(d))} for u, d in by_unit.items()}
+    out["all"] = {"mean_diff": float(np.mean([v for d in by_unit.values() for v in d])), "prompts": float(len(ids))}
+    return out
 
 
 def winner(track: Track, arms: Mapping[str, PerPrompt], baseline: PerPrompt,
@@ -153,12 +183,16 @@ def verdict(track: str, candidate_arms: Sequence[str], baseline_arm: str, record
     """`decide` on the audit store's latest scores under the track's current eval version: one
     candidate arm per seed (e.g. `grpo-s0`, `grpo-s1`) against the baseline arm."""
     scores = (records or Records("audit")).scores(track)
+    reward = TRACKS[track].reward
 
     def arm(name: str) -> dict[str, dict[str, float]]:
-        rows = {row: s.scores for (row, a), s in scores.items() if a == name}
-        if not rows:
+        mine = [(row, s) for (row, a), s in scores.items() if a == name]
+        if not mine:
             raise ValueError(f"track {track}: no audit scores for arm {name!r}")
-        return rows
+        if TRACKS[track].trained and (bad := {s.grader for _, s in mine} & {reward, ""}):
+            raise ValueError(f"track {track}: arm {name!r} was graded by {sorted(bad)} (\"\" = unrecorded), "
+                             f"not a grader independent of its training reward {reward!r}")
+        return {row: s.scores for row, s in mine}
 
     return decide(TRACKS[track], [arm(c) for c in candidate_arms], arm(baseline_arm), units, floors)
 

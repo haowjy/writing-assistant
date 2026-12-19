@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from writing_assistant.priming.contract import sha256
+from writing_assistant.priming.harness.scorers import GRADER, TRAINING_REWARD
 
 PRIMING = Path(__file__).resolve().parents[1]
 
@@ -74,11 +75,19 @@ class Track:
     keep: Literal["paired-ci", "preregistered"]
     budget: str  # key of BUDGETS the track's GPU jobs are charged to
     trained: bool = False  # trained candidates are audited on two seeds
+    # The scorer a trained candidate optimises (a `scorers.MODELS` key; "" when no model scores
+    # it, e.g. FTPO's fixed preference pairs). It may not be the grader; None is undeclared,
+    # which the auditor refuses for a trained track.
+    reward: str | None = ""
     unit: Literal["prompt", "family", "group"] = "prompt"  # bootstrap unit; bench tasks resample by template family
     eval_code: tuple[str, ...] = IDEA_EVAL  # files under priming/ that compute the primary and floors
     # Evaluators frozen by another lane: path -> full sha256. The version is computed from the
     # pin, and a present file that differs from it raises: the protocol moved under the track.
     pinned: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.reward and self.reward == GRADER:
+            raise ValueError(f"track {self.key} trains against {self.reward}, which grades it")
 
     @property
     def eval_version(self) -> str:
@@ -91,19 +100,18 @@ class Track:
         return source_hash(*self.eval_code)
 
 
-# Quality scorer is provisional: Skywork-Reward-V2-Llama-3.1-8B stays the default after the 4B
-# failed the 0.8 within-prompt Spearman gate (0.55 on Infinite-Chats cal-check, 2026-12-18),
-# but Llama-8B itself is unvalidated on fiction until `flattery-probe` and `wqrm-calibration`
-# run (`scorers.QUALITY_SCORER_VALIDATED`). Margin is in baseline within-prompt SD units
-# (provisional 0.25 SD; to be calibrated in `spread-and-sizing`, not hard-coded in raw points).
+# Quality is the grader's (`scorers.GRADER`, provisional until the preflight lane validates
+# one), never the training reward. Margin is in baseline within-prompt SD units (provisional
+# 0.25 SD; to be calibrated in `spread-and-sizing`, not hard-coded in raw points).
 QUALITY = Floor("quality", "noninferior", 0.25, unit="within_prompt_sd", calibrated=False)
 UPTAKE = Floor("term_uptake", "at_least", 0.5)  # bound arms only; an unbound arm reports it
 DISTINCT = Floor("filtered_distinct", "noninferior", 1.0)
 WQRM = Floor("wqrm", "noninferior", 0.1)
 
 
-def _idea(key: str, name: str, form, budget: str, trained: bool) -> Track:
-    return Track(key, name, form, "filtered_distinct", True, (QUALITY, UPTAKE), "paired-ci", budget, trained)
+def _idea(key: str, name: str, form, budget: str, trained: bool, reward: str = "") -> Track:
+    return Track(key, name, form, "filtered_distinct", True, (QUALITY, UPTAKE), "paired-ci", budget, trained,
+                 reward=reward)
 
 
 TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
@@ -116,20 +124,24 @@ TRACKS: MappingProxyType[str, Track] = MappingProxyType({t.key: t for t in (
           pinned=(("tags/eval.py", "663c5cb5bc58809c451e3800e35d441e2a130257d80424cd024267c5906fd673"),)),
     Track("3", "predicting creativity and surprise", "fixed-test", "pair_accuracy", True, (), "preregistered", "cpu",
           eval_code=("harness/pairs.py",)),
-    _idea("4", "offline primer training", "loop", "track4", True),
-    _idea("5", "online RL (concept primer)", "planned", "track5", True),
+    _idea("4", "offline primer training", "loop", "track4", True, TRAINING_REWARD),
+    _idea("5", "online RL (concept primer)", "planned", "track5", True, TRAINING_REWARD),
     _idea("6", "inside the model", "probe", "track6", True),
     Track("7", "writer diversity variants", "probe", "filtered_distinct", True, (QUALITY,), "paired-ci", "track7"),
     # Jimmy's blind pairs on the 20 real requests; rank stability of primer arms on a variant writer.
     Track("8", "real tasks and composed stack", "validation", "blind_pair_winrate", True,
           (Floor("rank_stability", "at_least", 0.6),), "paired-ci", "auditor", eval_code=("harness/pairs.py", *IDEA_EVAL)),
+    # The planner's reward gates on quality (portfolio, "Track 9 structure-planner reward").
     Track("9", "story structure and emotion", "sweep", "blind_pair_winrate", True, (DISTINCT, QUALITY), "paired-ci",
-          "track9", trained=True, eval_code=("harness/pairs.py", *IDEA_EVAL)),
+          "track9", trained=True, eval_code=("harness/pairs.py", *IDEA_EVAL), reward=TRAINING_REWARD),
     # Track 10 is never one scalar: FTPO and AV-GRPO are declared apart and share a budget.
     Track("10-ftpo", "anti-slop (FTPO)", "probe", "slop_rate", False, (WQRM, DISTINCT), "paired-ci", "track10",
           trained=True, eval_code=("harness/style.py", *IDEA_EVAL)),
+    # AV-GRPO as planned optimises AV similarity x a WQRM gate and is graded by AV similarity and a
+    # WQRM floor: its reward stays undeclared (the auditor refuses it) until Track 10 picks graders
+    # it does not train against.
     Track("10-av", "author voice (AV-GRPO)", "planned", "av_similarity", True, (WQRM, DISTINCT), "paired-ci", "track10",
-          trained=True, eval_code=("harness/style.py", *IDEA_EVAL)),
+          trained=True, eval_code=("harness/style.py", *IDEA_EVAL), reward=None),
 )})
 
 # Queue owners that are not tracks: the shared base work (references, preflights, smokes) and

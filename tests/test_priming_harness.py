@@ -1,6 +1,7 @@
 """The harness failures the portfolio names: a killed run that does not resume, a writer variant
-read as reward or training data, and a cached generation served under another writer or
-merged with another sample."""
+or a record a later manifest moved read as reward or training data, a training row drawing on a
+forbidden row, a cached generation served under another writer or merged with another sample,
+a slice too small for its bootstrap gate, and a track graded by its own training reward."""
 
 from __future__ import annotations
 
@@ -19,11 +20,17 @@ from writing_assistant.priming.harness.records import Records
 
 STOCK = Recipe(writer="Qwen/Qwen3-8B@rev")
 VARIANT = STOCK.model_copy(update={"writer_variant": "ftpo-1"})
+LIVE = {"p:1": ("train", "fit")}
 
 
-def _row(split: str = "train", subrole: str = "fit") -> Row:
-    return Row(row_id="p:1", source="p", source_id="1", group_id="g:1", raw_sha256=raw_sha256("x"),
+def _row(split: str = "train", subrole: str = "fit", row_id: str = "p:1") -> Row:
+    return Row(row_id=row_id, source="p", source_id=row_id, group_id="g:1", raw_sha256=raw_sha256("x"),
                norm_sha256=norm_sha256("x"), split=split, subrole=subrole)
+
+
+def _gen(key: str, prompt: str, subrole: str = "fit", recipe: Recipe = STOCK, track: str = "7") -> Generation:
+    row = _row(subrole=subrole, row_id=key).model_copy(update={"parents": [prompt]})
+    return Generation(row=row, recipe=recipe, seed=0, sample=0, track=track, response=key)
 
 
 def test_killed_runner_resumes_the_job_from_its_last_shard(tmp_path):
@@ -46,19 +53,37 @@ def test_killed_runner_resumes_the_job_from_its_last_shard(tmp_path):
     assert sorted(shards) == [f"{i:04d}" for i in range(8)]  # each shard once
 
 
-def test_reward_and_training_readers_never_see_a_writer_variant(tmp_path):
-    store = Records("loop", tmp_path)
-    store.append([Generation(row=_row().model_copy(update={"row_id": key}), recipe=recipe, seed=0, sample=0,
-                             track="7", response="r")
-                  for key, recipe in (("a", STOCK), ("b", VARIANT))])
+def test_reward_and_training_readers_never_see_a_writer_variant_or_a_stale_record(tmp_path):
+    # Prompt p:2 left the manifest and p:3 moved to cal-check after their generations were written.
+    store = Records("loop", tmp_path, live=LIVE | {"p:3": ("train", "cal-check")})
+    store.append([_gen("a", "p:1"), _gen("b", "p:1", recipe=VARIANT), _gen("c", "p:2"), _gen("d", "p:3")])
     assert {g.row.row_id for g in store.generations("7", "analysis")} == {"a", "b"}
     assert {g.row.row_id for g in store.generations("7", "reward")} == {"a"}
     assert {g.row.row_id for g in store.generations("7", "train")} == {"a"}
+    assert store.check("7") == {STOCK.key()[:16]: {"ok": 1, "dropped": 1, "moved": 1}, VARIANT.key()[:16]: {"ok": 1}}
+
+
+def test_a_training_row_drawing_on_a_cal_check_generation_is_refused(tmp_path, monkeypatch):
+    import pytest
+    from writing_assistant.priming import manifest
+    from writing_assistant.priming.harness import export
+
+    prompts = [_row(), _row(subrole="cal-check", row_id="p:2")]
+    monkeypatch.setattr(manifest, "read", lambda surface, splits=(): prompts)
+    store = Records("loop", tmp_path, live={r.row_id: (r.split, r.subrole) for r in prompts})
+    store.append([_gen("a", "p:1", track="4"), _gen("r", "p:2", subrole="cal-check", track="refs")])
+
+    def dpo(g, drawn):
+        return {"chosen": g.response, "rejected": drawn.generation("r").response}
+
+    with pytest.raises(manifest.Forbidden, match="ancestor r is train/cal-check"):
+        export.generations("4", tmp_path / "dpo.jsonl", dpo, records=store)
+    export.generations("4", tmp_path / "sft.jsonl", lambda g, drawn: {"text": g.response}, records=store)
 
 
 def test_cached_generation_is_never_served_under_another_writer(tmp_path, fake_llm):
     llm = fake_llm(["one", "two", "three", "four"])
-    gen = Generator(llm, "gemma-4-26b", Records("loop", tmp_path))
+    gen = Generator(llm, "gemma-4-26b", Records("loop", tmp_path, live=LIVE))
     prompt = [Input(_row(), "Tell me a story.")]
     first = asyncio.run(gen.run(STOCK, prompt, 2, track="1"))
     again = asyncio.run(gen.run(STOCK, prompt, 2, track="1"))
@@ -71,7 +96,7 @@ def test_cached_generation_is_never_served_under_another_writer(tmp_path, fake_l
 def test_writer_responses_to_equal_primers_stay_separate_generations(tmp_path, fake_llm):
     # Two empty primers give two equal writer inputs; each response keeps its own cache key.
     llm = fake_llm(["", "", "angle", "w0", "w1", "w2"])
-    gen = Generator(llm, "gemma-4-26b", Records("loop", tmp_path))
+    gen = Generator(llm, "gemma-4-26b", Records("loop", tmp_path, live=LIVE))
     prompt = [Input(_row(), "Tell me a story.")]
     primer, writer = STOCK.model_copy(update={"template": "p"}), STOCK.model_copy(update={"template": "w"})
     first = asyncio.run(gen.primed(primer, writer, prompt, 3, track="1", arm="cp"))
@@ -99,13 +124,57 @@ def test_empty_references_are_excluded_from_quality_bar_and_flagged():
     tbl_bad = prompt_table(["a", "b"], emb, [25.0, 35.0], [""] * 8, refs_emb, [-10.0] * 8, eq)
     assert tbl_bad["refs_insufficient"] == 1.0
     base = {f"p:{i}": {"filtered_distinct": 2.0, "quality": 30.0, "refs_quality_sd": 4.0, "refs_insufficient": 0.0}
-            for i in range(10)}
+            for i in range(20)}
     cand = {f"p:{i}": {"filtered_distinct": 3.5, "quality": 29.5, "refs_quality_sd": 4.0, "refs_insufficient": 0.0}
-            for i in range(10)}
+            for i in range(20)}
     base["p:empty"] = {"filtered_distinct": 0.0, "quality": -999.0, "refs_quality_sd": 0.0, "refs_insufficient": 1.0}
     cand["p:empty"] = {"filtered_distinct": 0.0, "quality": -999.0, "refs_quality_sd": 0.0, "refs_insufficient": 1.0}
     verdict = decide(TRACKS["1"], [cand], base, floors=["quality"])
     assert verdict.won and "sd =" in verdict.seeds[0][1].rule
+
+
+def test_a_slice_with_two_families_is_described_not_gated():
+    import pytest
+    from writing_assistant.priming.harness.auditor import TooFewUnits, decide, describe
+    from writing_assistant.priming.harness.tracks import TRACKS
+
+    base = {f"p:{i}": {"filtered_distinct": 2.0} for i in range(12)}
+    cand = {f"p:{i}": {"filtered_distinct": 3.0 + i % 2} for i in range(12)}
+    units = {f"p:{i}": f"family-{i % 2}" for i in range(12)}
+    with pytest.raises(TooFewUnits):
+        decide(TRACKS["1"], [cand], base, units, floors=[])
+    assert describe(TRACKS["1"], cand, base, units)["family-1"] == {"mean_diff": 2.0, "prompts": 6.0}
+
+
+def test_deviation_uses_the_same_reference_count_for_every_prompt():
+    import itertools
+
+    import numpy as np
+    from writing_assistant.priming.harness.metrics import deviation
+
+    rng = np.random.default_rng(0)
+    e, refs = rng.normal(size=(3, 5)), rng.normal(size=(8, 5))
+    # The expected nearest of 4 references drawn from 8 equals the mean over every 4-subset.
+    brute = np.mean([deviation(e, refs[list(s)], n=4) for s in itertools.combinations(range(8), 4)], axis=0)
+    assert np.allclose(deviation(e, refs, n=4), brute)
+
+
+def test_no_track_is_graded_by_the_model_it_trained_against():
+    import pytest
+    from writing_assistant.priming.harness.auditor import verdict
+    from writing_assistant.priming.harness.records import Score
+    from writing_assistant.priming.harness.scorers import TRAINING_REWARD, grader
+    from writing_assistant.priming.harness.tracks import TRACKS
+
+    with pytest.raises(ValueError, match="training reward"):
+        grader(TRAINING_REWARD)
+    store = Records("audit", Path("/nonexistent"))
+    v = TRACKS["4"].eval_version
+    store.scores = lambda track: {(f"p:{i}", a): Score(row_id=f"p:{i}", track="4", arm=a, eval_version=v,
+                                                       scores={"filtered_distinct": 1.0}, grader=TRAINING_REWARD)
+                                  for i in range(20) for a in ("s0", "s1", "base")}
+    with pytest.raises(ValueError, match="not a grader independent"):
+        verdict("4", ["s0", "s1"], "base", records=store)
 
 
 def test_fiction_rule_rejects_coding_prompts_and_grpo_gen_batch_shrinks():

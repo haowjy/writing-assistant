@@ -10,6 +10,7 @@
     job refs --dir D --count N [--source S --split SPLIT --subroles fit --stratify fiction --n 8]
     job rm-bridge --dir D --count N [--n 8]             (half cal-fit, half cal-check)
     job table1 --dir D --count N [--n 64]               (audit surface: NoveltyBench curated, test)
+    records check [TRACK ...]       per recipe file: generations matching the live manifest, and quarantined
 Every generation job takes --surface loop|audit (audit: auditor jobs only), --split, --seed.
 """
 
@@ -22,9 +23,8 @@ import sys
 from pathlib import Path
 
 from writing_assistant.priming.harness.queue import Job, Queue
+from writing_assistant.priming.harness.scorers import MODELS_TOML
 from writing_assistant.priming.harness.tracks import BUDGETS
-
-MODELS_TOML = Path(__file__).resolve().parents[4] / "models.toml"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +49,9 @@ def main(argv: list[str] | None = None) -> int:
     au.add_argument("argv", nargs=argparse.REMAINDER)
     rq = q.add_parser("requeue")
     rq.add_argument("id")
+
+    rc = sub.add_parser("records").add_subparsers(dest="cmd", required=True).add_parser("check")
+    rc.add_argument("tracks", nargs="*", help="default: every track directory in the loop store")
 
     j = sub.add_parser("job").add_subparsers(dest="cmd", required=True)
     jf = j.add_parser("fake")
@@ -102,6 +105,13 @@ def main(argv: list[str] | None = None) -> int:
             queue.requeue(a.id)
         return 0
 
+    if a.group == "records":
+        from writing_assistant.priming.harness.records import Records
+
+        store = Records("loop")
+        for track in a.tracks or sorted(d.name for d in store.root.iterdir() if d.is_dir()):
+            print(json.dumps({"track": track, "files": store.check(track)}))
+        return 0
     if a.cmd == "fake":
         from writing_assistant.priming.harness.runs import fake
 
