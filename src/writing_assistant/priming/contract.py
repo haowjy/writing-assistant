@@ -233,7 +233,7 @@ class Generation(BaseModel):
     seed: int
     sample: int
     track: str
-    role: Literal["writer", "primer", "planner", "judge"] = "writer"
+    role: Literal["writer", "primer"] = "writer"
     response: str = ""
     tokens: int = 0
     seconds: float = 0.0
