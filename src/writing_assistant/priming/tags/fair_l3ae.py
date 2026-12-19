@@ -18,6 +18,7 @@ from .review_round3 import atomic_numpy, name_vectors
 
 TEXT_REG = (.1, 1., 10.)
 FRACTIONS = (.125, .5, .875)
+FINE_POST = tuple(sorted((*POST, -.2, -.15, -.1, -.075, -.05, -.025)))
 
 
 def semantic_factors(names, reg):
@@ -116,19 +117,20 @@ def observations(rows, ids):
     return [[index[t] for t in row["visible"] if t in index] for row in rows]
 
 
-def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT):
+def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT, fine=False):
     v = vocabulary(matrix)
     ids, _, support = fit
     n = min(limit, len(ids))
     ids, support = ids[:n], support[:n]
     label, vector_out = locations(out, text, limit)
-    path = out / label
+    path = out / (label + "-fine" if fine else label)
     path.mkdir(exist_ok=True)
+    post = FINE_POST if fine else POST
     base = baseline_at(out, limit)
     names = session(out, matrix, fit, device, text, limit)
     totals = sorted(set(base.values()))
     _pin(path / "recipe.json", {"total_regularization": totals, "semantic_regularization": list(TEXT_REG),
-                                "distillation_fractions": list(FRACTIONS), "post": list(POST),
+                                "distillation_fractions": list(FRACTIONS), "post": list(post),
                                 "names": file_stamp(vector_out / "vectors.npy")["sha256"],
                                 "candidate_count": n, "validator": file_stamp(out / "validation.json.gz")["sha256"]})
     gram = gram_at(out, path, fit, limit)
@@ -136,14 +138,16 @@ def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT):
     scores, control_scores = {}, {}
     for total in totals:
         prec = None
+        pure = out / f"ease-{limit}"
+        pure = pure / "fine-post" if fine else pure
         paired = (out / "l3ae" / f"{total}-paired-ease.json" if limit == EASE_LIMIT else
-                  out / f"ease-{limit}" / f"{total}-validation.json")
+                  pure / f"{total}-validation.json")
         if not paired.exists():
             paired = path / f"{total}-paired-ease.json"
         if not paired.exists():
             prec = precision_for(out, gram, total, limit)
             w = combined(prec, None, 0.)
-            matches = exact(val, rank(w, ids, obs, support, POST, 10), v)
+            matches = exact(val, rank(w, ids, obs, support, post, 10), v)
             write_json(paired, {f"paired-ease/{total}/{a}": score for a, score in matches.items()})
         control_scores.update({"paired-ease/" + key.split("/", 1)[1]: value for key, value in read(paired).items()})
         for reg in TEXT_REG:
@@ -156,7 +160,7 @@ def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT):
                 records = {}
                 for frac in FRACTIONS:
                     w = combined(prec, effect, total * frac)
-                    r = rank(w, ids, obs, support, POST, 10)
+                    r = rank(w, ids, obs, support, post, 10)
                     by_post = exact(val, r, v)
                     records.update({f"{total}/{reg}/{frac}/{a}": state for a, state in by_post.items()})
                 write_json(key, records)
@@ -202,9 +206,10 @@ def paired_intervals(rows, ranked, selected, vocab):
 
 
 
-def report(matrix, out, fit, text=None, limit=EASE_LIMIT):
+def report(matrix, out, fit, text=None, limit=EASE_LIMIT, fine=False):
     vocab = vocabulary(matrix)
     label, vector_out = locations(out, text, limit)
+    label += "-fine" if fine else ""
     path = out / label
     chosen = read(path / "selected.json")
     base = read(out / "baseline-selection.json")
@@ -242,14 +247,16 @@ def report(matrix, out, fit, text=None, limit=EASE_LIMIT):
     log(path, phase="loop-dev", methods=len(ranked), groups=len(rows))
 
 
-def wider_ease(matrix, out, fit, val, limit):
+def wider_ease(matrix, out, fit, val, limit, fine=False):
     vocab = vocabulary(matrix)
     ids, _, support = fit
     if limit <= EASE_LIMIT or limit > len(ids):
         raise ValueError("item limit must lift the standard cap without exceeding the sampled vocabulary")
-    path = out / f"ease-{limit}"
+    base = out / f"ease-{limit}"
+    base.mkdir(exist_ok=True)
+    path = base / "fine-post" if fine else base
     path.mkdir(exist_ok=True)
-    gram = gram_at(out, path, fit, limit)
+    gram = gram_at(out, base, fit, limit)
     ids, support = ids[:limit], support[:limit]
     obs = observations(val, ids)
     curves = {}
@@ -257,8 +264,10 @@ def wider_ease(matrix, out, fit, val, limit):
         cache = path / f"{lam}-validation.json"
         if not cache.exists():
             weights = combined(precision_for(out, gram, lam, limit), None, 0.)
-            curve = exact(val, rank(weights, ids, obs, support, POST, 10), vocab)
-            write_json(cache, {f"ease{limit}/{lam}/{a}": row for a, row in curve.items()})
+            old = read(base / f"{lam}-validation.json") if fine else {}
+            missing = tuple(a for a in (FINE_POST if fine else POST) if f"ease{limit}/{lam}/{a}" not in old)
+            curve = exact(val, rank(weights, ids, obs, support, missing, 10), vocab)
+            write_json(cache, old | {f"ease{limit}/{lam}/{a}": row for a, row in curve.items()})
             log(path, ridge=lam, validation_groups=len(val))
         curves.update(read(cache))
     selection = select(curves, list(curves))
@@ -274,7 +283,8 @@ def wider_ease(matrix, out, fit, val, limit):
         weights = combined(precision_for(out, gram, lam, limit), None, 0.)
         cols[name] = rank(weights, ids, obs, support, (a,))[a]
     result = checked_loop(matrix, rows, cols, vocab)
-    write_json(out / f"ease-{limit}-loop-dev.json", {
+    suffix = "-fine" if fine else ""
+    write_json(out / f"ease-{limit}{suffix}-loop-dev.json", {
         "selected": selection, "metrics": result, "candidate_oracle": reach(rows, ids, vocab),
         "validation": curves,
     })
@@ -295,18 +305,21 @@ def main():
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--description-json", type=Path)
     p.add_argument("--items", type=int)
+    p.add_argument("--fine-post", action="store_true", help="exploratory denser popularity grid around zero")
     a = p.parse_args()
     torch.set_num_threads(a.threads)
     matrix, out, fit, val = prepare(a.source, a.out, a.matrix_root, a.cap)
     limit = a.items or (8192 if a.step == "wider-ease" else EASE_LIMIT)
+    if a.fine_post and limit == EASE_LIMIT:
+        p.error("the fine popularity probe applies to widened EASE and its paired controls")
     if a.step == "embed":
         session(out, matrix, fit, a.device, a.description_json, limit)
     elif a.step == "fit":
-        curve(matrix, out, fit, val, a.device, a.description_json, limit)
+        curve(matrix, out, fit, val, a.device, a.description_json, limit, a.fine_post)
     elif a.step == "report":
-        report(matrix, out, fit, a.description_json, limit)
+        report(matrix, out, fit, a.description_json, limit, a.fine_post)
     else:
-        wider_ease(matrix, out, fit, val, limit)
+        wider_ease(matrix, out, fit, val, limit, a.fine_post)
 
 
 if __name__ == "__main__":
