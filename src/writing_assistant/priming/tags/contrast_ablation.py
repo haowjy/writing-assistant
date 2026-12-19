@@ -109,7 +109,7 @@ def fit(root, out, matrix, val, anchor, variant, continuation=None):
     data = works.restrict(n)
     vocab = vocabulary(matrix)
     arm = root / variant
-    arm.mkdir(exist_ok=True)
+    arm.mkdir(parents=True, exist_ok=True)
     hist = arm / "validation.json"
     with (arm / "fit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
