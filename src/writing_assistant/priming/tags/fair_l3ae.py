@@ -7,11 +7,11 @@ import numpy as np
 
 from .baseline import top_indices
 from .fair_data import prepare
-from .fair_review import POST, TARGETS, checked_loop, exact, own_examples, reach
+from .fair_review import POST, TARGETS, checked_loop, cohorts, exact, own_examples, reach, select
 from .jepa import SOURCES, _pin
 from .jepa_bands import _mask_metadata
 from .matrix import file_stamp, log, write_json
-from .review_baselines import Counts, EASE_LIMIT
+from .review_baselines import Counts, EASE_LIMIT, LAMBDAS
 from .review_examples import read
 from .review_protocol import vocabulary
 from .review_round3 import atomic_numpy, name_vectors
@@ -27,7 +27,7 @@ def semantic_factors(names, reg):
     basis = np.linalg.solve(system, names.T)
     diagonal = np.einsum("ij,ji->i", names, basis)
     denom = 1 - diagonal
-    return basis / denom, diagonal / denom
+    return basis / denom
 
 
 def collab_precision(gram, total):
@@ -36,24 +36,67 @@ def collab_precision(gram, total):
     return np.linalg.inv(a)
 
 
-def l3ae_delta(precision, p_names, basis, semantic_diag):
-    # Eq. 12 is affine in lambda_KD for a fixed lambda_X + lambda_KD.
-    effect = p_names @ basis - precision * semantic_diag
-    return effect - precision * (effect.diagonal() / precision.diagonal())
+def l3ae_delta(precision, p_names, basis):
+    # The diagonal of F @ basis cancels against Eq. 12's diagonal constraint.
+    effect = p_names @ basis
+    correction = effect.diagonal() / precision.diagonal()
+    for start in range(0, len(precision), 2048):
+        block = slice(start, start + 2048)
+        effect[block] -= precision[block] * correction
+    return effect
 
 
 def combined(precision, delta, weight):
-    result = weight * delta - precision / precision.diagonal()
+    result = np.divide(precision, -precision.diagonal())
+    if weight:
+        for start in range(0, len(precision), 2048):
+            block = slice(start, start + 2048)
+            result[block] += weight * delta[block]
     np.fill_diagonal(result, 0)
     return result
 
 
-def session(out, matrix, fit, device):
-    ids = fit[0][:EASE_LIMIT]
+def locations(out, text, limit):
+    label = "l3ae" if text is None else "l3ae-description"
+    if limit != EASE_LIMIT:
+        label += f"-{limit}"
+    return label, out / f"{label}-vectors"
+
+
+def session(out, matrix, fit, device, text=None, limit=EASE_LIMIT):
+    ids = fit[0][:limit]
     labels = vocabulary(matrix)
-    vectors = name_vectors([labels[t]["term"] for t in ids], out / "l3ae-vectors", device)
+    details = read(text)["descriptions"] if text is not None else {}
+    terms = [f"{labels[t]['term']}: {details[t]}" if t in details else labels[t]["term"] for t in ids]
+    _, vector_out = locations(out, text, limit)
+    vectors = name_vectors(terms, vector_out, device)
     names = vectors[1:].numpy().astype(np.float64)
     return names / np.linalg.norm(names, axis=1, keepdims=True)
+
+
+def precision_for(out, gram, total, limit):
+    if limit == EASE_LIMIT:
+        return collab_precision(gram, total)
+    path = out / f"ease-{limit}" / f"precision-{total}.npy"
+    if not path.exists():
+        atomic_numpy(path, collab_precision(gram, total))
+    return np.load(path, mmap_mode="r")
+
+
+def baseline_at(out, limit):
+    raw = read(out / "baseline-selection.json")
+    if limit == EASE_LIMIT:
+        return {m: int(name.split(":")[1]) for m, name in raw["ease"].items()}
+    chosen = read(out / f"ease-{limit}/unscaled-selected.json")
+    return {m: int(name.split("/")[1]) for m, name in chosen.items()}
+
+
+def gram_at(out, path, fit, limit):
+    cached = out / ("l3ae" if limit == EASE_LIMIT else f"ease-{limit}") / "gram.npy"
+    target = cached if cached.exists() else path / "gram.npy"
+    if not target.exists():
+        atomic_numpy(target, Counts(*fit).ease_gram(limit))
+    return np.load(target, mmap_mode="r")
 
 
 def rank(weights, ids, obs, support, exponents, k=20):
@@ -72,42 +115,43 @@ def observations(rows, ids):
     return [[index[t] for t in row["visible"] if t in index] for row in rows]
 
 
-def curve(matrix, out, fit, val, device):
+def curve(matrix, out, fit, val, device, text=None, limit=EASE_LIMIT):
     v = vocabulary(matrix)
     ids, _, support = fit
-    n = min(EASE_LIMIT, len(ids))
+    n = min(limit, len(ids))
     ids, support = ids[:n], support[:n]
-    path = out / "l3ae"
+    label, vector_out = locations(out, text, limit)
+    path = out / label
     path.mkdir(exist_ok=True)
-    base = read(out / "baseline-selection.json")
-    names = session(out, matrix, fit, device)
-    totals = sorted({int(x.split(":")[1]) for x in base["ease"].values()})
+    base = baseline_at(out, limit)
+    names = session(out, matrix, fit, device, text, limit)
+    totals = sorted(set(base.values()))
     _pin(path / "recipe.json", {"total_regularization": totals, "semantic_regularization": list(TEXT_REG),
                                 "distillation_fractions": list(FRACTIONS), "post": list(POST),
-                                "names": file_stamp(out / "l3ae-vectors/vectors.npy")["sha256"],
+                                "names": file_stamp(vector_out / "vectors.npy")["sha256"],
                                 "candidate_count": n, "validator": file_stamp(out / "validation.json.gz")["sha256"]})
-    gp = path / "gram.npy"
-    if not gp.exists():
-        atomic_numpy(gp, Counts(*fit).ease_gram())
-    gram = np.load(gp)
+    gram = gram_at(out, path, fit, limit)
     obs = observations(val, ids)
     scores, control_scores = {}, {}
     for total in totals:
         prec = None
-        paired = path / f"{total}-paired-ease.json"
+        paired = (out / "l3ae" / f"{total}-paired-ease.json" if limit == EASE_LIMIT else
+                  out / f"ease-{limit}" / f"{total}-validation.json")
         if not paired.exists():
-            prec = collab_precision(gram, total)
-            w = combined(prec, np.zeros_like(prec), 0.)
+            paired = path / f"{total}-paired-ease.json"
+        if not paired.exists():
+            prec = precision_for(out, gram, total, limit)
+            w = combined(prec, None, 0.)
             matches = exact(val, rank(w, ids, obs, support, POST, 10), v)
             write_json(paired, {f"paired-ease/{total}/{a}": score for a, score in matches.items()})
-        control_scores.update(read(paired))
+        control_scores.update({"paired-ease/" + key.split("/", 1)[1]: value for key, value in read(paired).items()})
         for reg in TEXT_REG:
             key = path / f"{total}-{reg}.json"
             if not key.exists():
                 if prec is None:
-                    prec = collab_precision(gram, total)
-                factor, di = semantic_factors(names, reg)
-                effect = l3ae_delta(prec, prec @ names, factor, di)
+                    prec = precision_for(out, gram, total, limit)
+                factor = semantic_factors(names, reg)
+                effect = l3ae_delta(prec, prec @ names, factor)
                 records = {}
                 for frac in FRACTIONS:
                     w = combined(prec, effect, total * frac)
@@ -121,7 +165,7 @@ def curve(matrix, out, fit, val, device):
     # Follow the paper's constraint: tune pure EASE's strength first, then keep
     # that total unchanged when selecting the semantic fraction for each target.
     for target in TARGETS:
-        total = base["ease"][target].split(":")[1]
+        total = str(base[target])
         allowed = [name for name in scores if name.split("/")[0] == total]
         selected[target] = max(allowed, key=lambda name: scores[name][target]["recall"] or 0.)
         controls = [name for name in control_scores if name.split("/")[1] == total]
@@ -130,16 +174,44 @@ def curve(matrix, out, fit, val, device):
     write_json(path / "validation-metrics.json", scores | control_scores)
 
 
-def report(matrix, out, fit):
+def paired_intervals(rows, ranked, selected, vocab):
+    band = cohorts(vocab)
+    rng = np.random.default_rng(17)
+    outcomes = {}
+    for target in ("seen", "head", "torso", "tail"):
+        col = selected["l3ae"][target]
+        ref = selected["paired-ease"][target]
+        trials = [{t for t in r["masked"] if (t in band if target == "seen" else band.get(t) == target)}
+                  for r in rows]
+        delta = np.array([len(trial.intersection(a[:10])) - len(trial.intersection(b[:10]))
+                          for trial, a, b in zip(trials, ranked[col], ranked[ref], strict=True)])
+        denom = np.array(list(map(len, trials)))
+        samples = []
+        for _ in range(20):
+            indices = rng.integers(0, len(rows), size=(100, len(rows)))
+            per_draw = denom[indices].sum(axis=1)
+            hits = delta[indices].sum(axis=1)
+            samples.extend((hits[per_draw > 0] / per_draw[per_draw > 0]).tolist())
+        outcomes[target] = {
+            "extra_hits": int(delta.sum()), "targets": int(denom.sum()),
+            "paired_95_recall_change": np.quantile(samples, [.025, .975]).tolist() if samples else None,
+            "resampling_unit": "loop-dev group", "draws": 2000,
+        }
+    return outcomes
+
+
+
+def report(matrix, out, fit, text=None, limit=EASE_LIMIT):
     vocab = vocabulary(matrix)
-    path = out / "l3ae"
+    label, vector_out = locations(out, text, limit)
+    path = out / label
     chosen = read(path / "selected.json")
     base = read(out / "baseline-selection.json")
     ids, _, support = fit
-    n = min(EASE_LIMIT, len(ids))
+    n = min(limit, len(ids))
     ids, support = ids[:n], support[:n]
-    gram = np.load(path / "gram.npy")
-    from_embeddings = np.load(out / "l3ae-vectors/vectors.npy")[1:].astype(np.float64)
+    gram = gram_at(out, path, fit, limit)
+    from_embeddings = np.load(vector_out / "vectors.npy")[1:].astype(np.float64)
     names = from_embeddings / np.linalg.norm(from_embeddings, axis=1, keepdims=True)
     rows = _mask_metadata(matrix)
     obs = observations(rows, ids)
@@ -149,45 +221,91 @@ def report(matrix, out, fit):
         total, reg, frac, a = name.split("/")
         groups[int(total)].append((float(reg), float(frac), float(a), name))
     for total, params in groups.items():
-        precision = collab_precision(gram, total)
+        precision = precision_for(out, gram, total, limit)
         p_names = precision @ names
         for reg, frac, a, name in params:
             factors = semantic_factors(names, reg)
-            w = combined(precision, l3ae_delta(precision, p_names, *factors), total * frac)
+            w = combined(precision, l3ae_delta(precision, p_names, factors), total * frac)
             ranked[name] = rank(w, ids, obs, support, (a,))[a]
         for name in dict.fromkeys(chosen["paired-ease"].values()):
             _, total_ease, exponent = name.split("/")
             if int(total_ease) == total:
                 a = float(exponent)
-                ranked[name] = rank(combined(precision, np.zeros_like(precision), 0.), ids, obs, support, (a,))[a]
+                ranked[name] = rank(combined(precision, None, 0.), ids, obs, support, (a,))[a]
     selected = chosen | {"ease": base["ease"], "bar": base["bar"]}
     result = {"metrics": checked_loop(matrix, rows, ranked, vocab), "selected": selected,
               "candidate_oracle": {"l3ae_and_ease": reach(rows, ids, vocab)},
+              "paired_vs_ease": paired_intervals(rows, ranked, selected, vocab),
               "examples": own_examples(matrix, rows, ranked, selected, vocab)}
-    write_json(out / "l3ae-loop-dev.json", result)
+    write_json(out / f"{label}-loop-dev.json", result)
     log(path, phase="loop-dev", methods=len(ranked), groups=len(rows))
+
+
+def wider_ease(matrix, out, fit, val, limit):
+    vocab = vocabulary(matrix)
+    ids, _, support = fit
+    if limit <= EASE_LIMIT or limit > len(ids):
+        raise ValueError("item limit must lift the standard cap without exceeding the sampled vocabulary")
+    path = out / f"ease-{limit}"
+    path.mkdir(exist_ok=True)
+    gram = gram_at(out, path, fit, limit)
+    ids, support = ids[:limit], support[:limit]
+    obs = observations(val, ids)
+    curves = {}
+    for lam in LAMBDAS:
+        cache = path / f"{lam}-validation.json"
+        if not cache.exists():
+            weights = combined(precision_for(out, gram, lam, limit), None, 0.)
+            curve = exact(val, rank(weights, ids, obs, support, POST, 10), vocab)
+            write_json(cache, {f"ease{limit}/{lam}/{a}": row for a, row in curve.items()})
+            log(path, ridge=lam, validation_groups=len(val))
+        curves.update(read(cache))
+    selection = select(curves, list(curves))
+    _pin(path / "selected.json", selection)
+    unscaled = select(curves, [name for name in curves if name.endswith("/0.0")])
+    _pin(path / "unscaled-selected.json", unscaled)
+    rows = _mask_metadata(matrix)
+    obs = observations(rows, ids)
+    cols = {}
+    for name in dict.fromkeys(selection.values()):
+        _, lam, a = name.split("/")
+        lam, a = int(lam), float(a)
+        weights = combined(precision_for(out, gram, lam, limit), None, 0.)
+        cols[name] = rank(weights, ids, obs, support, (a,))[a]
+    result = checked_loop(matrix, rows, cols, vocab)
+    write_json(out / f"ease-{limit}-loop-dev.json", {
+        "selected": selection, "metrics": result, "candidate_oracle": reach(rows, ids, vocab),
+        "validation": curves,
+    })
+    log(path, phase="loop-dev", methods=len(cols), groups=len(rows))
+
 
 
 def main():
     import torch
 
     p = ArgumentParser()
-    p.add_argument("step", choices=("embed", "fit", "report"))
+    p.add_argument("step", choices=("embed", "fit", "report", "wider-ease"))
     p.add_argument("source", choices=SOURCES)
     p.add_argument("cap", type=int)
     p.add_argument("--matrix-root", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--description-json", type=Path)
+    p.add_argument("--items", type=int)
     a = p.parse_args()
     torch.set_num_threads(a.threads)
     matrix, out, fit, val = prepare(a.source, a.out, a.matrix_root, a.cap)
+    limit = a.items or (8192 if a.step == "wider-ease" else EASE_LIMIT)
     if a.step == "embed":
-        session(out, matrix, fit, a.device)
+        session(out, matrix, fit, a.device, a.description_json, limit)
     elif a.step == "fit":
-        curve(matrix, out, fit, val, a.device)
+        curve(matrix, out, fit, val, a.device, a.description_json, limit)
+    elif a.step == "report":
+        report(matrix, out, fit, a.description_json, limit)
     else:
-        report(matrix, out, fit)
+        wider_ease(matrix, out, fit, val, limit)
 
 
 if __name__ == "__main__":

@@ -54,8 +54,8 @@ class Counts:
             scores[col] += weighted * (self.idf[o] if bm else 1.)
         return scores
 
-    def ease_gram(self):
-        n = min(EASE_LIMIT, len(self.ids))
+    def ease_gram(self, limit=EASE_LIMIT):
+        n = min(limit, len(self.ids))
         gram = np.empty((n, n), dtype=np.float64)
         for o in range(n):
             col, values = self.edge(o)
@@ -65,9 +65,10 @@ class Counts:
         return gram
 
     def rank(self, rows, names, k=20):
+        rankings = {name: [] for name in names}
         ease, sparse = {}, {}
         gram = None
-        for name in names:
+        for name in rankings:
             method, _, arg = name.partition(":")
             if method == "ease":
                 if gram is None:
@@ -84,7 +85,6 @@ class Counts:
                 power = float(arg) if method in ("knn", "popularity") else 0.
                 sparse[name] = ((beta, method == "bm25"), self.support.astype(float) ** power)
 
-        rankings = {name: [] for name in names}
         for row in rows:
             obs = self.observed(row["visible"])
             base = {}
