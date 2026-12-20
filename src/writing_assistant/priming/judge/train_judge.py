@@ -234,18 +234,40 @@ class VerdictPairwiseTrainer(Trainer):
     ) -> torch.Tensor | tuple[torch.Tensor, Any]:
         verdict_pos = inputs["verdict_pos"]
         verdict_label = inputs["verdict_label"]
-        outputs = model(
-            input_ids=inputs["input_ids"],
-            attention_mask=inputs["attention_mask"],
-        )
-        loss = compute_verdict_loss(
-            outputs.logits,
-            verdict_pos,
-            verdict_label,
-            token_id_a=self.token_id_a,
-            token_id_b=self.token_id_b,
-            loss_mode=self.loss_mode,
-        )
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        if hasattr(base, "model") and hasattr(base, "lm_head"):
+            hidden = base.model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                use_cache=False,
+            ).last_hidden_state
+            batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
+            last_hidden = hidden[batch_idx, verdict_pos.to(hidden.device), :]
+            verdict_logits = base.lm_head(last_hidden).float()
+            # Wrap into (B, 1, V) so compute_verdict_loss works identically.
+            zero_pos = torch.zeros_like(verdict_pos, device=verdict_logits.device)
+            loss = compute_verdict_loss(
+                verdict_logits.unsqueeze(1),
+                zero_pos,
+                verdict_label,
+                token_id_a=self.token_id_a,
+                token_id_b=self.token_id_b,
+                loss_mode=self.loss_mode,
+            )
+            outputs = verdict_logits
+        else:
+            outputs = model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+            )
+            loss = compute_verdict_loss(
+                outputs.logits,
+                verdict_pos,
+                verdict_label,
+                token_id_a=self.token_id_a,
+                token_id_b=self.token_id_b,
+                loss_mode=self.loss_mode,
+            )
         return (loss, outputs) if return_outputs else loss
 
 

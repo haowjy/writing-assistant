@@ -421,9 +421,19 @@ def score_pairs_with_loaded_model(
                         attention_mask[i, :n] = 1
                         verdict_pos[i] = n - 1
 
-                    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
                     batch_idx = torch.arange(bsz, device=device)
-                    verdict_logits = outputs.logits[batch_idx, verdict_pos, :].float()
+                    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+                    if hasattr(base, "model") and hasattr(base, "lm_head"):
+                        hidden = base.model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            use_cache=False,
+                        ).last_hidden_state
+                        last_hidden = hidden[batch_idx, verdict_pos, :]
+                        verdict_logits = base.lm_head(last_hidden).float()
+                    else:
+                        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                        verdict_logits = outputs.logits[batch_idx, verdict_pos, :].float()
                     log_probs = F.log_softmax(verdict_logits, dim=-1)
                     la_batch = log_probs[:, id_a].cpu().tolist()
                     lb_batch = log_probs[:, id_b].cpu().tolist()

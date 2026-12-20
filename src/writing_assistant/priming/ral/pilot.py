@@ -880,8 +880,13 @@ def _judge_ab_logits(
         max_length=max_seq_len,
     ).to(model.device)
     with torch.inference_mode():
-        out = model(**enc)
-        last_logits = out.logits[0, -1, :]
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        if hasattr(base, "model") and hasattr(base, "lm_head"):
+            hidden = base.model(**enc, use_cache=False).last_hidden_state
+            last_logits = base.lm_head(hidden[0, -1, :]).float()
+        else:
+            out = model(**enc)
+            last_logits = out.logits[0, -1, :]
         return float(last_logits[id_a].item()), float(last_logits[id_b].item())
 
 
@@ -1137,8 +1142,13 @@ def _phase_bc_score_and_update_judge(
                     truncation=True,
                     max_length=cfg.judge_max_seq_len,
                 ).to(model.device)
-                out = model(**enc)
-                verdict_logits = out.logits[:, -1, :].index_select(-1, ab_idx)
+                base = model.get_base_model() if hasattr(model, "get_base_model") else model
+                if hasattr(base, "model") and hasattr(base, "lm_head"):
+                    hidden = base.model(**enc, use_cache=False).last_hidden_state
+                    verdict_logits = base.lm_head(hidden[:, -1, :]).float().index_select(-1, ab_idx)
+                else:
+                    out = model(**enc)
+                    verdict_logits = out.logits[:, -1, :].index_select(-1, ab_idx)
                 target = torch.tensor([label], dtype=torch.long, device=model.device)
                 loss = F.cross_entropy(verdict_logits, target)
                 (loss / accum).backward()
