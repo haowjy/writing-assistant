@@ -629,6 +629,11 @@ class HumanReferencePool:
                 if row.get("is_human") is False:
                     continue
                 text = row["text"]
+            elif "chosen" in row and isinstance(row["chosen"], str):
+                bucket = str(row.get("bucket", ""))
+                if bucket not in ("prose_narration", "prose_dialogue"):
+                    continue
+                text = row["chosen"]
             elif "text_a" in row and "text_b" in row and "winner" in row:
                 # Extract winning side from pairwise training data (human side in human-vs-AI buckets).
                 bucket = str(row.get("bucket", ""))
