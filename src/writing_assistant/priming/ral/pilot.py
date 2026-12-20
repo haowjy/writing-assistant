@@ -1081,13 +1081,13 @@ def _phase_bc_score_and_update_judge(
                     r.reward = (1.0 - w) * r.p_win_human + w * r.p_win_group
 
         # ---- Phase C: Swap to `learner` adapter, evaluate current-batch gate accuracy ----
+        model.load_adapter(str(learner_lora_dir), adapter_name="learner", is_trainable=True)
+        model.set_adapter("learner")
         if hasattr(model, "delete_adapter"):
             try:
                 model.delete_adapter("ema")
             except Exception:
                 pass
-        model.load_adapter(str(learner_lora_dir), adapter_name="learner", is_trainable=True)
-        model.set_adapter("learner")
         model.eval()
 
         correct = 0
