@@ -1081,6 +1081,11 @@ def _phase_bc_score_and_update_judge(
                     r.reward = (1.0 - w) * r.p_win_human + w * r.p_win_group
 
         # ---- Phase C: Swap to `learner` adapter, evaluate current-batch gate accuracy ----
+        if hasattr(model, "delete_adapter"):
+            try:
+                model.delete_adapter("ema")
+            except Exception:
+                pass
         model.load_adapter(str(learner_lora_dir), adapter_name="learner", is_trainable=True)
         model.set_adapter("learner")
         model.eval()
@@ -1123,6 +1128,10 @@ def _phase_bc_score_and_update_judge(
                 train_examples.append((it.prompt, it.prose, it.human_ref, 1))
             rng.shuffle(train_examples)
 
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
             model.train()
             for name, param in model.named_parameters():
                 param.requires_grad = ("lora_" in name) and ("learner" in name)
@@ -1222,17 +1231,30 @@ def _phase_bc_score_and_update_judge(
 
 
 def _completion_token_logprobs(model: Any, prompt_ids: list[int], comp_ids: list[int]) -> Any:
-    """Return 1D tensor of log-probabilities for each token in `comp_ids`."""
+    """Return 1D tensor of log-probabilities for each token in `comp_ids` (chunked lm_head)."""
     import torch
     import torch.nn.functional as F
 
     full_ids = torch.tensor([prompt_ids + comp_ids], dtype=torch.long, device=model.device)
-    logits = model(input_ids=full_ids).logits[0]  # (seq_len, vocab)
     start = len(prompt_ids) - 1
     end = start + len(comp_ids)
+    targets = torch.tensor(comp_ids, dtype=torch.long, device=model.device)
+
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if hasattr(base, "model") and hasattr(base, "lm_head"):
+        hidden = base.model(input_ids=full_ids, use_cache=False).last_hidden_state[0, start:end, :]
+        chunks = []
+        chunk_sz = 128
+        for i in range(0, hidden.shape[0], chunk_sz):
+            h_c = hidden[i : i + chunk_sz]
+            t_c = targets[i : i + chunk_sz]
+            logits_c = base.lm_head(h_c).float()
+            chunks.append(-F.cross_entropy(logits_c, t_c, reduction="none"))
+        return torch.cat(chunks, dim=0)
+
+    logits = model(input_ids=full_ids).logits[0]  # (seq_len, vocab)
     step_logits = logits[start:end, :]
     log_probs = F.log_softmax(step_logits.float(), dim=-1)
-    targets = torch.tensor(comp_ids, dtype=torch.long, device=model.device)
     return log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
 
 
@@ -1283,6 +1305,10 @@ def _phase_d_writer_dr_grpo_update(
                 logp_old = _completion_token_logprobs(model, r.prompt_token_ids, comp_ids).detach()
 
             # Policy forward with grad
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
             model.train()
             logp_pi = _completion_token_logprobs(model, r.prompt_token_ids, comp_ids)
             ratio = torch.exp(logp_pi - logp_old)

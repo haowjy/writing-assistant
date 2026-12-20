@@ -19,6 +19,8 @@ Examples:
 
 from __future__ import annotations
 
+import unsloth  # noqa: F401  # must precede transformers/peft for VRAM optimizations
+
 import argparse
 import signal
 import sys
