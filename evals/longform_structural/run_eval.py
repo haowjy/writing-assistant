@@ -63,7 +63,7 @@ def load_story_jsonl(
                     if row.get(cand):
                         raw_text = row[cand]
                         break
-            if raw_text is None:
+            if not isinstance(raw_text, str) or not raw_text.strip():
                 raise ValueError(
                     f"No story text found in {p}:{idx}; checked {text_field or _STORY_TEXT_CANDIDATES}"
                 )
@@ -82,7 +82,7 @@ def load_story_jsonl(
                 sid = f"{sid}__dup{seen_ids[sid]}"
             else:
                 seen_ids[sid] = 0
-            out.append({"story_id": sid, "text": str(raw_text)})
+            out.append({"story_id": sid, "text": raw_text})
     return out
 
 
@@ -243,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="local-annotator",
         help="Model name sent to the OpenAI-compatible annotator endpoint",
     )
-    parser.add_argument("--api-key", default=None, help="Optional API key (defaults to env or EMPTY)")
+    parser.add_argument("--api-key", default=None, help="Optional API key (defaults to ANNOTATOR_API_KEY or EMPTY)")
     parser.add_argument(
         "--mock",
         action="store_true",

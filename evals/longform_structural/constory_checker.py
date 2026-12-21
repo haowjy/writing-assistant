@@ -111,33 +111,10 @@ def _split_chatml_prompt(template_text: str) -> tuple[str, str]:
     )
 
 
-def _normalize_ws(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip().lower()
-
-
 def _locate_quote(story_text: str, quote: str) -> tuple[bool, float | None]:
-    """Check whether `quote` appears in `story_text` and return (verified, relative_pos)."""
     q = quote.strip()
-    if not q or not story_text:
-        return False, None
-
-    idx = story_text.find(q)
-    if idx != -1:
-        return True, idx / max(1, len(story_text))
-
-    idx_ci = story_text.lower().find(q.lower())
-    if idx_ci != -1:
-        return True, idx_ci / max(1, len(story_text))
-
-    # Whitespace-normalized fallback
-    norm_story = _normalize_ws(story_text)
-    norm_q = _normalize_ws(q)
-    if norm_q and len(norm_q) >= 8:
-        idx_norm = norm_story.find(norm_q)
-        if idx_norm != -1:
-            return True, idx_norm / max(1, len(norm_story))
-
-    return False, None
+    idx = story_text.find(q) if q else -1
+    return (True, idx / len(story_text)) if idx >= 0 else (False, None)
 
 
 def _positional_third(rel_pos: float | None) -> str:
@@ -166,21 +143,20 @@ def _normalize_category_payload(
     """Normalize LLM response into canonical subtype keys with verified span metadata."""
     # Map raw keys (normalized + aliased) -> canonical subtype
     canonical_set = set(sub_criteria)
-    grouped: dict[str, list[dict[str, Any]]] = {sc: [] for sc in sub_criteria}
+    grouped: dict[str, list[dict[str, Any]]] = {}
 
     for raw_k, raw_v in raw_payload.items():
         norm_k = re.sub(r"[^a-z0-9]+", "_", str(raw_k).strip().lower()).strip("_")
         mapped_k = SUBTYPE_ALIASES.get(norm_k, norm_k)
         if mapped_k not in canonical_set:
             continue
-        if not isinstance(raw_v, list):
-            continue
+        if not isinstance(raw_v, list) or mapped_k in grouped:
+            raise ValueError(f"Invalid or duplicate ConStory subtype: {raw_k}")
+        grouped[mapped_k] = []
         for entry in raw_v:
-            if not isinstance(entry, dict):
-                continue
-            quote = _as_clean_str(entry.get("exact_quote"))
-            if not quote:
-                continue
+            quote = entry.get("exact_quote") if isinstance(entry, dict) else None
+            if not isinstance(quote, str) or not quote.strip():
+                raise ValueError(f"Missing exact_quote in {raw_k}")
             verified, rel_pos = _locate_quote(story_text, quote)
             clean_item = {field: _as_clean_str(entry.get(field)) for field in _REQUIRED_SPAN_FIELDS}
             clean_item["quote_verified"] = verified
@@ -188,6 +164,9 @@ def _normalize_category_payload(
             clean_item["positional_third"] = _positional_third(rel_pos)
             grouped[mapped_k].append(clean_item)
 
+    missing = canonical_set - grouped.keys()
+    if missing:
+        raise ValueError(f"Missing ConStory subtypes: {sorted(missing)}")
     return grouped
 
 

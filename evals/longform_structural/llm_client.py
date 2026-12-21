@@ -121,7 +121,7 @@ class OpenAICompatClient:
         self.api_key = (
             api_key
             or os.environ.get("ANNOTATOR_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
+            or (os.environ.get("OPENAI_API_KEY") if self.base_url == "https://api.openai.com/v1" else None)
             or "EMPTY"
         )
         self.temperature = temperature
@@ -163,7 +163,10 @@ class OpenAICompatClient:
                         resp = client.post(url, json=fallback_payload, headers=headers)
                     resp.raise_for_status()
                     data = resp.json()
-                content = data["choices"][0]["message"].get("content") or ""
+                choice = data["choices"][0]
+                if choice.get("finish_reason") not in (None, "stop"):
+                    raise ValueError(f"Incomplete annotation: {choice['finish_reason']}")
+                content = choice["message"].get("content") or ""
                 return extract_json_object(content)
             except Exception as exc:
                 last_err = exc

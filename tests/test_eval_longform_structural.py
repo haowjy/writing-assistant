@@ -359,3 +359,14 @@ def test_resume_requires_matching_text_and_annotator(tmp_path, scorer):
         assert client.call_count > 0
         assert state["annotator_model"] == model
         assert state["word_count"] == len(text.split())
+
+
+@pytest.mark.parametrize("scorer", [StoryScopeScorer, ConStoryChecker])
+def test_empty_annotation_never_completes_a_checkpoint(tmp_path, scorer):
+    class Empty(MockAnnotatorClient):
+        def complete_json(self, *args, **kwargs):
+            return {}
+
+    with pytest.raises(ValueError):
+        scorer(Empty()).score_story("s", "Some prose", checkpoint_dir=tmp_path)
+    assert not list(tmp_path.rglob("*.json"))

@@ -413,7 +413,7 @@ Focus area: {dimension.description}
 # FEATURES TO EXTRACT
 
 Response format rules:
-- For "binary" features: respond with exactly "yes" or "no"
+- For "binary" features: respond with exactly ONE value from the list
 - For "categorical" features: respond with exactly ONE value from the list
 - For "ordinal" features: respond with exactly ONE value from the list
 - For "multi_select" features: respond with a JSON array of ALL applicable values
@@ -608,7 +608,19 @@ class StoryScopeScorer:
                     ],
                 },
             )
-            norm_dim = normalize_extracted_features(raw_dim, self.taxonomy)
+            requested = {f.id: raw_dim.get(f.id) for f in dim.features}
+            norm_dim = normalize_extracted_features(requested, self.taxonomy)
+            for f in dim.features:
+                raw = requested[f.id]
+                value = norm_dim[f.id]
+                if raw is not None and value == "n/a":
+                    continue
+                if f.type == "multi_select":
+                    valid = raw == [] or bool(value)
+                else:
+                    valid = value in f.values
+                if raw is None or not valid:
+                    raise ValueError(f"{story_id}: missing or invalid {f.id}: {raw!r}")
             features.update(norm_dim)
             done_dims.add(dim.key)
 
