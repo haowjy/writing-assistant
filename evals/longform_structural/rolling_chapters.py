@@ -1078,6 +1078,8 @@ def _compute_luar_trajectory(
         raise ValueError(
             f"LUAR embeddings must have shape ({len(texts)}, D), got {emb.shape}"
         )
+    if not np.isfinite(emb).all() or not np.all(np.linalg.norm(emb, axis=1) > 0):
+        raise ValueError("LUAR requires finite, nonzero chapter vectors")
     normed = _l2_normalize_rows(emb)
     sim = np.clip(normed @ normed.T, -1.0, 1.0).astype(np.float64)
     np.fill_diagonal(sim, 1.0)
@@ -2285,7 +2287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.luar_embeddings and len(bibles) != 1:
         raise ValueError("--luar-embeddings requires running a single bible (pass --bible-ids <id>)")
-    luar_mat = load_embeddings(args.luar_embeddings) if args.luar_embeddings else None
+    luar_mat = load_embeddings(args.luar_embeddings, n_expected=args.num_chapters) if args.luar_embeddings else None
 
     def word_target(seed: SeedBible) -> tuple[int, int]:
         lo, hi = seed.target_words_per_chapter

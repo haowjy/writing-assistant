@@ -603,3 +603,22 @@ def test_extension_matches_uninterrupted_run(tmp_path):
     writer.max_tokens = 1024
     harness.run_bible(seed, num_chapters=2, checkpoint_dir=tmp_path)
     assert writer.call_count == 6
+
+
+def test_luar_npz_and_invalid_vectors(tmp_path):
+    from evals.longform_structural.rolling_chapters import _compute_luar_trajectory
+
+    path = tmp_path / "vectors.npz"
+    np.savez(path, embeddings=np.eye(1))
+    args = ["--mock", "--mock-words-per-chapter", "100", "--skip-constory",
+            "--bible-ids", "rc_01_cedar_estate", "--luar-embeddings", str(path),
+            "--out-dir", str(tmp_path)]
+    with pytest.raises(ValueError, match="row count"):
+        rolling_main(args)
+    assert not (tmp_path / "checkpoints").exists()
+    rolling_main(args + ["--num-chapters", "1"])
+    drift = json.loads((tmp_path / "report.json").read_text())["bibles"][0]["chapter_drift"]
+    assert drift["luar"]["cosine_to_ch1"] == [1.0]
+    for vec in (np.zeros((1, 0)), [[0]], [[np.nan]]):
+        with pytest.raises(ValueError):
+            _compute_luar_trajectory(["text"], luar_embeddings=vec)
