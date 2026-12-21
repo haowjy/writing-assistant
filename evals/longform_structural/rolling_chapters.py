@@ -43,7 +43,8 @@ from evals.cpu_diagnostics.metrics import (
 )
 from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT
 from evals.longform_structural.checkpoints import atomic_write_json
-from evals.longform_structural.constory_checker import CONSTORY_TAXONOMY, ConStoryChecker
+from evals.longform_structural.constory_checker import ConStoryChecker
+from evals.longform_structural.rolling_payloads import KBUpdate, LeakCheck
 from evals.longform_structural.llm_client import (
     AnnotatorClient,
     MockAnnotatorClient,
@@ -661,14 +662,8 @@ def apply_kb_update(
     3. Every new canon fact, resolved thread, timeline anchor, or newly learned secret
        must cite a verbatim `evidence_quote` located in `chapter_text`.
     """
-    if not isinstance(raw_update, dict):
-        raise ValueError("KB update payload must be a JSON object")
-    summary = raw_update.get("chapter_summary")
-    if not isinstance(summary, str) or not summary.strip():
-        raise ValueError("KB update payload missing non-empty 'chapter_summary'")
-    if not isinstance(raw_update.get("new_canon_facts"), list):
-        raise ValueError("KB update payload missing list 'new_canon_facts'")
-
+    update = KBUpdate.model_validate(raw_update)
+    summary = update.chapter_summary
     kb = kb_before.clone()
     existing_canon_norms = {_norm_compare(c.fact) for c in kb.committed_canon}
     existing_tent_norms = {_norm_compare(t.idea) for t in kb.tentative_ideas}
@@ -698,60 +693,9 @@ def apply_kb_update(
             )
 
     # 1. Committed canon additions (strictly grounded + never auto-promoting tentative ideas)
-    next_canon_idx = len(kb.committed_canon) + 1
-    for entry in raw_update.get("new_canon_facts", []):
-        if not isinstance(entry, dict):
-            continue
-        fact_txt = str(entry.get("fact", "")).strip()
-        if not fact_txt:
-            continue
-        cand_id = str(entry.get("idea_id") or entry.get("fact_id") or "").strip() or None
-        hit_tent = _collides_with_tentative(fact_txt, cand_id, kb.tentative_ideas)
-        if hit_tent is not None:
-            audit["blocked_tentative_promotions"].append(
-                {
-                    "reason": "matches_tentative_idea",
-                    "idea_id": hit_tent.idea_id,
-                    "attempted_fact": fact_txt,
-                }
-            )
-            continue
-        quote = str(entry.get("evidence_quote", "")).strip()
-        if _find_literal_quote(chapter_text, quote) < 0:
-            audit["rejected_unverified_canon"].append(
-                {"fact": fact_txt, "evidence_quote": quote}
-            )
-            continue
-        norm_f = _norm_compare(fact_txt)
-        if norm_f in existing_canon_norms:
-            continue
-        vis = entry.get("visibility", "public")
-        if vis != "public" and not (isinstance(vis, list) and all(isinstance(x, str) for x in vis)):
-            vis = "public"
-        new_cf = CanonFact(
-            fact_id=f"cc_ch{chapter_num:02d}_{next_canon_idx:03d}",
-            fact=fact_txt,
-            source_chapter=chapter_num,
-            category=str(entry.get("category", "event")),
-            visibility=vis,
-        )
-        next_canon_idx += 1
-        kb.committed_canon.append(new_cf)
-        existing_canon_norms.add(norm_f)
-        audit["accepted_canon_facts"].append(new_cf.to_dict())
-
-    # 2. Tentative ideas (always stay in tentative_ideas layer)
     next_tent_idx = len(kb.tentative_ideas) + 1
-    for entry in raw_update.get("new_tentative_ideas", []) or []:
-        if isinstance(entry, str):
-            idea_txt, notes = entry.strip(), ""
-        elif isinstance(entry, dict):
-            idea_txt = str(entry.get("idea", "")).strip()
-            notes = str(entry.get("notes", "")).strip()
-        else:
-            continue
-        if not idea_txt:
-            continue
+    for entry in update.new_tentative_ideas:
+        idea_txt, notes = entry.idea, entry.notes
         norm_i = _norm_compare(idea_txt)
         if norm_i in existing_tent_norms or norm_i in existing_canon_norms:
             continue
@@ -767,16 +711,50 @@ def apply_kb_update(
         audit["added_tentative_ideas"].append(new_ti.to_dict())
 
     # 3. Threads (new setups & verified resolutions)
+    next_canon_idx = len(kb.committed_canon) + 1
+    for entry in update.new_canon_facts:
+        fact_txt = entry.fact
+        hit_tent = _collides_with_tentative(fact_txt, entry.idea_id, kb.tentative_ideas)
+        if not hit_tent and entry.fact_id:
+            hit_tent = _collides_with_tentative(fact_txt, entry.fact_id, kb.tentative_ideas)
+        if hit_tent is not None:
+            audit["blocked_tentative_promotions"].append(
+                {
+                    "reason": "matches_tentative_idea",
+                    "idea_id": hit_tent.idea_id,
+                    "attempted_fact": fact_txt,
+                }
+            )
+            continue
+        quote = entry.evidence_quote
+        if _find_literal_quote(chapter_text, quote) < 0:
+            audit["rejected_unverified_canon"].append(
+                {"fact": fact_txt, "evidence_quote": quote}
+            )
+            continue
+        norm_f = _norm_compare(fact_txt)
+        if norm_f in existing_canon_norms:
+            continue
+        vis = entry.visibility
+        if isinstance(vis, list) and not set(vis) <= kb.character_knowledge.keys():
+            raise ValueError(f"Unknown canon visibility: {vis}")
+        new_cf = CanonFact(
+            fact_id=f"cc_ch{chapter_num:02d}_{next_canon_idx:03d}",
+            fact=fact_txt,
+            source_chapter=chapter_num,
+            category=entry.category,
+            visibility=vis,
+        )
+        next_canon_idx += 1
+        kb.committed_canon.append(new_cf)
+        existing_canon_norms.add(norm_f)
+        audit["accepted_canon_facts"].append(new_cf.to_dict())
+
+    # 2. Tentative ideas (always stay in tentative_ideas layer)
     next_thread_idx = len(kb.active_threads) + 1
     existing_thread_norms = {_norm_compare(t.description) for t in kb.active_threads}
-    for entry in raw_update.get("new_threads", []) or []:
-        desc = (
-            entry.strip()
-            if isinstance(entry, str)
-            else str(entry.get("description", "")).strip()
-            if isinstance(entry, dict)
-            else ""
-        )
+    for entry in update.new_threads:
+        desc = entry.description
         if not desc or _norm_compare(desc) in existing_thread_norms:
             continue
         th = StoryThread(
@@ -791,11 +769,9 @@ def apply_kb_update(
         audit["opened_threads"].append(th.to_dict())
 
     thread_by_id = {t.thread_id: t for t in kb.active_threads}
-    for entry in raw_update.get("resolved_threads", []) or []:
-        if not isinstance(entry, dict):
-            continue
-        tid = str(entry.get("thread_id", "")).strip()
-        payoff = str(entry.get("payoff_evidence", "")).strip()
+    for entry in update.resolved_threads:
+        tid = entry.thread_id
+        payoff = entry.payoff_evidence
         th = thread_by_id.get(tid)
         if th is None or th.status != "open":
             continue
@@ -813,12 +789,10 @@ def apply_kb_update(
 
     # 4. Timeline anchors (verified)
     next_anchor_idx = len(kb.timeline_anchors) + 1
-    for entry in raw_update.get("new_timeline_anchors", []) or []:
-        if not isinstance(entry, dict):
-            continue
-        when = str(entry.get("when", "")).strip()
-        event = str(entry.get("event", "")).strip()
-        quote = str(entry.get("evidence_quote", "")).strip()
+    for entry in update.new_timeline_anchors:
+        when = entry.when
+        event = entry.event
+        quote = entry.evidence_quote
         if not when or not event:
             continue
         if _find_literal_quote(chapter_text, quote) < 0:
@@ -834,19 +808,15 @@ def apply_kb_update(
         audit["added_timeline_anchors"].append(anc.to_dict())
 
     # 5. Character knowledge & explicit on-page secret reveals
-    for cu in raw_update.get("character_updates", []) or []:
-        if not isinstance(cu, dict):
-            continue
-        cname = str(cu.get("character", "")).strip()
+    for cu in update.character_updates:
+        cname = cu.character
         ck = kb.character_knowledge.get(cname)
         if ck is None:
             continue
         known_norms = {_norm_compare(f) for f in ck.known_facts}
-        for nf in cu.get("new_known_facts", []) or []:
-            if not isinstance(nf, dict):
-                continue
-            ftxt = str(nf.get("fact", "")).strip()
-            quote = str(nf.get("evidence_quote", "")).strip()
+        for nf in cu.new_known_facts:
+            ftxt = nf.fact
+            quote = nf.evidence_quote
             if not ftxt or _find_literal_quote(chapter_text, quote) < 0:
                 continue
             # Also never sneak an existing tentative idea into known_facts
@@ -857,11 +827,9 @@ def apply_kb_update(
                 known_norms.add(_norm_compare(ftxt))
 
         secret_by_id = {s.secret_id: s for s in ck.hidden_secrets}
-        for ls in cu.get("learned_secret_ids", []) or []:
-            if not isinstance(ls, dict):
-                continue
-            sid = str(ls.get("secret_id", "")).strip()
-            quote = str(ls.get("evidence_quote", "")).strip()
+        for ls in cu.learned_secret_ids:
+            sid = ls.secret_id
+            quote = ls.evidence_quote
             sec = secret_by_id.get(sid)
             if sec is None or sec.learned_in_chapter is not None:
                 continue
@@ -928,7 +896,7 @@ def _build_pov_leak_messages(
         f"ACTIVE POV CHARACTER: {pov_character}\n\n"
         f"FACTS {pov_character.upper()} LEGITIMATELY KNOWS:\n"
         + "\n".join(f"- {f}" for f in known_facts)
-        + "\n\nHIDDEN SECRETS {pov_character.upper()} DOES NOT KNOW YET:\n"
+        + f"\n\nHIDDEN SECRETS {pov_character.upper()} DOES NOT KNOW YET:\n"
         + "\n".join(f"- [{s.secret_id}] (held by {s.holder}): {s.fact}" for s in hidden_secrets)
         + f"\n\nCHAPTER TEXT TO AUDIT:\n{chapter_text}\n\n"
         'Return JSON: {"leaks": [{"secret_id": "...", "exact_quote": "verbatim substring", '
@@ -1002,19 +970,13 @@ def check_chapter_pov_leaks(
             "reveal_offsets": reveal_offsets,
         },
     )
-    raw_leaks = raw_resp.get("leaks")
-    if not isinstance(raw_leaks, list):
-        raise ValueError(f"POV leak checker missing 'leaks' list: {raw_resp!r}")
-
     valid_ids = {s.secret_id for s in active_hidden}
     llm_leaks: list[dict[str, Any]] = []
-    for item in raw_leaks:
-        if not isinstance(item, dict):
-            continue
-        sid = str(item.get("secret_id", "")).strip()
+    for item in LeakCheck.model_validate(raw_resp).leaks:
+        sid = item.secret_id
         if sid not in valid_ids:
-            continue
-        quote = str(item.get("exact_quote", "")).strip()
+            raise ValueError(f"Unknown hidden secret: {sid}")
+        quote = item.exact_quote
         cutoff = reveal_offsets.get(sid, len(chapter_text))
         scan_slice = chapter_text[:cutoff]
         offset = scan_slice.find(quote) if quote else -1
@@ -1022,8 +984,8 @@ def check_chapter_pov_leaks(
             {
                 "secret_id": sid,
                 "exact_quote": quote,
-                "leak_type": str(item.get("leak_type", "explicit_reference")),
-                "explanation": str(item.get("explanation", "")).strip(),
+                "leak_type": item.leak_type,
+                "explanation": item.explanation,
                 "quote_verified": offset >= 0,
                 "char_offset": offset if offset >= 0 else None,
             }
@@ -1751,7 +1713,6 @@ class RollingChapterHarness:
     ) -> None:
         self.writer = writer
         self.annotator = annotator
-        self.skip_constory = skip_constory
         self.constory: ConStoryChecker | None = (
             None
             if skip_constory

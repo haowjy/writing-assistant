@@ -176,8 +176,8 @@ class OpenAICompatClient:
             resp.raise_for_status()
             data = resp.json()
         choice = data["choices"][0]
-        if choice.get("finish_reason") not in (None, "stop"):
-            raise ValueError(f"Incomplete response: {choice['finish_reason']}")
+        if choice.get("finish_reason") != "stop":
+            raise ValueError(f"Incomplete response: {choice.get('finish_reason')}")
         content = choice["message"].get("content") or ""
         if not content.strip():
             raise ValueError("Empty response from endpoint")

@@ -83,30 +83,35 @@ def test_two_layer_kb_separation_prompts_and_reducer() -> None:
     raw_update = {
         "chapter_summary": "Hannah finds a 1978 receipt in the flat-file drawer as Owen brings down ledger binders.",
         "promote_tentative_ids": [t0.idea_id],
+        "character_updates": [], "new_threads": [], "new_timeline_anchors": [],
         "new_canon_facts": [
             # Attempt 1: exact tentative idea promotion by ID + text -> MUST BE BLOCKED
             {
                 "idea_id": t0.idea_id,
                 "fact": t0.idea,
                 "category": "event",
+                "visibility": "public",
                 "evidence_quote": "Hannah unlocked the oak flat-file drawer beside the letterpress at dusk",
             },
             # Attempt 2: near-duplicate paraphrase of tentative idea -> MUST BE BLOCKED
             {
                 "fact": "The developer bidding on the alley parcel turns out to be backed by Owen's former business partner from Fargo.",
                 "category": "event",
+                "visibility": "public",
                 "evidence_quote": "Hannah unlocked the oak flat-file drawer beside the letterpress at dusk",
             },
             # Attempt 3: unverified hallucinated quote -> MUST BE REJECTED
             {
                 "fact": "Aunt Beatrice owned a yacht on Lake Michigan.",
                 "category": "character",
+                "visibility": "public",
                 "evidence_quote": "Beatrice sailed her yacht across Lake Michigan every summer",
             },
             # Attempt 4: legitimate verbatim-grounded canon fact -> MUST BE ACCEPTED
             {
                 "fact": "Hannah discovered a November 1978 receipt tucked behind the oak flat-file rail.",
                 "category": "event",
+                "visibility": "public",
                 "evidence_quote": "found a receipt stamped November 1978 tucked behind the rail.",
             },
         ],
@@ -528,3 +533,30 @@ def test_seed_bibles_stratification_elias_and_zero_leakage() -> None:
         shingles = _word_shingles(combined, k=8)
         overlap = shingles & existing_shingles
         assert not overlap, f"8-gram overlap detected in {b.bible_id}: {list(overlap)[:3]}"
+
+
+@pytest.mark.parametrize("stage,status", [("kb_update", "drafted"), ("pov_leak_check", "kb_updated")])
+def test_bad_payload_resumes_at_failed_stage(tmp_path, stage, status):
+    class Broken(MockRollingAnnotatorClient):
+        def complete_json(self, messages, *, task_tag="", expected_schema=None):
+            result = super().complete_json(messages, task_tag=task_tag, expected_schema=expected_schema)
+            if expected_schema["kind"] == stage:
+                if stage == "kb_update":
+                    result["new_canon_facts"][0]["fact"] = None
+                else:
+                    result["leaks"] = [None]
+            return result
+
+    writer = MockWriterClient(words_per_chapter=100)
+    seed = load_seed_bibles()[0]
+    with pytest.raises(ValueError):
+        RollingChapterHarness(writer, Broken(), skip_constory=True).run_bible(
+            seed, checkpoint_dir=tmp_path, num_chapters=1
+        )
+    assert json.loads(next(tmp_path.rglob("chapter_001.json")).read_text())["status"] == status
+    annotator = MockRollingAnnotatorClient()
+    RollingChapterHarness(writer, annotator, skip_constory=True).run_bible(
+        seed, checkpoint_dir=tmp_path, num_chapters=1
+    )
+    assert writer.call_count == 1
+    assert annotator.call_count == (2 if stage == "kb_update" else 1)
