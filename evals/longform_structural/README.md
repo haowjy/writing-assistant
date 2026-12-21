@@ -1,76 +1,122 @@
 # 3k–5k Word Long-Form Structural Evaluation Harness (`evals/longform_structural`)
 
 Resumable, OpenAI-compatible, **held-out diagnostic harness** for evaluating 3,000–5,000 word
-short stories and chapters once post-RL checkpoints are ready.
+short stories and chapters (for example, base vs post-RL writer checkpoints). Local feature
+encoding, XGBoost scoring, quote verification, and `--mock` testing run **100% on CPU**; live
+annotation sends prompts to an OpenAI-compatible LLM endpoint (`--annotator-url`).
 
-> **Held-out diagnostics only.** Do not wire StoryScope features, XGBoost `p(human)`, or
-> ConStory CED into a GRPO reward loop. CraftAlign (`arXiv:2608.01377`) shows that targeted
-> StoryScope features are farmable with 14% non-target drift; report the 30-core vector and
-> CED category breakdown instead.
+> **Held-out diagnostics only.** Never wire StoryScope features, XGBoost `p(human)`, or
+> ConStory CED into a GRPO reward loop. CraftAlign (`arXiv:2608.01377`) shows that editors
+> nudged toward targeted StoryScope features shift 55% of targets while causing 14% unintended
+> drift on other narrative features — making scalar optimization easy to game. Report the full
+> 30-core vector and CED category breakdown offline instead.
 
-## Components
+## Install & fetch pinned MIT assets
 
-1. **StoryScope 30-core + frozen CPU XGBoost scorer (`storyscope_scorer.py`)**
-   - Uses MIT `jenna-russell/storyscope` pinned at `b82d93534ab25dbf20dfe902c21e77d0b0602ca1`
-     cached under `/data/jimyao/research/writing-assistant/eval-assets/storyscope/`.
-   - **What it measures:**
-     - **30-core vector** (`storyscope_core30.json`, Table 16 of Russell et al., COLM 2026,
-       `arXiv:2604.03136v6`): 30 structural features across thematic explicitness, embodied
-       sensory performativity, structural streamlining, intertextual richness, reader address,
-       temporal complexity (anachrony), and narrative diversity. Compares your model's vector
-       against Table 16's Books3 human and 5-LLM AI means.
-     - **Frozen XGBoost `p(human)` (`binary_narrative.json`)**: CPU-only XGBoost score over
-       the 265 non-style narrative features (410 multi-hot encoded columns matching
-       `storyscope/utils/feature_encoder.py`). **Higher (closer to 1.0)** means the story's
-       narrative structure resembles human short stories more than the five 2026 AI models in
-       StoryScope.
-   - **Checkpointing:** Atomic per-story JSON checkpoints updated after every completed dimension
-     so an interrupted run resumes without re-querying completed dimensions.
+```bash
+uv sync --extra evals   # or: uv sync --group dev
+
+# Clones and verifies exact pinned MIT commits (requires git + network on first run, ~90 MB)
+uv run python -m evals.longform_structural.assets --ensure
+```
+
+Default cache path: `/data/jimyao/research/writing-assistant/eval-assets/` (override with
+`--assets-dir` on both `assets` and `run_eval`). Assets are required for both live and `--mock`
+runs (StoryScope taxonomy + `binary_narrative.json` + ConStory prompt templates):
+- `jenna-russell/storyscope` @ `b82d93534ab25dbf20dfe902c21e77d0b0602ca1` (MIT)
+- `Picrew/ConStory-Bench` @ `3f4195adda94d977ad9bd56f58ec51eaf1a1cd93` (MIT)
+
+## Components & what each metric measures
+
+1. **StoryScope 30-core vector + frozen CPU XGBoost scorer (`storyscope_scorer.py`)**
+   - **30-core vector (`storyscope_core30.json`):** The 30 narrative features from Table 16 of
+     Russell et al. (COLM 2026, `arXiv:2604.03136v6`) that best separate human Books3 anthology
+     stories from five 2026 LLMs (Claude Sonnet 4.6, GPT-5.4, Gemini 3 Flash, DeepSeek V3.2,
+     Kimi K2.5). Covers thematic explicitness/moralizing, embodied sensory clichés, plot
+     streamlining (e.g. missing subplots, internal-acceptance endings), named intertext,
+     reader address, chronological discontinuity (anachrony), and moral ambivalence. Reported
+     side-by-side against Table 16 human and AI means in `report.json` and `README.md`.
+   - **Frozen XGBoost `p(human)` (`binary_narrative.json`):** The pretrained CPU XGBoost
+     classifier shipped by StoryScope over its 265 non-style narrative features (multi-select
+     features expand to one binary column per option, producing 410 encoded columns matching
+     `storyscope/utils/feature_encoder.py`). "Frozen" means the classifier weights are never
+     retrained on our outputs. Treat `p(human)` (0–1) as a **ranking signal** (higher = closer
+     to StoryScope's human structural profile than its five 2026 AI models), not a calibrated
+     probability of human authorship.
+   - **Extraction modes (`--storyscope-mode`):**
+     - `narrative_265` *(default)*: extracts all 9 non-style NarraBench dimensions (265 features)
+       so both the 30-core vector and XGBoost `p(human)` are produced.
+     - `full_304`: extracts all 10 dimensions including `style` (304 features); XGBoost still
+       scores the 265 narrative slice.
+     - `core30_only`: extracts only the 30 core features (skips XGBoost `p(human)`).
+   - **Checkpointing:** Writes atomic per-story JSON files under `<checkpoint-dir>/storyscope/`
+     after every completed NarraBench dimension (bound to story content hash, mode, and
+     annotator model/URL). Re-running the exact same command resumes from the next unfinished
+     dimension.
 
 2. **ConStory-Checker CED wrapper (`constory_checker.py`)**
-   - Uses MIT `Picrew/ConStory-Bench` pinned at `3f4195adda94d977ad9bd56f58ec51eaf1a1cd93`
-     cached under `/data/jimyao/research/writing-assistant/eval-assets/constory-bench/`.
-   - **What it measures:** Span-quoted narrative consistency bugs across **5 categories / 19 subtypes**
-     (Character Consistency, Factual & Detail Consistency, Narrative & Style, Timeline & Plot Logic,
-     World-building & Setting), normalized to **Consistency Error Density (`CED = errors / (words / 10,000)`)**
+   - Scans each story across **5 categories / 19 subtypes** (Character Consistency, Factual &
+     Detail Consistency, Narrative & Style, Timeline & Plot Logic, World-building & Setting)
      from Li et al. (ACL 2026 Findings, `arXiv:2603.05890`).
-   - Reports official subtype-level CED (matching upstream `constory/metrics.py`), instance-level CED,
-     quote-verified CED (checks whether each `exact_quote` actually appears in the story), and
-     early/middle/late third positional counts. Handles upstream's `duration_contradictions` prompt
-     key alias cleanly. **Lower CED means fewer contradictions.**
+   - Annotator returns structured JSON with **span-quoted evidence** (`exact_quote`,
+     `contradiction_pair`, locations, context). Normalizes upstream's `duration_contradictions`
+     prompt key into `duration_timeline_contradictions` (and `skill_fluctuations` into
+     `skill_power_fluctuations`) so no errors are silently dropped.
+   - **Metrics (lower = fewer consistency bugs):**
+     - `ced_subtype` *(official ConStory CED)*: number of active error subtypes per 10,000
+       whitespace-split words (`errors / (words / 10_000)`), matching `constory/metrics.py`.
+     - `ced_instance`: total extracted error instances per 10,000 words.
+     - `ced_verified_instance`: instances whose `exact_quote` matches a literal (or
+       whitespace-normalized) substring of the story per 10,000 words.
+     - **Positional counts (`early`, `middle`, `late`, `unlocated`):** counts how many
+       extracted errors fall in each third of the story by character offset of `exact_quote`,
+       surfacing late-story coherence drift.
+   - **Checkpointing:** Writes atomic per-story JSON files under `<checkpoint-dir>/constory/`
+     after every completed category (bound to story content hash and annotator settings).
 
 3. **Held-out 3k–5k word prompt panel (`prompts_3k_5k.jsonl`)**
    - 16 original prompts designed for 3,000–5,000 word stories spanning historical realism,
      hard sci-fi, epistolary mystery, folk fantasy, civic thriller, domestic tragicomedy, and
-     non-human Umwelt fiction across 1st-person (unreliable & retrospective), 3rd-person close,
-     3rd-person rotating ensemble, epistolary dossier, and non-human sensory POVs.
-   - Verified **0 overlap** against `dev41`, `pilot-v2` (train & eval), and `data-v2`.
+     non-human sensory POV (*Umwelt*) fiction across 1st-person (unreliable & retrospective),
+     3rd-person close, 3rd-person rotating ensemble, epistolary dossier, and non-human POVs.
+   - Verified **0 overlap** (exact normalized text and 8-word shingle intersection) against
+     `dev41`, `pilot-v2` (train & eval), and `data-v2` (creative-priming judge pairs and
+     lane4-nonfiction prompts), plus 0 Elias 11-token triggers in the prompt text.
 
 ## Usage
 
-### 1. Ensure pinned MIT assets are cached locally
+Input JSONL rows need a story ID (`story_id`, `prompt_id`, `task_id`, `id`, or
+`generation_key`; override with `--id-field`) and story text (`story`, `generated_story`,
+`prose`, `prose_text`, `text`, or `content`; override with `--text-field`).
 
-```bash
-uv run python -m evals.longform_structural.assets --ensure
-```
+### 1. Offline CPU verification with `--mock`
 
-### 2. Offline CPU verification with `--mock`
+Replaces only the LLM annotator calls with a deterministic CPU mock while exercising real
+StoryScope multi-hot encoding, frozen XGBoost `binary_narrative.json`, ConStory span
+verification, checkpointing, and report generation:
 
 ```bash
 uv run python -m evals.longform_structural.run_eval \
-  --input stories.jsonl \
+  --input path/to/stories.jsonl \
   --mock \
   --out-dir /tmp/longform-mock-eval
 ```
 
-### 3. Live run against an OpenAI-compatible annotator endpoint
+### 2. Live run against an OpenAI-compatible annotator endpoint
+
+Points at any OpenAI-compatible `/chat/completions` server (such as a local vLLM server or
+API host). Pass `--api-key` or set `ANNOTATOR_API_KEY` (defaults to `EMPTY` for local
+endpoints; `OPENAI_API_KEY` is only used automatically for `api.openai.com`). Re-run the exact
+same command with the same `--checkpoint-dir` to resume after an interruption:
 
 ```bash
 uv run python -m evals.longform_structural.run_eval \
-  --input generated_stories_3k_5k.jsonl \
+  --input path/to/generated_stories_3k_5k.jsonl \
   --annotator-url http://127.0.0.1:8000/v1 \
   --annotator-model Qwen/Qwen3-32B \
   --storyscope-mode narrative_265 \
-  --checkpoint-dir /data/jimyao/research/writing-assistant/eval-runs/my-run/checkpoints \
-  --out-dir /data/jimyao/research/writing-assistant/eval-runs/my-run
+  --checkpoint-dir path/to/run-out/checkpoints \
+  --out-dir path/to/run-out
 ```
+
+Writes `report.json` and a plain-English `README.md` into `--out-dir`.
