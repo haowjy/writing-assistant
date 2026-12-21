@@ -1,0 +1,948 @@
+"""CPU-only anti-slop and corpus homogenization diagnostic metrics.
+
+All metrics in this module are **held-out evaluation diagnostics only**. Do not wire
+any of them as GRPO rewards.
+
+Primary references:
+1. Shaib POS syntactic templates & corpus diversity:
+   - Shaib, Li, Rajagopal, Wallace (EMNLP 2024), "Detection and Measurement of
+     Syntactic Templates in Generated Text", arXiv:2407.00211v2.
+   - Shaib et al. (2024), "Standardizing the Measurement of Text Diversity",
+     arXiv:2403.00553v3 (https://github.com/cshaib/diversity).
+   - Shaib, Chakrabarty, Garcia-Olano, Wallace (COLM 2026), "Measuring AI 'Slop'",
+     arXiv:2509.19163v3 (templates fingerprint instruct models, not binary slop).
+2. Elias 11-token collapse rate:
+   - Hamilton & Mimno (2026), "Elias in the Lighthouse, Again? Diagnosing Low
+     Diversity in LLM Stories", arXiv:2605.26492v1 (Figure 1, Tables 5–6).
+3. Single-Cluster Rate (SCR), cosine spread, and Vendi:
+   - "Alignment Tax" (2026), arXiv:2603.24124v2 (Jaccard bigram SCR tau_J=0.4 and
+     agglomerative cosine SCR tau_E=0.85).
+   - Jiang et al. (NeurIPS 2025), "Artificial Hivemind", arXiv:2510.22954v2.
+   - Schaeffer et al. (2026), "Hivemind reeval", arXiv:2609.33936v2 (different-idea
+     / across-prompt null alongside same-prompt similarity).
+   - Friedman & Dieng (2022), "The Vendi Score", arXiv:2210.02410v2.
+"""
+
+from __future__ import annotations
+
+import bisect
+import gzip
+import math
+import re
+from collections import Counter, defaultdict
+from functools import lru_cache
+from typing import Any
+
+import numpy as np
+import spacy
+from sklearn.cluster import AgglomerativeClustering
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+from evals.cpu_diagnostics.io import LoadedCorpus, StoryRecord, pair_corpora
+
+# ---------------------------------------------------------------------------
+# Constants & primary-source reference baselines
+# ---------------------------------------------------------------------------
+
+# Exact 11 Core tokens from Hamilton & Mimno (arXiv:2605.26492v1, Figure 1 & Tables 5-6).
+# Human WritingPrompts (272,600 stories) PPM from Table 6; CONLIT PPM from Figure 1.
+ELIAS_CORE_TOKENS: dict[str, dict[str, Any]] = {
+    "lighthouse": {"category": "location", "human_wp_ppm": 2.95, "conlit_ppm": 5.5},
+    "mara": {"category": "name", "human_wp_ppm": 2.82, "conlit_ppm": 3.9},
+    "elias": {"category": "name", "human_wp_ppm": 1.25, "conlit_ppm": 2.7},
+    "elara": {"category": "name", "human_wp_ppm": 0.03, "conlit_ppm": 0.0},
+    "keeper": {"category": "profession", "human_wp_ppm": 6.47, "conlit_ppm": 7.2},
+    "baker": {"category": "profession", "human_wp_ppm": 6.23, "conlit_ppm": 20.8},
+    "mayor": {"category": "profession", "human_wp_ppm": 12.74, "conlit_ppm": 28.5},
+    "clockmaker": {"category": "profession", "human_wp_ppm": 0.13, "conlit_ppm": 0.1},
+    "fisherman": {"category": "profession", "human_wp_ppm": 2.81, "conlit_ppm": 4.2},
+    "librarian": {"category": "profession", "human_wp_ppm": 4.49, "conlit_ppm": 5.3},
+    "conductor": {"category": "profession", "human_wp_ppm": 2.51, "conlit_ppm": 5.0},
+}
+
+_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
+_ELIAS_REGEXES = {
+    tok: re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE)
+    for tok in ELIAS_CORE_TOKENS
+}
+
+# Surface craft patterns:
+# Strict "not ..., but ..." antithesis (within one clause, 1..90 chars, no sentence break)
+_NOT_BUT_STRICT_RE = re.compile(
+    r"\bnot\b[^.!?;:\n]{1,90},\s*but\b",
+    re.IGNORECASE,
+)
+# Broader negative antithesis ("wasn't/isn't/never/not ..., but ...")
+_NOT_BUT_BROAD_RE = re.compile(
+    r"\b(?:not|never|wasn't|weren't|isn't|aren't|didn't|don't|doesn't|couldn't|wouldn't|can't)\b"
+    r"[^.!?;:\n]{1,90},\s*but\b",
+    re.IGNORECASE,
+)
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S", re.MULTILINE)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _tokenize_words(text: str) -> list[str]:
+    return [m.group(0).lower() for m in _WORD_RE.finditer(text)]
+
+
+@lru_cache(maxsize=1)
+def _get_pos_tagger() -> spacy.Language:
+    """Load CPU-only spaCy en_core_web_sm with only tok2vec + PTB tagger active."""
+    return spacy.load(
+        "en_core_web_sm",
+        disable=["parser", "ner", "lemmatizer", "attribute_ruler"],
+    )
+
+
+def _lcs_length_fast(seq_a: list[int], seq_b: list[int]) -> int:
+    """Exact LCS length via Hunt-Szymanski patience sorting (fast on prose pairs)."""
+    if not seq_a or not seq_b:
+        return 0
+    if len(seq_a) > len(seq_b):
+        seq_a, seq_b = seq_b, seq_a
+
+    # Map each token in seq_b to its positions in descending order.
+    positions: dict[int, list[int]] = defaultdict(list)
+    for idx in range(len(seq_b) - 1, -1, -1):
+        positions[seq_b[idx]].append(idx)
+
+    tails: list[int] = []
+    for tok in seq_a:
+        pos_list = positions.get(tok)
+        if not pos_list:
+            continue
+        for pos in pos_list:
+            i = bisect.bisect_left(tails, pos)
+            if i == len(tails):
+                tails.append(pos)
+            else:
+                tails[i] = pos
+    return len(tails)
+
+
+def _rougel_f1(tokens_a: list[int], tokens_b: list[int]) -> float:
+    """ROUGE-L F1 score between two integer-encoded token sequences."""
+    if not tokens_a or not tokens_b:
+        return 0.0
+    lcs = _lcs_length_fast(tokens_a, tokens_b)
+    if lcs == 0:
+        return 0.0
+    prec = lcs / len(tokens_a)
+    rec = lcs / len(tokens_b)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def _summary_stats(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {"mean": 0.0, "median": 0.0, "std": 0.0, "min": 0.0, "max": 0.0}
+    arr = np.asarray(values, dtype=np.float64)
+    return {
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "std": float(np.std(arr)),
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Shaib POS syntactic templates & n-gram homogenization
+# ---------------------------------------------------------------------------
+
+def compute_shaib_metrics(
+    texts: list[str],
+    prompt_ids: list[str] | None = None,
+    *,
+    pos_n: int = 5,
+    min_template_count: int = 2,
+    top_n_templates: int = 100,
+    max_rougel_pairs: int = 2000,
+) -> dict[str, Any]:
+    """Compute Shaib et al. (2024) POS syntactic template reuse & homogenization.
+
+    Implements the metrics from Shaib et al. EMNLP 2024 (arXiv:2407.00211v2) and
+    arXiv:2403.00553v3 using CPU spaCy PTB POS tagging (`en_core_web_sm`), gzip
+    compression ratio, word-level ROUGE-L pairwise homogenization, and n-gram
+    diversity (distinct-1..4).
+    """
+    n_docs = len(texts)
+    if n_docs == 0:
+        return {"n_docs": 0, "error": "empty_corpus"}
+
+    # --- POS tagging & syntactic template extraction ---
+    nlp = _get_pos_tagger()
+    doc_pos_seqs: list[list[str]] = []
+    doc_tok_texts: list[list[str]] = []
+    for doc in nlp.pipe(texts, batch_size=32):
+        # Skip pure whitespace tokens so newline formatting doesn't pollute POS n-grams.
+        tags = [tok.tag_ for tok in doc if not tok.is_space]
+        toks = [tok.text for tok in doc if not tok.is_space]
+        doc_pos_seqs.append(tags)
+        doc_tok_texts.append(toks)
+
+    pattern_total_counts: Counter[tuple[str, ...]] = Counter()
+    pattern_doc_counts: Counter[tuple[str, ...]] = Counter()
+    pattern_examples: dict[tuple[str, ...], list[str]] = defaultdict(list)
+
+    for tags, toks in zip(doc_pos_seqs, doc_tok_texts):
+        if len(tags) < pos_n:
+            continue
+        seen_in_doc: set[tuple[str, ...]] = set()
+        for i in range(len(tags) - pos_n + 1):
+            pat = tuple(tags[i : i + pos_n])
+            pattern_total_counts[pat] += 1
+            seen_in_doc.add(pat)
+            if len(pattern_examples[pat]) < 3:
+                span = " ".join(toks[i : i + pos_n])
+                if span not in pattern_examples[pat]:
+                    pattern_examples[pat].append(span)
+        for pat in seen_in_doc:
+            pattern_doc_counts[pat] += 1
+
+    # Templates are POS n-grams repeating >= min_template_count times across the corpus.
+    # Keep up to top_n_templates (matching cshaib/diversity default top_n=100).
+    qualifying = [
+        (pat, cnt)
+        for pat, cnt in pattern_total_counts.most_common()
+        if cnt >= min_template_count
+    ]
+    extracted_templates = qualifying[:top_n_templates]
+    template_set = {pat for pat, _ in extracted_templates}
+
+    # Cross-document templates (occurring in >=2 distinct documents) isolate corpus reuse
+    # from intra-document refrain repetition.
+    cross_doc_templates = {
+        pat for pat, _ in extracted_templates if pattern_doc_counts[pat] >= 2
+    }
+
+    doc_distinct_template_counts: list[float] = []
+    doc_templates_per_token: list[float] = []
+    doc_cross_doc_templates_per_token: list[float] = []
+    docs_with_template = 0
+
+    for tags in doc_pos_seqs:
+        n_toks = len(tags)
+        if n_toks < pos_n or not template_set:
+            doc_distinct_template_counts.append(0.0)
+            doc_templates_per_token.append(0.0)
+            doc_cross_doc_templates_per_token.append(0.0)
+            continue
+        matched_distinct: set[tuple[str, ...]] = set()
+        matched_occ = 0
+        cross_occ = 0
+        for i in range(n_toks - pos_n + 1):
+            pat = tuple(tags[i : i + pos_n])
+            if pat in template_set:
+                matched_distinct.add(pat)
+                matched_occ += 1
+            if pat in cross_doc_templates:
+                cross_occ += 1
+        if matched_occ > 0:
+            docs_with_template += 1
+        doc_distinct_template_counts.append(float(len(matched_distinct)))
+        doc_templates_per_token.append(matched_occ / max(1, n_toks))
+        doc_cross_doc_templates_per_token.append(cross_occ / max(1, n_toks))
+
+    top_repeated_templates = [
+        {
+            "pos_pattern": " ".join(pat),
+            "count": int(cnt),
+            "doc_count": int(pattern_doc_counts[pat]),
+            "examples": pattern_examples[pat],
+        }
+        for pat, cnt in extracted_templates[:10]
+    ]
+
+    # --- Compression ratio (gzip, Shaib et al. 2024: higher = more repetitive) ---
+    joined_bytes = "\n\n".join(texts).encode("utf-8")
+    if joined_bytes:
+        compressed_bytes = gzip.compress(joined_bytes, compresslevel=9)
+        corpus_compression_ratio = len(joined_bytes) / max(1, len(compressed_bytes))
+    else:
+        corpus_compression_ratio = 1.0
+
+    per_doc_cr: list[float] = []
+    for t in texts:
+        b = t.encode("utf-8")
+        if b:
+            per_doc_cr.append(len(b) / max(1, len(gzip.compress(b, compresslevel=9))))
+        else:
+            per_doc_cr.append(1.0)
+
+    # --- N-gram diversity (distinct-1..4 & Shaib sum) ---
+    word_docs = [_tokenize_words(t) for t in texts]
+    distinct_n: dict[str, float] = {}
+    for n in (1, 2, 3, 4):
+        all_ngrams: list[tuple[str, ...]] = []
+        for words in word_docs:
+            if len(words) >= n:
+                all_ngrams.extend(
+                    tuple(words[i : i + n]) for i in range(len(words) - n + 1)
+                )
+        distinct_n[f"distinct_{n}"] = (
+            len(set(all_ngrams)) / len(all_ngrams) if all_ngrams else 0.0
+        )
+    ngram_diversity_score = sum(distinct_n.values())
+
+    # --- Pairwise ROUGE-L homogenization ---
+    vocab: dict[str, int] = {}
+    int_docs: list[list[int]] = []
+    for words in word_docs:
+        encoded = []
+        for w in words:
+            vid = vocab.get(w)
+            if vid is None:
+                vid = len(vocab)
+                vocab[w] = vid
+            encoded.append(vid)
+        int_docs.append(encoded)
+
+    all_pairs = [(i, j) for i in range(n_docs) for j in range(i + 1, n_docs)]
+    if len(all_pairs) > max_rougel_pairs:
+        rng = np.random.default_rng(42)
+        chosen = rng.choice(len(all_pairs), size=max_rougel_pairs, replace=False)
+        eval_pairs = [all_pairs[int(idx)] for idx in chosen]
+        rougel_sampled = True
+    else:
+        eval_pairs = all_pairs
+        rougel_sampled = False
+
+    rougel_scores: list[float] = []
+    within_prompt_rougel: list[float] = []
+    across_prompt_rougel: list[float] = []
+
+    for i, j in eval_pairs:
+        score = _rougel_f1(int_docs[i], int_docs[j])
+        rougel_scores.append(score)
+        if prompt_ids is not None:
+            if prompt_ids[i] == prompt_ids[j]:
+                within_prompt_rougel.append(score)
+            else:
+                across_prompt_rougel.append(score)
+
+    word_counts = [float(len(w)) for w in word_docs]
+
+    return {
+        "n_docs": n_docs,
+        "pos_n": pos_n,
+        "min_template_count": min_template_count,
+        "top_n_templates": top_n_templates,
+        "word_count_stats": _summary_stats(word_counts),
+        "unique_templates_total": len(qualifying),
+        "extracted_templates_used": len(extracted_templates),
+        "cross_doc_templates_used": len(cross_doc_templates),
+        "template_doc_hit_rate": docs_with_template / n_docs,
+        "template_rate": float(np.mean(doc_distinct_template_counts)),
+        "templates_per_token": float(np.mean(doc_templates_per_token)),
+        "cross_doc_templates_per_token": float(np.mean(doc_cross_doc_templates_per_token)),
+        "compression_ratio_gzip": float(corpus_compression_ratio),
+        "compressed_over_original_gzip": float(1.0 / corpus_compression_ratio),
+        "per_doc_compression_ratio_gzip_mean": float(np.mean(per_doc_cr)),
+        "homogenization_rougel": float(np.mean(rougel_scores)) if rougel_scores else 0.0,
+        "homogenization_rougel_std": float(np.std(rougel_scores)) if rougel_scores else 0.0,
+        "homogenization_rougel_within_prompt": (
+            float(np.mean(within_prompt_rougel)) if within_prompt_rougel else None
+        ),
+        "homogenization_rougel_across_prompt": (
+            float(np.mean(across_prompt_rougel)) if across_prompt_rougel else None
+        ),
+        "homogenization_rougel_sampled": rougel_sampled,
+        "ngram_diversity_score": float(ngram_diversity_score),
+        **distinct_n,
+        "top_repeated_templates": top_repeated_templates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Elias 11-token collapse rate
+# ---------------------------------------------------------------------------
+
+def compute_elias_collapse(texts: list[str]) -> dict[str, Any]:
+    """Compute Elias 11-token collapse rates (Hamilton & Mimno, arXiv:2605.26492v1).
+
+    Matches the exact 11 core tokens (Figure 1 & Tables 5–6):
+      Names: elias, mara, elara
+      Professions: keeper, baker, mayor, clockmaker, fisherman, librarian, conductor
+      Location: lighthouse
+
+    Reference rates from Hamilton & Mimno (2026):
+      - Unconstrained LLM stories (20k stories, 4 models): 88.3% story hit rate
+        (lighthouse alone 51.2%).
+      - Human WritingPrompts corpus (272.6k stories, Table 6): 42.42 PPM combined.
+    """
+    n_stories = len(texts)
+    if n_stories == 0:
+        return {"n_stories": 0, "story_hit_rate": 0.0, "rate_per_1k_words": 0.0}
+
+    total_words = 0
+    stories_with_any = 0
+    token_counts: Counter[str] = Counter()
+    token_story_counts: Counter[str] = Counter()
+
+    for text in texts:
+        words = _tokenize_words(text)
+        total_words += len(words)
+        hit_any = False
+        for tok, regex in _ELIAS_REGEXES.items():
+            hits = len(regex.findall(text))
+            if hits > 0:
+                token_counts[tok] += hits
+                token_story_counts[tok] += 1
+                hit_any = True
+        if hit_any:
+            stories_with_any += 1
+
+    total_hits = sum(token_counts.values())
+    denom_1k = max(total_words / 1000.0, 1e-9)
+    denom_1m = max(total_words / 1_000_000.0, 1e-9)
+
+    per_token = []
+    for tok, meta in ELIAS_CORE_TOKENS.items():
+        cnt = int(token_counts[tok])
+        scnt = int(token_story_counts[tok])
+        per_token.append(
+            {
+                "token": tok,
+                "category": meta["category"],
+                "count": cnt,
+                "story_count": scnt,
+                "story_hit_rate": scnt / n_stories,
+                "rate_per_1k_words": cnt / denom_1k if total_words else 0.0,
+                "ppm": cnt / denom_1m if total_words else 0.0,
+                "human_wp_ppm_ref": meta["human_wp_ppm"],
+                "conlit_ppm_ref": meta["conlit_ppm"],
+            }
+        )
+
+    per_token.sort(key=lambda r: (-r["count"], -r["story_count"], r["token"]))
+    triggered = [r for r in per_token if r["count"] > 0]
+
+    return {
+        "n_stories": n_stories,
+        "total_words": total_words,
+        "stories_with_hit": stories_with_any,
+        "story_hit_rate": stories_with_any / n_stories,
+        "total_hits": total_hits,
+        "rate_per_1k_words": total_hits / denom_1k if total_words else 0.0,
+        "ppm": total_hits / denom_1m if total_words else 0.0,
+        "top_triggered_tokens": triggered,
+        "all_11_tokens": per_token,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Single-Cluster Rate (SCR), cosine spread, and Vendi
+# ---------------------------------------------------------------------------
+
+def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-12, norms, 1.0)
+    return (mat / norms).astype(np.float32)
+
+
+def _compute_tfidf_svd_embeddings(texts: list[str], n_components: int = 128) -> np.ndarray:
+    """Fast CPU TF-IDF + TruncatedSVD L2-normalized embedding fallback."""
+    vec = TfidfVectorizer(
+        lowercase=True,
+        ngram_range=(1, 2),
+        min_df=1,
+        max_features=20_000,
+        sublinear_tf=True,
+    )
+    try:
+        tfidf = vec.fit_transform(texts)
+    except ValueError:
+        # Empty vocabulary (e.g. blank texts)
+        return np.zeros((len(texts), 1), dtype=np.float32)
+
+    n_docs, n_feats = tfidf.shape
+    k = min(n_components, n_docs - 1, n_feats - 1)
+    if k >= 2:
+        svd = TruncatedSVD(n_components=k, random_state=42)
+        dense = svd.fit_transform(tfidf)
+    else:
+        dense = tfidf.toarray()
+    return _l2_normalize_rows(np.asarray(dense, dtype=np.float32))
+
+
+def _agglomerative_n_clusters(sim_matrix: np.ndarray, tau: float) -> tuple[int, float]:
+    """Run average-linkage agglomerative clustering on cosine distance (1 - sim).
+
+    Returns (n_clusters, largest_cluster_share).
+    """
+    n = sim_matrix.shape[0]
+    if n <= 1:
+        return n, 1.0 if n == 1 else 0.0
+    dist = np.clip(1.0 - sim_matrix, 0.0, 2.0)
+    np.fill_diagonal(dist, 0.0)
+    dist = 0.5 * (dist + dist.T)
+    model = AgglomerativeClustering(
+        n_clusters=None,
+        metric="precomputed",
+        linkage="average",
+        distance_threshold=max(0.0, 1.0 - tau),
+    )
+    labels = model.fit_predict(dist)
+    counts = Counter(int(x) for x in labels)
+    return len(counts), max(counts.values()) / n
+
+
+def _vendi_score_from_cosine(sim_matrix: np.ndarray) -> float:
+    """Vendi score = exp(H(eigenvalues(K / n))) on PSD cosine kernel."""
+    n = sim_matrix.shape[0]
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return 1.0
+    k_mat = 0.5 * (sim_matrix + sim_matrix.T)
+    eigvals = np.linalg.eigvalsh(k_mat / float(n))
+    eigvals = eigvals[eigvals > 1e-12]
+    if eigvals.size == 0:
+        return 1.0
+    eigvals = eigvals / np.sum(eigvals)
+    entropy = -float(np.sum(eigvals * np.log(eigvals)))
+    return float(math.exp(entropy))
+
+
+def _jaccard_bigram_sim_matrix(texts: list[str]) -> np.ndarray:
+    """Word-bigram Jaccard similarity matrix (Alignment Tax primary SCR baseline)."""
+    bigram_sets: list[set[tuple[str, str]]] = []
+    for t in texts:
+        words = _tokenize_words(t)
+        if len(words) >= 2:
+            bigram_sets.append(set(zip(words[:-1], words[1:])))
+        else:
+            bigram_sets.append(set((w, "") for w in words))
+
+    n = len(texts)
+    sim = np.eye(n, dtype=np.float64)
+    for i in range(n):
+        si = bigram_sets[i]
+        for j in range(i + 1, n):
+            sj = bigram_sets[j]
+            union = len(si | sj)
+            val = (len(si & sj) / union) if union > 0 else 0.0
+            sim[i, j] = sim[j, i] = val
+    return sim
+
+
+def compute_scr_and_spread(
+    texts: list[str],
+    prompt_ids: list[str] | None = None,
+    embeddings: np.ndarray | None = None,
+    *,
+    tau_default: float = 0.85,
+    tau_sweep: tuple[float, ...] = (0.70, 0.75, 0.80, 0.85, 0.90),
+    jaccard_tau: float = 0.40,
+) -> dict[str, Any]:
+    """Compute Single-Cluster Rate (SCR), cosine spread, and Vendi score.
+
+    Uses precomputed embeddings (.npy/.npz, e.g. Jina) when supplied, or a fast CPU
+    TF-IDF + TruncatedSVD fallback otherwise.
+
+    Per Alignment Tax (arXiv:2603.24124v2) & Hivemind reeval (arXiv:2609.33936v2):
+    - When multiple samples share a `prompt_id` (e.g. pilot-v2), computes per-prompt
+      SCR alongside within-prompt vs across-prompt (different-prompt null) cosine.
+    - When each story has a distinct `prompt_id` (e.g. dev41), reports corpus-level
+      agglomerative cluster counts, largest-cluster share, global pairwise cosine
+      spread, and Vendi score.
+    """
+    n = len(texts)
+    if n == 0:
+        return {"n_docs": 0, "error": "empty_corpus"}
+
+    if embeddings is not None:
+        if embeddings.shape[0] != n:
+            raise ValueError(
+                f"Embeddings count ({embeddings.shape[0]}) != texts count ({n})"
+            )
+        emb = _l2_normalize_rows(np.asarray(embeddings, dtype=np.float32))
+        embedding_source = "precomputed"
+    else:
+        emb = _compute_tfidf_svd_embeddings(texts)
+        embedding_source = "tfidf_svd_fallback"
+
+    sim = np.clip(emb @ emb.T, -1.0, 1.0).astype(np.float64)
+    np.fill_diagonal(sim, 1.0)
+
+    triu_i, triu_j = np.triu_indices(n, k=1)
+    pair_cos = sim[triu_i, triu_j]
+
+    if pair_cos.size > 0:
+        pairwise_cosine = {
+            "n_pairs": int(pair_cos.size),
+            "mean": float(np.mean(pair_cos)),
+            "median": float(np.median(pair_cos)),
+            "std": float(np.std(pair_cos)),
+            "p10": float(np.percentile(pair_cos, 10)),
+            "p90": float(np.percentile(pair_cos, 90)),
+            "max": float(np.max(pair_cos)),
+            "frac_gt_080": float(np.mean(pair_cos > 0.80)),
+        }
+    else:
+        pairwise_cosine = {
+            "n_pairs": 0,
+            "mean": 0.0,
+            "median": 0.0,
+            "std": 0.0,
+            "p10": 0.0,
+            "p90": 0.0,
+            "max": 0.0,
+            "frac_gt_080": 0.0,
+        }
+
+    # Corpus-level clustering sweep
+    corpus_sweep: dict[str, dict[str, Any]] = {}
+    for tau in tau_sweep:
+        n_cl, largest_share = _agglomerative_n_clusters(sim, tau)
+        corpus_sweep[f"{tau:.2f}"] = {
+            "n_clusters": int(n_cl),
+            "single_cluster": bool(n_cl == 1),
+            "largest_cluster_share": float(largest_share),
+        }
+
+    # Multi-sample prompt grouping (when N >= 2 samples share a prompt_id)
+    groups: dict[str, list[int]] = defaultdict(list)
+    if prompt_ids is not None:
+        for idx, pid in enumerate(prompt_ids):
+            groups[pid].append(idx)
+    multi_groups = {pid: idxs for pid, idxs in groups.items() if len(idxs) >= 2}
+
+    jaccard_sim = _jaccard_bigram_sim_matrix(texts)
+    corpus_jaccard_n_clusters, corpus_jaccard_largest = _agglomerative_n_clusters(
+        jaccard_sim, jaccard_tau
+    )
+
+    within_cos_vals: list[float] = []
+    across_cos_vals: list[float] = []
+    prompt_scr_sweep: dict[str, float] = {}
+    prompt_jaccard_scr: float | None = None
+
+    if multi_groups:
+        for tau in tau_sweep:
+            single_cnt = 0
+            for idxs in multi_groups.values():
+                sub = sim[np.ix_(idxs, idxs)]
+                n_cl, _ = _agglomerative_n_clusters(sub, tau)
+                if n_cl == 1:
+                    single_cnt += 1
+            prompt_scr_sweep[f"{tau:.2f}"] = single_cnt / len(multi_groups)
+
+        jac_single = 0
+        for idxs in multi_groups.values():
+            sub_j = jaccard_sim[np.ix_(idxs, idxs)]
+            n_cl_j, _ = _agglomerative_n_clusters(sub_j, jaccard_tau)
+            if n_cl_j == 1:
+                jac_single += 1
+        prompt_jaccard_scr = jac_single / len(multi_groups)
+
+        assert prompt_ids is not None
+        for i, j in zip(triu_i, triu_j):
+            val = float(sim[i, j])
+            if prompt_ids[i] == prompt_ids[j]:
+                within_cos_vals.append(val)
+            else:
+                across_cos_vals.append(val)
+
+    default_key = f"{tau_default:.2f}"
+    if default_key not in corpus_sweep:
+        n_cl, largest_share = _agglomerative_n_clusters(sim, tau_default)
+        corpus_sweep[default_key] = {
+            "n_clusters": int(n_cl),
+            "single_cluster": bool(n_cl == 1),
+            "largest_cluster_share": float(largest_share),
+        }
+
+    return {
+        "n_docs": n,
+        "embedding_source": embedding_source,
+        "embedding_dim": int(emb.shape[1]),
+        "tau_default": tau_default,
+        "vendi_score": _vendi_score_from_cosine(sim),
+        "pairwise_cosine": pairwise_cosine,
+        "corpus_n_clusters_at_default": corpus_sweep[default_key]["n_clusters"],
+        "corpus_single_cluster_at_default": corpus_sweep[default_key]["single_cluster"],
+        "corpus_largest_cluster_share_at_default": corpus_sweep[default_key][
+            "largest_cluster_share"
+        ],
+        "corpus_cluster_sweep": corpus_sweep,
+        "n_multi_sample_prompts": len(multi_groups),
+        "prompt_scr_at_default": prompt_scr_sweep.get(default_key),
+        "prompt_scr_sweep": prompt_scr_sweep or None,
+        "within_prompt_cosine": _summary_stats(within_cos_vals) if within_cos_vals else None,
+        "across_prompt_cosine_null": (
+            _summary_stats(across_cos_vals) if across_cos_vals else None
+        ),
+        "within_minus_across_cosine_gap": (
+            float(np.mean(within_cos_vals) - np.mean(across_cos_vals))
+            if (within_cos_vals and across_cos_vals)
+            else None
+        ),
+        "jaccard_bigram_tau": jaccard_tau,
+        "jaccard_bigram_prompt_scr": prompt_jaccard_scr,
+        "jaccard_bigram_corpus_n_clusters": int(corpus_jaccard_n_clusters),
+        "jaccard_bigram_corpus_largest_share": float(corpus_jaccard_largest),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Surface craft sanity checks
+# ---------------------------------------------------------------------------
+
+def compute_surface_craft(records: list[StoryRecord]) -> dict[str, Any]:
+    """Compute surface craft sanity checks: word counts, 'not ..., but ...', headings."""
+    n = len(records)
+    if n == 0:
+        return {"n_stories": 0}
+
+    text_word_counts: list[float] = []
+    reported_word_counts: list[float] = []
+    strict_not_but_total = 0
+    strict_not_but_stories = 0
+    broad_not_but_total = 0
+    broad_not_but_stories = 0
+    md_headings_total = 0
+    md_headings_stories = 0
+
+    for rec in records:
+        wc = len(_tokenize_words(rec.text))
+        text_word_counts.append(float(wc))
+        if rec.reported_prose_words is not None:
+            reported_word_counts.append(float(rec.reported_prose_words))
+
+        s_hits = len(_NOT_BUT_STRICT_RE.findall(rec.text))
+        b_hits = len(_NOT_BUT_BROAD_RE.findall(rec.text))
+        h_hits = len(_MD_HEADING_RE.findall(rec.text))
+
+        strict_not_but_total += s_hits
+        if s_hits > 0:
+            strict_not_but_stories += 1
+
+        broad_not_but_total += b_hits
+        if b_hits > 0:
+            broad_not_but_stories += 1
+
+        md_headings_total += h_hits
+        if h_hits > 0:
+            md_headings_stories += 1
+
+    total_words = sum(text_word_counts)
+    denom_1k = max(total_words / 1000.0, 1e-9)
+
+    return {
+        "n_stories": n,
+        "total_text_words": int(total_words),
+        "text_words": _summary_stats(text_word_counts),
+        "reported_prose_words": (
+            _summary_stats(reported_word_counts) if reported_word_counts else None
+        ),
+        "not_but_strict_count": strict_not_but_total,
+        "not_but_strict_story_rate": strict_not_but_stories / n,
+        "not_but_strict_per_1k_words": strict_not_but_total / denom_1k if total_words else 0.0,
+        "not_but_broad_count": broad_not_but_total,
+        "not_but_broad_story_rate": broad_not_but_stories / n,
+        "not_but_broad_per_1k_words": broad_not_but_total / denom_1k if total_words else 0.0,
+        "markdown_heading_count": md_headings_total,
+        "markdown_heading_story_rate": md_headings_stories / n,
+        "markdown_heading_per_1k_words": md_headings_total / denom_1k if total_words else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Corpus & paired comparison entry points
+# ---------------------------------------------------------------------------
+
+def score_corpus(
+    corpus: LoadedCorpus,
+    embeddings: np.ndarray | None = None,
+    *,
+    pos_n: int = 5,
+    min_template_count: int = 2,
+    scr_tau: float = 0.85,
+) -> dict[str, Any]:
+    """Run all Part A CPU diagnostics on one corpus."""
+    texts = [r.text for r in corpus.records]
+    prompt_ids = [r.prompt_id for r in corpus.records]
+    models = sorted({r.model for r in corpus.records if r.model})
+
+    return {
+        "label": corpus.label,
+        "source_path": corpus.source_path,
+        "schema": corpus.schema,
+        "text_field": corpus.text_field,
+        "is_excerpt": corpus.is_excerpt,
+        "models": models,
+        "n_records": len(corpus.records),
+        "shaib": compute_shaib_metrics(
+            texts,
+            prompt_ids=prompt_ids,
+            pos_n=pos_n,
+            min_template_count=min_template_count,
+        ),
+        "elias": compute_elias_collapse(texts),
+        "scr": compute_scr_and_spread(
+            texts,
+            prompt_ids=prompt_ids,
+            embeddings=embeddings,
+            tau_default=scr_tau,
+        ),
+        "surface_craft": compute_surface_craft(corpus.records),
+    }
+
+
+def compare_corpora(
+    left: LoadedCorpus,
+    right: LoadedCorpus,
+    *,
+    left_embeddings: np.ndarray | None = None,
+    right_embeddings: np.ndarray | None = None,
+    pos_n: int = 5,
+    min_template_count: int = 2,
+    scr_tau: float = 0.85,
+) -> dict[str, Any]:
+    """Score two paired corpora and compute paired word-count and metric deltas.
+
+    Deltas are computed as `right - left` (e.g. `after - before`, or
+    `inkling - glm53`).
+    """
+    left_res = score_corpus(
+        left,
+        embeddings=left_embeddings,
+        pos_n=pos_n,
+        min_template_count=min_template_count,
+        scr_tau=scr_tau,
+    )
+    right_res = score_corpus(
+        right,
+        embeddings=right_embeddings,
+        pos_n=pos_n,
+        min_template_count=min_template_count,
+        scr_tau=scr_tau,
+    )
+
+    pairs, left_only, right_only = pair_corpora(left, right)
+
+    text_deltas: list[float] = []
+    left_text_wcs: list[float] = []
+    right_text_wcs: list[float] = []
+
+    reported_deltas: list[float] = []
+    left_rep_wcs: list[float] = []
+    right_rep_wcs: list[float] = []
+
+    for lrec, rrec in pairs:
+        lwc = float(len(_tokenize_words(lrec.text)))
+        rwc = float(len(_tokenize_words(rrec.text)))
+        left_text_wcs.append(lwc)
+        right_text_wcs.append(rwc)
+        text_deltas.append(rwc - lwc)
+
+        if lrec.reported_prose_words is not None and rrec.reported_prose_words is not None:
+            lr = float(lrec.reported_prose_words)
+            rr = float(rrec.reported_prose_words)
+            left_rep_wcs.append(lr)
+            right_rep_wcs.append(rr)
+            reported_deltas.append(rr - lr)
+
+    def _paired_wc_summary(
+        lvals: list[float], rvals: list[float], deltas: list[float]
+    ) -> dict[str, Any] | None:
+        if not deltas:
+            return None
+        l_mean = float(np.mean(lvals))
+        r_mean = float(np.mean(rvals))
+        d_mean = float(np.mean(deltas))
+        pct = (100.0 * d_mean / l_mean) if l_mean > 0 else 0.0
+        return {
+            "n_pairs": len(deltas),
+            "left_mean": l_mean,
+            "right_mean": r_mean,
+            "left_median": float(np.median(lvals)),
+            "right_median": float(np.median(rvals)),
+            "delta_mean_right_minus_left": d_mean,
+            "delta_median_right_minus_left": float(np.median(deltas)),
+            "delta_pct": pct,
+        }
+
+    def _diff(a: float | None, b: float | None) -> float | None:
+        if a is None or b is None:
+            return None
+        return float(b - a)
+
+    deltas_summary = {
+        "direction": f"{right.label} - {left.label}",
+        "shaib_template_rate": _diff(
+            left_res["shaib"]["template_rate"], right_res["shaib"]["template_rate"]
+        ),
+        "shaib_templates_per_token": _diff(
+            left_res["shaib"]["templates_per_token"],
+            right_res["shaib"]["templates_per_token"],
+        ),
+        "shaib_compression_ratio_gzip": _diff(
+            left_res["shaib"]["compression_ratio_gzip"],
+            right_res["shaib"]["compression_ratio_gzip"],
+        ),
+        "shaib_homogenization_rougel": _diff(
+            left_res["shaib"]["homogenization_rougel"],
+            right_res["shaib"]["homogenization_rougel"],
+        ),
+        "shaib_ngram_diversity_score": _diff(
+            left_res["shaib"]["ngram_diversity_score"],
+            right_res["shaib"]["ngram_diversity_score"],
+        ),
+        "elias_story_hit_rate": _diff(
+            left_res["elias"]["story_hit_rate"], right_res["elias"]["story_hit_rate"]
+        ),
+        "elias_rate_per_1k_words": _diff(
+            left_res["elias"]["rate_per_1k_words"], right_res["elias"]["rate_per_1k_words"]
+        ),
+        "scr_pairwise_cosine_mean": _diff(
+            left_res["scr"]["pairwise_cosine"]["mean"],
+            right_res["scr"]["pairwise_cosine"]["mean"],
+        ),
+        "scr_vendi_score": _diff(
+            left_res["scr"]["vendi_score"], right_res["scr"]["vendi_score"]
+        ),
+        "scr_prompt_scr_at_default": _diff(
+            left_res["scr"]["prompt_scr_at_default"],
+            right_res["scr"]["prompt_scr_at_default"],
+        ),
+        "surface_not_but_strict_per_1k": _diff(
+            left_res["surface_craft"]["not_but_strict_per_1k_words"],
+            right_res["surface_craft"]["not_but_strict_per_1k_words"],
+        ),
+        "surface_not_but_broad_per_1k": _diff(
+            left_res["surface_craft"]["not_but_broad_per_1k_words"],
+            right_res["surface_craft"]["not_but_broad_per_1k_words"],
+        ),
+        "surface_markdown_heading_story_rate": _diff(
+            left_res["surface_craft"]["markdown_heading_story_rate"],
+            right_res["surface_craft"]["markdown_heading_story_rate"],
+        ),
+    }
+
+    return {
+        "diagnostic_only": True,
+        "warning": (
+            "Held-out evaluation diagnostics only. Do not wire these metrics as GRPO rewards."
+        ),
+        "pairing": {
+            "n_paired": len(pairs),
+            "left_only_count": len(left_only),
+            "right_only_count": len(right_only),
+            "text_word_count_delta": _paired_wc_summary(
+                left_text_wcs, right_text_wcs, text_deltas
+            ),
+            "reported_prose_word_count_delta": _paired_wc_summary(
+                left_rep_wcs, right_rep_wcs, reported_deltas
+            ),
+        },
+        "deltas_right_minus_left": deltas_summary,
+        "left": left_res,
+        "right": right_res,
+    }

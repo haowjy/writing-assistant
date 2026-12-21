@@ -1,0 +1,345 @@
+{
+  "source": {
+    "paper": "Russell, Rajendhran, Pham, Iyyer, Wieting (COLM 2026), StoryScope: Investigating Idiosyncrasies in AI Fiction",
+    "arxiv": "arXiv:2604.03136v6",
+    "tables": "Tables 14, 15, and 16 (30 unique core features; 3 features have both an AI-elevated and human-elevated option row in Table 16)",
+    "repo": "https://github.com/jenna-russell/storyscope",
+    "commit": "b82d93534ab25dbf20dfe902c21e77d0b0602ca1",
+    "license": "MIT"
+  },
+  "core_30_features": [
+    {
+      "id": "SIT_MET_303",
+      "name": "Thematic Explicitness and Moralizing",
+      "dimension": "situatedness",
+      "theme_group": "AI-elevated: Thematic over-determination",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.28, "ai_ref": 3.94, "gap": -0.65}
+      ]
+    },
+    {
+      "id": "SIT_GEN_010",
+      "name": "Moral / Philosophical Weighting",
+      "dimension": "situatedness",
+      "theme_group": "AI-elevated: Thematic over-determination",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.26, "ai_ref": 3.68, "gap": -0.42}
+      ]
+    },
+    {
+      "id": "PLT_THM_008",
+      "name": "Thematic Unity",
+      "dimension": "plot",
+      "theme_group": "AI-elevated: Thematic over-determination",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 4.41, "ai_ref": 4.74, "gap": -0.33}
+      ]
+    },
+    {
+      "id": "SIT_MET_501",
+      "name": "Narratorial Thematic Commentary Presence",
+      "dimension": "situatedness",
+      "theme_group": "AI-elevated: Thematic over-determination",
+      "type": "binary",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "yes", "metric": "prevalence", "human_ref": 0.52, "ai_ref": 0.77, "gap": -0.25}
+      ]
+    },
+    {
+      "id": "PER_DIA_003",
+      "name": "Primary functions of dialogue",
+      "dimension": "perspective",
+      "theme_group": "AI-elevated: Thematic over-determination",
+      "type": "multi_select",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "philosophical_or_thematic_debate", "metric": "prevalence", "human_ref": 0.34, "ai_ref": 0.59, "gap": -0.25}
+      ]
+    },
+    {
+      "id": "SIT_MET_008",
+      "name": "Reference Explicitness",
+      "dimension": "situatedness",
+      "theme_group": "AI-elevated: Thematic over-determination / Human-elevated: Intertextual richness",
+      "type": "categorical",
+      "lean": "both",
+      "entries": [
+        {"target_value": "Primarily implicit echoes (genres, archetypes, unnamed myths)", "metric": "prevalence", "human_ref": 0.50, "ai_ref": 0.72, "gap": -0.22},
+        {"target_value": "Balanced mix of explicit and implicit", "metric": "prevalence", "human_ref": 0.37, "ai_ref": 0.16, "gap": 0.21}
+      ]
+    },
+    {
+      "id": "AGENT_EMO_009",
+      "name": "Dominant mode of emotional expression",
+      "dimension": "agents",
+      "theme_group": "AI-elevated: Sensory & embodied performativity / Human-elevated: Narrative diversity",
+      "type": "categorical",
+      "lean": "both",
+      "entries": [
+        {"target_value": "embodied_sensations_and_metaphors", "metric": "prevalence", "human_ref": 0.38, "ai_ref": 0.81, "gap": -0.42},
+        {"target_value": "explicit_emotion_labels", "metric": "prevalence", "human_ref": 0.29, "ai_ref": 0.08, "gap": 0.21}
+      ]
+    },
+    {
+      "id": "SET_ATM_022",
+      "name": "Setting as Psychological Mirror",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Sensory & embodied performativity",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.58, "ai_ref": 4.07, "gap": -0.49}
+      ]
+    },
+    {
+      "id": "SET_LOC_014",
+      "name": "Environmental and Ecological Emphasis",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Sensory & embodied performativity",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 2.83, "ai_ref": 3.21, "gap": -0.38}
+      ]
+    },
+    {
+      "id": "SET_ATM_017",
+      "name": "Dominant Sensory Modalities",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Sensory & embodied performativity",
+      "type": "multi_select",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "olfactory", "metric": "prevalence", "human_ref": 0.57, "ai_ref": 0.82, "gap": -0.26}
+      ]
+    },
+    {
+      "id": "SET_ATM_005",
+      "name": "Sensory Density",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Sensory & embodied performativity",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.66, "ai_ref": 3.93, "gap": -0.26}
+      ]
+    },
+    {
+      "id": "PER_FOC_001",
+      "name": "Depth of interior access to characters",
+      "dimension": "perspective",
+      "theme_group": "AI-elevated: Sensory & embodied performativity",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.67, "ai_ref": 3.93, "gap": -0.26}
+      ]
+    },
+    {
+      "id": "EVT_CAU_002",
+      "name": "Continuity of the main causal chain",
+      "dimension": "events",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.92, "ai_ref": 4.20, "gap": -0.28}
+      ]
+    },
+    {
+      "id": "SET_LOC_002",
+      "name": "Spatial Granularity Level",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "ordinal",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_ordinal_index", "human_ref": 2.27, "ai_ref": 2.53, "gap": -0.26}
+      ]
+    },
+    {
+      "id": "PLT_CON_007",
+      "name": "Agency in Resolution",
+      "dimension": "plot",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "categorical",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "primarily_protagonist_choice", "metric": "prevalence", "human_ref": 0.46, "ai_ref": 0.69, "gap": -0.23}
+      ]
+    },
+    {
+      "id": "AGENT_ATTR_001",
+      "name": "Dominant mode of introducing the central character",
+      "dimension": "agents",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "categorical",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "external description (appearance/background summary)", "metric": "prevalence", "human_ref": 0.30, "ai_ref": 0.52, "gap": -0.22}
+      ]
+    },
+    {
+      "id": "PLT_THM_009",
+      "name": "Integration of Subplots with Theme",
+      "dimension": "plot",
+      "theme_group": "AI-elevated: Structural streamlining / Human-elevated: Narrative diversity",
+      "type": "categorical",
+      "lean": "both",
+      "entries": [
+        {"target_value": "no_subplots", "metric": "prevalence", "human_ref": 0.57, "ai_ref": 0.79, "gap": -0.22},
+        {"target_value": "directly_thematically_parallel", "metric": "prevalence", "human_ref": 0.42, "ai_ref": 0.21, "gap": 0.22}
+      ]
+    },
+    {
+      "id": "EVT_SCH_004",
+      "name": "Mode of resolution of the main event chain",
+      "dimension": "events",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "categorical",
+      "lean": "ai",
+      "entries": [
+        {"target_value": "resolved_through_internal_understanding_or_acceptance", "metric": "prevalence", "human_ref": 0.27, "ai_ref": 0.47, "gap": -0.21}
+      ]
+    },
+    {
+      "id": "SET_LOC_004",
+      "name": "Opening Spatial Grounding",
+      "dimension": "setting",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "ordinal",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_ordinal_index", "human_ref": 2.12, "ai_ref": 2.33, "gap": -0.20}
+      ]
+    },
+    {
+      "id": "REV_SUS_007",
+      "name": "Pre-Threat Character Investment",
+      "dimension": "revelation",
+      "theme_group": "AI-elevated: Structural streamlining",
+      "type": "scale",
+      "lean": "ai",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 2.76, "ai_ref": 2.99, "gap": -0.23}
+      ]
+    },
+    {
+      "id": "SIT_MET_202",
+      "name": "Intertextual Strategy Types",
+      "dimension": "situatedness",
+      "theme_group": "Human-elevated: Intertextual richness",
+      "type": "multi_select",
+      "lean": "human",
+      "entries": [
+        {"target_value": "explicit_named_reference_to_specific_texts_or_authors", "metric": "prevalence", "human_ref": 0.47, "ai_ref": 0.24, "gap": 0.23}
+      ]
+    },
+    {
+      "id": "SIT_MET_004",
+      "name": "Fourth-Wall Permeability",
+      "dimension": "situatedness",
+      "theme_group": "Human-elevated: Reader engagement",
+      "type": "ordinal",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_ordinal_index", "human_ref": 0.67, "ai_ref": 0.39, "gap": 0.28}
+      ]
+    },
+    {
+      "id": "PER_POV_009",
+      "name": "Frequency of direct address to the reader",
+      "dimension": "perspective",
+      "theme_group": "Human-elevated: Reader engagement",
+      "type": "ordinal",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_ordinal_index", "human_ref": 0.28, "ai_ref": 0.07, "gap": 0.21}
+      ]
+    },
+    {
+      "id": "REV_SUR_003",
+      "name": "Depth of Recontextualization After Surprise",
+      "dimension": "revelation",
+      "theme_group": "Human-elevated: Temporal complexity",
+      "type": "scale",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 3.28, "ai_ref": 2.95, "gap": 0.34}
+      ]
+    },
+    {
+      "id": "TMP_ORD_010",
+      "name": "Degree of Chronological Discontinuity",
+      "dimension": "temporal_structure",
+      "theme_group": "Human-elevated: Temporal complexity",
+      "type": "scale",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 2.40, "ai_ref": 2.12, "gap": 0.28}
+      ]
+    },
+    {
+      "id": "REV_DIS_003",
+      "name": "Use of Nonlinear Framing for Delayed Disclosure",
+      "dimension": "revelation",
+      "theme_group": "Human-elevated: Temporal complexity",
+      "type": "scale",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 1.96, "ai_ref": 1.68, "gap": 0.28}
+      ]
+    },
+    {
+      "id": "TMP_ORD_002",
+      "name": "Anachrony intensity",
+      "dimension": "temporal_structure",
+      "theme_group": "Human-elevated: Temporal complexity",
+      "type": "scale",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 2.58, "ai_ref": 2.31, "gap": 0.27}
+      ]
+    },
+    {
+      "id": "SET_LOC_011",
+      "name": "Location Variety Scope",
+      "dimension": "setting",
+      "theme_group": "Human-elevated: Narrative diversity",
+      "type": "ordinal",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_ordinal_index", "human_ref": 1.34, "ai_ref": 1.08, "gap": 0.26}
+      ]
+    },
+    {
+      "id": "PER_DIA_001",
+      "name": "Dialogue-to-narration proportion",
+      "dimension": "perspective",
+      "theme_group": "Human-elevated: Narrative diversity",
+      "type": "scale",
+      "lean": "human",
+      "entries": [
+        {"target_value": null, "metric": "mean_1_to_5", "human_ref": 2.95, "ai_ref": 2.70, "gap": 0.24}
+      ]
+    },
+    {
+      "id": "PLT_MOR_002",
+      "name": "Moral Polarity Toward Protagonist",
+      "dimension": "plot",
+      "theme_group": "Human-elevated: Narrative diversity",
+      "type": "categorical",
+      "lean": "human",
+      "entries": [
+        {"target_value": "ambivalent_or_morally_mixed", "metric": "prevalence", "human_ref": 0.59, "ai_ref": 0.38, "gap": 0.21}
+      ]
+    }
+  ]
+}
