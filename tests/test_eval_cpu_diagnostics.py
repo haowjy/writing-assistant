@@ -12,7 +12,10 @@ from writing_assistant.evals.cpu_diagnostics.io import load_embeddings, load_jso
 from writing_assistant.evals.cpu_diagnostics.metrics import (
     ELIAS_CORE_TOKENS,
     compare_corpora,
+    compute_aistoryhub_cliches,
     compute_elias_collapse,
+    compute_filter_and_emotion_rates,
+    compute_moral_ending_rate,
     compute_scr_and_spread,
     compute_shaib_metrics,
     compute_surface_craft,
@@ -277,3 +280,41 @@ def test_skip_empty_flag_skips_blank_advice_rows(tmp_path: Path) -> None:
     assert rc == 0
     rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     assert rep["pairing"]["n_paired"] == 1
+
+
+def test_aistoryhub_cliches_filter_emotions_and_moral_endings() -> None:
+    texts = [
+        (
+            "Marcus Chen paused. Elara spoke in a voice barely above a whisper. "
+            "He felt a sudden rush of grief and saw her hand shake. "
+            "Sometimes, grief is the price of staying."
+        ),
+        (
+            "She boiled water on the tin stove and stacked three plates beside the sink. "
+            "A reed bent outside the window near the brick lane."
+        ),
+    ]
+
+    ai = compute_aistoryhub_cliches(texts)
+    assert ai["corpus_entry_count"] == 758
+    assert ai["matchable_names_count"] == 86
+    # Longest-first alternation matches "Marcus Chen" as one hit (not separate "Marcus" + "Chen"),
+    # and case-sensitive name matching ignores lowercase "reed".
+    hit_terms = {row["term"] for row in ai["top_triggered_terms"]}
+    assert "Marcus Chen" in hit_terms
+    assert "Elara" in hit_terms
+    assert "voice barely above a whisper" in hit_terms
+    assert "Reed" not in hit_terms
+    assert ai["names_and_personas"]["total_hits"] == 2
+    assert ai["red_confidence"]["stories_with_hit"] == 1
+    assert ai["fiction_phrases"]["stories_with_hit"] == 1
+
+    fe = compute_filter_and_emotion_rates(texts)
+    assert fe["filter_verbs_perception"]["total_hits"] == 2  # felt, saw
+    assert fe["named_emotions"]["total_hits"] == 2  # grief x2
+
+    mo = compute_moral_ending_rate(texts)
+    assert mo["stories_with_hit"] == 1
+    assert mo["story_hit_rate"] == pytest.approx(0.5)
+    assert mo["pattern_counts"]["opening_gnomic"] == 1
+    assert mo["pattern_counts"]["lesson_or_reminder"] == 1

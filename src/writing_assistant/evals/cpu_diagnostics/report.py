@@ -76,6 +76,9 @@ def render_comparison_markdown(
     l_el, r_el = left["elias"], right["elias"]
     l_sc, r_sc = left["scr"], right["scr"]
     l_su, r_su = left["surface_craft"], right["surface_craft"]
+    l_ai, r_ai = left["aistoryhub_cliches"], right["aistoryhub_cliches"]
+    l_fe, r_fe = left["filter_and_emotion"], right["filter_and_emotion"]
+    l_mo, r_mo = left["moral_endings"], right["moral_endings"]
 
     lines.extend(
         [
@@ -176,6 +179,30 @@ def render_comparison_markdown(
             f"{_fmt_pct(l_su['markdown_heading_story_rate'])} ({l_su['markdown_heading_per_1k_words']:.3f}/1k) | "
             f"{_fmt_pct(r_su['markdown_heading_story_rate'])} ({r_su['markdown_heading_per_1k_words']:.3f}/1k) | "
             f"{_fmt_delta(deltas['surface_markdown_heading_story_rate'], 1, pct=True)} | Lower = less assistant markdown bleed |",
+            f"| AIStoryHub red-confidence clichés (per 1k words) | "
+            f"{l_ai['red_confidence']['rate_per_1k_words']:.3f} ({_fmt_pct(l_ai['red_confidence']['story_hit_rate'])}) | "
+            f"{r_ai['red_confidence']['rate_per_1k_words']:.3f} ({_fmt_pct(r_ai['red_confidence']['story_hit_rate'])}) | "
+            f"{_fmt_delta(deltas['aistoryhub_red_per_1k'], 3)} / 1k | Lower = fewer high-confidence AI tells (3.95x AI/H on calib_pairs v2) |",
+            f"| AIStoryHub all literal entries ({l_ai['matchable_names_count'] + l_ai['matchable_phrases_count']}/758, per 1k) | "
+            f"{l_ai['all_literal']['rate_per_1k_words']:.3f} ({_fmt_pct(l_ai['all_literal']['story_hit_rate'])}) | "
+            f"{r_ai['all_literal']['rate_per_1k_words']:.3f} ({_fmt_pct(r_ai['all_literal']['story_hit_rate'])}) | "
+            f"{_fmt_delta(deltas['aistoryhub_all_per_1k'], 3)} / 1k | Lower = fewer stock phrases/names (includes physical-noun FPs) |",
+            f"| AIStoryHub fiction phrases / names (per 1k) | "
+            f"{l_ai['fiction_phrases']['rate_per_1k_words']:.3f} / {l_ai['names_and_personas']['rate_per_1k_words']:.3f} | "
+            f"{r_ai['fiction_phrases']['rate_per_1k_words']:.3f} / {r_ai['names_and_personas']['rate_per_1k_words']:.3f} | "
+            f"{_fmt_delta(deltas['aistoryhub_fiction_per_1k'], 3)} / {_fmt_delta(deltas['aistoryhub_names_per_1k'], 3)} | Lower = fewer fiction clichés & stock names |",
+            f"| Filter verbs — perception core (per 1k, **weak**) | "
+            f"{l_fe['filter_verbs_perception']['rate_per_1k_words']:.2f} | "
+            f"{r_fe['filter_verbs_perception']['rate_per_1k_words']:.2f} | "
+            f"{_fmt_delta(deltas['filter_verbs_perception_per_1k'], 2)} / 1k | Weak / tense-sensitive (present-tense summaries confound rates) |",
+            f"| Named emotion labels (per 1k, **weak / inverted**) | "
+            f"{l_fe['named_emotions']['rate_per_1k_words']:.2f} | "
+            f"{r_fe['named_emotions']['rate_per_1k_words']:.2f} | "
+            f"{_fmt_delta(deltas['named_emotions_per_1k'], 2)} / 1k | Descriptive only; inverted on calib_pairs v2 (H 4.90 vs AI 3.60) |",
+            f"| Moral / aphorism ending share (**weak / low-recall**) | "
+            f"{_fmt_pct(l_mo['story_hit_rate'])} ({l_mo['stories_with_hit']}/{l_mo['n_stories']}) | "
+            f"{_fmt_pct(r_mo['story_hit_rate'])} ({r_mo['stories_with_hit']}/{r_mo['n_stories']}) | "
+            f"{_fmt_delta(deltas['moral_endings_story_rate'], 1, pct=True)} | Regex-only; unreliable on mid-scene excerpts |",
             "",
         ]
     )
@@ -209,6 +236,20 @@ def render_comparison_markdown(
                 f"{t['story_count']} {'story' if t['story_count'] == 1 else 'stories'}, "
                 f"{t['ppm']:.1f} PPM)"
                 for t in triggered[:6]
+            )
+            lines.append(f"- **{side_label}:** {summary}")
+    lines.append("")
+
+    lines.extend(["## AIStoryHub 758-entry cliché & stock-name hits (top 8 per side)", ""])
+    for side_label, ai in ((l_label, l_ai), (r_label, r_ai)):
+        triggered = ai.get("top_triggered_terms") or []
+        if not triggered:
+            lines.append(f"- **{side_label}:** 0 hits.")
+        else:
+            summary = ", ".join(
+                f"`{t['term']}` ({t['confidence']}, {t['count']} "
+                f"{'hit' if t['count'] == 1 else 'hits'})"
+                for t in triggered[:8]
             )
             lines.append(f"- **{side_label}:** {summary}")
     lines.append("")
@@ -254,6 +295,27 @@ def render_comparison_markdown(
             "(such as shortening outputs to fool detectors). `not ..., but ...` rate per 1k words "
             "tracks stock LLM antithesis cadence (**lower = less formulaic contrast**). Markdown "
             "heading rate flags assistant-style `## Heading` bleed into fiction prose (**lower is cleaner**).",
+            "",
+            "6. **AIStoryHub 758-entry clichés & stock names** — Matches the MIT-licensed "
+            "`AIStoryHub/AIStoryHub_LLM_Cliche_Corpus` v1.7 (generated 2026-07-15, 758 entries): "
+            "all 86 `names_and_personas` entries case-sensitively, plus all literal `words_and_phrases` "
+            "and `Fiction structural tells` entries case-insensitively (non-literal meta-descriptions "
+            "are skipped). Reports `red_confidence` separately (strongest separator on `calib_pairs.jsonl` "
+            "`prose_*`: 3.95x AI/human) alongside `all_literal`, `fiction_phrases`, and `names_and_personas`. "
+            "Expect literal/physical false positives on words like `fabric`, `anchor`, `bridge`, and `horizon`.",
+            "",
+            "7. **Filter verbs & named emotions (weak / descriptive)** — Counts standard fiction-craft "
+            "perception filter verbs (`felt`, `saw`, `heard`, `smelled`, `noticed`, `realized`, etc.) "
+            "and named emotion labels per 1,000 words. Verb tense shifts raw filter rates (present-tense "
+            "summaries vs past-tense fiction), and named emotions were inverted on `calib_pairs.jsonl` "
+            "`prose_*` (human 4.90/1k vs AI 3.60/1k). Never treat as a binary slop score.",
+            "",
+            "8. **Moral / aphorism endings (weak / low-recall)** — Checks the final sentence of each "
+            "passage against 5 regex families: gnomic openings (`Sometimes`, `In the end`, `The truth was`), "
+            "lesson/reminder formulas (`a reminder that`, `taught him that`, `the road ahead`), "
+            "`wasn't about X, it was Y`, `It takes...` / `To X is to Y`, and abstract-noun gnomic "
+            "claims (`Grief is...`, `Silence leaves...`). Misses implicit, ironic, or image-based morals, "
+            "fires on literal phrases (`kept his eyes on the road ahead`), and is unreliable on mid-scene excerpts.",
             "",
         ]
     )

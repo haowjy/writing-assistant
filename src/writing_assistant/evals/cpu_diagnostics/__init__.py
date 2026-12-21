@@ -22,8 +22,14 @@ from writing_assistant.evals.cpu_diagnostics.io import (
 )
 from writing_assistant.evals.cpu_diagnostics.metrics import (
     ELIAS_CORE_TOKENS,
+    EMOTION_LABELS,
+    FILTER_VERBS_BROAD,
+    FILTER_VERBS_PERCEPTION,
     compare_corpora,
+    compute_aistoryhub_cliches,
     compute_elias_collapse,
+    compute_filter_and_emotion_rates,
+    compute_moral_ending_rate,
     compute_scr_and_spread,
     compute_shaib_metrics,
     compute_surface_craft,
@@ -39,11 +45,17 @@ from writing_assistant.evals.cpu_diagnostics.metrics import (
 
 __all__ = [
     "ELIAS_CORE_TOKENS",
+    "EMOTION_LABELS",
+    "FILTER_VERBS_BROAD",
+    "FILTER_VERBS_PERCEPTION",
     "LoadedCorpus",
     "StoryRecord",
     "atomic_write_json",
     "compare_corpora",
+    "compute_aistoryhub_cliches",
     "compute_elias_collapse",
+    "compute_filter_and_emotion_rates",
+    "compute_moral_ending_rate",
     "compute_scr_and_spread",
     "compute_shaib_metrics",
     "compute_surface_craft",
