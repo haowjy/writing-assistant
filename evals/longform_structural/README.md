@@ -66,8 +66,8 @@ runs (StoryScope taxonomy + `binary_narrative.json` + ConStory prompt templates)
      - `ced_subtype` *(official ConStory CED)*: number of active error subtypes per 10,000
        whitespace-split words (`errors / (words / 10_000)`), matching `constory/metrics.py`.
      - `ced_instance`: total extracted error instances per 10,000 words.
-     - `ced_verified_instance`: instances whose `exact_quote` matches a literal (or
-       whitespace-normalized) substring of the story per 10,000 words.
+     - `ced_verified_instance`: instances whose `exact_quote` matches a literal substring of
+       the story per 10,000 words.
      - **Positional counts (`early`, `middle`, `late`, `unlocated`):** counts how many
        extracted errors fall in each third of the story by character offset of `exact_quote`,
        surfacing late-story coherence drift.
