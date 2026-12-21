@@ -128,7 +128,7 @@ def render_comparison_markdown(
             f"| Elias 11-token rate (per 1k words / PPM) | "
             f"{l_el['rate_per_1k_words']:.3f} ({l_el['ppm']:.1f} PPM) | "
             f"{r_el['rate_per_1k_words']:.3f} ({r_el['ppm']:.1f} PPM) | "
-            f"{_fmt_delta(deltas['elias_rate_per_1k_words'], 3)} / 1k | Lower = closer to human 42.4 PPM floor |",
+            f"{_fmt_delta(deltas['elias_rate_per_1k_words'], 3)} / 1k | Lower = fewer stock story words; WritingPrompts average is 42.4 PPM, not a target |",
             f"| Pairwise cosine mean (`{l_sc['embedding_source']}`) | "
             f"{_fmt_float(l_sc['pairwise_cosine']['mean'], 4)} | {_fmt_float(r_sc['pairwise_cosine']['mean'], 4)} | "
             f"{_fmt_delta(deltas['scr_pairwise_cosine_mean'], 4)} | Lower = broader embedding spread |",
@@ -182,15 +182,15 @@ def render_comparison_markdown(
             f"| AIStoryHub red-confidence clichés (per 1k words) | "
             f"{l_ai['red_confidence']['rate_per_1k_words']:.3f} ({_fmt_pct(l_ai['red_confidence']['story_hit_rate'])}) | "
             f"{r_ai['red_confidence']['rate_per_1k_words']:.3f} ({_fmt_pct(r_ai['red_confidence']['story_hit_rate'])}) | "
-            f"{_fmt_delta(deltas['aistoryhub_red_per_1k'], 3)} / 1k | Lower = fewer high-confidence AI tells (3.95x AI/H on calib_pairs v2) |",
+            f"{_fmt_delta(deltas['aistoryhub_red_per_1k'], 3)} / 1k | Red-rated list entries; a gap says where to read, not which run is better |",
             f"| AIStoryHub all literal entries ({l_ai['matchable_names_count'] + l_ai['matchable_phrases_count']}/758, per 1k) | "
             f"{l_ai['all_literal']['rate_per_1k_words']:.3f} ({_fmt_pct(l_ai['all_literal']['story_hit_rate'])}) | "
             f"{r_ai['all_literal']['rate_per_1k_words']:.3f} ({_fmt_pct(r_ai['all_literal']['story_hit_rate'])}) | "
-            f"{_fmt_delta(deltas['aistoryhub_all_per_1k'], 3)} / 1k | Lower = fewer stock phrases/names (includes physical-noun FPs) |",
+            f"{_fmt_delta(deltas['aistoryhub_all_per_1k'], 3)} / 1k | Every listed phrase and name, literal uses included |",
             f"| AIStoryHub fiction phrases / names (per 1k) | "
             f"{l_ai['fiction_phrases']['rate_per_1k_words']:.3f} / {l_ai['names_and_personas']['rate_per_1k_words']:.3f} | "
             f"{r_ai['fiction_phrases']['rate_per_1k_words']:.3f} / {r_ai['names_and_personas']['rate_per_1k_words']:.3f} | "
-            f"{_fmt_delta(deltas['aistoryhub_fiction_per_1k'], 3)} / {_fmt_delta(deltas['aistoryhub_names_per_1k'], 3)} | Lower = fewer fiction clichés & stock names |",
+            f"{_fmt_delta(deltas['aistoryhub_fiction_per_1k'], 3)} / {_fmt_delta(deltas['aistoryhub_names_per_1k'], 3)} | Listed fiction phrases / names; can suit the genre |",
             f"| Filter verbs — perception core (per 1k, **weak**) | "
             f"{l_fe['filter_verbs_perception']['rate_per_1k_words']:.2f} | "
             f"{r_fe['filter_verbs_perception']['rate_per_1k_words']:.2f} | "
