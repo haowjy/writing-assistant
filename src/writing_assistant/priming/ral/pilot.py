@@ -441,13 +441,16 @@ class JudgeUpdateGate:
         self.acc_ema = acc_ema
         self.skip_streak = skip_streak
 
-    def step_decision(self, step: int, current_batch_acc: float) -> tuple[bool, str, int]:
+    def step_decision(self, step: int, current_batch_acc: float | None) -> tuple[bool, str, int]:
         """Update `acc_ema` and decide whether to update the learner judge this step.
 
         Returns `(should_update, reason, skipped_before_update)`.
         When `should_update` is True, `skipped_before_update` is the number of consecutive
         skipped steps immediately preceding this update (for folding into Polyak EMA).
         """
+        if current_batch_acc is None:
+            self.skip_streak += 1
+            return False, "no_valid_rollouts", 0
         if self.acc_ema is None:
             self.acc_ema = float(current_batch_acc)
         else:
@@ -1091,7 +1094,7 @@ def _phase_bc_score_and_update_judge(
             if sc["delta_ab"] < 0.0:
                 correct += 1
 
-        current_batch_acc = (correct / len(valid_rollouts)) if valid_rollouts else 1.0
+        current_batch_acc = (correct / len(valid_rollouts)) if valid_rollouts else None
         should_update, gate_reason, skipped_before = gate.step_decision(step, current_batch_acc)
 
         new_learner_dir = step_dir / "judge_learner_lora"
@@ -1099,7 +1102,7 @@ def _phase_bc_score_and_update_judge(
         judge_loss_mean = 0.0
         polyak_alpha = 0.0
 
-        if should_update and valid_rollouts:
+        if should_update:
             # Build symmetric (Ref, Gen)->A and (Gen, Ref)->B training examples:
             # current valid rollouts + replay sample.
             replay_items = replay_buffer.sample(cfg.replay_sample_size, rng)
@@ -1138,7 +1141,8 @@ def _phase_bc_score_and_update_judge(
                     verdict_logits = out.logits[:, -1, :].index_select(-1, ab_idx)
                 target = torch.tensor([label], dtype=torch.long, device=model.device)
                 loss = F.cross_entropy(verdict_logits, target)
-                (loss / accum).backward()
+                group_size = min(accum, len(train_examples) - (idx // accum) * accum)
+                (loss / group_size).backward()
                 losses.append(float(loss.item()))
 
                 if (idx + 1) % accum == 0 or (idx + 1) == len(train_examples):
@@ -1187,9 +1191,9 @@ def _phase_bc_score_and_update_judge(
             "malformed_rollouts": len(rollouts) - len(valid_rollouts),
             "mean_reward_valid": float(np.mean([r.reward for r in valid_rollouts])) if valid_rollouts else 0.0,
             "mean_reward_all": float(np.mean([r.reward for r in rollouts])) if rollouts else 0.0,
-            "learner_current_acc": float(current_batch_acc),
+            "learner_current_acc": current_batch_acc,
             "acc_ema": float(gate.acc_ema) if gate.acc_ema is not None else 0.0,
-            "gate_updated": bool(should_update and valid_rollouts),
+            "gate_updated": should_update,
             "gate_reason": gate_reason,
             "skip_streak": int(gate.skip_streak),
             "judge_loss": float(judge_loss_mean),
@@ -1261,8 +1265,9 @@ def _phase_d_writer_dr_grpo_update(
         optimizer = torch.optim.AdamW(trainable, lr=cfg.writer_lr, weight_decay=0.0)
         optimizer.zero_grad()
 
-        active = [r for r in rollouts if len(r.completion_token_ids) > 0 and abs(r.advantage) > 1e-8]
-        denom_batch = max(1, len(active))
+        # A zero advantage cancels only the policy term, not the reference KL.
+        active = [r for r in rollouts if r.completion_token_ids and (cfg.kl_beta or r.advantage)]
+        denom_batch = max(1, len(rollouts))
         norm_len = float(max(1, cfg.max_new_tokens))
 
         for r in active:
@@ -1466,7 +1471,7 @@ def run_ral_pilot(cfg: RALConfig) -> RALState:
         print(
             f"[RAL step {step:04d}] valid={judge_metrics['valid_rollouts']}/{len(rollouts)} "
             f"reward={judge_metrics['mean_reward_valid']:.3f} "
-            f"judge_acc={judge_metrics['learner_current_acc']:.3f} "
+            f"judge_acc={judge_metrics['learner_current_acc']} "
             f"acc_ema={judge_metrics['acc_ema']:.3f} "
             f"gate={judge_metrics['gate_reason']} "
             f"kl={writer_metrics['writer_kl']:.4f} "
