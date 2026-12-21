@@ -342,7 +342,6 @@ class ExclusionIndex:
     excluded_prompts: set[str]
     excluded_prompt_prefixes: set[str]
     excluded_source_ids: set[str]
-    excluded_litbench_comment_ids: set[str]
 
     def excludes_group(self, group_id: str) -> bool:
         # Local generated prose retains the task ID but has no prompt context.
@@ -367,11 +366,16 @@ def load_exclusion_index(
     cp_root: Path = DEFAULT_CP_ROOT,
     cache_dir: Path = DEFAULT_CACHE_DIR,
 ) -> ExclusionIndex:
-    """Load all held-out prompt texts and IDs from loop-dev, audit-dev, test, and LitBench-Test."""
+    """Load all held-out prompt texts and source IDs from loop-dev, audit-dev, and test.
+
+    Note: `SAA-Lab/LitBench-Test` is never ingested; we only load `SAA-Lab/LitBench-Train`
+    and rely on SAA-Lab's published train/test split (`LitBench-Train` does not include
+    Reddit comment IDs to cross-check against `LitBench-Test`).
+    """
+    _ = cache_dir
     excluded_prompts: set[str] = set()
     excluded_prefixes: set[str] = set()
     excluded_source_ids: set[str] = set()
-    excluded_lb_ids: set[str] = set()
 
     from writing_assistant.priming import manifest
 
@@ -386,20 +390,10 @@ def load_exclusion_index(
                 if len(norm) >= 48:
                     excluded_prefixes.add(norm[:64])
 
-    lbt_path = cache_dir / "litbench_test/data/train-00000-of-00001.parquet"
-    if lbt_path.exists():
-        tbl = pq.read_table(lbt_path)
-        for col in ("chosen_comment_id", "rejected_comment_id"):
-            if col in tbl.column_names:
-                for val in tbl[col].to_pylist():
-                    if val:
-                        excluded_lb_ids.add(str(val))
-
     return ExclusionIndex(
         excluded_prompts=excluded_prompts,
         excluded_prompt_prefixes=excluded_prefixes,
         excluded_source_ids=excluded_source_ids,
-        excluded_litbench_comment_ids=excluded_lb_ids,
     )
 
 
@@ -426,14 +420,6 @@ def ensure_remote_caches(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str, Path]
             "data/test.jsonl",
             repo_type="dataset",
             local_dir=cache_dir / "sigma",
-        )
-    )
-    paths["litbench_test"] = Path(
-        hf_hub_download(
-            "SAA-Lab/LitBench-Test",
-            "data/train-00000-of-00001.parquet",
-            repo_type="dataset",
-            local_dir=cache_dir / "litbench_test",
         )
     )
     paths["litbench_train"] = Path(
@@ -2089,7 +2075,7 @@ def build_all(
     print("[1/7] Ensuring remote dataset caches...", flush=True)
     cache_paths = ensure_remote_caches(cache_dir)
 
-    print("[2/7] Loading exclusion index (loop-dev, audit-dev, test, LitBench-Test)...", flush=True)
+    print("[2/7] Loading exclusion index (loop-dev, audit-dev, test)...", flush=True)
     exclusions = load_exclusion_index(cp_root, cache_dir)
     print(f"      Excluded prompts: {len(exclusions.excluded_prompts)}, source_ids: {len(exclusions.excluded_source_ids)}", flush=True)
 

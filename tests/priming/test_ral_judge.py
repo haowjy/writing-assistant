@@ -195,7 +195,7 @@ def test_excluded_task_is_not_available_for_prose_or_plot_matching(tmp_path: Pat
     source.mkdir(parents=True)
     episode = {"task_id": "dev:1", "calls": [{"response": "a story. " * 150}]}
     (source / "episodes.jsonl").write_text(json.dumps(episode))
-    index = ExclusionIndex(set(), set(), {"dev:1"}, set())
+    index = ExclusionIndex(set(), set(), {"dev:1"})
     assert index.excludes_group("human:2__local:bench1a:dev:1")
     assert load_local_ai_dumps(tmp_path, tmp_path, rng=random.Random(1), exclusions=index) == ([], [])
 

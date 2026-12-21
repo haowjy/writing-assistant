@@ -1953,7 +1953,7 @@ def write_readme_v2(output_dir: Path, manifest: dict[str, Any]) -> None:
             f"- `train ∩ val` atomic group overlap: **{manifest['leakage_checks']['train_val_atomic_group_overlap']}**",
             f"- `train ∩ calib` atomic group overlap: **{manifest['leakage_checks']['train_calib_atomic_group_overlap']}**",
             f"- `val ∩ calib` atomic group overlap: **{manifest['leakage_checks']['val_calib_atomic_group_overlap']}**",
-            f"- Excluded held-out prompts checked (`loop-dev` + `audit-dev` + `test` + `LitBench-Test`): **{manifest['leakage_checks']['excluded_prompt_count']}**",
+            f"- Excluded held-out prompts checked (`loop-dev` + `audit-dev` + `test`): **{manifest['leakage_checks']['excluded_prompt_count']}** (LitBench uses `SAA-Lab/LitBench-Train` only; `LitBench-Test` is never ingested and relies on SAA-Lab's published split since `LitBench-Train` omits Reddit comment IDs).",
             "- Leading markdown headings stripped on both `chosen` and `rejected` across all prose/script/quality/hack buckets (**0.0%** rate verified).",
             "",
             "## Concrete Example Pairs (First 240 chars each)",
@@ -2018,7 +2018,7 @@ def build_all_v2(
     print("[1/7] Ensuring remote v1 + v2 dataset caches...", flush=True)
     cache_paths = ensure_v2_caches(cache_dir)
 
-    print("[2/7] Loading exclusion index (loop-dev, audit-dev, test, LitBench-Test)...", flush=True)
+    print("[2/7] Loading exclusion index (loop-dev, audit-dev, test)...", flush=True)
     exclusions = load_exclusion_index(cp_root, cache_dir)
     print(
         f"      Excluded prompts: {len(exclusions.excluded_prompts)}, "
