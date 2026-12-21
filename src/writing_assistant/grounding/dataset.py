@@ -1383,7 +1383,7 @@ def _generate_one_cf(
             }
             cache.put(cache_key, res)
             return res
-        if not (0.50 <= seq_sim <= 0.98):
+        if corrupted.strip() == window.scene.strip() or not (0.50 <= seq_sim <= 0.995):
             res = {
                 "status": "gate_similarity",
                 "bucket": bucket,
@@ -1402,6 +1402,11 @@ def _generate_one_cf(
             f"[Reported Edit Span]\n{corrupted_span.strip()}\n\n"
             "Verify and return JSON only."
         )
+        if bucket == "cf_umwelt_violation":
+            verify_user += (
+                "\nIMPORTANT for cf_umwelt_violation: set material_flaw=false if the edited "
+                "actor is a human character rather than an actual animal, creature, or non-human entity."
+            )
         ver = _chat_json(
             client,
             base_url=base_url,
@@ -1482,7 +1487,7 @@ def generate_counterfactual_buckets(
         for w in windows:
             if w.group_id in used_window_groups:
                 continue
-            if bucket == "cf_umwelt_violation" and not w.has_nonhuman:
+            if bucket == "cf_umwelt_violation" and (not w.has_nonhuman or w.source == "moviesum"):
                 continue
             pool.append(w)
 
@@ -1662,6 +1667,7 @@ def build_grounding_dataset(
     concurrency: int = 4,
     smoke: bool = False,
     skip_cf: bool = False,
+    cf_scale: float = 1.0,
     seed: int = 42,
     cp_root: Path = DEFAULT_CP_ROOT,
     cache_dir: Path = DEFAULT_CACHE_DIR,
@@ -1672,7 +1678,15 @@ def build_grounding_dataset(
 ) -> dict[str, Any]:
     """Build the complete leakage-checked grounding dataset and write artifacts."""
     rng = random.Random(seed)
-    quotas = SMOKE_QUOTAS if smoke else FULL_QUOTAS
+    base_quotas = SMOKE_QUOTAS if smoke else FULL_QUOTAS
+    quotas = {
+        b: (
+            tuple(max(1, round(q * cf_scale)) if q > 0 else 0 for q in qs)
+            if b.startswith("cf_") and cf_scale != 1.0
+            else qs
+        )
+        for b, qs in base_quotas.items()
+    }
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print("[1/6] Loading zero-leakage exclusion index (m6 + LitBench-Test + data-v2)...", flush=True)

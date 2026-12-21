@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .eval_judge import (
@@ -16,6 +17,24 @@ from .eval_judge import (
     span_recall,
 )
 from .train_cot_judge import TRACE
+
+_TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+
+
+class _ApproxTokenizer:
+    def encode(self, text, add_special_tokens=False):
+        n = max(1, int(len(_TOKEN_RE.findall(text)) * 1.15))
+        return [0] * n
+
+
+def load_tokenizer(name):
+    if not name or name.lower() == "none":
+        return _ApproxTokenizer()
+    try:
+        from transformers import AutoTokenizer
+    except ImportError:
+        return _ApproxTokenizer()
+    return AutoTokenizer.from_pretrained(name)
 
 
 def trace_length(raw, expected, meta, tokenizer):
@@ -33,7 +52,7 @@ def trace_length(raw, expected, meta, tokenizer):
     return size if size <= 350 else None
 
 
-def sample_pair(pair, arm, request, k, tokenizer):
+def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900):
     examples = []
     for reverse in (False, True):
         messages = prompt(pair, reverse, arm)
@@ -41,7 +60,11 @@ def sample_pair(pair, arm, request, k, tokenizer):
         candidates = []
         for sample in range(k):
             raw, _ = request(
-                messages, thinking=True, limit=400, temperature=0.6, sample=sample
+                messages,
+                thinking=True,
+                limit=max_tokens,
+                temperature=0.6,
+                sample=sample,
             )
             raw = re.sub(r"</think>\s*\n\s*Verdict:", "</think>\nVerdict:", raw.strip())
             size = trace_length(raw, expected, pair["meta"], tokenizer)
@@ -65,8 +88,6 @@ def sample_pair(pair, arm, request, k, tokenizer):
 
 
 def main():
-    from transformers import AutoTokenizer
-
     p = argparse.ArgumentParser(description=__doc__)
     endpoint(p)
     p.set_defaults(backend="openai", adapter=None)
@@ -76,22 +97,58 @@ def main():
     )
     p.add_argument("--tokenizer", default=BASE)
     p.add_argument("-k", "--samples", type=int, default=4)
+    p.add_argument("--max-tokens", type=int, default=900)
+    p.add_argument("--concurrency", type=int, default=4)
     args = p.parse_args()
     if args.samples < 1:
         p.error("Expected positive sample count")
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+    if args.max_tokens < 1 or args.concurrency < 1:
+        p.error("Expected positive --max-tokens and --concurrency")
+    tokenizer = load_tokenizer(args.tokenizer)
     request = Requests(args)
+    pairs = read_pairs(args.pairs)
     totals, kept = Counter(), Counter()
     tmp = args.out / "traces.tmp"
     with tmp.open("w") as f:
-        for pair in read_pairs(args.pairs):
-            examples = sample_pair(pair, args.arm, request, args.samples, tokenizer)
-            bucket = pair["bucket"]
-            totals[bucket] += 1
-            kept[bucket] += bool(examples)
-            print(pair["pair_id"], len(examples), "examples", flush=True)
-            for example in examples:
-                print(json.dumps(example, ensure_ascii=False), file=f)
+        if args.concurrency > 1:
+            with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+                futs = {
+                    ex.submit(
+                        sample_pair,
+                        pair,
+                        args.arm,
+                        request,
+                        args.samples,
+                        tokenizer,
+                        args.max_tokens,
+                    ): pair
+                    for pair in pairs
+                }
+                for fut in as_completed(futs):
+                    pair = futs[fut]
+                    examples = fut.result()
+                    bucket = pair["bucket"]
+                    totals[bucket] += 1
+                    kept[bucket] += bool(examples)
+                    print(pair["pair_id"], len(examples), "examples", flush=True)
+                    for example in examples:
+                        print(json.dumps(example, ensure_ascii=False), file=f)
+        else:
+            for pair in pairs:
+                examples = sample_pair(
+                    pair,
+                    args.arm,
+                    request,
+                    args.samples,
+                    tokenizer,
+                    args.max_tokens,
+                )
+                bucket = pair["bucket"]
+                totals[bucket] += 1
+                kept[bucket] += bool(examples)
+                print(pair["pair_id"], len(examples), "examples", flush=True)
+                for example in examples:
+                    print(json.dumps(example, ensure_ascii=False), file=f)
     tmp.replace(args.out / "traces.jsonl")
     summary = {
         b: {"pairs": n, "accepted_pairs": kept[b], "acceptance_rate": kept[b] / n}

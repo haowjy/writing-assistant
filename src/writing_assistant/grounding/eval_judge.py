@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
 from typing import get_args
@@ -162,6 +164,7 @@ class Requests:
         self.args = args
         self.local = None
         self.index = {}
+        self._lock = threading.Lock()
         with self.path.open("a+b") as f:
             f.seek(0)
             while line := f.readline():
@@ -190,10 +193,11 @@ class Requests:
                 sort_keys=True,
             ).encode()
         ).hexdigest()
-        if key in self.index:
-            with self.path.open("rb") as f:
-                f.seek(self.index[key])
-                return json.loads(f.readline())["result"]
+        with self._lock:
+            if key in self.index:
+                with self.path.open("rb") as f:
+                    f.seek(self.index[key])
+                    return json.loads(f.readline())["result"]
         if args.backend == "local":
             if self.local is None:
                 self.local = Local(self.model, args.adapter)
@@ -206,14 +210,15 @@ class Requests:
             )
             response.raise_for_status()
             result = completion(response.json()["choices"][0])
-        with self.path.open("ab") as f:
-            self.index[key] = f.tell()
-            f.write(
-                (
-                    json.dumps({"key": key, "result": result}, ensure_ascii=False)
-                    + "\n"
-                ).encode()
-            )
+        with self._lock:
+            with self.path.open("ab") as f:
+                self.index[key] = f.tell()
+                f.write(
+                    (
+                        json.dumps({"key": key, "result": result}, ensure_ascii=False)
+                        + "\n"
+                    ).encode()
+                )
         return result
 
 
@@ -232,35 +237,43 @@ def read_pairs(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def evaluate(pairs, arm, request):
-    rows = []
-    for pair in pairs:
-        print(arm, pair["pair_id"], flush=True)
-        orders = []
-        for reverse in (False, True):
-            if arm == "armC_claim_verify":
-                answer = claims(pair, reverse, request)
-            else:
-                cot = arm != "arm0_answer_only"
-                raw, tokens = request(
-                    prompt(pair, reverse, arm),
-                    thinking=cot,
-                    limit=420 if cot else 1,
-                    scores=True,
+def _evaluate_pair(pair, arm, request, max_tokens):
+    print(arm, pair["pair_id"], flush=True)
+    orders = []
+    for reverse in (False, True):
+        if arm == "armC_claim_verify":
+            answer = claims(pair, reverse, request, max_tokens=max_tokens)
+        else:
+            cot = arm != "arm0_answer_only"
+            raw, tokens = request(
+                prompt(pair, reverse, arm),
+                thinking=cot,
+                limit=max_tokens if cot else 1,
+                scores=True,
+            )
+            answer = parse_cot_response(raw)
+            if cot and ("<think>" in raw and "</think>" not in raw):
+                answer["verdict"] = None
+            if not cot:
+                answer["verdict"] = raw.strip() if raw.strip() in ("A", "B") else None
+            answer["la"], answer["lb"] = verdict_logprobs(tokens, answer["verdict"])
+        orders.append(answer)
+    f, r = orders
+    score = swap_debiased_score(f["la"], f["lb"], r["la"], r["lb"])
+    return dict(pair=pair, f=f, r=r, **score)
+
+
+def evaluate(pairs, arm, request, *, concurrency=1, max_tokens=1024):
+    backend = getattr(getattr(request, "args", None), "backend", "openai")
+    if backend == "openai" and concurrency > 1:
+        with ThreadPoolExecutor(max_workers=concurrency) as ex:
+            return list(
+                ex.map(
+                    lambda pair: _evaluate_pair(pair, arm, request, max_tokens),
+                    pairs,
                 )
-                answer = parse_cot_response(raw)
-                if cot and ("<think>" in raw and "</think>" not in raw):
-                    answer["verdict"] = None
-                if not cot:
-                    answer["verdict"] = (
-                        raw.strip() if raw.strip() in ("A", "B") else None
-                    )
-                answer["la"], answer["lb"] = verdict_logprobs(tokens, answer["verdict"])
-            orders.append(answer)
-        f, r = orders
-        score = swap_debiased_score(f["la"], f["lb"], r["la"], r["lb"])
-        rows.append(dict(pair=pair, f=f, r=r, **score))
-    return rows
+            )
+    return [_evaluate_pair(pair, arm, request, max_tokens) for pair in pairs]
 
 
 def probability(row, t):
@@ -323,11 +336,13 @@ def metrics(rows, t, tau):
     def consistent(r):
         return {r["f"]["verdict"], r["r"]["verdict"]} == {"A", "B"}
 
+    invalid_rate = mean(a["verdict"] is None for a in answers)
     result = {
         "n": len(rows),
         "labelled": len(labelled),
         "swap_consistency": mean(map(consistent, rows)),
-        "invalid": mean(a["verdict"] is None for a in answers),
+        "invalid": invalid_rate,
+        "truncation_rate": invalid_rate,
         "therapy_speak": mean(bool(JARGON.search(a["think"])) for a in answers),
         "span_recall": mean(recall) if recall else None,
     }
@@ -353,7 +368,7 @@ def metrics(rows, t, tau):
     return result
 
 
-def claims(pair, reverse, request):
+def claims(pair, reverse, request, *, max_tokens=1600):
     evidence = []
     counts = []
     for label, key in zip(
@@ -362,12 +377,12 @@ def claims(pair, reverse, request):
         extracted, _ = request(
             format_claim_extract_messages(pair[key], label="Passage " + label),
             thinking=False,
-            limit=1600,
+            limit=max_tokens,
         )
         verified, _ = request(
             format_claim_verify_messages(extracted, context=pair["context"]),
             thinking=False,
-            limit=1600,
+            limit=max_tokens,
         )
         evidence.append(label + ": " + verified)
         try:
@@ -411,8 +426,8 @@ def report(args, rows, t, tau):
             "A missing verdict earns no credit. Span recall measures shared words, not whether the explanation is true."
         ),
         "",
-        "Slice | Pairs | Balanced accuracy | Swap consistency | Brier before → after | ECE before → after | Span recall | Therapy speak",
-        "---|---:|---:|---:|---:|---:|---:|---:",
+        "Slice | Pairs | Balanced accuracy | Swap consistency | Truncation rate | Brier before → after | ECE before → after | Span recall | Therapy speak",
+        "---|---:|---:|---:|---:|---:|---:|---:|---:",
     ]
     for field in ("bucket", "pillar"):
         result[field] = {
@@ -433,6 +448,7 @@ def report(args, rows, t, tau):
             str(m["n"]),
             fmt(m.get("balanced_accuracy")),
             fmt(m["swap_consistency"]),
+            fmt(m["truncation_rate"]),
         ]
         for metric in ("brier", "ece"):
             cells.append(
@@ -512,14 +528,37 @@ def main():
     p.add_argument("--arm", choices=get_args(ArmName), required=True)
     p.add_argument("--val", type=Path, required=True)
     p.add_argument("--eval", type=Path, required=True)
+    p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument("--max-tokens", type=int, default=1024)
     args = p.parse_args()
     if args.adapter and args.backend != "local":
         p.error("--adapter requires --backend local")
+    if args.concurrency < 1 or args.max_tokens < 1:
+        p.error("Expected positive --concurrency and --max-tokens")
     val, test = read_pairs(args.val), read_pairs(args.eval)
     if {r["group_id"] for r in val} & {r["group_id"] for r in test}:
         p.error("Validation and evaluation groups overlap")
     if not test:
         p.error("Empty evaluation split")
     request = Requests(args)
-    t, tau = calibrate(evaluate(val, args.arm, request))
-    report(args, evaluate(test, args.arm, request), t, tau)
+    t, tau = calibrate(
+        evaluate(
+            val,
+            args.arm,
+            request,
+            concurrency=args.concurrency,
+            max_tokens=args.max_tokens,
+        )
+    )
+    report(
+        args,
+        evaluate(
+            test,
+            args.arm,
+            request,
+            concurrency=args.concurrency,
+            max_tokens=args.max_tokens,
+        ),
+        t,
+        tau,
+    )

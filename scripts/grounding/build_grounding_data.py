@@ -49,6 +49,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Build natural + held-out slices only (no LLM counterfactual calls)",
     )
+    p.add_argument(
+        "--cf-scale",
+        type=float,
+        default=1.0,
+        help="Scale factor applied only to the 5 cf_* bucket quotas",
+    )
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
     return p.parse_args()
 
@@ -62,6 +68,7 @@ def main() -> None:
         concurrency=args.concurrency,
         smoke=args.smoke,
         skip_cf=args.skip_cf,
+        cf_scale=args.cf_scale,
         seed=args.seed,
     )
     print("\n=== Build Complete ===")
