@@ -62,7 +62,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 # ---------------------------------------------------------------------------
 
 def _norm_compare(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", text.lower())).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[\W_]+", " ", text.casefold())).strip()
 
 
 def _token_jaccard(a: str, b: str) -> float:
@@ -714,7 +714,7 @@ def apply_kb_update(
                 }
             )
 
-    # 1. Committed canon additions (strictly grounded + never auto-promoting tentative ideas)
+    # Reserve tentative text before examining facts proposed in the same response.
     next_tent_idx = len(kb.tentative_ideas) + 1
     for entry in update.new_tentative_ideas:
         idea_txt, notes = entry.idea, entry.notes
@@ -732,7 +732,6 @@ def apply_kb_update(
         existing_tent_norms.add(norm_i)
         audit["added_tentative_ideas"].append(new_ti.to_dict())
 
-    # 3. Threads (new setups & verified resolutions)
     next_canon_idx = len(kb.committed_canon) + 1
     for entry in update.new_canon_facts:
         fact_txt = entry.fact
@@ -772,12 +771,11 @@ def apply_kb_update(
         existing_canon_norms.add(norm_f)
         audit["accepted_canon_facts"].append(new_cf.to_dict())
 
-    # 2. Tentative ideas (always stay in tentative_ideas layer)
     next_thread_idx = len(kb.active_threads) + 1
     existing_thread_norms = {_norm_compare(t.description) for t in kb.active_threads}
     for entry in update.new_threads:
         desc = entry.description
-        if not desc or _norm_compare(desc) in existing_thread_norms:
+        if _norm_compare(desc) in existing_thread_norms:
             continue
         th = StoryThread(
             thread_id=f"th_ch{chapter_num:02d}_{next_thread_idx:03d}",
@@ -809,14 +807,11 @@ def apply_kb_update(
             {"thread_id": tid, "resolved_chapter": chapter_num, "payoff_evidence": payoff}
         )
 
-    # 4. Timeline anchors (verified)
     next_anchor_idx = len(kb.timeline_anchors) + 1
     for entry in update.new_timeline_anchors:
         when = entry.when
         event = entry.event
         quote = entry.evidence_quote
-        if not when or not event:
-            continue
         if _find_literal_quote(chapter_text, quote) < 0:
             continue
         anc = TimelineAnchor(
@@ -829,17 +824,16 @@ def apply_kb_update(
         kb.timeline_anchors.append(anc)
         audit["added_timeline_anchors"].append(anc.to_dict())
 
-    # 5. Character knowledge & explicit on-page secret reveals
     for cu in update.character_updates:
         cname = cu.character
         ck = kb.character_knowledge.get(cname)
         if ck is None:
-            continue
+            raise ValueError(f"Unknown character: {cname}")
         known_norms = {_norm_compare(f) for f in ck.known_facts}
         for nf in cu.new_known_facts:
             ftxt = nf.fact
             quote = nf.evidence_quote
-            if not ftxt or _find_literal_quote(chapter_text, quote) < 0:
+            if _find_literal_quote(chapter_text, quote) < 0:
                 continue
             # Also never sneak an existing tentative idea into known_facts
             if _collides_with_tentative(ftxt, None, kb.tentative_ideas) is not None:
@@ -854,7 +848,7 @@ def apply_kb_update(
             quote = ls.evidence_quote
             sec = secret_by_id.get(sid)
             if sec is None or sec.learned_in_chapter is not None:
-                continue
+                raise ValueError(f"Unknown or already learned secret for {cname}: {sid}")
             offset = _find_literal_quote(chapter_text, quote)
             if offset < 0:
                 audit["rejected_secret_reveals"].append(
@@ -1959,8 +1953,8 @@ class RollingChapterHarness:
         tentative_leaked_to_prompts = sum(
             1
             for ch in chapters
-            for ti in StoryKB.from_dict(ch["kb_before"]).tentative_ideas
-            if ti.idea in "\n".join(m["content"] for m in ch["prompt_messages"])
+            for ti in ch["kb_before"]["tentative_ideas"]
+            if ti["idea"] in "\n".join(m["content"] for m in ch["prompt_messages"])
         )
         blocked_promotions = [
             b
