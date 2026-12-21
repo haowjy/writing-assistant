@@ -94,6 +94,9 @@ def test_extract_json_object_handles_fences_wrappers_and_rejects_garbage() -> No
     assert extract_json_object('Note: {"nested": {"x": "}"}} trailing') == {"nested": {"x": "}"}}
     with pytest.raises(ValueError):
         extract_json_object("not valid json at all")
+    for broken in ('[{"leaks":[]},{"leaks":["later"]}]', '{"unclosed":{"leaks":[]}'):
+        with pytest.raises(ValueError):
+            extract_json_object(broken)
 
 
 # ---------------------------------------------------------------------------

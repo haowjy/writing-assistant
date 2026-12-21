@@ -47,10 +47,7 @@ class TextClient(Protocol):
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Strictly extract a JSON object from raw model output.
 
-    Tries:
-    1. Direct json.loads
-    2. Fenced ```json ... ``` block
-    3. Balanced top-level `{ ... }` span scan
+    Accepts plain JSON, Markdown fences, or surrounding explanatory text.
     Unwraps single-element `[ {...} ]` wrappers if returned by JSON mode.
     """
     text = raw_text.strip()
@@ -64,55 +61,14 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
             return obj[0]
         return None
 
-    # 1. Direct parse
-    try:
-        parsed = _as_dict(json.loads(text))
-        if parsed is not None:
+    # Decode the outer value once. Scanning again inside a broken object or
+    # multi-item array can turn a partial annotation into a completed checkpoint.
+    start = re.search(r"[\[{]", text)
+    if start:
+        value, end = json.JSONDecoder().raw_decode(text, start.start())
+        parsed = _as_dict(value)
+        if parsed is not None and not re.search(r"[\[\]{}]", text[end:]):
             return parsed
-    except json.JSONDecodeError:
-        pass
-
-    # 2. Markdown code fence
-    for m in re.finditer(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", text, re.DOTALL):
-        try:
-            parsed = _as_dict(json.loads(m.group(1)))
-            if parsed is not None:
-                return parsed
-        except json.JSONDecodeError:
-            continue
-
-    # 3. Balanced brace scan respecting string literals
-    start = text.find("{")
-    while start != -1:
-        depth = 0
-        in_str = False
-        escaped = False
-        for idx in range(start, len(text)):
-            ch = text[idx]
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        candidate = text[start : idx + 1]
-                        try:
-                            parsed = _as_dict(json.loads(candidate))
-                            if parsed is not None:
-                                return parsed
-                        except json.JSONDecodeError:
-                            break
-                        break
-        start = text.find("{", start + 1)
 
     raise ValueError(f"Could not parse a JSON object from response: {text[:240]!r}")
 
