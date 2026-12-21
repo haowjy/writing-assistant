@@ -40,7 +40,7 @@ from typing import Any
 import numpy as np
 
 from writing_assistant.priming.contract import CP, sha256
-from writing_assistant.priming.judge.calibrate import encode_verdict_prompt, resolve_ab_token_ids
+from writing_assistant.priming.judge.calibrate import adapter_fingerprint, encode_verdict_prompt, resolve_ab_token_ids
 from writing_assistant.priming.judge.prompts import swap_debiased_score
 
 # Track 1 settled baseline constants (matching scripts/priming/draws.py & draws_gloss.py).
@@ -1499,9 +1499,16 @@ def _generate_eval_arm(
     out_path: Path,
 ) -> list[dict[str, Any]]:
     """Generate (or reload) paired eval stories for one arm (Before or After)."""
+    generation_key = sha256(json.dumps([
+        prompts, gloss_sampler.entries, REQUIRED_TEMPLATE, cfg.seed, cfg.writer_model,
+        adapter_fingerprint(writer_lora_dir), cfg.writer_max_seq_len, cfg.max_new_tokens,
+        cfg.thinking_budget, cfg.temperature, cfg.top_p, cfg.min_words, cfg.eval_samples_per_prompt,
+    ], sort_keys=True))
     if out_path.exists():
         rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(rows) == len(prompts) * cfg.eval_samples_per_prompt:
+        if len(rows) == len(prompts) * cfg.eval_samples_per_prompt and all(
+            r.get("generation_key") == generation_key for r in rows
+        ):
             return rows
 
     import torch
@@ -1549,6 +1556,7 @@ def _generate_eval_arm(
                 raw_text = tok.decode(comp_ids, skip_special_tokens=True)
                 is_valid, prose, reason = validate_rollout(raw_text, min_words=cfg.min_words)
                 rows.append({
+                    "generation_key": generation_key,
                     "prompt_id": p["row_id"],
                     "prompt": p["text"],
                     "sample_idx": s,

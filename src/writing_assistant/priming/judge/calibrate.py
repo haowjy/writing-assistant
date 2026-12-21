@@ -10,6 +10,7 @@ Supports two backends:
 from __future__ import annotations
 
 from writing_assistant.episode.store import append_jsonl
+from writing_assistant.priming.contract import sha256
 
 import asyncio
 import json
@@ -61,6 +62,21 @@ def write_jsonl(path: Path | str, rows: Sequence[dict[str, Any]]) -> None:
     with p.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def adapter_fingerprint(directory: Path | None) -> str:
+    if directory is None:
+        return "base"
+    return sha256("".join(
+        sha256((directory / name).read_bytes())
+        for name in ("adapter_config.json", "adapter_model.safetensors")
+    ))
+
+
+def _pair_cache_key(pair: dict[str, Any]) -> str:
+    # Pair IDs are ordinal within a build, not stable across datasets.
+    return sha256(json.dumps([pair["pair_id"], pair["chosen"], pair["rejected"],
+                              pair.get("context"), pair.get("kind")]))
 
 
 class LogprobCache:
@@ -275,6 +291,7 @@ async def score_pairs_openai_async(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    model_tag = f"{url}:{model}:top{top_logprobs}"
     sem = asyncio.Semaphore(max(1, concurrency))
     results: dict[tuple[str, str], tuple[float, float]] = {}
 
@@ -285,7 +302,7 @@ async def score_pairs_openai_async(
     ) -> None:
         pair_id = str(pair["pair_id"])
         if cache is not None:
-            cached = cache.get(model, pair_id, order)
+            cached = cache.get(model_tag, _pair_cache_key(pair), order)
             if cached is not None:
                 results[(pair_id, order)] = cached
                 return
@@ -311,7 +328,7 @@ async def score_pairs_openai_async(
                 top_logprobs=top_logprobs,
             )
         if cache is not None:
-            cache.put(model, pair_id, order, la, lb, top_logprobs=top_lps)
+            cache.put(model_tag, _pair_cache_key(pair), order, la, lb, top_logprobs=top_lps)
         results[(pair_id, order)] = (la, lb)
 
     timeout = httpx.Timeout(120.0, connect=15.0)
@@ -377,6 +394,7 @@ def score_pairs_with_loaded_model(
 
     results: dict[tuple[str, str], tuple[float, float]] = {}
     pending: list[tuple[str, str, list[int]]] = []
+    cache_keys = {str(p["pair_id"]): _pair_cache_key(p) for p in pairs} if cache is not None else {}
 
     for pair in pairs:
         pid = str(pair["pair_id"])
@@ -384,7 +402,7 @@ def score_pairs_with_loaded_model(
         ctx = str(pair.get("context") or "")
         for order in ("fwd", "rev"):
             if cache is not None:
-                cached = cache.get(model_tag, pid, order)
+                cached = cache.get(model_tag, cache_keys[pid], order)
                 if cached is not None:
                     results[(pid, order)] = cached
                     continue
@@ -444,7 +462,7 @@ def score_pairs_with_loaded_model(
                     for (pid, order, _), la, lb in zip(chunk, la_batch, lb_batch):
                         results[(pid, order)] = (float(la), float(lb))
                         if cache is not None:
-                            cache.put(model_tag, pid, order, float(la), float(lb))
+                            cache.put(model_tag, cache_keys[pid], order, float(la), float(lb))
         finally:
             if was_training:
                 model.train()
@@ -489,7 +507,8 @@ class LocalJudgeScorer:
         FastLanguageModel.for_inference(model)
         self.model = model
         self.tokenizer = tokenizer
-        self.model_tag = f"local:{base_model}" + (f"+{Path(self.lora_path).name}" if self.lora_path else "")
+        adapter = adapter_fingerprint(Path(self.lora_path) if self.lora_path else None)
+        self.model_tag = f"local:{base_model}:{adapter}:{max_seq_length}:{load_in_4bit}"
 
     def score_pairs(
         self,
