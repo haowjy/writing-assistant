@@ -22,7 +22,6 @@ from writing_assistant.judges.pairwise.scoring import (
     score_pairs_with_loaded_model,
     sigmoid,
 )
-from writing_assistant.judges.pairwise.train_verdict import compute_verdict_loss
 from writing_assistant.priming.judge.prompts import format_fiction_messages
 from writing_assistant.priming.ral.rollout import (
     DEFAULT_JUDGE_MODEL,
@@ -604,6 +603,8 @@ def _phase_bc_score_and_update_judge(
         polyak_alpha = 0.0
 
         if should_update:
+            from writing_assistant.judges.pairwise.train_verdict import compute_verdict_loss
+
             replay_items = replay_buffer.sample(cfg.replay_sample_size, rng)
             train_examples: list[tuple[dict[str, Any], Literal["fwd", "rev"], int]] = []
             for r in valid_rollouts:

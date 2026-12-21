@@ -8,21 +8,14 @@ import random
 from pathlib import Path
 from types import SimpleNamespace
 
-import torch
-import torch.nn as nn
+import pytest
 
 from writing_assistant.judges.pairwise import (
     LogprobCache,
-    SwapDebiasedEvalCallback,
-    VerdictDataCollator,
-    VerdictPairwiseDataset,
-    build_gguf_export_cmd,
-    build_symmetric_examples,
     compute_pair_metrics,
     compute_parity,
     compute_roc_auc,
     compute_rollout_stats,
-    compute_verdict_loss,
     encode_verdict_prompt,
     extract_ab_logprobs,
     find_latest_checkpoint,
@@ -62,14 +55,20 @@ class _ToyTokenizer:
         return [4 + (ord(ch) % 20) for ch in text]
 
 
-class _ToyLM(nn.Module):
-    def __init__(self, vocab_size: int = 32) -> None:
-        super().__init__()
-        self.emb = nn.Embedding(vocab_size, 8)
-        self.proj = nn.Linear(8, vocab_size)
+def _make_toy_lm(vocab_size: int = 32):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
 
-    def forward(self, input_ids, attention_mask=None):
-        return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+    class _ToyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab_size, 8)
+            self.proj = nn.Linear(8, vocab_size)
+
+        def forward(self, input_ids, attention_mask=None):
+            return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+
+    return _ToyLM()
 
 
 def test_prompts_and_swap_debiasing():
@@ -94,8 +93,12 @@ def test_prompts_and_swap_debiasing():
 
 def test_judges_pairwise_domain_agnostic_formatter_and_scoring(tmp_path: Path):
     """`judges/pairwise/` works for any domain via `format_messages(pair, order)` without fiction branching."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from writing_assistant.judges.pairwise import VerdictPairwiseDataset, build_symmetric_examples
+
     tok = _ToyTokenizer()
-    model = _ToyLM()
+    model = _make_toy_lm()
 
     def format_nonfiction(pair: dict, order: str) -> list[dict[str, str]]:
         a, b = (pair["essay_1"], pair["essay_2"]) if order == "fwd" else (pair["essay_2"], pair["essay_1"])
@@ -132,6 +135,14 @@ def test_judges_pairwise_domain_agnostic_formatter_and_scoring(tmp_path: Path):
 
 
 def test_symmetric_expansion_and_verdict_only_loss_gradient():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from writing_assistant.judges.pairwise import (
+        VerdictDataCollator,
+        build_symmetric_examples,
+        compute_verdict_loss,
+    )
+
     pairs = [
         {"pair_id": "p1", "chosen": "Good", "rejected": "Bad", "bucket": "prose_narration", "subsource": "s1", "kind": "prose"},
         {"pair_id": "p2", "chosen": "Sharp", "rejected": "Flat", "bucket": "plot_concept", "subsource": "s2", "kind": "plot"},
@@ -234,6 +245,10 @@ def test_temperature_fitting_metrics_cache_and_parity(tmp_path: Path):
 
 
 def test_gguf_export_cmd_flags():
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from writing_assistant.judges.pairwise import build_gguf_export_cmd
+
     cmd = build_gguf_export_cmd(
         "/tmp/best_lora",
         "/tmp/judge-lora-f16.gguf",
@@ -248,6 +263,8 @@ def test_gguf_export_cmd_flags():
 
 
 def test_token_loss_mask_excludes_forced_control_tokens_from_pg_and_kl():
+    torch = pytest.importorskip("torch")
+
     think_ids, prose_ids, comp_ids, mask = assemble_two_stage_rollout(
         stage1_ids=[10, 11],
         stage2_ids=[20, 21, 22],
@@ -381,6 +398,10 @@ def test_excluded_task_is_not_available_for_prose_or_plot_matching(tmp_path: Pat
 
 
 def test_judge_resume_ignores_torn_state_and_finishes_best_publish(tmp_path: Path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from writing_assistant.judges.pairwise import SwapDebiasedEvalCallback
+
     for step, state in [(1, '{"global_step":1}'), (2, '{"global_step":')]:
         checkpoint = tmp_path / f"checkpoint-{step}"
         checkpoint.mkdir()

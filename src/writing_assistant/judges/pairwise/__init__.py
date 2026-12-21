@@ -1,5 +1,9 @@
 """Shared pairwise A/B judging: text-reply `ab` judges plus verdict-token scoring, calibration, and training."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from writing_assistant.judges.pairwise.ab import AUTHOR, CRAFT, EDIT, SECRET, ab
 from writing_assistant.judges.pairwise.calibration import (
     apply_temperature,
@@ -36,21 +40,51 @@ from writing_assistant.judges.pairwise.scoring import (
     sigmoid,
     swap_debiased_score,
 )
-from writing_assistant.judges.pairwise.train_verdict import (
-    DEFAULT_GGUF_BASE_MODEL_ID,
-    DEFAULT_GGUF_CONVERTER,
-    DEFAULT_LORA_TARGET_MODULES,
-    LossMode,
-    SwapDebiasedEvalCallback,
-    VerdictDataCollator,
-    VerdictPairwiseDataset,
-    VerdictPairwiseTrainer,
-    build_gguf_export_cmd,
-    build_symmetric_examples,
-    compute_verdict_loss,
-    export_lora_to_gguf,
-    train_pairwise_judge,
+
+if TYPE_CHECKING:
+    from writing_assistant.judges.pairwise.train_verdict import (
+        DEFAULT_GGUF_BASE_MODEL_ID,
+        DEFAULT_GGUF_CONVERTER,
+        DEFAULT_LORA_TARGET_MODULES,
+        LossMode,
+        SwapDebiasedEvalCallback,
+        VerdictDataCollator,
+        VerdictPairwiseDataset,
+        VerdictPairwiseTrainer,
+        build_gguf_export_cmd,
+        build_symmetric_examples,
+        compute_verdict_loss,
+        export_lora_to_gguf,
+        train_pairwise_judge,
+    )
+
+# Keep `train_verdict` (torch/transformers) lazy so `bench`/`evals` installs can import
+# `writing_assistant.judges` without the optional `train` extra.
+_TRAIN_VERDICT_EXPORTS = frozenset(
+    {
+        "DEFAULT_GGUF_BASE_MODEL_ID",
+        "DEFAULT_GGUF_CONVERTER",
+        "DEFAULT_LORA_TARGET_MODULES",
+        "LossMode",
+        "SwapDebiasedEvalCallback",
+        "VerdictDataCollator",
+        "VerdictPairwiseDataset",
+        "VerdictPairwiseTrainer",
+        "build_gguf_export_cmd",
+        "build_symmetric_examples",
+        "compute_verdict_loss",
+        "export_lora_to_gguf",
+        "train_pairwise_judge",
+    }
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _TRAIN_VERDICT_EXPORTS:
+        from writing_assistant.judges.pairwise import train_verdict
+
+        return getattr(train_verdict, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AUTHOR",
