@@ -1,0 +1,525 @@
+"""Run a single grounding arm. Use a separate output directory per model revision."""
+
+import argparse
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from statistics import mean
+from typing import get_args
+
+from .prompts import (
+    BANNED_POP_PSYCH_TERMS,
+    ArmName,
+    extract_ab_logprobs,
+    format_claim_extract_messages,
+    format_claim_verify_messages,
+    format_grounding_messages,
+    parse_cot_response,
+    sigmoid,
+    swap_debiased_score,
+)
+
+BASE = "Qwen/Qwen3-14B"
+CLEAN = "clean_human_fp"
+JARGON = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, BANNED_POP_PSYCH_TERMS)) + r")\b", re.IGNORECASE
+)
+
+
+def words(text):
+    return set(re.findall(r"[一-鿿]|[^\W_一-鿿]+", text.casefold())) - {
+        "a",
+        "the",
+        "to",
+        "of",
+        "is",
+        "and",
+        "in",
+        "it",
+        "he",
+        "she",
+        "was",
+        "as",
+        "on",
+        "at",
+        "by",
+        "for",
+        "an",
+        "with",
+        "that",
+        "his",
+        "her",
+    }
+
+
+def span_recall(think, meta, *, explanation=False):
+    keys = ["corrupted_span", "contradicted_span"]
+    if explanation:
+        keys.append("failure_explanation")
+    evidence = set()
+    for key in keys:
+        spans = meta.get(key) or []
+        for span in [spans] if isinstance(spans, str) else spans:
+            evidence.update(words(span))
+    return len(words(think) & evidence) / len(evidence) if evidence else None
+
+
+def verdict_logprobs(content, verdict):
+    """Only use the last matching token; the reasoning can mention either option."""
+    if verdict:
+        for row in reversed(content or []):
+            if row["token"].strip() == verdict:
+                top = row.get("top_logprobs")
+                if top:
+                    return extract_ab_logprobs(top)
+                break
+    return (float(verdict == "A"), float(verdict == "B"))
+
+
+def completion(choice):
+    message = choice["message"]
+    raw = message.get("content") or ""
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if reasoning:
+        raw = f"<think>{reasoning}</think>\n{raw.lstrip()}"
+    tokens = (choice.get("logprobs") or {}).get("content")
+    return raw, tokens
+
+
+class Local:
+    def __init__(self, model, adapter):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model, torch_dtype="auto", device_map="auto"
+        )
+        if adapter:
+            from peft import PeftModel
+
+            self.model = PeftModel.from_pretrained(self.model, adapter)
+        self.model.eval()
+
+    def __call__(self, messages, thinking, limit, temperature, scores):
+        import torch
+
+        tok = self.tokenizer
+        ids = tok.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=thinking,
+            return_tensors="pt",
+            return_dict=False,
+        )
+        sampling = (
+            {"do_sample": True, "temperature": temperature}
+            if temperature
+            else {"do_sample": False}
+        )
+        with torch.inference_mode():
+            output = self.model.generate(
+                ids.to(self.model.device),
+                max_new_tokens=limit,
+                return_dict_in_generate=True,
+                output_scores=scores,
+                **sampling,
+            )
+        generated = output.sequences[0, ids.shape[1] :].tolist()
+        content = []
+        if scores:
+            values, indices = torch.cat(output.scores).float().log_softmax(-1).topk(5)
+            for token, vs, ix in zip(generated, values.tolist(), indices.tolist()):
+                content.append(
+                    {
+                        "token": tok.decode([token]),
+                        "top_logprobs": [
+                            {"token": tok.decode([i]), "logprob": v}
+                            for i, v in zip(ix, vs)
+                        ],
+                    }
+                )
+        return tok.decode(generated, skip_special_tokens=False).removesuffix(
+            tok.eos_token
+        ), content
+
+
+def endpoint(parser):
+    parser.add_argument("--base-url", default="http://minibox:8400/v1")
+    parser.add_argument("--model")
+    parser.add_argument("--out", type=Path, required=True)
+
+
+class Requests:
+    """Append one record per completion. Ignore a partial final line after interruption."""
+
+    def __init__(self, args):
+        args.out.mkdir(parents=True, exist_ok=True)
+        self.path = args.out / "requests.jsonl"
+        self.model = args.model or (BASE if args.backend == "local" else "qwen3-14b")
+        self.args = args
+        self.local = None
+        self.index = {}
+        with self.path.open("a+b") as f:
+            f.seek(0)
+            while line := f.readline():
+                start = f.tell() - len(line)
+                if not line.endswith(b"\n"):
+                    f.truncate(start)
+                    break
+                self.index[json.loads(line)["key"]] = start
+
+    def __call__(
+        self, messages, *, thinking, limit, temperature=0, scores=False, sample=0
+    ):
+        args = self.args
+        body = {
+            "messages": messages,
+            "model": self.model,
+            "max_tokens": limit,
+            "temperature": temperature,
+            "chat_template_kwargs": {"enable_thinking": thinking},
+        }
+        if scores:
+            body.update(logprobs=True, top_logprobs=5)
+        key = hashlib.sha256(
+            json.dumps(
+                [args.backend, args.base_url, args.adapter, body, sample],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        if key in self.index:
+            with self.path.open("rb") as f:
+                f.seek(self.index[key])
+                return json.loads(f.readline())["result"]
+        if args.backend == "local":
+            if self.local is None:
+                self.local = Local(self.model, args.adapter)
+            result = self.local(messages, thinking, limit, temperature, scores)
+        else:
+            import httpx
+
+            response = httpx.post(
+                args.base_url.rstrip("/") + "/chat/completions", json=body, timeout=600
+            )
+            response.raise_for_status()
+            result = completion(response.json()["choices"][0])
+        with self.path.open("ab") as f:
+            self.index[key] = f.tell()
+            f.write(
+                (
+                    json.dumps({"key": key, "result": result}, ensure_ascii=False)
+                    + "\n"
+                ).encode()
+            )
+        return result
+
+
+def prompt(pair, reverse, arm):
+    a, b = pair["chosen"], pair["rejected"]
+    return format_grounding_messages(
+        *((b, a) if reverse else (a, b)),
+        context=pair["context"],
+        arm=arm,
+        has_nonhuman=pair["meta"].get("has_nonhuman", False),
+    )
+
+
+def read_pairs(path):
+    with path.open() as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def evaluate(pairs, arm, request):
+    rows = []
+    for pair in pairs:
+        print(arm, pair["pair_id"], flush=True)
+        orders = []
+        for reverse in (False, True):
+            if arm == "armC_claim_verify":
+                answer = claims(pair, reverse, request)
+            else:
+                cot = arm != "arm0_answer_only"
+                raw, tokens = request(
+                    prompt(pair, reverse, arm),
+                    thinking=cot,
+                    limit=420 if cot else 1,
+                    scores=True,
+                )
+                answer = parse_cot_response(raw)
+                if cot and ("<think>" in raw and "</think>" not in raw):
+                    answer["verdict"] = None
+                if not cot:
+                    answer["verdict"] = (
+                        raw.strip() if raw.strip() in ("A", "B") else None
+                    )
+                answer["la"], answer["lb"] = verdict_logprobs(tokens, answer["verdict"])
+            orders.append(answer)
+        f, r = orders
+        score = swap_debiased_score(f["la"], f["lb"], r["la"], r["lb"])
+        rows.append(dict(pair=pair, f=f, r=r, **score))
+    return rows
+
+
+def probability(row, t):
+    return sigmoid(row["delta_ab"] / t)
+
+
+def calibrate(rows):
+    labelled = [r for r in rows if r["pair"]["bucket"] != CLEAN]
+    if not labelled:
+        raise ValueError("Need labelled validation pairs")
+
+    def nll(t):
+        # softplus(-margin/T), without clipping confident errors
+        margins = (r["delta_ab"] / t for r in labelled)
+        return mean(max(0, -x) + math.log1p(math.exp(-abs(x))) for x in margins)
+
+    temperature = min([1.0] + [10 ** (i / 100) for i in range(-200, 301)], key=nll)
+    clean = sorted(
+        min(p, 1 - p)
+        for r in rows
+        if r["pair"]["bucket"] == CLEAN
+        for p in [probability(r, temperature)]
+    )
+    # Veto if p < tau. Either clean passage being vetoed counts as one false alarm.
+    if clean:
+        return temperature, clean[len(clean) // 10]
+    ps = [probability(r, temperature) for r in labelled]
+
+    def f1(tau):
+        tp = sum(p >= tau for p in ps)
+        fp = sum(1 - p >= tau for p in ps)
+        return 2 * tp / (len(ps) + tp + fp)
+
+    return temperature, max([0.5] + sorted(set(ps)), key=f1)
+
+
+def calibration(ps):
+    # Include both assignments: the chosen passage always comes first in storage.
+    bins = [[] for _ in range(10)]
+    for p in ps:
+        for x, y in ((p, 1), (1 - p, 0)):
+            bins[min(int(x * 10), 9)].append(x - y)
+    return {
+        "brier": mean((1 - p) ** 2 for p in ps),
+        "ece": sum(abs(sum(b)) for b in bins) / (2 * len(ps)),
+    }
+
+
+def metrics(rows, t, tau):
+    labelled = [r for r in rows if r["pair"]["bucket"] != CLEAN]
+    clean = [r for r in rows if r["pair"]["bucket"] == CLEAN]
+    answers = [r[k] for r in rows for k in ("f", "r")]
+    recall = [
+        v
+        for r in labelled
+        for k in ("f", "r")
+        if (v := span_recall(r[k]["think"], r["pair"]["meta"])) is not None
+    ]
+
+    def consistent(r):
+        return {r["f"]["verdict"], r["r"]["verdict"]} == {"A", "B"}
+
+    result = {
+        "n": len(rows),
+        "labelled": len(labelled),
+        "swap_consistency": mean(map(consistent, rows)),
+        "invalid": mean(a["verdict"] is None for a in answers),
+        "therapy_speak": mean(bool(JARGON.search(a["think"])) for a in answers),
+        "span_recall": mean(recall) if recall else None,
+    }
+    if labelled:
+        f = mean(r["f"]["verdict"] == "A" for r in labelled)
+        b = mean(r["r"]["verdict"] == "B" for r in labelled)
+        result.update(
+            forward_recall=f,
+            reverse_recall=b,
+            balanced_accuracy=(f + b) / 2,
+            before=calibration([probability(r, 1) for r in labelled]),
+            after=calibration([probability(r, t) for r in labelled]),
+        )
+    if clean:
+        result.update(
+            clean_n=len(clean),
+            clean_disagreement=mean(not consistent(r) for r in clean),
+            high_confidence_fp=mean(abs(probability(r, t) - 0.5) > 0.35 for r in clean),
+            veto_fp=mean(
+                min(p, 1 - p) < tau for p in (probability(r, t) for r in clean)
+            ),
+        )
+    return result
+
+
+def claims(pair, reverse, request):
+    evidence = []
+    counts = []
+    for label, key in zip(
+        "AB", ("rejected", "chosen") if reverse else ("chosen", "rejected")
+    ):
+        extracted, _ = request(
+            format_claim_extract_messages(pair[key], label="Passage " + label),
+            thinking=False,
+            limit=1600,
+        )
+        verified, _ = request(
+            format_claim_verify_messages(extracted, context=pair["context"]),
+            thinking=False,
+            limit=1600,
+        )
+        evidence.append(label + ": " + verified)
+        try:
+            checks = json.loads(
+                verified[verified.index("[") : verified.rindex("]") + 1]
+            )
+            statuses = [item["status"] for item in checks]
+        except (ValueError, KeyError, TypeError):
+            statuses = []
+        if not statuses or set(statuses) - {
+            "entailed",
+            "neutral",
+            "contradicted",
+            "ungrounded",
+        }:
+            return {"think": "\n".join(evidence), "verdict": None, "la": 0, "lb": 0}
+        counts.append(sum(s in ("contradicted", "ungrounded") for s in statuses))
+    a, b = counts
+    return {
+        "think": "\n".join(evidence),
+        "verdict": "A" if a < b else "B" if b < a else None,
+        "la": -a,
+        "lb": -b,
+    }
+
+
+def report(args, rows, t, tau):
+    result = {
+        "arm": args.arm,
+        "temperature": t,
+        "tau": tau,
+        "overall": metrics(rows, t, tau),
+    }
+    table = [
+        "# Grounding judge: " + args.arm,
+        "",
+        f"Validation temperature: {t:.4g}. Veto below {tau:.4g}.",
+        "",
+        (
+            "Clean pairs have no winner and do not count toward accuracy or calibration. "
+            "A missing verdict earns no credit. Span recall measures shared words, not whether the explanation is true."
+        ),
+        "",
+        "Slice | Pairs | Balanced accuracy | Swap consistency | Brier before → after | ECE before → after | Span recall | Therapy speak",
+        "---|---:|---:|---:|---:|---:|---:|---:",
+    ]
+    for field in ("bucket", "pillar"):
+        result[field] = {
+            name: metrics([r for r in rows if r["pair"][field] == name], t, tau)
+            for name in sorted({r["pair"][field] for r in rows})
+        }
+
+    def fmt(v):
+        return "—" if v is None else f"{v:.3f}"
+
+    for name, m in [
+        ("Overall", result["overall"]),
+        *result["bucket"].items(),
+        *result["pillar"].items(),
+    ]:
+        cells = [
+            name,
+            str(m["n"]),
+            fmt(m.get("balanced_accuracy")),
+            fmt(m["swap_consistency"]),
+        ]
+        for metric in ("brier", "ece"):
+            cells.append(
+                " → ".join(fmt(m.get(k, {}).get(metric)) for k in ("before", "after"))
+            )
+        table.append(
+            " | ".join(cells + [fmt(m["span_recall"]), fmt(m["therapy_speak"])])
+        )
+    if CLEAN in result["bucket"]:
+        m = result["bucket"][CLEAN]
+        table.extend(
+            [
+                "",
+                (
+                    f"Clean pairs: {m['clean_disagreement']:.1%} disagreed after swapping; "
+                    f"{m['high_confidence_fp']:.1%} exceeded 85% confidence and {m['veto_fp']:.1%} triggered a veto."
+                ),
+            ]
+        )
+    for title in ("Catches", "False positives"):
+        table.extend(["", "## " + title, ""])
+        shown = 0
+        for row in rows:
+            pair = row["pair"]
+            if title == "Catches":
+                if (
+                    pair["bucket"] == CLEAN
+                    or row["f"]["verdict"] != "A"
+                    or row["r"]["verdict"] != "B"
+                ):
+                    continue
+            elif pair["bucket"] != CLEAN or abs(probability(row, t) - 0.5) <= 0.35:
+                continue
+            span = (
+                pair["meta"].get("corrupted_span")
+                or pair["meta"].get("contradicted_span")
+                or "(none)"
+            )
+            table.extend(
+                [
+                    f"### {pair['pair_id']} (A first, then swapped)",
+                    "",
+                    "~~~",
+                    "Context: " + pair["context"][:700],
+                    "A: " + pair["chosen"][:350],
+                    "B: " + pair["rejected"][:350],
+                    f"Reference span: {span}",
+                    row["f"]["think"],
+                    f"Verdict: {row['f']['verdict']}",
+                    "Swapped:",
+                    row["r"]["think"],
+                    f"Verdict: {row['r']['verdict']}",
+                    "~~~",
+                    "",
+                ]
+            )
+            shown += 1
+            if shown == 3:
+                break
+        if not shown:
+            table.append("No qualifying examples.")
+    (args.out / "README.md").write_text("\n".join(table) + "\n")
+    (args.out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    with (args.out / "scores.jsonl").open("w") as f:
+        for row in rows:
+            print(
+                json.dumps(dict(row, p_a=probability(row, t)), ensure_ascii=False),
+                file=f,
+            )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    endpoint(p)
+    p.add_argument("--backend", choices=["openai", "local"], default="openai")
+    p.add_argument("--adapter")
+    p.add_argument("--arm", choices=get_args(ArmName), required=True)
+    p.add_argument("--val", type=Path, required=True)
+    p.add_argument("--eval", type=Path, required=True)
+    args = p.parse_args()
+    if args.adapter and args.backend != "local":
+        p.error("--adapter requires --backend local")
+    val, test = read_pairs(args.val), read_pairs(args.eval)
+    if {r["group_id"] for r in val} & {r["group_id"] for r in test}:
+        p.error("Validation and evaluation groups overlap")
+    if not test:
+        p.error("Empty evaluation split")
+    request = Requests(args)
+    t, tau = calibrate(evaluate(val, args.arm, request))
+    report(args, evaluate(test, args.arm, request), t, tau)
