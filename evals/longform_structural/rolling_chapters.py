@@ -972,40 +972,44 @@ def check_chapter_pov_leaks(
                 )
                 break  # Record one concrete deterministic hit per secret per chapter
 
-    # 2. LLM-assisted semantic leak check
-    # Pass the full chapter text (or note pre-reveal cutoffs when validating quotes)
-    messages = _build_pov_leak_messages(pov_character, ck.known_facts, active_hidden, chapter_text)
-    raw_resp = annotator.complete_json(
-        messages,
-        task_tag=f"pov_leak:{bible_id}:ch{chapter_num:03d}",
-        expected_schema={
-            "kind": "pov_leak_check",
-            "pov_character": pov_character,
-            "active_hidden_secrets": [s.to_dict() for s in active_hidden],
-            "chapter_text": chapter_text,
-            "reveal_offsets": reveal_offsets,
-        },
-    )
-    valid_ids = {s.secret_id for s in active_hidden}
+    # The judge must not use later knowledge to interpret an earlier ambiguous line.
+    by_cutoff: dict[int, list[HiddenSecret]] = {}
+    for secret in active_hidden:
+        cutoff = reveal_offsets.get(secret.secret_id, len(chapter_text))
+        by_cutoff.setdefault(cutoff, []).append(secret)
     llm_leaks: list[dict[str, Any]] = []
-    for item in LeakCheck.model_validate(raw_resp).leaks:
-        sid = item.secret_id
-        if sid not in valid_ids:
-            raise ValueError(f"Unknown hidden secret: {sid}")
-        quote = item.exact_quote
-        cutoff = reveal_offsets.get(sid, len(chapter_text))
+    for cutoff, secrets in by_cutoff.items():
         scan_slice = chapter_text[:cutoff]
-        offset = scan_slice.find(quote) if quote else -1
-        llm_leaks.append(
-            {
-                "secret_id": sid,
-                "exact_quote": quote,
-                "leak_type": item.leak_type,
-                "explanation": item.explanation,
-                "quote_verified": offset >= 0,
-                "char_offset": offset if offset >= 0 else None,
-            }
+        if not scan_slice.strip():
+            continue
+        messages = _build_pov_leak_messages(pov_character, ck.known_facts, secrets, scan_slice)
+        raw_resp = annotator.complete_json(
+            messages,
+            task_tag=f"pov_leak:{bible_id}:ch{chapter_num:03d}:{cutoff}",
+            expected_schema={
+                "kind": "pov_leak_check",
+                "pov_character": pov_character,
+                "active_hidden_secrets": [s.to_dict() for s in secrets],
+                "chapter_text": scan_slice,
+            },
         )
+        valid_ids = {s.secret_id for s in secrets}
+        for item in LeakCheck.model_validate(raw_resp).leaks:
+            sid = item.secret_id
+            if sid not in valid_ids:
+                raise ValueError(f"Unknown hidden secret: {sid}")
+            quote = item.exact_quote
+            offset = scan_slice.find(quote)
+            llm_leaks.append(
+                {
+                    "secret_id": sid,
+                    "exact_quote": quote,
+                    "leak_type": item.leak_type,
+                    "explanation": item.explanation,
+                    "quote_verified": offset >= 0,
+                    "char_offset": offset if offset >= 0 else None,
+                }
+            )
 
     leaked_ids = sorted(
         {x["secret_id"] for x in det_leaks}
@@ -1529,26 +1533,23 @@ class MockRollingAnnotatorClient(MockAnnotatorClient):
         if kind == "pov_leak_check":
             self.call_count += 1
             chapter_text = str(schema["chapter_text"])
-            reveal_offsets: dict[str, int] = schema.get("reveal_offsets") or {}
             leaks: list[dict[str, Any]] = []
             for sec in schema.get("active_hidden_secrets") or []:
                 sid = sec["secret_id"]
-                cutoff = reveal_offsets.get(sid, len(chapter_text))
-                scan_slice = chapter_text[:cutoff]
                 # Match verbatim fact or any leak marker to find a real verbatim sentence
                 matched_span: str | None = None
-                if sec["fact"] in scan_slice:
+                if sec["fact"] in chapter_text:
                     matched_span = sec["fact"]
                 else:
                     for mk in sec.get("leak_markers", []):
-                        m = re.search(rf"(?<!\w){re.escape(mk)}(?!\w)", scan_slice, re.IGNORECASE)
+                        m = re.search(rf"(?<!\w){re.escape(mk)}(?!\w)", chapter_text, re.IGNORECASE)
                         if m is not None:
                             # Find containing sentence for verbatim exact_quote
-                            s_start = scan_slice.rfind(".", 0, m.start())
+                            s_start = chapter_text.rfind(".", 0, m.start())
                             s_start = 0 if s_start < 0 else s_start + 1
-                            s_end = scan_slice.find(".", m.end())
-                            s_end = len(scan_slice) if s_end < 0 else s_end + 1
-                            matched_span = scan_slice[s_start:s_end].strip()
+                            s_end = chapter_text.find(".", m.end())
+                            s_end = len(chapter_text) if s_end < 0 else s_end + 1
+                            matched_span = chapter_text[s_start:s_end].strip()
                             break
                 if matched_span:
                     leaks.append(

@@ -637,3 +637,20 @@ def test_repeated_constory_quote_has_no_unique_chapter():
     counts = _map_constory_errors_to_chapters({"categories": {"cat": {"sub": errors}}}, text, spans)
     assert counts["chapter_error_counts"] == {"1": 0, "2": 1}
     assert counts["unlocated_error_count"] == 1
+
+
+def test_semantic_judge_only_sees_pre_reveal_prose():
+    class Inspect(MockRollingAnnotatorClient):
+        def complete_json(self, messages, **kwargs):
+            prompt = messages[1]["content"]
+            if "sec_cranston_zinc_swap" in prompt:
+                assert "The clerk confessed" not in prompt
+            return super().complete_json(messages, **kwargs)
+
+    judge = Inspect()
+    check_chapter_pov_leaks(
+        bible_id="test", chapter_num=1, pov_character="Samira Haddad",
+        kb_before=load_seed_bibles()[1].kb, chapter_text="I knew. The clerk confessed. I knew.",
+        annotator=judge, learned_reveal_offsets={"sec_cranston_zinc_swap": 8},
+    )
+    assert judge.call_count == 2
