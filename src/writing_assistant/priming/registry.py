@@ -1,10 +1,7 @@
 """The canonical term registry: one normalized table under `CP/registry/`.
 
     uv run python -m writing_assistant.priming.registry fetch      # pinned game vocabularies (network)
-    uv run python -m writing_assistant.priming.registry snapshot   # the old sampler still draws as pinned
-    uv run python -m writing_assistant.priming.registry pin        # copy its inputs to CP/old-sampler/
     uv run python -m writing_assistant.priming.registry build      # terms.jsonl, receipts, coverage
-    WA_TAXONOMY_ROOT=$CP/old-sampler ...                           # run the old arm from that copy
 """
 
 from __future__ import annotations
@@ -14,7 +11,6 @@ import csv
 import json
 import random
 import re
-import shutil
 import subprocess
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -22,65 +18,93 @@ from functools import cache
 from pathlib import Path
 
 from writing_assistant.makers import taxonomy as t
-from writing_assistant.makers.taxonomy import Term
 from writing_assistant.priming import games
-from writing_assistant.priming.contract import CP, Receipt, normalize, sha256
+from writing_assistant.priming.contract import CP, Receipt, Term, normalize, sha256
 
 REG = CP / "registry"
-# A pinned copy of the old arm's inputs: WA_TAXONOMY_ROOT=<this> restores the old arm.
-OLD_ROOT = CP / "old-sampler"
+TERMS = REG / "terms.jsonl"
+TermPath = tuple[str, ...]
 
 
-SNAPSHOT = Path(__file__).with_name("old_sampler_snapshot.json")
-# The last commit that changed makers/taxonomy.py before the repaired arm: the old arm's code.
-OLD_ARM_COMMIT = "8bd322279971c7d8f7a5504c82832108989b3009"
+class MissingSource(LookupError):
+    pass
 
 
-def old_arm_snapshot() -> dict:
-    """What pins the old sampler: its code commit, every input file's SHA-256 ("absent" when the
-    sampler falls back), a digest of each source's paths, and draws for fixed seeds."""
-    inputs = {s.path: sha256((t.ROOT / s.path).read_bytes()) if (t.ROOT / s.path).is_file() else "absent"
-              for s in sorted(t.SOURCES.values(), key=lambda s: s.path)}
-    pools = dict(t._ANY_POOLS) | t._ROLL_POOLS
-    return {
-        "taxonomy_commit": OLD_ARM_COMMIT,
-        "inputs": inputs,
-        # Every path each source offers (file or fallback): a change no fixed draw happens to hit.
-        "paths": {key: sha256(json.dumps(t.paths(key), ensure_ascii=False)) for key in sorted(t.SOURCES)},
-        "world_prime": [t.world_prime(seed) for seed in range(6)],
-        "sample": {facet: [t.sample(random.Random(f"snapshot:{facet}:{i}"), pool) for i in range(4)]
-                   for facet, pool in sorted(pools.items())},
-        "draws": list(t.draws(("a", "b"), 4, seed=7)),
-    }
+# AFS Ethnographic Thesaurus branches that describe practices, not peoples: the culture facet
+# draws customs and periods from sourced trees instead of national labels.
+AFS_CULTURE = ("foodways", "ritual", "belief", "social dynamics", "migration and settlement",
+               "verbal arts and literature", "performance", "dance", "transmission", "work")
+# Registry sources that stand in for taxonomy.py's absent-file fallbacks. Any other source is
+# read from the registry under its own key.
+REPAIRS: dict[str, t._Pool] = {
+    "world/thompson_motif_index": (("scholarly/thompson", None),),
+    "world/myth_and_folklore": (("scholarly/atu", None), ("scholarly/thompson", ("A. Mythological motifs",))),
+    "world/cultures": (("scholarly/periodo", None), ("scholarly/afs", AFS_CULTURE)),
+    "world/fictional_traditions": (("editorial/fictional_traditions", None),),
+    "world/social_friction": (("editorial/social_friction", None),),
+    "plots/polti": (("editorial/polti", None),),
+    "story/tones": (("editorial/tones", None),),
+}
 
 
-def pin_old_inputs(log) -> None:
-    """Copy every file the old arm reads to OLD_ROOT (the SSA list included: names are part of
-    the arm), checked against the snapshot's hashes. A copy already matching is left alone."""
-    pinned = json.loads(SNAPSHOT.read_text())["inputs"]
-    for rel, digest in pinned.items():
-        dest = OLD_ROOT / rel
-        if digest == "absent" or (dest.is_file() and sha256(dest.read_bytes()) == digest):
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".part")
-        shutil.copyfile(t.ROOT / rel, tmp)
-        if sha256(tmp.read_bytes()) != digest:
-            tmp.unlink()
-            raise ValueError(f"{t.ROOT / rel} no longer matches the snapshot: the old arm has moved")
-        tmp.replace(dest)
-        log(f"pinned {rel}")
-    (OLD_ROOT / "inputs.json").write_text(json.dumps(pinned, indent=1) + "\n")
-    log(f"old-sampler: {sum(d != 'absent' for d in pinned.values())} files, "
-        f"{sum(d == 'absent' for d in pinned.values())} absent")
+@cache
+def registry() -> dict[str, tuple[TermPath, ...]]:
+    """The registry's sorted distinct paths by source; empty when it has not been built."""
+    if not TERMS.is_file():
+        return {}
+    out: dict[str, set[TermPath]] = defaultdict(set)
+    with TERMS.open(encoding="utf-8") as f:
+        for line in f:
+            term = Term.model_validate_json(line)
+            out[term.source].add(tuple(term.path))
+    return {k: tuple(sorted(v)) for k, v in out.items()}
 
 
-def old_arm_moved() -> list[str]:
-    """What of the pinned snapshot the old sampler no longer reproduces; empty when it holds."""
-    # Through JSON so tuples compare as the lists the file holds.
-    pinned, now = json.loads(SNAPSHOT.read_text()), json.loads(json.dumps(old_arm_snapshot()))
-    moved = [f"inputs:{f}" for f in pinned["inputs"] if pinned["inputs"][f] != now["inputs"].get(f)]
-    return moved + [k for k in pinned if k != "inputs" and pinned[k] != now[k]]
+@cache
+def paths(key: str) -> tuple[TermPath, ...]:
+    """Sorted distinct paths of a registry source; raises `MissingSource` when absent."""
+    if found := registry().get(key, ()):
+        return found
+    raise MissingSource(f"{key}: no terms in {TERMS}")
+
+
+@cache
+def _branches(key: str, keep: tuple[str, ...] | None) -> dict[str, tuple[TermPath, ...]]:
+    out: dict[str, list[TermPath]] = {}
+    for path in paths(key):
+        if keep is None or path[0] in keep:
+            out.setdefault(path[0], []).append(path)
+    if not out:
+        raise MissingSource(f"{key}: none of the branches {keep}")
+    return {b: tuple(ps) for b, ps in out.items()}
+
+
+def entries(pool: t._Pool) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
+    """The registry (source, branches) pairs a taxonomy pool reads."""
+    out = []
+    for key, keep in pool:
+        out += REPAIRS.get(key, ((key, keep),))
+    return tuple(out)
+
+
+def preflight() -> list[str]:
+    """Every source a facet would draw from that is missing or empty in the registry."""
+    problems = []
+    for pool in (*t.WORLD_POOLS.values(), *t._ROLL_POOLS.values(), *((e[1:],) for e in t.DRAWN)):
+        for entry in entries(pool):
+            try:
+                _branches(*entry)
+            except MissingSource as e:
+                problems.append(str(e))
+    return sorted(set(problems))
+
+
+def sample(rng: random.Random, pool: t._Pool) -> dict:
+    """Source, then branch, then term from the registry (strict; never falls back)."""
+    key, keep = rng.choice([entry for entry in entries(pool) if _branches(*entry)])
+    branches = _branches(key, keep)
+    path = rng.choice(branches[rng.choice(sorted(branches))])
+    return {"term": path[-1], "source": key, "path": list(path)}
 
 
 # --- the registry --------------------------------------------------------------------------
@@ -119,7 +143,6 @@ OLD_LICENCES = {
 }
 EDITORIAL_LICENCE = "Project editorial entries (original), frozen with source ids"
 POLTI_LICENCE = "Public domain in the US (Polti, tr. Lucile Ray 1921); headings only"
-TERMS = REG / "terms.jsonl"
 PURPOSE = {"eval": True, "train": True, "release": False, "local": False}
 
 
@@ -242,7 +265,7 @@ def build(log) -> dict:
     tmp.replace(TERMS)
     log(f"terms: {len(terms)} -> {TERMS}")
     _local_receipts(terms, skipped)
-    for fn in (t.registry, t.paths, t._branches):
+    for fn in (registry, paths, _branches):
         fn.cache_clear()
     report = coverage(terms, skipped)
     (REG / "coverage.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
@@ -250,7 +273,7 @@ def build(log) -> dict:
     for src, c in report["sources"].items():
         log(f"{src}: {c['terms']} terms, {c['branches']} branches, {c['edges']} edges, {c['roots']} roots"
             + "".join(f", skipped {n} ({r})" for r, n in c["skipped"].items()))
-    log(f"preflight repaired strict: {'pass' if not report['preflight']['repaired'] else report['preflight']['repaired']}")
+    log(f"preflight strict: {'pass' if not report['preflight'] else report['preflight']}")
     return report
 
 
@@ -276,7 +299,7 @@ def _local_receipts(terms: list[Term], skipped: Counter) -> None:
                          fetched_at=now, files={f.name: {"bytes": f.stat().st_size, "sha256": sha256(f.read_bytes())}},
                          licence=licence, importer=games.importer(), counts=counts(key),
                          notes="Read through the old sampler's walk; upstream in taxonomy/README.md"))
-    games.write_receipt(Receipt(source="editorial", url="code:writing_assistant.makers.taxonomy", revision=OLD_ARM_COMMIT,
+    games.write_receipt(Receipt(source="editorial", url="code:writing_assistant.makers.taxonomy", revision=commit(),
                      fetched_at=now, files={}, licence=f"{EDITORIAL_LICENCE}; Polti: {POLTI_LICENCE}",
                      importer=games.importer(), counts={s: n[s] for s in n if s.startswith("editorial/")},
                      notes="Polti from the 1921 translation's headings; tones, traditions, frictions from taxonomy.py"))
@@ -347,18 +370,17 @@ def coverage(terms: list[Term], skipped: Counter) -> dict:
     for facet, pool in pools.items():
         facets[facet] = {key + (f" [{', '.join(keep)}]" if keep else ""): {
             "terms": sum(map(len, b.values())), "branches": len(b)}
-            for key, keep in t.entries(pool, t.REPAIRED) for b in (t._branches(key, keep, t.REPAIRED),)}
+            for key, keep in entries(pool) for b in (_branches(key, keep),)}
     return {"built_at": datetime.now(UTC).isoformat(timespec="seconds"), "importer": commit(),
             "terms": len(terms), "sources": dict(sorted(sources.items())), "facets": facets,
             "ontology_notes": _ontology_notes(terms),
-            "preflight": {"repaired": t.preflight(t.REPAIRED), "old": t.preflight(t.OLD)}}
+            "preflight": preflight()}
 
 
 def _coverage_md(r: dict) -> str:
     lines = [f"# Registry coverage ({r['built_at']}, {r['importer']})", "",
-             f"{r['terms']} terms. Preflight, repaired arm strict: "
-             + ("pass" if not r["preflight"]["repaired"] else "FAIL: " + "; ".join(r["preflight"]["repaired"])),
-             "", "Old arm strict would refuse: " + ("; ".join(r["preflight"]["old"]) or "nothing"), "",
+             f"{r['terms']} terms. Preflight strict: "
+             + ("pass" if not r["preflight"] else "FAIL: " + "; ".join(r["preflight"])), "",
              "## Held-out term policy (folksonomy vs curated ontologies)", ""]
     for n in r.get("ontology_notes", ()):
         extra = (f" ({n['heldout_only_in_registry']} of {n['heldout_only_in_matrix']} held-out-only matrix terms "
@@ -400,26 +422,13 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m writing_assistant.priming.registry")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch", help="fetch and pin the game vocabularies (skips what has a receipt)")
-    snap = sub.add_parser("snapshot", help="compare the old sampler with its pinned snapshot")
-    snap.add_argument("--write", action="store_true", help="record the snapshot instead (only before a repair)")
-    sub.add_parser("pin", help=f"copy the old arm's inputs to {OLD_ROOT}")
     sub.add_parser("build", help=f"write {TERMS} and the coverage report")
     args = p.parse_args(argv)
-    if args.cmd == "snapshot":
-        if args.write:
-            SNAPSHOT.write_text(json.dumps(old_arm_snapshot(), indent=1, ensure_ascii=False) + "\n")
-            print(f"wrote {SNAPSHOT}")
-            return 0
-        moved = old_arm_moved()
-        print(f"old arm moved: {', '.join(moved)}" if moved else "old arm: ok")
-        return 1 if moved else 0
     if args.cmd == "build":
         report = build(_logger("build"))
-        return 1 if report["preflight"]["repaired"] else 0
-    if args.cmd == "pin":
-        pin_old_inputs(_logger("pin"))
+        return 1 if report["preflight"] else 0
     if args.cmd == "fetch":
-            games.fetch(_logger("fetch"))
+        games.fetch(_logger("fetch"))
     return 0
 
 

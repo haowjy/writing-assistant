@@ -401,7 +401,7 @@ def write_receipt(
         files=files,
         licence="Steam store pages (no redistribution; private local research only)",
         attribution="Valve Corporation / Steam Store",
-        importer=f"writing_assistant.priming.steam@{_git_commit()}",
+        importer=f"scripts/steam_crawl.py@{_git_commit()}",
         counts=dict(sorted(merged_counts.items())),
         purpose={"eval": True, "train": True, "release": False, "local": True},
         private=True,
