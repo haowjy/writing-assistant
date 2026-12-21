@@ -30,6 +30,7 @@ import gzip
 import math
 import re
 from collections import Counter, defaultdict
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -596,11 +597,17 @@ def compute_scr_and_spread(
             "frac_gt_080": 0.0,
         }
 
+    # Keep the requested threshold in both sweeps without rounding it into another key.
+    tau_sweep = tuple(dict.fromkeys((*tau_sweep, tau_default)))
+
+    def threshold_key(tau: float) -> str:
+        return f"{tau:.2f}" if round(tau, 2) == tau else str(tau)
+
     # Corpus-level clustering sweep
     corpus_sweep: dict[str, dict[str, Any]] = {}
     for tau in tau_sweep:
         n_cl, largest_share = _agglomerative_n_clusters(sim, tau)
-        corpus_sweep[f"{tau:.2f}"] = {
+        corpus_sweep[threshold_key(tau)] = {
             "n_clusters": int(n_cl),
             "single_cluster": bool(n_cl == 1),
             "largest_cluster_share": float(largest_share),
@@ -631,7 +638,7 @@ def compute_scr_and_spread(
                 n_cl, _ = _agglomerative_n_clusters(sub, tau)
                 if n_cl == 1:
                     single_cnt += 1
-            prompt_scr_sweep[f"{tau:.2f}"] = single_cnt / len(multi_groups)
+            prompt_scr_sweep[threshold_key(tau)] = single_cnt / len(multi_groups)
 
         jac_single = 0
         for idxs in multi_groups.values():
@@ -649,14 +656,7 @@ def compute_scr_and_spread(
             else:
                 across_cos_vals.append(val)
 
-    default_key = f"{tau_default:.2f}"
-    if default_key not in corpus_sweep:
-        n_cl, largest_share = _agglomerative_n_clusters(sim, tau_default)
-        corpus_sweep[default_key] = {
-            "n_clusters": int(n_cl),
-            "single_cluster": bool(n_cl == 1),
-            "largest_cluster_share": float(largest_share),
-        }
+    default_key = threshold_key(tau_default)
 
     return {
         "n_docs": n,
@@ -810,6 +810,22 @@ def compare_corpora(
     Deltas are computed as `right - left` (e.g. `after - before`, or
     `inkling - glm53`).
     """
+    pairs, left_only, right_only = pair_corpora(left, right)
+    if not pairs:
+        raise ValueError("No matched records to compare")
+    if (left_embeddings is None) != (right_embeddings is None):
+        raise ValueError("Supply embeddings for both corpora or neither")
+
+    def aligned(corpus, embeddings, records):
+        if embeddings is not None:
+            if embeddings.shape[0] != len(corpus.records):
+                raise ValueError("Embedding row count must match the input corpus")
+            indices = {r.pair_key: i for i, r in enumerate(corpus.records)}
+            embeddings = embeddings[[indices[r.pair_key] for r in records]]
+        return replace(corpus, records=records), embeddings
+
+    left, left_embeddings = aligned(left, left_embeddings, [l for l, _ in pairs])
+    right, right_embeddings = aligned(right, right_embeddings, [r for _, r in pairs])
     left_res = score_corpus(
         left,
         embeddings=left_embeddings,
@@ -824,8 +840,6 @@ def compare_corpora(
         min_template_count=min_template_count,
         scr_tau=scr_tau,
     )
-
-    pairs, left_only, right_only = pair_corpora(left, right)
 
     text_deltas: list[float] = []
     left_text_wcs: list[float] = []

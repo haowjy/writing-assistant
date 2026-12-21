@@ -35,7 +35,7 @@ class LoadedCorpus:
     records: list[StoryRecord]
 
 
-def _detect_schema_and_text_field(rows: list[dict[str, Any]]) -> tuple[str, str, bool]:
+def _detect_schema_and_text_field(rows: list[dict[str, Any]], override: str | None) -> tuple[str, str, bool]:
     """Detect whether a JSONL follows dev41, pilot, or generic schema."""
     if not rows:
         return "generic", "text", False
@@ -59,6 +59,8 @@ def _detect_schema_and_text_field(rows: list[dict[str, Any]]) -> tuple[str, str,
         if candidate in keys_union:
             return "generic", candidate, False
 
+    if override:
+        return "generic", override, False
     raise ValueError(
         "Could not find a prose text field in JSONL. Expected one of: "
         "prose_text, prose_excerpt, prose, story, generated_story, text, content. "
@@ -79,6 +81,8 @@ def _extract_pair_and_prompt_id(
         sidx = row.get("sample_idx")
         if pid is not None and sidx is not None:
             return f"{pid}::sample={sidx}", str(pid)
+        if pid is not None:
+            return str(pid), str(pid)
         gkey = row.get("generation_key") or f"row:{idx}"
         return str(gkey), str(pid if pid is not None else gkey)
 
@@ -107,7 +111,7 @@ def load_jsonl_corpus(
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON at {p}:{lineno}: {exc}") from exc
 
-    schema, detected_field, is_excerpt = _detect_schema_and_text_field(rows)
+    schema, detected_field, is_excerpt = _detect_schema_and_text_field(rows, text_field)
     chosen_field = text_field or detected_field
     if text_field is not None:
         is_excerpt = chosen_field == "prose_excerpt"
@@ -119,7 +123,9 @@ def load_jsonl_corpus(
         if raw_text is None and chosen_field == "prose_text":
             raw_text = row.get("prose_excerpt")
             is_excerpt = True
-        text = str(raw_text) if raw_text is not None else ""
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise ValueError(f"Missing or empty {chosen_field} at {p} record {idx + 1}")
+        text = raw_text
 
         pair_key, prompt_id = _extract_pair_and_prompt_id(row, schema, idx)
         if pair_key in seen_pair_keys:
@@ -165,7 +171,7 @@ def pair_corpora(
 ) -> tuple[list[tuple[StoryRecord, StoryRecord]], list[str], list[str]]:
     """Pair records between left and right corpora by pair_key.
 
-    Returns (paired_records, left_only_keys, right_only_keys) in stable sorted key order.
+    Returns (paired_records, left_only_keys, right_only_keys) in input order.
     """
     left_map = {r.pair_key: r for r in left.records}
     right_map = {r.pair_key: r for r in right.records}

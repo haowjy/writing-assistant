@@ -223,3 +223,29 @@ def test_surface_craft_and_paired_cli_for_pilot_and_dev41(tmp_path: Path) -> Non
     assert cmp_res["pairing"]["reported_prose_word_count_delta"]["delta_mean_right_minus_left"] == pytest.approx(-150.0)
     surf = compute_surface_craft(lc.records)
     assert surf["reported_prose_words"]["mean"] == pytest.approx(800.0)
+
+
+def test_paired_scores_align_texts_and_embeddings_before_scoring(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    a = {"prompt_id": "a", "prose": "Quiet morning."}
+    b = {"prompt_id": "b", "prose": "Cold night."}
+    extra = {"prompt_id": "x", "prose": "Elias."}
+    path.write_text("\n".join(map(json.dumps, [extra, a, b])))
+    left = load_jsonl_corpus(path)
+    path.write_text("\n".join(map(json.dumps, [b, a])))
+    right = load_jsonl_corpus(path)
+    result = compare_corpora(
+        left, right, left_embeddings=np.array([[0, 1], [1, 0], [1, 0]]),
+        right_embeddings=np.array([[1, 0], [1, 0]]),
+    )
+    assert result["pairing"]["left_only_count"] == 1
+    assert result["deltas_right_minus_left"]["elias_story_hit_rate"] == 0
+    assert result["deltas_right_minus_left"]["scr_pairwise_cosine_mean"] == 0
+
+
+def test_custom_prompt_scr_threshold_and_negative_cosines():
+    result = compute_scr_and_spread(
+        ["first", "second"], ["p", "p"], np.array([[1, 0], [-1, 0]]), tau_default=0.825
+    )
+    assert result["prompt_scr_at_default"] == 0
+    assert result["vendi_score"] == pytest.approx(1)

@@ -36,6 +36,7 @@ def render_comparison_markdown(
     pairing = result["pairing"]
     deltas = result["deltas_right_minus_left"]
 
+    pos_n = left["shaib"]["pos_n"]
     l_label = left["label"]
     r_label = right["label"]
     heading = title or f"CPU Anti-Slop & Homogenization Diagnostics: {l_label} vs {r_label}"
@@ -137,7 +138,7 @@ def render_comparison_markdown(
     if l_sc["prompt_scr_at_default"] is not None or r_sc["prompt_scr_at_default"] is not None:
         lines.extend(
             [
-                f"| Per-prompt SCR at tau={l_sc['tau_default']:.2f} (embedding) | "
+                f"| Per-prompt SCR at tau={l_sc['tau_default']:g} (embedding) | "
                 f"{_fmt_pct(l_sc['prompt_scr_at_default'])} | {_fmt_pct(r_sc['prompt_scr_at_default'])} | "
                 f"{_fmt_delta(deltas['scr_prompt_scr_at_default'], 1, pct=True)} | Lower = fewer prompts collapsing to 1 cluster |",
                 f"| Per-prompt SCR at tau={l_sc['jaccard_bigram_tau']:.2f} (Jaccard bigram) | "
@@ -155,7 +156,7 @@ def render_comparison_markdown(
         )
     else:
         lines.append(
-            f"| Corpus clusters at tau={l_sc['tau_default']:.2f} (largest share) | "
+            f"| Corpus clusters at tau={l_sc['tau_default']:g} (largest share) | "
             f"{l_sc['corpus_n_clusters_at_default']} ({_fmt_pct(l_sc['corpus_largest_cluster_share_at_default'])}) | "
             f"{r_sc['corpus_n_clusters_at_default']} ({_fmt_pct(r_sc['corpus_largest_cluster_share_at_default'])}) | "
             f"— | 1 sample per prompt (no multi-sample prompt groups) |"
@@ -186,9 +187,9 @@ def render_comparison_markdown(
         lines.append("")
         top_t = sh.get("top_repeated_templates") or []
         if not top_t:
-            lines.append("- None (no POS 5-gram repeated at least twice).")
+            lines.append("- No qualifying templates.")
         else:
-            lines.append("| POS 5-gram | Total count | Stories | Example spans |")
+            lines.append(f"| POS {pos_n}-gram | Total count | Stories | Example spans |")
             lines.append("|---|---:|---:|---|")
             for item in top_t[:5]:
                 ex = "; ".join(f"`{e}`" for e in item["examples"][:2])
@@ -219,7 +220,7 @@ def render_comparison_markdown(
             "",
             "1. **Shaib POS syntactic templates (`template_rate`, `templates_per_token`)** — "
             "Tags every word with its Penn Treebank part-of-speech tag (`en_core_web_sm` CPU tagger) "
-            "and finds 5-tag syntactic patterns (like `DT NN IN DT NN`) that repeat across the corpus. "
+            f"and finds {pos_n}-tag syntactic patterns (like `DT NN IN DT NN`) that repeat across the corpus. "
             "Compares the two runs against each other (and ideally a length-matched human book floor). "
             "**Lower means fewer repeated syntactic skeletons.** Per Shaib et al. (EMNLP 2024, "
             "`arXiv:2407.00211v2`; COLM 2026, `arXiv:2509.19163v3`), templates are an instruct-model "
