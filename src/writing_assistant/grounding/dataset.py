@@ -523,11 +523,14 @@ def _assign_by_quotas(
     quotas: tuple[int, int, int],
     exclusions: GroundingExclusionIndex,
     rng: random.Random,
+    *,
+    shuffle: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Assign group-disjoint items into train/val/eval respecting exclusions."""
+    """Assign group-disjoint items into eval/val/train (eval-first) respecting exclusions."""
     q_tr, q_va, q_ev = quotas
-    shuffled = list(items)
-    rng.shuffle(shuffled)
+    ordered = list(items)
+    if shuffle:
+        rng.shuffle(ordered)
 
     out: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "eval": []}
     used_groups: set[str] = set()
@@ -552,7 +555,7 @@ def _assign_by_quotas(
 
     # First place excluded items strictly into eval (never train/val)
     clean_pool: list[dict[str, Any]] = []
-    for item in shuffled:
+    for item in ordered:
         excluded = (
             exclusions.is_group_excluded(item["group_id"])
             or exclusions.is_text_excluded(item["chosen"])
@@ -565,7 +568,8 @@ def _assign_by_quotas(
         else:
             clean_pool.append(item)
 
-    for split_name, target in (("train", q_tr), ("val", q_va), ("eval", q_ev)):
+    # Allocate eval first, then val, then train so held-out eval is never starved
+    for split_name, target in (("eval", q_ev), ("val", q_va), ("train", q_tr)):
         for item in clean_pool:
             if len(out[split_name]) >= target:
                 break
@@ -1310,6 +1314,31 @@ def _apply_surgical_edits(scene: str, edits: Any) -> tuple[str | None, str]:
     return out, " | ".join(new_spans)
 
 
+_CF_SHORTER_INSTRUCTION = (
+    "LENGTH REQUIREMENT: Your replacement text MUST be strictly SHORTER than the original "
+    "text you replace (condense a 2-4 sentence beat into a tighter 1-2 sentence corrupted beat, "
+    "reducing total length by ~3% to 12%). Do not add extra length."
+)
+
+
+def _cf_cache_key(
+    bucket: str,
+    window: SceneWindow,
+    model: str,
+    length_mode: str = "longer",
+) -> str:
+    scene_hash = sha256_short(window.scene)
+    prefix = "v2_short" if length_mode == "shorter" else "v2"
+    return sha256_short(f"{prefix}|{bucket}|{window.group_id}|{model}|{scene_hash}", length=24)
+
+
+def _cf_length_bounds(bucket: str, length_mode: str) -> tuple[float, float]:
+    if length_mode == "shorter":
+        return 0.84, 0.995
+    upper = 1.16 if bucket == "cf_therapy_speak" else 1.14
+    return 1.00, upper
+
+
 def _generate_one_cf(
     window: SceneWindow,
     bucket: str,
@@ -1317,20 +1346,24 @@ def _generate_one_cf(
     base_url: str,
     model: str,
     cache: ResumableJsonlCache,
+    length_mode: str = "longer",
 ) -> dict[str, Any]:
     """Generate + anti-shortcut-gate + blind-verify one counterfactual corruption (cached)."""
-    scene_hash = sha256_short(window.scene)
-    cache_key = sha256_short(f"v2|{bucket}|{window.group_id}|{model}|{scene_hash}", length=24)
+    if length_mode not in ("longer", "shorter"):
+        raise ValueError(f"Unsupported length_mode: {length_mode!r}")
+
+    cache_key = _cf_cache_key(bucket, window, model, length_mode)
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
 
     instruction = _CF_INSTRUCTIONS[bucket]
+    length_req = f"\n\n{_CF_SHORTER_INSTRUCTION}" if length_mode == "shorter" else ""
     ctx_snippet = truncate_words(window.context, 900, from_end=True)
     user_msg = (
         f"[Prior Context]\n{ctx_snippet}\n\n"
         f"[Original Next Scene]\n{window.scene}\n\n"
-        f"[Target Flaw: {bucket}]\n{instruction}\n\n"
+        f"[Target Flaw: {bucket}]\n{instruction}{length_req}\n\n"
         "Return the JSON object with surgical `edits` only."
     )
 
@@ -1347,7 +1380,12 @@ def _generate_one_cf(
             temperature=0.45,
         )
         if not gen:
-            res = {"status": "gen_failed", "bucket": bucket, "group_id": window.group_id}
+            res = {
+                "status": "gen_failed",
+                "bucket": bucket,
+                "group_id": window.group_id,
+                "length_mode": length_mode,
+            }
             cache.put(cache_key, res)
             return res
 
@@ -1356,7 +1394,12 @@ def _generate_one_cf(
             corrupted = gen["corrupted_scene"].strip()
             corrupted_span = str(gen.get("corrupted_span") or "")
         if not corrupted:
-            res = {"status": "edit_not_found", "bucket": bucket, "group_id": window.group_id}
+            res = {
+                "status": "edit_not_found",
+                "bucket": bucket,
+                "group_id": window.group_id,
+                "length_mode": length_mode,
+            }
             cache.put(cache_key, res)
             return res
 
@@ -1366,12 +1409,14 @@ def _generate_one_cf(
         dlg_c = dialogue_ratio(window.scene)
         dlg_r = dialogue_ratio(corrupted)
         seq_sim = sequence_similarity(window.scene, corrupted)
+        min_ratio, max_ratio = _cf_length_bounds(bucket, length_mode)
 
-        if not (0.88 <= len_ratio <= 1.14):
+        if not (min_ratio <= len_ratio <= max_ratio):
             res = {
                 "status": "gate_length",
                 "bucket": bucket,
                 "group_id": window.group_id,
+                "length_mode": length_mode,
                 "len_ratio": round(len_ratio, 4),
             }
             cache.put(cache_key, res)
@@ -1381,6 +1426,7 @@ def _generate_one_cf(
                 "status": "gate_dialogue",
                 "bucket": bucket,
                 "group_id": window.group_id,
+                "length_mode": length_mode,
                 "dlg_diff": round(abs(dlg_c - dlg_r), 4),
             }
             cache.put(cache_key, res)
@@ -1390,6 +1436,7 @@ def _generate_one_cf(
                 "status": "gate_similarity",
                 "bucket": bucket,
                 "group_id": window.group_id,
+                "length_mode": length_mode,
                 "seq_sim": round(seq_sim, 4),
             }
             cache.put(cache_key, res)
@@ -1425,6 +1472,7 @@ def _generate_one_cf(
                 "status": "verifier_rejected",
                 "bucket": bucket,
                 "group_id": window.group_id,
+                "length_mode": length_mode,
                 "verify_reason": str((ver or {}).get("reason") or ""),
                 "len_ratio": round(len_ratio, 4),
                 "seq_sim": round(seq_sim, 4),
@@ -1436,6 +1484,7 @@ def _generate_one_cf(
             "status": "accepted",
             "bucket": bucket,
             "group_id": window.group_id,
+            "length_mode": length_mode,
             "source": window.source,
             "has_nonhuman": True if bucket == "cf_umwelt_violation" else window.has_nonhuman,
             "context": window.context,
@@ -1444,11 +1493,90 @@ def _generate_one_cf(
             "corrupted_span": corrupted_span,
             "contradicted_span": str(gen.get("contradicted_or_missing_setup") or ""),
             "failure_explanation": str(gen.get("failure_explanation") or ""),
+            "len_ratio": round(len_ratio, 4),
             "seq_sim": round(seq_sim, 4),
             "verify_reason": str(ver.get("reason") or ""),
         }
         cache.put(cache_key, res)
         return res
+
+
+def _run_cf_length_pass(
+    pool: list[SceneWindow],
+    bucket: str,
+    *,
+    length_mode: str,
+    target_count: int,
+    base_url: str,
+    model: str,
+    cache: ResumableJsonlCache,
+    concurrency: int,
+    status_counts: collections.Counter[str],
+    pair_id_offset: int,
+) -> list[dict[str, Any]]:
+    """Run one length-mode pass (`longer` or `shorter`), prioritizing cached accepted entries."""
+    if target_count <= 0 or not pool:
+        return []
+
+    cached_accepted: list[SceneWindow] = []
+    other: list[SceneWindow] = []
+    for w in pool:
+        hit = cache.get(_cf_cache_key(bucket, w, model, length_mode))
+        if hit is not None and hit.get("status") == "accepted":
+            cached_accepted.append(w)
+        else:
+            other.append(w)
+
+    prioritized = cached_accepted + other
+    max_candidates = min(len(prioritized), max(target_count * 3, target_count + 6, len(cached_accepted)))
+    candidates = prioritized[:max_candidates]
+
+    accepted_records: list[dict[str, Any]] = []
+    batch_size = max(concurrency, 2)
+    idx = 0
+    while idx < len(candidates) and len(accepted_records) < target_count:
+        batch = candidates[idx : idx + batch_size]
+        idx += batch_size
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+            futs = [
+                ex.submit(
+                    _generate_one_cf,
+                    w,
+                    bucket,
+                    base_url=base_url,
+                    model=model,
+                    cache=cache,
+                    length_mode=length_mode,
+                )
+                for w in batch
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                st = str(res.get("status") or "unknown")
+                status_counts[st] += 1
+                if st == "accepted":
+                    rec = make_pair_record(
+                        pair_id=f"{bucket}_{pair_id_offset + len(accepted_records):04d}",
+                        group_id=res["group_id"],
+                        bucket=bucket,
+                        pillar=CF_BUCKET_PILLARS[bucket],
+                        source=f"cf:{res['source']}",
+                        context=res["context"],
+                        chosen=res["chosen"],
+                        rejected=res["rejected"],
+                        has_nonhuman=bool(res["has_nonhuman"]),
+                        corrupted_span=res["corrupted_span"],
+                        contradicted_span=res["contradicted_span"],
+                        failure_explanation=res["failure_explanation"],
+                        extra_meta={"seq_sim": res["seq_sim"], "length_mode": length_mode},
+                    )
+                    accepted_records.append(rec)
+                print(
+                    f"      [{bucket}:{length_mode}] attempted={sum(status_counts.values())} "
+                    f"status={st} accepted={len(accepted_records)}/{target_count}",
+                    flush=True,
+                )
+    return accepted_records
 
 
 def generate_counterfactual_buckets(
@@ -1463,7 +1591,7 @@ def generate_counterfactual_buckets(
     rng: random.Random,
     initial_used_groups: set[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], set[str]]:
-    """Generate all 5 counterfactual buckets with strict group-level disjointness."""
+    """Generate all 5 counterfactual buckets (50/50 longer vs shorter) with group disjointness."""
     cache = ResumableJsonlCache(cache_path)
     out: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "eval": []}
     stats: dict[str, dict[str, Any]] = {}
@@ -1494,69 +1622,65 @@ def generate_counterfactual_buckets(
                 continue
             pool.append(w)
 
-        # Oversample candidates by ~2.5x to allow for gate/verifier rejections
-        max_candidates = min(len(pool), max(need_total * 3, need_total + 6))
-        candidates = pool[:max_candidates]
-
-        accepted_records: list[dict[str, Any]] = []
+        need_longer = need_total // 2
+        need_shorter = need_total - need_longer
         status_counts: collections.Counter[str] = collections.Counter()
 
-        # Process in batches so we stop early once we have enough for train/val/eval
-        batch_size = max(concurrency, 2)
-        idx = 0
-        while idx < len(candidates) and len(accepted_records) < need_total:
-            batch = candidates[idx : idx + batch_size]
-            idx += batch_size
-            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-                futs = [
-                    ex.submit(
-                        _generate_one_cf,
-                        w,
-                        bucket,
-                        base_url=base_url,
-                        model=model,
-                        cache=cache,
-                    )
-                    for w in batch
-                ]
-                for fut in concurrent.futures.as_completed(futs):
-                    res = fut.result()
-                    st = str(res.get("status") or "unknown")
-                    status_counts[st] += 1
-                    if st == "accepted":
-                        rec = make_pair_record(
-                            pair_id=f"{bucket}_{len(accepted_records):04d}",
-                            group_id=res["group_id"],
-                            bucket=bucket,
-                            pillar=CF_BUCKET_PILLARS[bucket],
-                            source=f"cf:{res['source']}",
-                            context=res["context"],
-                            chosen=res["chosen"],
-                            rejected=res["rejected"],
-                            has_nonhuman=bool(res["has_nonhuman"]),
-                            corrupted_span=res["corrupted_span"],
-                            contradicted_span=res["contradicted_span"],
-                            failure_explanation=res["failure_explanation"],
-                            extra_meta={"seq_sim": res["seq_sim"]},
-                        )
-                        accepted_records.append(rec)
-                    print(
-                        f"      [{bucket}] attempted={sum(status_counts.values())} "
-                        f"status={st} accepted={len(accepted_records)}/{need_total}",
-                        flush=True,
-                    )
+        # Pass 1: longer (reuses existing accepted v2| cache entries without re-calling the LLM)
+        accepted_longer = _run_cf_length_pass(
+            pool,
+            bucket,
+            length_mode="longer",
+            target_count=need_longer,
+            base_url=base_url,
+            model=model,
+            cache=cache,
+            concurrency=concurrency,
+            status_counts=status_counts,
+            pair_id_offset=0,
+        )
+        longer_groups = {r["group_id"] for r in accepted_longer}
 
-        split_recs = _assign_by_quotas(accepted_records, (q_tr, q_va, q_ev), exclusions, rng)
+        # Pass 2: shorter (strictly shorter v2_short| cache entries, disjoint from longer_groups)
+        shorter_pool = [w for w in pool if w.group_id not in longer_groups]
+        accepted_shorter = _run_cf_length_pass(
+            shorter_pool,
+            bucket,
+            length_mode="shorter",
+            target_count=need_shorter,
+            base_url=base_url,
+            model=model,
+            cache=cache,
+            concurrency=concurrency,
+            status_counts=status_counts,
+            pair_id_offset=len(accepted_longer),
+        )
+
+        # Interleave longer and shorter so eval, val, and train each get ~50/50
+        rng.shuffle(accepted_longer)
+        rng.shuffle(accepted_shorter)
+        interleaved: list[dict[str, Any]] = []
+        for i in range(max(len(accepted_longer), len(accepted_shorter))):
+            if i < len(accepted_longer):
+                interleaved.append(accepted_longer[i])
+            if i < len(accepted_shorter):
+                interleaved.append(accepted_shorter[i])
+
+        split_recs = _assign_by_quotas(
+            interleaved, (q_tr, q_va, q_ev), exclusions, rng, shuffle=False
+        )
         for sp in ("train", "val", "eval"):
             for r in split_recs[sp]:
                 used_window_groups.add(r["group_id"])
             out[sp].extend(split_recs[sp])
 
         attempted = sum(status_counts.values())
-        acc = status_counts.get("accepted", 0)
+        acc = len(accepted_longer) + len(accepted_shorter)
         stats[bucket] = {
             "attempted": attempted,
             "accepted": acc,
+            "accepted_longer": len(accepted_longer),
+            "accepted_shorter": len(accepted_shorter),
             "acceptance_rate": round(acc / attempted, 4) if attempted else 0.0,
             "status_counts": dict(status_counts),
             "split_counts": {sp: len(split_recs[sp]) for sp in ("train", "val", "eval")},

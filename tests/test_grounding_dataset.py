@@ -11,7 +11,10 @@ import pytest
 from writing_assistant.grounding.dataset import (
     GroundingExclusionIndex,
     SceneWindow,
+    _assign_by_quotas,
     _cap_windows,
+    _cf_cache_key,
+    _cf_length_bounds,
     _load_bundle,
     build_grounding_dataset,
     export_grounding_bundle,
@@ -392,3 +395,90 @@ def test_bundle_export_load_roundtrip_skip_cf(tmp_path: Path, monkeypatch: pytes
     leaked_tr = [dict(tr_pair, group_id="rr:banned")]
     with pytest.raises(ValueError, match="train_excluded_groups"):
         verify_zero_leakage(leaked_tr, [va_pair], [ev_pair], loaded_ex)
+
+
+def test_assign_by_quotas_eval_first() -> None:
+    import random
+
+    ex = GroundingExclusionIndex()
+    items = [
+        make_pair_record(
+            pair_id=f"p_{i}",
+            group_id=f"g:{i}",
+            bucket="flawed_fictions_long",
+            pillar="established_facts_causal",
+            source="kahuja/flawed-fictions",
+            context="",
+            chosen=f"Chosen story passage number {i} with distinct opening text for hashing.",
+            rejected=f"Rejected story passage number {i} with distinct opening text for hashing.",
+        )
+        for i in range(60)
+    ]
+
+    # Only 60 available for (train=40, val=15, eval=45): eval must fill all 45 first,
+    # then val fills 15, leaving train with 0.
+    splits = _assign_by_quotas(items, (40, 15, 45), ex, random.Random(42))
+    assert len(splits["eval"]) == 45
+    assert len(splits["val"]) == 15
+    assert len(splits["train"]) == 0
+
+
+def test_surface_shortcut_audit_length_balanced_cf() -> None:
+    base_sents = [
+        "Mara crossed the wet courtyard toward the stone arch.",
+        "She paused beside the iron lantern to check the latch.",
+        "Rain drummed steadily against the slate roof overhead.",
+        "Inside the hall, a single ledger lay open on the table.",
+        "Footsteps echoed once from the gallery above her head.",
+        "She closed the cover quietly and slipped the key away.",
+    ]
+    longer_extra = "She glanced back at the narrow door behind her before moving on."
+
+    pairs: list[dict[str, object]] = []
+    for i in range(40):
+        chosen = " ".join(base_sents)
+        if i % 2 == 0:
+            # Longer rejected (~1.1x)
+            rejected = f"{chosen} {longer_extra}"
+            mode = "longer"
+        else:
+            # Shorter rejected (~0.9x)
+            rejected = " ".join(base_sents[:-1])
+            mode = "shorter"
+        pairs.append(
+            make_pair_record(
+                pair_id=f"cf_{i:04d}",
+                group_id=f"rr:{i}",
+                bucket="cf_knowledge_leak",
+                pillar="kb_tom_knowledge",
+                source="cf:royalroad",
+                context="Prior scene context.",
+                chosen=chosen,
+                rejected=rejected,
+                extra_meta={"length_mode": mode},
+            )
+        )
+
+    res = run_surface_shortcut_audit(pairs, n_splits=5, seed=42)
+    acc = res["cf_overall"]["balanced_accuracy"]
+    assert acc is not None and acc <= 0.65
+    bucket_acc = res["per_bucket"]["cf_knowledge_leak"]["balanced_accuracy"]
+    assert bucket_acc is not None and bucket_acc <= 0.65
+
+
+def test_cf_length_mode_cache_keys_and_bounds() -> None:
+    w = SceneWindow(
+        group_id="rr:42",
+        source="royalroad",
+        context="Prior context.",
+        scene="Original scene body.",
+        has_nonhuman=False,
+    )
+    k_long = _cf_cache_key("cf_knowledge_leak", w, "qwen3-32b", "longer")
+    k_short = _cf_cache_key("cf_knowledge_leak", w, "qwen3-32b", "shorter")
+    assert k_long != k_short
+
+    assert _cf_length_bounds("cf_knowledge_leak", "longer") == (1.00, 1.14)
+    assert _cf_length_bounds("cf_therapy_speak", "longer") == (1.00, 1.16)
+    assert _cf_length_bounds("cf_knowledge_leak", "shorter") == (0.84, 0.995)
+    assert _cf_length_bounds("cf_therapy_speak", "shorter") == (0.84, 0.995)
