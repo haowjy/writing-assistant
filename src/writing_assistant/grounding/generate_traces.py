@@ -95,7 +95,8 @@ def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     endpoint(p)
-    p.set_defaults(backend="openai", adapter=None)
+    p.add_argument("--backend", choices=["openai", "local"], default="openai")
+    p.add_argument("--adapter", type=Path)
     p.add_argument("--pairs", type=Path, required=True)
     p.add_argument(
         "--arm", choices=["armA_plain_cot", "armB_checklist_cot"], required=True
@@ -109,14 +110,15 @@ def main():
         p.error("Expected positive sample count")
     if args.max_tokens < 1 or args.concurrency < 1:
         p.error("Expected positive --max-tokens and --concurrency")
+    concurrency = 1 if args.backend == "local" else args.concurrency
     tokenizer = load_tokenizer(args.tokenizer)
     request = Requests(args)
     pairs = read_pairs(args.pairs)
     totals, kept = Counter(), Counter()
     tmp = args.out / "traces.tmp"
     with tmp.open("w") as f:
-        if args.concurrency > 1:
-            with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+        if concurrency > 1:
+            with ThreadPoolExecutor(max_workers=concurrency) as ex:
                 futs = {
                     ex.submit(
                         sample_pair,
