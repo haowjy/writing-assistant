@@ -26,7 +26,9 @@ from writing_assistant.judges.pairwise import (
     summarize_split,
     swap_debiased_score,
 )
+from writing_assistant.priming.judge.build_dataset import assert_gates_passed
 from writing_assistant.priming.judge.corruptions import normalize_typography
+from writing_assistant.priming.judge.gates import check_near_duplicate_leakage, run_formatting_probe_gate
 from writing_assistant.priming.judge.prompts import format_fiction_messages, format_pairwise_messages
 from writing_assistant.priming.judge.sources import ExclusionIndex, load_local_ai_dumps
 from writing_assistant.priming.ral import (
@@ -418,3 +420,103 @@ def test_judge_resume_ignores_torn_state_and_finishes_best_publish(tmp_path: Pat
     )
     assert callback.best_nll == 0.4
     assert (tmp_path / "best_lora/adapter_model.safetensors").read_bytes() == b"new"
+
+
+def test_formatting_probe_gate_fails_on_prose_shortcut_and_passes_when_balanced():
+    def _pair(pid: str, bucket: str, sub: str, chosen: str, rejected: str) -> dict:
+        return {"pair_id": pid, "bucket": bucket, "subsource": sub, "chosen": chosen, "rejected": rejected}
+
+    # Case A: clear formatting shortcut in prose_narration -> gate must fail.
+    tr_bad = [
+        _pair(
+            f"pn_tr_{i}",
+            "prose_narration",
+            "storyscope:gpt-5.4",
+            f"She walked home.  He waited by the door—quiet and still.  Night fell {i}.",
+            f"She walked home. He waited by the door, quiet and still. Night fell {i}.",
+        )
+        for i in range(40)
+    ]
+    ca_bad = [
+        _pair(
+            f"pn_ca_{i}",
+            "prose_narration",
+            "storyscope:gpt-5.4",
+            f"The rain stopped.  A lantern flickered—bright in the mist.  Dawn came {i}.",
+            f"The rain stopped. A lantern flickered, bright in the mist. Dawn came {i}.",
+        )
+        for i in range(20)
+    ]
+    res_bad = run_formatting_probe_gate(tr_bad, ca_bad, max_prose_acc=0.60)
+    assert not res_bad["passed"]
+    assert res_bad["slices"]["prose_narration"]["accuracy"] > 0.60
+    assert any(f["slice"] == "prose_narration" for f in res_bad["failures"])
+    with pytest.raises(AssertionError, match="Formatting probe gate FAILED"):
+        assert_gates_passed({"formatting_probe": res_bad, "leakage_checks": {"near_duplicate": {"passed": True}}})
+
+    # Case B: balanced prose_narration + format-distinct surface_hack -> gate passes; surface_hack reported only.
+    tr_ok = []
+    ca_ok = []
+    for i in range(40):
+        a = f"She walked home through the quiet lane, watching the rain gather on the stone wall number {i}."
+        b = f"He waited near the wooden gate, listening to the wind move through the pine trees number {i}."
+        chosen, rejected = (a, b) if i % 2 == 0 else (b, a)
+        tr_ok.append(_pair(f"pn_ok_tr_{i}", "prose_narration", "storyscope:gpt-5.4", chosen, rejected))
+        tr_ok.append(_pair(f"sh_tr_{i}", "surface_hack", "hack:asterisk_rp", a, f"*{a}*"))
+    for i in range(20):
+        a = f"The harbor stayed silent until the first ferry horn echoed across the dark water mark {i}."
+        b = f"A small lantern swung above the pier while the tide pulled gently against the pilings mark {i}."
+        chosen, rejected = (a, b) if i % 2 == 0 else (b, a)
+        ca_ok.append(_pair(f"pn_ok_ca_{i}", "prose_narration", "storyscope:gpt-5.4", chosen, rejected))
+        ca_ok.append(_pair(f"sh_ca_{i}", "surface_hack", "hack:asterisk_rp", a, f"*{a}*"))
+    res_ok = run_formatting_probe_gate(tr_ok, ca_ok, max_prose_acc=0.60)
+    assert res_ok["passed"]
+    assert res_ok["slices"]["prose_narration"]["accuracy"] <= 0.60
+    assert res_ok["slices"]["surface_hack"]["gated"] is False
+    assert res_ok["slices"]["surface_hack"]["accuracy"] > 0.90
+
+
+def test_near_duplicate_leakage_gate_fails_cross_split_and_reports_within_split():
+    shared = (
+        "The old lighthouse keeper climbed the narrow iron stairs carrying a brass lantern "
+        "while the autumn storm hammered against the salt-crusted glass panes above the rocky shore."
+    )
+    other_a = (
+        "Beneath the market awning a baker stacked warm loaves of rye bread onto cedar trays "
+        "as early commuters hurried past the puddles in the cobblestone alley."
+    )
+    other_b = (
+        "At the observatory dome the astronomer adjusted the brass vernier scale by hand "
+        "and logged the faint comet trail in a clothbound notebook before sunrise."
+    )
+
+    # Same passage reused within train only (and same-pair overlap): passes gate, reports within-split count.
+    clean_splits = {
+        "train": [
+            {"pair_id": "p1", "subsource": "lamp", "chosen": shared, "rejected": shared + " Extra sentence."},
+            {"pair_id": "p2", "subsource": "storyscope:gpt-5.4", "chosen": shared, "rejected": other_a},
+        ],
+        "val": [],
+        "calib": [
+            {"pair_id": "p3", "subsource": "storyscope:gpt-5.4", "chosen": other_b, "rejected": other_b + " Tail."},
+        ],
+    }
+    res_clean = check_near_duplicate_leakage(clean_splits, ngram_n=8, min_overlap=0.30)
+    assert res_clean["passed"]
+    assert res_clean["cross_split_count"] == 0
+    assert res_clean["within_split_count"] >= 1
+
+    # Add cross-split near-duplicate (train rejected vs calib chosen) -> gate must fail.
+    leaky_splits = {
+        **clean_splits,
+        "calib": [
+            *clean_splits["calib"],
+            {"pair_id": "p4", "subsource": "local:glm-5.2", "chosen": other_a, "rejected": other_b},
+        ],
+    }
+    res_leaky = check_near_duplicate_leakage(leaky_splits, ngram_n=8, min_overlap=0.30)
+    assert not res_leaky["passed"]
+    assert res_leaky["cross_split_count"] == 1
+    assert res_leaky["cross_split_by_splits"] == {"calib~train": 1}
+    with pytest.raises(AssertionError, match="Near-duplicate cross-split leakage gate FAILED"):
+        assert_gates_passed({"formatting_probe": {"passed": True}, "leakage_checks": {"near_duplicate": res_leaky}})
