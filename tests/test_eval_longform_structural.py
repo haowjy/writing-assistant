@@ -301,26 +301,63 @@ def test_prompts_3k_5k_panel_structure_diversity_and_zero_leakage() -> None:
         for line in PROMPTS_PANEL_PATH.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert 12 <= len(rows) <= 16
+    assert 16 <= len(rows) <= 20
 
     ids = [r["prompt_id"] for r in rows]
     assert len(ids) == len(set(ids)), "Duplicate prompt_id in prompts_3k_5k.jsonl"
 
-    povs = {r["pov"] for r in rows}
-    challenges = {c for r in rows for c in r["structural_challenges"]}
-    genres = {r["genre"] for r in rows}
+    # 1. Stratified genre coverage (all 8 required buckets + non-LitRPG & web-serial progression fantasy)
+    genre_buckets = {r["genre_bucket"] for r in rows}
+    required_genres = {
+        "literary_contemporary",
+        "mystery_thriller",
+        "historical",
+        "scifi_hard_sf",
+        "fantasy",
+        "horror_weird",
+        "comedy_satire",
+        "romance_interpersonal",
+    }
+    assert required_genres.issubset(genre_buckets), (
+        f"Missing genre buckets: {required_genres - genre_buckets}"
+    )
+    fantasy_rows = [r for r in rows if r["genre_bucket"] == "fantasy"]
+    assert any("non_litrpg" in r["genre"] for r in fantasy_rows)
+    assert sum(1 for r in fantasy_rows if r["genre"] == "web_serial_progression") == 1
 
-    # Verify required diversity of POVs and structural challenges
-    assert any("first_person" in p for p in povs)
-    assert any("third_person" in p for p in povs)
-    assert "nonhuman_umwelt" in povs
+    # 2. Stratified POV & tense coverage
+    pov_tense = {(r["pov"], r["tense"]) for r in rows}
+    assert ("first_person", "past") in pov_tense
+    assert ("first_person", "present") in pov_tense
+    assert any(r["pov"] == "third_person_close" for r in rows)
+    assert any(r["pov"] == "third_person_ensemble" for r in rows)
+    special_povs = {r["pov"] for r in rows} & {
+        "epistolary_dossier",
+        "screenplay",
+        "nonhuman_umwelt",
+    }
+    assert len(special_povs) >= 2
+
+    # 3. Stratified structural tasks
+    task_types = {r["task_type"] for r in rows}
+    assert task_types == {
+        "complete_short_story",
+        "chapter_continuation_from_kb",
+        "story_plan_to_execution",
+    }
+    for r in rows:
+        if r["task_type"] == "chapter_continuation_from_kb":
+            assert "STORY BIBLE" in r["prompt"]
+        if r["task_type"] == "story_plan_to_execution":
+            assert "STORY PLAN" in r["prompt"]
+
+    challenges = {c for r in rows for c in r["structural_challenges"]}
     assert {
         "nonlinear_time",
         "pov_knowledge_boundary",
         "causal_mystery_setup_payoff",
         "nonhuman_umwelt",
     }.issubset(challenges)
-    assert len(genres) >= 8
 
     # No Elias 11-token collapse triggers baked into the prompts themselves
     for r in rows:

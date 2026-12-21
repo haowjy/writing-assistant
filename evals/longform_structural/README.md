@@ -74,14 +74,64 @@ runs (StoryScope taxonomy + `binary_narrative.json` + ConStory prompt templates)
    - **Checkpointing:** Writes atomic per-story JSON files under `<checkpoint-dir>/constory/`
      after every completed category (bound to story content hash and annotator settings).
 
-3. **Held-out 3k–5k word prompt panel (`prompts_3k_5k.jsonl`)**
-   - 16 original prompts designed for 3,000–5,000 word stories spanning historical realism,
-     hard sci-fi, epistolary mystery, folk fantasy, civic thriller, domestic tragicomedy, and
-     non-human sensory POV (*Umwelt*) fiction across 1st-person (unreliable & retrospective),
-     3rd-person close, 3rd-person rotating ensemble, epistolary dossier, and non-human POVs.
+3. **Held-out 3k–5k word prompt panel (`prompts_3k_5k.jsonl`, N = 20)**
+   - Explicitly stratified across **8 fiction genres**, **POV × tense**, and **3 structural
+     writing tasks** (`complete_short_story`, `chapter_continuation_from_kb`,
+     `story_plan_to_execution`).
    - Verified **0 overlap** (exact normalized text and 8-word shingle intersection) against
      `dev41`, `pilot-v2` (train & eval), and `data-v2` (creative-priming judge pairs and
-     lane4-nonfiction prompts), plus 0 Elias 11-token triggers in the prompt text.
+     lane4-nonfiction prompts), plus 0 Elias 11-token triggers inside the prompts themselves.
+     Enforced by `tests/test_eval_longform_structural.py::test_prompts_3k_5k_panel_structure_diversity_and_zero_leakage`.
+
+---
+
+## Prompt Panel Distribution Summary (`prompts_3k_5k.jsonl`, N = 20)
+
+### 1. Genre coverage (8 buckets)
+
+| Genre bucket | Count | Prompts | Notes |
+|---|---:|---|---|
+| Literary / contemporary realism (`literary_contemporary`) | 3 | `lf3k_02`, `lf3k_03`, `lf3k_04` | Hospital realism, reverse-chronology family orchard, ecological naturalism |
+| Mystery / thriller (`mystery_thriller`) | 3 | `lf3k_06`, `lf3k_11`, `lf3k_13` | Archival bibliographic mystery, municipal grid thriller, port procedural |
+| Historical (`historical`) | 2 | `lf3k_01`, `lf3k_07` | 1924 Chesapeake oyster audit, 1953 Kyushu wood-fired kiln |
+| Sci-Fi / Hard SF (`scifi_hard_sf`) | 3 | `lf3k_05`, `lf3k_17`, `lf3k_20` | Orbital salvage arbitration, Europa melt-probe, relativistic relay clocks |
+| Fantasy (`fantasy`) | 3 | `lf3k_09`, `lf3k_14`, `lf3k_15` | **2 non-LitRPG** (`09` folk weir-law, `15` crown-glass guild) + **1 web-serial / progression** (`14` furnace-refining cultivation, no stat pop-ups) |
+| Horror / weird (`horror_weird`) | 2 | `lf3k_08`, `lf3k_16` | Unreliable surveyor / shifting peat monuments, weird municipal culvert |
+| Comedy / satire (`comedy_satire`) | 2 | `lf3k_12`, `lf3k_18` | Literary translator rivalry, municipal express-bus hearing farce |
+| Romance / interpersonal drama (`romance_interpersonal`) | 2 | `lf3k_10`, `lf3k_19` | Brahms trio rehearsal secrets, storm-delayed Oban–Mull ferry reunion |
+
+### 2. POV & tense coverage
+
+| POV × Tense | Count | Prompts |
+|---|---:|---|
+| 1st-person past (`first_person` / `past`) | 4 | `lf3k_03`, `lf3k_08`, `lf3k_12`, `lf3k_20` |
+| 1st-person present (`first_person` / `present`) | 4 | `lf3k_14`, `lf3k_16`, `lf3k_17`, `lf3k_19` |
+| 3rd-person close (`third_person_close` — 4 past, 1 present) | 5 | `lf3k_01`, `lf3k_07`, `lf3k_09`, `lf3k_11` *(present)*, `lf3k_15` |
+| 3rd-person alternating / ensemble (`third_person_ensemble` — 3 past, 1 present) | 4 | `lf3k_02`, `lf3k_05`, `lf3k_10` *(present)*, `lf3k_13` |
+| Epistolary archival dossier (`epistolary_dossier` / `mixed`) | 1 | `lf3k_06` |
+| Screenplay format (`screenplay` / `present`) | 1 | `lf3k_18` |
+| Non-human sensory POV / *Umwelt* (`nonhuman_umwelt` / `present`) | 1 | `lf3k_04` |
+
+### 3. Structural task coverage
+
+| Structural task (`task_type`) | Count | Prompts | What it tests |
+|---|---:|---|---|
+| `complete_short_story` | 12 | `01`, `02`, `03`, `04`, `06`, `08`, `10`, `12`, `15`, `17`, `19`, `20` | Full 3k–5k arc, non-linear time, setup-payoff, subtext, non-tidy endings |
+| `chapter_continuation_from_kb` | 4 | `05`, `09`, `13`, `14` | Multi-scene continuation from an inline Story Bible / KB with committed canon, numeric/rule constraints, and strict POV knowledge boundaries |
+| `story_plan_to_execution` | 4 | `07`, `11`, `16`, `18` | Dramatizing a 4–5 beat outline into full scenes without summarizing beats or dropping parallel subplots |
+
+### 4. Leakage verification (`0 overlap`)
+
+Checked automatically in `tests/test_eval_longform_structural.py` against all five local corpora:
+- `dev41` (`/data/jimyao/research/writing-assistant/blog-data/explorer-src/eval_dev41.jsonl`)
+- `pilot-v2` train (`/data/jimyao/research/writing-assistant/creative-priming/v0/ral/pilot-v2/train_schedule.json`)
+- `pilot-v2` eval (`/data/jimyao/research/writing-assistant/creative-priming/v0/ral/pilot-v2/eval_before_after/before_generations.jsonl`)
+- `data-v2` judge pairs (`/data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v2/*.jsonl`)
+- `data-v2` nonfiction prompts (`/data/jimyao/research/writing-assistant/lane4-nonfiction/data-v2/rl_prompts.jsonl`)
+
+Verification checks: **0 exact normalized prompt matches**, **0 overlapping 8-word shingles**, and **0 Elias 11-token triggers** in any prompt.
+
+---
 
 ## Usage
 
