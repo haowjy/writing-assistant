@@ -342,6 +342,14 @@ class ExclusionIndex:
     excluded_source_ids: set[str]
     excluded_litbench_comment_ids: set[str]
 
+    def excludes_group(self, group_id: str) -> bool:
+        # Local generated prose retains the task ID but has no prompt context.
+        return any(
+            part.split(":", 2)[2] in self.excluded_source_ids
+            for part in group_id.split("__")
+            if part.startswith(("local:bench1a:", "local:glm52:", "local:qwen3_8b:"))
+        )
+
     def is_prompt_excluded(self, prompt: str) -> bool:
         norm = normalize_prompt(prompt)
         if not norm:
@@ -363,26 +371,18 @@ def load_exclusion_index(
     excluded_source_ids: set[str] = set()
     excluded_lb_ids: set[str] = set()
 
-    for rel in ("surface/loop/rows.jsonl", "surface/audit/rows.jsonl"):
-        p = cp_root / rel
-        if not p.exists():
-            continue
-        with p.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                r = json.loads(line)
-                if r.get("split") not in ("loop-dev", "audit-dev", "test"):
-                    continue
-                sid = str(r.get("source_id") or "").strip()
-                if sid:
-                    excluded_source_ids.add(sid)
-                meta = r.get("meta") or {}
-                txt = meta.get("text") or meta.get("prompt") or ""
-                if isinstance(txt, str) and txt.strip():
-                    norm = normalize_prompt(txt)
-                    if norm:
-                        excluded_prompts.add(norm)
-                        if len(norm) >= 48:
-                            excluded_prefixes.add(norm[:64])
+    from writing_assistant.priming import manifest
+
+    for surface, splits in (("loop", ["loop-dev"]), ("audit", ["audit-dev", "test"])):
+        for row in manifest.read(
+            surface, auditor=True, purpose="judge held-out exclusion index", splits=splits, root=cp_root
+        ):
+            excluded_source_ids.update((row.source_id, row.row_id))
+            norm = normalize_prompt(row.meta.get("text") or row.meta.get("prompt") or "")
+            if norm:
+                excluded_prompts.add(norm)
+                if len(norm) >= 48:
+                    excluded_prefixes.add(norm[:64])
 
     lbt_path = cache_dir / "litbench_test/data/train-00000-of-00001.parquet"
     if lbt_path.exists():
@@ -874,13 +874,14 @@ def load_local_ai_dumps(
     fireworks_dir: Path = DEFAULT_FIREWORKS_DIR,
     *,
     rng: random.Random,
+    exclusions: ExclusionIndex,
 ) -> tuple[list[Passage], list[dict[str, Any]]]:
     """Load local multi-family AI prose from GLM-5.2, Gemma-4-26B, Inkling-2-Mini, Qwen3.5-9B, Inkling-2-Small, Qwen3-8B."""
     passages: list[Passage] = []
     full_stories: list[dict[str, Any]] = []
 
     def _add_text(text: str, subsource: str, gid: str, sid: str, *, min_w: int = 200) -> None:
-        if not text:
+        if not text or exclusions.excludes_group(gid):
             return
         sp = assign_split_by_group(gid, train_prob=0.80, val_prob=0.10)
         wc = word_count(text)
@@ -1933,6 +1934,8 @@ def verify_dataset(
     exclusions = load_exclusion_index(cp_root, cache_dir)
     for sp, rows in splits.items():
         for r in rows:
+            if exclusions.excludes_group(r["group_id"]):
+                raise AssertionError(f"Excluded source leaked into {sp}: {r['pair_id']}")
             if r["context"] and exclusions.is_prompt_excluded(r["context"]):
                 raise AssertionError(f"Excluded prompt leaked into {sp}: {r['pair_id']}")
 
@@ -2091,7 +2094,7 @@ def build_all(
     human_passages = lb_passages + sigma_passages + cc_passages
 
     ss_passages, ss_stories = load_storyscope_ai(cache_paths, rng=rng)
-    local_passages, local_stories = load_local_ai_dumps(data_root, fireworks_dir, rng=rng)
+    local_passages, local_stories = load_local_ai_dumps(data_root, fireworks_dir, rng=rng, exclusions=exclusions)
     ai_passages = ss_passages + local_passages
     ai_stories = ss_stories + local_stories
 

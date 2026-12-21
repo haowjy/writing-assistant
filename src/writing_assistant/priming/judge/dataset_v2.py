@@ -1822,6 +1822,8 @@ def verify_dataset_v2(
     exclusions = load_exclusion_index(cp_root, cache_dir)
     for sp, rows in splits.items():
         for r in rows:
+            if exclusions.excludes_group(r["group_id"]):
+                raise AssertionError(f"Excluded source leaked into {sp}: {r['pair_id']}")
             if r["context"] and exclusions.is_prompt_excluded(r["context"]):
                 raise AssertionError(f"Excluded prompt leaked into {sp}: {r['pair_id']}")
 
@@ -2051,7 +2053,7 @@ def build_all_v2(
     human_passages = _norm_passages(rr_passages + ms_passages + cb_passages + sigma_passages + lb_passages)
 
     ss_passages, _ = load_storyscope_ai(cache_paths, rng=rng)
-    local_passages, _ = load_local_ai_dumps(data_root, fireworks_dir, rng=rng)
+    local_passages, _ = load_local_ai_dumps(data_root, fireworks_dir, rng=rng, exclusions=exclusions)
     ai_passages = _norm_passages(ss_passages + local_passages)
 
     print(

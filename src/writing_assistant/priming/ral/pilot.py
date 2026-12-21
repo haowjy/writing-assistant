@@ -693,27 +693,25 @@ def load_train_fiction_prompts(
 ) -> list[dict[str, str]]:
     """Load strictly `train` split fiction prompts (cached to `out_dir/train_schedule.json`)."""
     cache_path = cfg.out_dir / "train_schedule.json"
-    if cache_path.exists():
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        if len(cached) >= needed:
-            return cached[:needed]
+    from writing_assistant.priming import manifest
 
-    prompts: list[dict[str, str]] = []
-    if cfg.train_prompts_path is not None and cfg.train_prompts_path.exists():
+    # An override may select train rows, never introduce unverified prompts.
+    train = {
+        r.row_id: str(r.meta["text"])
+        for r in manifest.read("loop", splits=["train"])
+        if r.split == "train" and r.meta.get("fiction") and "text" in r.meta
+    }
+    prompts = []
+    if cfg.train_prompts_path is not None:
         for line in cfg.train_prompts_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
-            prompts.append({"row_id": str(row["row_id"]), "text": str(row["text"])})
+            if row.get("split", "train") != "train" or train.get(row["row_id"]) != str(row["text"]):
+                raise ValueError(f"Not a manifest train fiction prompt: {row['row_id']}")
+            prompts.append({"row_id": row["row_id"], "text": row["text"]})
     else:
-        from writing_assistant.priming import manifest
-
-        rows = manifest.read("loop", splits=["train"])
-        for r in rows:
-            if r.split != "train":
-                raise RuntimeError(f"Split leak detected: got split={r.split!r} in train loader")
-            if r.meta.get("fiction") and "text" in r.meta:
-                prompts.append({"row_id": r.row_id, "text": str(r.meta["text"])})
+        prompts = [{"row_id": key, "text": text} for key, text in train.items()]
 
     if not prompts:
         raise RuntimeError("No fiction training prompts found")
@@ -722,6 +720,10 @@ def load_train_fiction_prompts(
     rng.shuffle(prompts)
     # Repeat with wrap-around only if the prompt pool is smaller than `needed`.
     schedule = [prompts[i % len(prompts)] for i in range(needed)]
+    if cache_path.exists():
+        previous = json.loads(cache_path.read_text(encoding="utf-8"))
+        if previous[:needed] != schedule[:len(previous)]:
+            raise ValueError("Training schedule changed; use a new output directory")
     _atomic_write_json(cache_path, schedule)
     return schedule
 
