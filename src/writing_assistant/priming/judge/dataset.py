@@ -13,8 +13,6 @@ for non-saturation calibration checks.
 
 from __future__ import annotations
 
-from writing_assistant.episode.store import append_jsonl
-
 import concurrent.futures
 import hashlib
 import json
@@ -32,6 +30,8 @@ from typing import Any, Iterable
 import pyarrow.parquet as pq
 import requests
 from huggingface_hub import hf_hub_download
+
+from writing_assistant.episode.store import append_jsonl
 
 # ---------------------------------------------------------------------------
 # Constants & default paths

@@ -23,8 +23,6 @@ Upgrades `data-v1` with:
 
 from __future__ import annotations
 
-from writing_assistant.episode.store import append_jsonl
-
 import concurrent.futures
 import html
 import json
@@ -44,6 +42,7 @@ import pyarrow.parquet as pq
 import requests
 from huggingface_hub import hf_hub_download
 
+from writing_assistant.episode.store import append_jsonl
 from writing_assistant.priming.judge.dataset import (
     DEFAULT_CACHE_DIR,
     DEFAULT_CP_ROOT,

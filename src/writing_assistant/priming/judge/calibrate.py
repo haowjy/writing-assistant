@@ -9,9 +9,6 @@ Supports two backends:
 
 from __future__ import annotations
 
-from writing_assistant.episode.store import append_jsonl
-from writing_assistant.priming.contract import sha256
-
 import asyncio
 import json
 import math
@@ -23,6 +20,8 @@ from typing import Any
 import httpx
 import numpy as np
 
+from writing_assistant.episode.store import append_jsonl
+from writing_assistant.priming.contract import sha256
 from writing_assistant.priming.judge.prompts import (
     PairKind,
     extract_ab_logprobs,
