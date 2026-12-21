@@ -375,7 +375,16 @@ def find_latest_checkpoint(output_dir: Path | str) -> str | None:
         out.glob("checkpoint-*/trainer_state.json"),
         key=lambda p: int(p.parent.name.split("-")[1]),
     )
-    return str(candidates[-1].parent) if candidates else None
+    for path in reversed(candidates):
+        # Trainer writes state last, but a kill can leave the JSON itself incomplete.
+        try:
+            state = json.loads(path.read_bytes())
+            if state["global_step"] == int(path.parent.name.split("-")[1]):
+                return str(path.parent)
+        except (ValueError, KeyError, TypeError):
+            pass
+        print(f"[resume] skipping incomplete {path}", flush=True)
+    return None
 
 
 def build_gguf_export_cmd(

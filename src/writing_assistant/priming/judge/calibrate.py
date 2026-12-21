@@ -9,6 +9,8 @@ Supports two backends:
 
 from __future__ import annotations
 
+from writing_assistant.episode.store import append_jsonl
+
 import asyncio
 import json
 import math
@@ -69,6 +71,7 @@ class LogprobCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._store: dict[tuple[str, str, str], tuple[float, float]] = {}
         if self.path.exists():
+            append_jsonl(self.path, ())  # Drop an interrupted tail before UTF-8 decoding.
             with self.path.open("r", encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()

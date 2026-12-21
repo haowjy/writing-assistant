@@ -23,6 +23,8 @@ Upgrades `data-v1` with:
 
 from __future__ import annotations
 
+from writing_assistant.episode.store import append_jsonl
+
 import concurrent.futures
 import html
 import json
@@ -1180,6 +1182,7 @@ def tag_passages_minibox(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cached: dict[str, dict[str, str]] = {}
     if cache_path.exists():
+        append_jsonl(cache_path, ())  # Drop an interrupted tail before UTF-8 decoding.
         with cache_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
@@ -1187,6 +1190,8 @@ def tag_passages_minibox(
                     continue
                 try:
                     rec = json.loads(line)
+                    if rec.get("model", DEFAULT_SUMMARIZER_MODEL) != model:
+                        continue
                     h = rec.get("sha256")
                     tags = rec.get("tags")
                     if h and isinstance(tags, dict):
@@ -1304,7 +1309,7 @@ def tag_passages_minibox(
                         done_passages += 1
                         if tags is not None:
                             cached[h] = tags
-                            out_fh.write(json.dumps({"sha256": h, "tags": tags}, ensure_ascii=False) + "\n")
+                            out_fh.write(json.dumps({"model": model, "sha256": h, "tags": tags}, ensure_ascii=False) + "\n")
                         else:
                             failed_passages += 1
                     out_fh.flush()

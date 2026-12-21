@@ -13,6 +13,8 @@ for non-saturation calibration checks.
 
 from __future__ import annotations
 
+from writing_assistant.episode.store import append_jsonl
+
 import concurrent.futures
 import hashlib
 import json
@@ -1147,6 +1149,7 @@ def summarize_stories_minibox(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cached: dict[str, str] = {}
     if cache_path.exists():
+        append_jsonl(cache_path, ())  # Drop an interrupted tail before UTF-8 decoding.
         with cache_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
@@ -1154,6 +1157,8 @@ def summarize_stories_minibox(
                     continue
                 try:
                     rec = json.loads(line)
+                    if rec.get("model", DEFAULT_SUMMARIZER_MODEL) != model:
+                        continue
                     sid = rec.get("story_id")
                     summ = rec.get("summary")
                     if sid and summ:
@@ -1210,7 +1215,7 @@ def summarize_stories_minibox(
                     done += 1
                     if summ:
                         cached[sid] = summ
-                        out_fh.write(json.dumps({"story_id": sid, "summary": summ}, ensure_ascii=False) + "\n")
+                        out_fh.write(json.dumps({"model": model, "story_id": sid, "summary": summ}, ensure_ascii=False) + "\n")
                         out_fh.flush()
                     else:
                         failed += 1
@@ -1243,6 +1248,7 @@ def summarize_stories_local(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cached: dict[str, str] = {}
     if cache_path.exists():
+        append_jsonl(cache_path, ())  # Drop an interrupted tail before UTF-8 decoding.
         with cache_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()

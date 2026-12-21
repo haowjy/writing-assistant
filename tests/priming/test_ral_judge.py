@@ -152,7 +152,11 @@ def test_temperature_fitting_metrics_cache_and_parity(tmp_path: Path):
     c1.put("qwen3-14b", "p1", "fwd", -0.2, -3.1)
     with cache_file.open("a", encoding="utf-8") as fh:
         fh.write('{"model": "qwen3-14b", "pair_id": "corrupt')  # simulated crash mid-write
+    with cache_file.open("ab") as fh:
+        fh.write(b"\xe2")
     c2 = LogprobCache(cache_file)
+    c2.put("qwen3-14b", "p1", "rev", -3.1, -0.2)
+    assert LogprobCache(cache_file).get("qwen3-14b", "p1", "rev") == (-3.1, -0.2)
     assert c2.get("qwen3-14b", "p1", "fwd") == (-0.2, -3.1)
 
 
