@@ -10,9 +10,12 @@ import pytest
 from writing_assistant.evals.prosody.e1_audio_prosody import (
     ACOUSTIC_FEATURES,
     ORTHO_FEATURES,
+    TEXT_ALL_FEATURES,
+    TEXT_ALT_FEATURES,
     benjamini_hochberg,
     burstiness,
     compute_acoustic_features,
+    compute_confound_correlations,
     compute_paired_feature_stats,
     compute_residualized_acoustic_stats,
     count_words,
@@ -87,13 +90,23 @@ def test_extract_orthographic_features() -> None:
         "cold and relentless. She gripped the iron latch and waited."
     )
     feats = extract_orthographic_features(text)
-    assert set(feats.keys()) == set(ORTHO_FEATURES)
+    assert set(feats.keys()) == set(TEXT_ALL_FEATURES)
+    assert len(ORTHO_FEATURES) == 11
+    assert len(TEXT_ALT_FEATURES) == 4
+    assert len(TEXT_ALL_FEATURES) == 15
     assert feats["word_count"] == 21.0
     assert feats["comma_per_100w"] == pytest.approx(2.0 / 0.21)
     assert 0.0 < feats["dialogue_quote_frac"] < 0.5
     assert feats["gzip_ratio"] > 0.0
     assert 0.5 < feats["distinct_2"] <= 1.0
     assert 0.3 < feats["content_word_frac"] < 0.9
+    for key in ("content_lag1_autocorr", "wordlen_lag1_autocorr", "negzipf_lag1_autocorr"):
+        assert -1.0 <= feats[key] <= 1.0
+    # 5 clause-final words ('there,', 'shouted.', 'roof,', 'relentless.', 'waited.') -> positive CV
+    assert feats["clause_final_negzipf_cv"] > 0.0
+
+    short_feats = extract_orthographic_features("The rain fell. She waited.")
+    assert short_feats["clause_final_negzipf_cv"] == 0.0
 
 
 def test_compute_acoustic_features_synthetic() -> None:
@@ -125,22 +138,32 @@ def test_compute_acoustic_features_synthetic() -> None:
     assert math.isfinite(feats["prom_entropy_3way"])
 
 
-def _make_synthetic_paired_rows(n: int = 80, *, ortho_signal: float = 0.6, acoustic_signal: float = 1.0) -> list[dict]:
+def _make_synthetic_paired_rows(
+    n: int = 80,
+    *,
+    ortho_signal: float = 0.6,
+    text_alt_signal: float = 0.7,
+    acoustic_signal: float = 1.0,
+) -> list[dict]:
     rng = np.random.default_rng(123)
     rows = []
     for i in range(n):
         bucket = "prose_narration" if i % 2 == 0 else "prose_dialogue"
-        h_ortho = {f: float(rng.normal(0.0, 1.0)) for f in ORTHO_FEATURES}
-        a_ortho = {f: float(rng.normal(0.0, 1.0)) for f in ORTHO_FEATURES}
-        # Inject orthographic shift on burstiness
-        h_ortho["sent_len_words_burstiness"] += ortho_signal
+        h_text = {f: float(rng.normal(0.0, 1.0)) for f in TEXT_ALL_FEATURES}
+        a_text = {f: float(rng.normal(0.0, 1.0)) for f in TEXT_ALL_FEATURES}
+        # Inject orthographic shift on burstiness and text-alternation shift on content_lag1_autocorr
+        h_text["sent_len_words_burstiness"] += ortho_signal
+        h_text["content_lag1_autocorr"] += text_alt_signal
 
         h_ac = {f: float(rng.normal(0.0, 1.0)) for f in ACOUSTIC_FEATURES}
         a_ac = {f: float(rng.normal(0.0, 1.0)) for f in ACOUSTIC_FEATURES}
-        # Feature 1: purely confounded by orthographic burstiness
-        h_ac["breath_unit_burstiness"] = 2.0 * h_ortho["sent_len_words_burstiness"] + float(rng.normal(0, 0.2))
-        a_ac["breath_unit_burstiness"] = 2.0 * a_ortho["sent_len_words_burstiness"] + float(rng.normal(0, 0.2))
-        # Feature 2: truly orthogonal acoustic signal
+        # Confounded by orthographic burstiness
+        h_ac["breath_unit_burstiness"] = 2.0 * h_text["sent_len_words_burstiness"] + float(rng.normal(0, 0.2))
+        a_ac["breath_unit_burstiness"] = 2.0 * a_text["sent_len_words_burstiness"] + float(rng.normal(0, 0.2))
+        # Confounded by text-level content alternation
+        h_ac["prom_lag1_autocorr"] = 1.5 * h_text["content_lag1_autocorr"] + float(rng.normal(0, 0.2))
+        a_ac["prom_lag1_autocorr"] = 1.5 * a_text["content_lag1_autocorr"] + float(rng.normal(0, 0.2))
+        # Truly orthogonal acoustic signal
         h_ac["prom_cv"] += acoustic_signal
 
         rows.append(
@@ -152,8 +175,8 @@ def _make_synthetic_paired_rows(n: int = 80, *, ortho_signal: float = 0.6, acous
                 "chosen_source": "litbench",
                 "human_text": "Human sample.",
                 "ai_text": "AI sample.",
-                "human": {**h_ortho, **h_ac},
-                "ai": {**a_ortho, **a_ac},
+                "human": {**h_text, **h_ac},
+                "ai": {**a_text, **a_ac},
             }
         )
     return rows
@@ -162,18 +185,29 @@ def _make_synthetic_paired_rows(n: int = 80, *, ortho_signal: float = 0.6, acous
 def test_paired_stats_residualization_and_orthogonality_cv() -> None:
     assert benjamini_hochberg([0.001, 0.04, 0.5]) == pytest.approx([0.003, 0.06, 0.5])
 
-    rows = _make_synthetic_paired_rows(n=100, ortho_signal=0.8, acoustic_signal=1.2)
-    fstats = {r["feature"]: r for r in compute_paired_feature_stats(rows, ORTHO_FEATURES + ACOUSTIC_FEATURES)}
+    rows = _make_synthetic_paired_rows(n=100, ortho_signal=0.6, text_alt_signal=0.6, acoustic_signal=1.6)
+    fstats = {r["feature"]: r for r in compute_paired_feature_stats(rows, TEXT_ALL_FEATURES + ACOUSTIC_FEATURES)}
     assert fstats["prom_cv"]["cohens_d"] > 0.5
     assert fstats["prom_cv"]["fdr_q"] < 0.01
+    assert fstats["content_lag1_autocorr"]["group"] == "text_alternation"
+    assert fstats["content_lag1_autocorr"]["cohens_d"] > 0.3
 
     resid = {r["feature"]: r for r in compute_residualized_acoustic_stats(rows)}
-    # Confounded feature should drop near zero after residualizing out ortho covariates
+    # Confounded features should drop near zero after residualizing out full text_all covariates
     assert abs(resid["breath_unit_burstiness"]["resid_cohens_d"]) < 0.25
+    assert abs(resid["prom_lag1_autocorr"]["resid_cohens_d"]) < 0.25
     # Orthogonal acoustic feature should retain strong residual Cohen's d
     assert resid["prom_cv"]["resid_cohens_d"] > 0.5
     assert resid["prom_cv"]["resid_fdr_q"] < 0.01
 
+    corrs = {
+        (c["acoustic_feature"], c["text_feature"]): c
+        for c in compute_confound_correlations(rows)
+    }
+    assert corrs[("prom_lag1_autocorr", "content_lag1_autocorr")]["pooled_spearman_r"] > 0.8
+
     cv = run_orthogonality_cv(rows, n_splits=5, n_boot=300, seed=7)
-    assert cv["combined"]["roc_auc"] > cv["ortho_only"]["roc_auc"]
-    assert cv["delta_auc"]["ci95_low"] > 0.0
+    assert cv["text_all"]["roc_auc"] > cv["ortho_only"]["roc_auc"]
+    assert cv["combined_all"]["roc_auc"] > cv["text_all"]["roc_auc"]
+    assert cv["delta_auc_vs_ortho"]["ci95_low"] > 0.0
+    assert cv["delta_auc_vs_text_all"]["ci95_low"] > 0.0

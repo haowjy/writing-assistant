@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import inspect
 import json
 import math
 import os
@@ -78,19 +79,21 @@ ORTHO_FEATURES: tuple[str, ...] = (
     "content_word_frac",
 )
 
-RESIDUAL_COVARIATES: tuple[str, ...] = (
-    "word_count",
-    "sent_len_words_burstiness",
-    "sent_len_chars_burstiness",
-    "comma_per_100w",
-    "gzip_ratio",
-    "distinct_2",
-    "dialogue_quote_frac",
+TEXT_ALT_FEATURES: tuple[str, ...] = (
+    "content_lag1_autocorr",
+    "wordlen_lag1_autocorr",
+    "negzipf_lag1_autocorr",
+    "clause_final_negzipf_cv",
 )
+
+TEXT_ALL_FEATURES: tuple[str, ...] = ORTHO_FEATURES + TEXT_ALT_FEATURES
+
+RESIDUAL_COVARIATES: tuple[str, ...] = TEXT_ALL_FEATURES
 
 DEFAULT_BUCKETS: tuple[str, ...] = ("prose_narration", "prose_dialogue")
 CLAUSE_FINAL_PUNCT = frozenset({",", ";", ":", ".", "!", "?"})
 CONTENT_POS = frozenset({"NOUN", "VERB", "ADJ", "ADV", "PROPN"})
+ALT_CONTENT_POS = frozenset({"NOUN", "VERB", "ADJ", "ADV", "PROPN", "NUM", "INTJ"})
 SILENCE_SYMBOLS = frozenset(
     {"#", "!pau", "<s>", "pau", "sp", "!sil", "sil", "", " ", "<p>", "<p:>", ".", ",", "?"}
 )
@@ -291,8 +294,42 @@ def lag1_autocorr(values: np.ndarray) -> float:
     return 0.0 if math.isnan(r) else r
 
 
+def _extract_text_alternation_features(doc: Any) -> dict[str, float]:
+    """Compute zero-TTS text-level alternation controls from a spaCy Doc."""
+    from wordfreq import zipf_frequency
+
+    is_content_seq: list[float] = []
+    wordlen_seq: list[float] = []
+    negzipf_seq: list[float] = []
+    cf_negzipfs: list[float] = []
+
+    tokens = list(doc)
+    for idx, tok in enumerate(tokens):
+        if tok.is_punct or tok.is_space or not any(ch.isalnum() for ch in tok.text):
+            continue
+        is_content_seq.append(1.0 if tok.pos_ in ALT_CONTENT_POS else 0.0)
+        wordlen_seq.append(float(len(tok.text)))
+        nz = -float(zipf_frequency(tok.text.lower(), "en"))
+        negzipf_seq.append(nz)
+        if idx + 1 < len(tokens) and tokens[idx + 1].text in CLAUSE_FINAL_PUNCT:
+            cf_negzipfs.append(nz)
+
+    if len(cf_negzipfs) >= 3:
+        cf_arr = np.asarray(cf_negzipfs, dtype=np.float64)
+        cf_negzipf_cv = float(np.std(cf_arr) / (abs(float(np.mean(cf_arr))) + 1e-6))
+    else:
+        cf_negzipf_cv = 0.0
+
+    return {
+        "content_lag1_autocorr": lag1_autocorr(np.asarray(is_content_seq, dtype=np.float64)),
+        "wordlen_lag1_autocorr": lag1_autocorr(np.asarray(wordlen_seq, dtype=np.float64)),
+        "negzipf_lag1_autocorr": lag1_autocorr(np.asarray(negzipf_seq, dtype=np.float64)),
+        "clause_final_negzipf_cv": cf_negzipf_cv,
+    }
+
+
 def extract_orthographic_features(text: str, *, nlp: Any | None = None) -> dict[str, float]:
-    """Compute orthographic & surface controls on normalized, truncated text."""
+    """Compute orthographic, surface, and text-alternation controls on normalized text."""
     words = [w.lower() for w in _WORD_RE.findall(text)]
     word_count = len(words)
     sentences = split_sentences(text)
@@ -324,6 +361,8 @@ def extract_orthographic_features(text: str, *, nlp: Any | None = None) -> dict[
     else:
         content_word_frac = 0.0
 
+    text_alt = _extract_text_alternation_features(doc)
+
     return {
         "word_count": float(word_count),
         "sent_len_words_mean": float(np.mean(sent_word_lens)),
@@ -336,6 +375,7 @@ def extract_orthographic_features(text: str, *, nlp: Any | None = None) -> dict[
         "gzip_ratio": float(gzip_ratio),
         "distinct_2": float(distinct_2),
         "content_word_frac": float(content_word_frac),
+        **text_alt,
     }
 
 
@@ -893,7 +933,11 @@ def compute_paired_feature_stats(
         results.append(
             {
                 "feature": feat,
-                "group": "acoustic" if feat in ACOUSTIC_FEATURES else "orthographic",
+                "group": (
+                    "acoustic"
+                    if feat in ACOUSTIC_FEATURES
+                    else ("text_alternation" if feat in TEXT_ALT_FEATURES else "orthographic")
+                ),
                 "n_pairs": n,
                 "human_mean": h_mean,
                 "ai_mean": a_mean,
@@ -963,6 +1007,15 @@ def compute_residualized_acoustic_stats(
     return out
 
 
+def _logreg_kwargs(logreg_c: float = 1.0) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"max_iter": 1000, "solver": "lbfgs"}
+    if "alpha" in inspect.signature(LogisticRegression.__init__).parameters:
+        kwargs["alpha"] = 1.0 / logreg_c
+    else:
+        kwargs["C"] = logreg_c
+    return kwargs
+
+
 def _cv_pairwise_scores(
     paired_rows: list[dict[str, Any]],
     feature_names: tuple[str, ...],
@@ -975,6 +1028,7 @@ def _cv_pairwise_scores(
             for f in feature_names
         ]
     )
+    lr_kwargs = _logreg_kwargs(1.0)
     oof_probs = np.zeros(len(paired_rows), dtype=np.float64)
     for train_idx, test_idx in splits:
         x_tr = np.vstack([diffs[train_idx], -diffs[train_idx]])
@@ -984,7 +1038,7 @@ def _cv_pairwise_scores(
         clf = Pipeline(
             [
                 ("scaler", StandardScaler()),
-                ("lr", LogisticRegression(max_iter=1000, solver="lbfgs")),
+                ("lr", LogisticRegression(**lr_kwargs)),
             ]
         )
         clf.fit(x_tr, y_tr)
@@ -1001,16 +1055,64 @@ def _pairwise_metrics_from_probs(probs: np.ndarray) -> tuple[float, float]:
     return acc, auc
 
 
+def compute_confound_correlations(
+    paired_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute Spearman correlations between key acoustic and text-alternation features."""
+    pairs_to_check = (
+        ("prom_lag1_autocorr", "content_lag1_autocorr"),
+        ("prom_lag1_autocorr", "negzipf_lag1_autocorr"),
+        ("prom_lag1_autocorr", "wordlen_lag1_autocorr"),
+        ("clause_final_prom_cv", "clause_final_negzipf_cv"),
+    )
+    out: list[dict[str, Any]] = []
+    for ac_feat, txt_feat in pairs_to_check:
+        h_ac = np.array([r["human"][ac_feat] for r in paired_rows], dtype=np.float64)
+        a_ac = np.array([r["ai"][ac_feat] for r in paired_rows], dtype=np.float64)
+        h_tx = np.array([r["human"][txt_feat] for r in paired_rows], dtype=np.float64)
+        a_tx = np.array([r["ai"][txt_feat] for r in paired_rows], dtype=np.float64)
+
+        x_pool = np.concatenate([h_ac, a_ac])
+        y_pool = np.concatenate([h_tx, a_tx])
+        x_diff = h_ac - a_ac
+        y_diff = h_tx - a_tx
+
+        def _spearman(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+            if x.size < 3 or float(np.std(x)) <= 1e-12 or float(np.std(y)) <= 1e-12:
+                return 0.0, 1.0
+            res = stats.spearmanr(x, y)
+            rho = 0.0 if math.isnan(float(res.statistic)) else float(res.statistic)
+            p = 1.0 if math.isnan(float(res.pvalue)) else float(res.pvalue)
+            return rho, p
+
+        rho_pool, p_pool = _spearman(x_pool, y_pool)
+        rho_diff, p_diff = _spearman(x_diff, y_diff)
+        out.append(
+            {
+                "acoustic_feature": ac_feat,
+                "text_feature": txt_feat,
+                "pooled_n": int(x_pool.size),
+                "pooled_spearman_r": rho_pool,
+                "pooled_p": p_pool,
+                "paired_diff_n": int(x_diff.size),
+                "paired_diff_spearman_r": rho_diff,
+                "paired_diff_p": p_diff,
+            }
+        )
+    return out
+
+
 def run_orthogonality_cv(
     paired_rows: list[dict[str, Any]],
     *,
     ortho_features: tuple[str, ...] = ORTHO_FEATURES,
+    text_all_features: tuple[str, ...] = TEXT_ALL_FEATURES,
     acoustic_features: tuple[str, ...] = ACOUSTIC_FEATURES,
     n_splits: int = 5,
     n_boot: int = 2000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """5-fold pair-grouped CV comparing ortho_only, acoustic_only, and combined."""
+    """5-fold pair-grouped CV across ortho_only, text_all, acoustic_only, and combined_all."""
     n = len(paired_rows)
     eff_splits = min(n_splits, n)
     if eff_splits < 2:
@@ -1024,38 +1126,56 @@ def run_orthogonality_cv(
     splits = list(skf.split(np.zeros(n), strat_labels))
 
     p_ortho = _cv_pairwise_scores(paired_rows, ortho_features, splits)
+    p_text = _cv_pairwise_scores(paired_rows, text_all_features, splits)
     p_acous = _cv_pairwise_scores(paired_rows, acoustic_features, splits)
-    p_comb = _cv_pairwise_scores(paired_rows, ortho_features + acoustic_features, splits)
+    p_comb = _cv_pairwise_scores(paired_rows, text_all_features + acoustic_features, splits)
 
     acc_o, auc_o = _pairwise_metrics_from_probs(p_ortho)
+    acc_t, auc_t = _pairwise_metrics_from_probs(p_text)
     acc_a, auc_a = _pairwise_metrics_from_probs(p_acous)
     acc_c, auc_c = _pairwise_metrics_from_probs(p_comb)
 
     rng = np.random.default_rng(seed)
-    delta_aucs = np.empty(n_boot, dtype=np.float64)
-    delta_accs = np.empty(n_boot, dtype=np.float64)
+    d_auc_vs_ortho = np.empty(n_boot, dtype=np.float64)
+    d_acc_vs_ortho = np.empty(n_boot, dtype=np.float64)
+    d_auc_vs_text = np.empty(n_boot, dtype=np.float64)
+    d_acc_vs_text = np.empty(n_boot, dtype=np.float64)
     for b in range(n_boot):
         idx = rng.integers(0, n, size=n)
         ao, uo = _pairwise_metrics_from_probs(p_ortho[idx])
+        at, ut = _pairwise_metrics_from_probs(p_text[idx])
         ac, uc = _pairwise_metrics_from_probs(p_comb[idx])
-        delta_aucs[b] = uc - uo
-        delta_accs[b] = ac - ao
+        d_auc_vs_ortho[b] = uc - uo
+        d_acc_vs_ortho[b] = ac - ao
+        d_auc_vs_text[b] = uc - ut
+        d_acc_vs_text[b] = ac - at
 
     return {
         "n_pairs": n,
         "n_splits": eff_splits,
         "ortho_only": {"accuracy": acc_o, "roc_auc": auc_o},
+        "text_all": {"accuracy": acc_t, "roc_auc": auc_t},
         "acoustic_only": {"accuracy": acc_a, "roc_auc": auc_a},
-        "combined": {"accuracy": acc_c, "roc_auc": auc_c},
-        "delta_auc": {
+        "combined_all": {"accuracy": acc_c, "roc_auc": auc_c},
+        "delta_auc_vs_ortho": {
             "point": auc_c - auc_o,
-            "ci95_low": float(np.percentile(delta_aucs, 2.5)),
-            "ci95_high": float(np.percentile(delta_aucs, 97.5)),
+            "ci95_low": float(np.percentile(d_auc_vs_ortho, 2.5)),
+            "ci95_high": float(np.percentile(d_auc_vs_ortho, 97.5)),
         },
-        "delta_accuracy": {
+        "delta_accuracy_vs_ortho": {
             "point": acc_c - acc_o,
-            "ci95_low": float(np.percentile(delta_accs, 2.5)),
-            "ci95_high": float(np.percentile(delta_accs, 97.5)),
+            "ci95_low": float(np.percentile(d_acc_vs_ortho, 2.5)),
+            "ci95_high": float(np.percentile(d_acc_vs_ortho, 97.5)),
+        },
+        "delta_auc_vs_text_all": {
+            "point": auc_c - auc_t,
+            "ci95_low": float(np.percentile(d_auc_vs_text, 2.5)),
+            "ci95_high": float(np.percentile(d_auc_vs_text, 97.5)),
+        },
+        "delta_accuracy_vs_text_all": {
+            "point": acc_c - acc_t,
+            "ci95_low": float(np.percentile(d_acc_vs_text, 2.5)),
+            "ci95_high": float(np.percentile(d_acc_vs_text, 97.5)),
         },
         "oof_acoustic_probs": p_acous.tolist(),
     }
@@ -1067,10 +1187,11 @@ def build_full_report(
     *,
     seed: int = 42,
 ) -> dict[str, Any]:
-    all_features = ORTHO_FEATURES + ACOUSTIC_FEATURES
+    all_features = TEXT_ALL_FEATURES + ACOUSTIC_FEATURES
     overall_stats = compute_paired_feature_stats(paired_rows, all_features)
     overall_resid = compute_residualized_acoustic_stats(paired_rows)
     overall_ortho = run_orthogonality_cv(paired_rows, seed=seed)
+    confound_corrs = compute_confound_correlations(paired_rows)
 
     # Stratify by bucket
     by_bucket: dict[str, Any] = {}
@@ -1160,6 +1281,7 @@ def build_full_report(
             "orthogonality": overall_ortho_clean,
             "feature_stats": overall_stats,
             "residualized_acoustic": overall_resid,
+            "confound_correlations": confound_corrs,
         },
         "by_bucket": by_bucket,
         "by_ai_family": by_ai_family,
@@ -1170,24 +1292,34 @@ def build_full_report(
 def render_markdown_report(report: dict[str, Any]) -> str:
     ov = report["overall"]
     orth = ov["orthogonality"]
-    d_auc = orth["delta_auc"]
-    d_acc = orth["delta_accuracy"]
+    d_auc_o = orth["delta_auc_vs_ortho"]
+    d_acc_o = orth["delta_accuracy_vs_ortho"]
+    d_auc_t = orth["delta_auc_vs_text_all"]
+    d_acc_t = orth["delta_accuracy_vs_text_all"]
 
-    if d_auc["ci95_low"] > 0.0:
+    if d_auc_t["ci95_low"] > 0.0:
         verdict = (
-            f"POSITIVE incremental acoustic signal: adding CWT acoustic prosody features to "
-            f"orthographic controls raised pairwise ROC-AUC by {d_auc['point']:+.4f} "
-            f"(95% CI [{d_auc['ci95_low']:+.4f}, {d_auc['ci95_high']:+.4f}])."
+            f"POSITIVE incremental acoustic signal beyond text_all (ortho + text-alternation): "
+            f"ΔAUC(combined_all − text_all) = {d_auc_t['point']:+.4f} "
+            f"(95% CI [{d_auc_t['ci95_low']:+.4f}, {d_auc_t['ci95_high']:+.4f}]); "
+            f"ΔAUC(combined_all − ortho_only) = {d_auc_o['point']:+.4f} "
+            f"(95% CI [{d_auc_o['ci95_low']:+.4f}, {d_auc_o['ci95_high']:+.4f}])."
         )
-    elif d_auc["point"] > 0.0:
+    elif d_auc_t["point"] > 0.0:
         verdict = (
-            f"WEAK / INCONCLUSIVE incremental acoustic signal: ΔAUC = {d_auc['point']:+.4f}, "
-            f"95% CI [{d_auc['ci95_low']:+.4f}, {d_auc['ci95_high']:+.4f}] crosses zero."
+            f"WEAK / INCONCLUSIVE incremental acoustic signal beyond text_all (ortho + text-alternation): "
+            f"ΔAUC(combined_all − text_all) = {d_auc_t['point']:+.4f} "
+            f"(95% CI [{d_auc_t['ci95_low']:+.4f}, {d_auc_t['ci95_high']:+.4f}]) crosses zero; "
+            f"ΔAUC(combined_all − ortho_only) = {d_auc_o['point']:+.4f} "
+            f"(95% CI [{d_auc_o['ci95_low']:+.4f}, {d_auc_o['ci95_high']:+.4f}])."
         )
     else:
         verdict = (
-            f"NO incremental acoustic signal over orthographic controls: ΔAUC = {d_auc['point']:+.4f}, "
-            f"95% CI [{d_auc['ci95_low']:+.4f}, {d_auc['ci95_high']:+.4f}]."
+            f"NO incremental acoustic signal beyond text_all (ortho + text-alternation): "
+            f"ΔAUC(combined_all − text_all) = {d_auc_t['point']:+.4f} "
+            f"(95% CI [{d_auc_t['ci95_low']:+.4f}, {d_auc_t['ci95_high']:+.4f}]); "
+            f"ΔAUC(combined_all − ortho_only) = {d_auc_o['point']:+.4f} "
+            f"(95% CI [{d_auc_o['ci95_low']:+.4f}, {d_auc_o['ci95_high']:+.4f}])."
         )
 
     lines = [
@@ -1203,27 +1335,33 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "| Feature Set | Pairwise Acc | Pairwise ROC-AUC |",
         "|---|---:|---:|",
-        f"| Orthographic & Surface Controls (11) | {orth['ortho_only']['accuracy']:.3f} | {orth['ortho_only']['roc_auc']:.4f} |",
-        f"| Acoustic / CWT Prosody Only (22) | {orth['acoustic_only']['accuracy']:.3f} | {orth['acoustic_only']['roc_auc']:.4f} |",
-        f"| Combined (Ortho + Acoustic, 33) | {orth['combined']['accuracy']:.3f} | {orth['combined']['roc_auc']:.4f} |",
+        f"| `ortho_only` (11 orthographic & surface controls) | {orth['ortho_only']['accuracy']:.3f} | {orth['ortho_only']['roc_auc']:.4f} |",
+        f"| `text_all` (11 ortho + 4 text-alternation = 15) | {orth['text_all']['accuracy']:.3f} | {orth['text_all']['roc_auc']:.4f} |",
+        f"| `acoustic_only` (22 CWT/acoustic prosody features) | {orth['acoustic_only']['accuracy']:.3f} | {orth['acoustic_only']['roc_auc']:.4f} |",
+        f"| `combined_all` (`text_all` + `acoustic_only` = 37) | {orth['combined_all']['accuracy']:.3f} | {orth['combined_all']['roc_auc']:.4f} |",
         "",
-        f"- **ΔAUC (Combined − Ortho):** `{d_auc['point']:+.4f}` (paired bootstrap 95% CI `[{d_auc['ci95_low']:+.4f}, {d_auc['ci95_high']:+.4f}]`)",
-        f"- **ΔAcc (Combined − Ortho):** `{d_acc['point']:+.4f}` (paired bootstrap 95% CI `[{d_acc['ci95_low']:+.4f}, {d_acc['ci95_high']:+.4f}]`)",
+        f"- **ΔAUC (`combined_all − ortho_only`):** `{d_auc_o['point']:+.4f}` (paired bootstrap 95% CI `[{d_auc_o['ci95_low']:+.4f}, {d_auc_o['ci95_high']:+.4f}]`)",
+        f"- **ΔAcc (`combined_all − ortho_only`):** `{d_acc_o['point']:+.4f}` (paired bootstrap 95% CI `[{d_acc_o['ci95_low']:+.4f}, {d_acc_o['ci95_high']:+.4f}]`)",
+        f"- **ΔAUC (`combined_all − text_all`):** `{d_auc_t['point']:+.4f}` (paired bootstrap 95% CI `[{d_auc_t['ci95_low']:+.4f}, {d_auc_t['ci95_high']:+.4f}]`)",
+        f"- **ΔAcc (`combined_all − text_all`):** `{d_acc_t['point']:+.4f}` (paired bootstrap 95% CI `[{d_acc_t['ci95_low']:+.4f}, {d_acc_t['ci95_high']:+.4f}]`)",
         "",
         "## Stratified Headline Results",
         "",
         "### By Bucket",
         "",
-        "| Bucket | N | Ortho AUC | Acoustic AUC | Combined AUC | ΔAUC (95% CI) |",
-        "|---|---:|---:|---:|---:|---|",
+        "| Bucket | N | `ortho_only` | `text_all` | `acoustic_only` | `combined_all` | ΔAUC vs `ortho_only` | ΔAUC vs `text_all` |",
+        "|---|---:|---:|---:|---:|---:|---|---|",
     ]
     for b, bd in sorted(report["by_bucket"].items()):
         bo = bd["orthogonality"]
-        da = bo["delta_auc"]
+        dao = bo["delta_auc_vs_ortho"]
+        dat = bo["delta_auc_vs_text_all"]
         lines.append(
             f"| {b} | {bd['n_pairs']} | {bo['ortho_only']['roc_auc']:.4f} | "
-            f"{bo['acoustic_only']['roc_auc']:.4f} | {bo['combined']['roc_auc']:.4f} | "
-            f"{da['point']:+.4f} [{da['ci95_low']:+.4f}, {da['ci95_high']:+.4f}] |"
+            f"{bo['text_all']['roc_auc']:.4f} | {bo['acoustic_only']['roc_auc']:.4f} | "
+            f"{bo['combined_all']['roc_auc']:.4f} | "
+            f"{dao['point']:+.4f} [{dao['ci95_low']:+.4f}, {dao['ci95_high']:+.4f}] | "
+            f"{dat['point']:+.4f} [{dat['ci95_low']:+.4f}, {dat['ci95_high']:+.4f}] |"
         )
 
     lines.extend(
@@ -1231,23 +1369,26 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             "### By AI Source Family",
             "",
-            "| AI Family | N | Ortho AUC | Acoustic AUC | Combined AUC | ΔAUC (95% CI) |",
-            "|---|---:|---:|---:|---:|---|",
+            "| AI Family | N | `ortho_only` | `text_all` | `acoustic_only` | `combined_all` | ΔAUC vs `ortho_only` | ΔAUC vs `text_all` |",
+            "|---|---:|---:|---:|---:|---:|---|---|",
         ]
     )
     for fam, fd in sorted(report["by_ai_family"].items()):
         fo = fd["orthogonality"]
         if fo is None or "error" in fo:
-            lines.append(f"| {fam} | {fd['n_pairs']} | n/a | n/a | n/a | too few pairs for 5-fold CV |")
+            lines.append(f"| {fam} | {fd['n_pairs']} | n/a | n/a | n/a | n/a | too few pairs | too few pairs |")
         else:
-            da = fo["delta_auc"]
+            dao = fo["delta_auc_vs_ortho"]
+            dat = fo["delta_auc_vs_text_all"]
             lines.append(
                 f"| {fam} | {fd['n_pairs']} | {fo['ortho_only']['roc_auc']:.4f} | "
-                f"{fo['acoustic_only']['roc_auc']:.4f} | {fo['combined']['roc_auc']:.4f} | "
-                f"{da['point']:+.4f} [{da['ci95_low']:+.4f}, {da['ci95_high']:+.4f}] |"
+                f"{fo['text_all']['roc_auc']:.4f} | {fo['acoustic_only']['roc_auc']:.4f} | "
+                f"{fo['combined_all']['roc_auc']:.4f} | "
+                f"{dao['point']:+.4f} [{dao['ci95_low']:+.4f}, {dao['ci95_high']:+.4f}] | "
+                f"{dat['point']:+.4f} [{dat['ci95_low']:+.4f}, {dat['ci95_high']:+.4f}] |"
             )
 
-    # Top acoustic features (raw + residualized)
+    # Top acoustic features (raw + residualized against full text_all = 15 covariates)
     resid_map = {r["feature"]: r for r in ov["residualized_acoustic"]}
     ac_stats = sorted(
         [r for r in ov["feature_stats"] if r["group"] == "acoustic"],
@@ -1257,7 +1398,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Acoustic / CWT Prosody Features (Paired Human − AI)",
+            "## Acoustic / CWT Prosody Features (Paired Human − AI; Residualized vs `text_all`)",
             "",
             "| Feature | Human | AI | Cohen's d | Win% | FDR q | Resid d | Resid q |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -1271,6 +1412,44 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| `{r['feature']}` | {r['human_mean']:.3f} | {r['ai_mean']:.3f} | "
             f"{r['cohens_d']:+.3f} | {r['win_rate']*100:.1f}% | {r['fdr_q']:.4f} | {rd} | {rq} |"
         )
+
+    alt_stats = sorted(
+        [r for r in ov["feature_stats"] if r["group"] == "text_alternation"],
+        key=lambda r: abs(r["cohens_d"]),
+        reverse=True,
+    )
+    lines.extend(
+        [
+            "",
+            "## Zero-TTS Text-Alternation Controls (Paired Human − AI)",
+            "",
+            "| Feature | Human | AI | Cohen's d | Win% | FDR q |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for r in alt_stats:
+        lines.append(
+            f"| `{r['feature']}` | {r['human_mean']:.3f} | {r['ai_mean']:.3f} | "
+            f"{r['cohens_d']:+.3f} | {r['win_rate']*100:.1f}% | {r['fdr_q']:.4f} |"
+        )
+
+    conf_corrs = ov.get("confound_correlations", [])
+    if conf_corrs:
+        lines.extend(
+            [
+                "",
+                "## Confound Correlations (Spearman)",
+                "",
+                "| Acoustic Feature | Text-Alternation Feature | Pooled ρ (p) | Paired-Diff ρ (p) |",
+                "|---|---|---:|---:|",
+            ]
+        )
+        for c in conf_corrs:
+            lines.append(
+                f"| `{c['acoustic_feature']}` | `{c['text_feature']}` | "
+                f"{c['pooled_spearman_r']:+.3f} ({c['pooled_p']:.2e}) | "
+                f"{c['paired_diff_spearman_r']:+.3f} ({c['paired_diff_p']:.2e}) |"
+            )
 
     or_stats = sorted(
         [r for r in ov["feature_stats"] if r["group"] == "orthographic"],
@@ -1421,12 +1600,23 @@ def run_e1(
                                 flush=True,
                             )
 
+    backfill_count = 0
+    spacy_nlp: Any = None
     paired_rows: list[dict[str, Any]] = []
     for p in pairs:
         h_rec = cache.get((p["pair_id"], "human"))
         a_rec = cache.get((p["pair_id"], "ai"))
         if h_rec is None or a_rec is None:
             continue
+        for rec in (h_rec, a_rec):
+            if any(k not in rec["features"] for k in TEXT_ALT_FEATURES):
+                if spacy_nlp is None:
+                    spacy_nlp = _get_spacy_nlp()
+                ortho = extract_orthographic_features(rec["text"], nlp=spacy_nlp)
+                for k in TEXT_ALT_FEATURES:
+                    if k not in rec["features"]:
+                        rec["features"][k] = ortho[k]
+                backfill_count += 1
         paired_rows.append(
             {
                 "pair_id": p["pair_id"],
@@ -1439,6 +1629,11 @@ def run_e1(
                 "human": h_rec["features"],
                 "ai": a_rec["features"],
             }
+        )
+    if backfill_count:
+        print(
+            f"[E1] Backfilled text-alternation features from text for {backfill_count} cached records",
+            flush=True,
         )
 
     report = build_full_report(paired_rows, sel_stats, seed=seed)
