@@ -456,10 +456,31 @@ def build_chapter_messages(
     lo, hi = target_words or seed.target_words_per_chapter
 
     # Filter committed_canon strictly by visibility in strict mode; never include tentative_ideas!
-    if pov_scoping == "strict":
-        visible_canon = [c for c in kb.committed_canon if c.is_visible_to(pov_char)]
-    else:
-        visible_canon = list(kb.committed_canon)
+    pov_ck = kb.character_knowledge[pov_char]
+    strict = pov_scoping == "strict"
+    if strict:
+        prior_chapters = [ch for ch in prior_chapters if ch["pov_character"] == pov_char]
+
+    def in_scope(source: int) -> bool:
+        return not strict or source == 0 or seed.pov_for_chapter(source) == pov_char
+
+    visible_canon = [
+        c for c in kb.committed_canon if not strict or c.is_visible_to(pov_char)
+    ]
+    # The archivist can repeat protected text in any field, including a public fact.
+    withheld = [v for t in kb.tentative_ideas for v in (t.idea, t.idea_id, t.notes)]
+    if strict:
+        for secret in pov_ck.active_hidden_secrets():
+            withheld.extend([secret.fact, secret.secret_id, *secret.leak_markers])
+        withheld.extend(c.fact for c in kb.committed_canon if not c.is_visible_to(pov_char))
+        visible = set(pov_ck.known_facts) | {c.fact for c in visible_canon if not c.source_chapter}
+        for other in kb.character_knowledge.values():
+            withheld.extend(f for f in other.known_facts if f not in visible)
+    protected = {f" {norm} " for value in withheld if (norm := _norm_compare(value))}
+
+    def safe(text: str) -> bool:
+        normalized = f" {_norm_compare(text)} "
+        return not any(term in normalized for term in protected)
 
     system_msg = (
         f"You are writing Chapter {chapter_num} of {num_chapters} of '{seed.title}' "
@@ -480,11 +501,11 @@ def build_chapter_messages(
     if kb.timeline_anchors:
         sections.append(
             "TIMELINE ANCHORS:\n"
-            + "\n".join(f"- [{a.anchor_id}] {a.when}: {a.event}" for a in kb.timeline_anchors)
+            + "\n".join(f"- [{a.anchor_id}] {a.when}: {a.event}" for a in kb.timeline_anchors if in_scope(a.chapter))
         )
 
     # Open threads
-    open_threads = [t for t in kb.active_threads if t.status == "open"]
+    open_threads = [t for t in kb.active_threads if t.status == "open" and in_scope(t.setup_chapter)]
     if open_threads:
         sections.append(
             "OPEN PLOT THREADS (SETUPS TO ADVANCE OR PAY OFF):\n"
@@ -492,7 +513,6 @@ def build_chapter_messages(
         )
 
     # Active POV character knowledge (strict vs full)
-    pov_ck = kb.character_knowledge[pov_char]
     sections.append(
         f"ACTIVE POV CHARACTER: {pov_char} ({pov_ck.role})\n"
         f"WHAT {pov_char.upper()} CURRENTLY KNOWS:\n"
@@ -555,15 +575,16 @@ def build_chapter_messages(
         )
     sections.append(task_line)
 
+    user_msg = "\n\n".join(
+        "\n".join(line for line in section.splitlines() if safe(line)) for section in sections
+    )
+    if not safe(system_msg) or not safe(user_msg):
+        raise ValueError("Protected KB text in chapter prompt")
     return [
         {"role": "system", "content": system_msg},
-        {"role": "user", "content": "\n\n".join(sections)},
+        {"role": "user", "content": user_msg},
     ]
 
-
-# ---------------------------------------------------------------------------
-# 3. Post-Chapter KB Update (Strict 2-Layer Separation + Verbatim Grounding)
-# ---------------------------------------------------------------------------
 
 def build_kb_update_messages(
     seed: SeedBible,
@@ -592,14 +613,14 @@ def build_kb_update_messages(
         "verbatim `evidence_quote` copied from the chapter text for every canon fact, resolved "
         "thread, timeline anchor, or newly learned secret. Keep speculative future possibilities "
         "strictly in `new_tentative_ideas` — NEVER promote tentative ideas into `new_canon_facts`. "
-        "Return strict JSON only."
+        "Use public visibility only for shared facts. For private facts set visibility to a list "
+        "of character names who know them. Return strict JSON only."
     )
     user_msg = (
         f"STORY: {seed.title} | CHAPTER {chapter_num} | ACTIVE POV: {pov_character}\n\n"
+        f"CHARACTERS: {list(kb_before.character_knowledge)}\n"
         f"CURRENT OPEN THREADS:\n{json.dumps(open_threads, indent=2)}\n\n"
         f"CURRENT UNLEARNED HIDDEN SECRETS BY CHARACTER:\n{json.dumps(active_secrets, indent=2)}\n\n"
-        f"EXISTING TENTATIVE IDEAS (READ-ONLY — NEVER PROMOTE TO CANON):\n"
-        f"{json.dumps([t.to_dict() for t in kb_before.tentative_ideas], indent=2)}\n\n"
         f"CHAPTER {chapter_num} TEXT:\n{chapter_text}\n\n"
         "Return a JSON object with exact keys:\n"
         "{\n"
@@ -1985,7 +2006,7 @@ class RollingChapterHarness:
         tentative_leaked_to_prompts = sum(
             1
             for ch in chapters
-            for ti in seed.kb.tentative_ideas
+            for ti in StoryKB.from_dict(ch["kb_before"]).tentative_ideas
             if ti.idea in "\n".join(m["content"] for m in ch["prompt_messages"])
         )
         blocked_promotions = [

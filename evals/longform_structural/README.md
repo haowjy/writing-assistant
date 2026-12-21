@@ -199,14 +199,15 @@ Each seed bible and per-chapter KB snapshot stores five structured fields:
 
 - **`--pov-scoping strict` *(default)*:** Passes only `committed_canon` visible to the active POV
   character plus that character's `known_facts`, withholding `hidden_secrets` and other
-  characters' private knowledge.
+  characters’ private knowledge. Summaries, closing excerpts and generated threads and
+  anchors come only from the same POV. Public canon carries shared events between POVs.
 - **`--pov-scoping full`:** Deliberately includes omniscient character knowledge and
   `hidden_secrets` in context with an instruction not to let the POV character act on them,
   reproducing the Curse-of-Knowledge contrast from Zhang (`arXiv:2610.17327`) so you can measure
   leak-rate reduction between `full` and `strict`.
 - **Bounded rolling context (30+ chapters):** Keeps the most recent 5 chapter summaries in full
   plus the closing ~350 words of the previous chapter, while compacting older chapters into
-  one-line ledger entries so prompt size stays bounded across 30+ chapters.
+  one-line ledger entries. The ledger and KB still grow with chapter count.
 - **Per-chapter atomic resume:** Saves `<checkpoint-dir>/rolling/<bible_id>__<pov_scoping>__<run_hash>/chapter_NNN.json`
   across three atomic stages (`drafted` → `kb_updated` → `completed`). Re-running the same
   command resumes from the last completed stage without regenerating finished chapters.

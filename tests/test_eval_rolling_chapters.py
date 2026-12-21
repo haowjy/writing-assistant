@@ -560,3 +560,30 @@ def test_bad_payload_resumes_at_failed_stage(tmp_path, stage, status):
     )
     assert writer.call_count == 1
     assert annotator.call_count == (2 if stage == "kb_update" else 1)
+
+
+def test_rolling_history_cannot_bypass_visibility():
+    seed = load_seed_bibles()[0]
+    private = seed.kb.character_knowledge["Hannah"].known_facts[0]
+    idea = "A neighbor owns a secret duplicate key."
+    update = {
+        "chapter_summary": private + " " + idea,
+        "new_canon_facts": [
+            dict(fact=f, category="event", visibility="public", evidence_quote=private)
+            for f in (private, idea)
+        ],
+        "new_tentative_ideas": [{"idea": idea}],
+        "new_threads": [{"description": idea}],
+        "new_timeline_anchors": [{"when": "Friday", "event": private, "evidence_quote": private}],
+        "resolved_threads": [],
+        "character_updates": [],
+    }
+    kb, summary, audit = apply_kb_update(seed.kb, chapter_num=1, chapter_text=private, raw_update=update)
+    assert audit["blocked_tentative_promotions"][0]["attempted_fact"] == idea
+    for mode in ("strict", "full"):
+        prompt = build_chapter_messages(
+            seed, kb, chapter_num=2, num_chapters=5, pov_scoping=mode,
+            prior_chapters=[dict(chapter_num=1, pov_character="Hannah", summary=summary, text=private)],
+        )[1]["content"]
+        assert idea not in prompt
+        assert ("Northshore Parcel" in prompt) == (mode == "full")
