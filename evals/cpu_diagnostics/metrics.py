@@ -249,14 +249,14 @@ def compute_shaib_metrics(
         doc_templates_per_token.append(matched_occ / max(1, n_toks))
         doc_cross_doc_templates_per_token.append(cross_occ / max(1, n_toks))
 
-    top_repeated_templates = [
+    template_rows = [
         {
             "pos_pattern": " ".join(pat),
             "count": int(cnt),
             "doc_count": int(pattern_doc_counts[pat]),
             "examples": pattern_examples[pat],
         }
-        for pat, cnt in extracted_templates[:10]
+        for pat, cnt in extracted_templates
     ]
 
     # --- Compression ratio (gzip, Shaib et al. 2024: higher = more repetitive) ---
@@ -355,7 +355,9 @@ def compute_shaib_metrics(
         "homogenization_rougel_sampled": rougel_sampled,
         "ngram_diversity_score": float(ngram_diversity_score),
         **distinct_n,
-        "top_repeated_templates": top_repeated_templates,
+        "top_repeated_templates": template_rows[:10],
+        "top_shared_templates": [row for row in template_rows if row["doc_count"] >= 2][:10],
+        "cross_doc_templates_per_token_by_doc": doc_cross_doc_templates_per_token,
     }
 
 

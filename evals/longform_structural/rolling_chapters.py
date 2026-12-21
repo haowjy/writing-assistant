@@ -31,7 +31,6 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from evals.cpu_diagnostics.io import StoryRecord, load_embeddings
 from evals.cpu_diagnostics.metrics import (
-    _get_pos_tagger,
     _jaccard_bigram_sim_matrix,
     _l2_normalize_rows,
     _rougel_f1,
@@ -1056,66 +1055,6 @@ def _chapter_tfidf_cosine_matrix(texts: list[str]) -> np.ndarray:
     return sim
 
 
-def _cross_chapter_template_rates(
-    texts: list[str],
-    *,
-    pos_n: int = 5,
-    min_template_count: int = 2,
-    top_n_templates: int = 100,
-) -> tuple[list[float], list[dict[str, Any]]]:
-    """Compute each chapter's density of POS templates shared across >=2 chapters."""
-    nlp = _get_pos_tagger()
-    doc_tags: list[list[str]] = []
-    doc_toks: list[list[str]] = []
-    for doc in nlp.pipe(texts, batch_size=16):
-        doc_tags.append([tok.tag_ for tok in doc if not tok.is_space])
-        doc_toks.append([tok.text for tok in doc if not tok.is_space])
-
-    total_counts: dict[tuple[str, ...], int] = {}
-    doc_counts: dict[tuple[str, ...], int] = {}
-    examples: dict[tuple[str, ...], list[str]] = {}
-    for tags, toks in zip(doc_tags, doc_toks):
-        seen: set[tuple[str, ...]] = set()
-        for i in range(max(0, len(tags) - pos_n + 1)):
-            pat = tuple(tags[i : i + pos_n])
-            total_counts[pat] = total_counts.get(pat, 0) + 1
-            seen.add(pat)
-            ex = examples.setdefault(pat, [])
-            if len(ex) < 3:
-                span = " ".join(toks[i : i + pos_n])
-                if span not in ex:
-                    ex.append(span)
-        for pat in seen:
-            doc_counts[pat] = doc_counts.get(pat, 0) + 1
-
-    ranked = sorted(
-        ((pat, cnt) for pat, cnt in total_counts.items() if cnt >= min_template_count and doc_counts[pat] >= 2),
-        key=lambda kv: (-kv[1], kv[0]),
-    )[:top_n_templates]
-    shared_set = {pat for pat, _ in ranked}
-
-    per_ch_rates: list[float] = []
-    for tags in doc_tags:
-        if len(tags) < pos_n or not shared_set:
-            per_ch_rates.append(0.0)
-            continue
-        hits = sum(
-            1 for i in range(len(tags) - pos_n + 1) if tuple(tags[i : i + pos_n]) in shared_set
-        )
-        per_ch_rates.append(hits / max(1, len(tags)))
-
-    top_shared = [
-        {
-            "pos_pattern": " ".join(pat),
-            "count": int(cnt),
-            "chapter_count": int(doc_counts[pat]),
-            "examples": examples.get(pat, []),
-        }
-        for pat, cnt in ranked[:10]
-    ]
-    return per_ch_rates, top_shared
-
-
 def _compute_luar_trajectory(
     texts: list[str],
     *,
@@ -1175,7 +1114,12 @@ def compute_chapter_drift(
     manuscript_shaib = compute_shaib_metrics(texts, min_template_count=2)
     manuscript_elias = compute_elias_collapse(texts)
     manuscript_scr = compute_scr_and_spread(texts)
-    cross_ch_rates, top_shared_templates = _cross_chapter_template_rates(texts)
+    cross_ch_rates = manuscript_shaib["cross_doc_templates_per_token_by_doc"]
+    top_shared_templates = [
+        {"chapter_count": row["doc_count"], "count": row["count"],
+         "pos_pattern": row["pos_pattern"], "examples": row["examples"]}
+        for row in manuscript_shaib["top_shared_templates"]
+    ]
 
     # Chapter-vs-chapter similarity matrices
     tfidf_sim = _chapter_tfidf_cosine_matrix(texts)

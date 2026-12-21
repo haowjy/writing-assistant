@@ -350,6 +350,9 @@ def test_mock_5_chapter_15k_scale_e2e_strict_vs_full_and_luar_hook(tmp_path: Pat
     # Chapter-to-chapter voice & homogenization drift (Ch.1 -> Ch.5) + LUAR hook
     drift = b["chapter_drift"]
     assert len(drift["per_chapter"]) == 5
+    assert np.mean([r["cross_chapter_templates_per_token"] for r in drift["per_chapter"]]) == pytest.approx(
+        drift["manuscript_shaib"]["cross_doc_templates_per_token"]
+    )
     assert drift["per_chapter"][0]["cosine_to_ch1"] == pytest.approx(1.0)
     assert drift["per_chapter"][4]["adjacent_rougel"] is not None
     assert drift["luar"]["available"] is True
