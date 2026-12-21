@@ -669,16 +669,20 @@ def run_e0_probe(
         }
 
     # Incoming attention evaluation per stratum.
+    # For `*_nosink` metrics, also exclude position-0 words (`is_first_token=True`) because
+    # models without an explicit BOS token (e.g. Qwen3) turn token 0 into an attention sink.
+    is_first_token = np.array([bool(row.get("is_first_token", False)) for row in test_shards.meta], dtype=bool)
     attention_results: dict[str, Any] = {}
     sink_deltas: dict[str, dict[str, float]] = {}
     if test_shards.attention:
         for s in STRATA:
-            mask = stratum_mask(test_metas, s)
-            spks = [spk for spk, keep in zip(test_speakers, mask, strict=True) if keep]
+            base_mask = stratum_mask(test_metas, s)
             attention_results[s] = {}
             for k in ATTENTION_KEYS:
                 if k not in test_shards.attention:
                     continue
+                mask = (base_mask & (~is_first_token)) if k.endswith("_nosink") else base_mask
+                spks = [spk for spk, keep in zip(test_speakers, mask, strict=True) if keep]
                 tr_attn = train_shards.attention.get(k) if train_shards is not None else None
                 attention_results[s][k] = evaluate_attention_metric(
                     test_shards.attention[k][mask],
@@ -733,6 +737,10 @@ def run_e0_probe(
         verdict = (
             f"NULL / WEAK ATTENTION SIGNAL: VWA incoming attention held-out partial rho={ic_vwa_cv:.3f} "
             f"on internal content words (surprisal partial rho={ic_surp:.3f}); check hidden-state probes for text-side ceiling."
+        )
+    elif test_shards.attention:
+        verdict = (
+            f"INCONCLUSIVE (too few speakers for split-half CV): internal content surprisal partial rho={ic_surp:.3f}."
         )
     else:
         verdict = (
