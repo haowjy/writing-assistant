@@ -12,7 +12,6 @@ Primary references:
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT, resolve_constory_assets
+from evals.longform_structural.checkpoints import atomic_write_json, checkpoint_path
 from evals.longform_structural.llm_client import AnnotatorClient
 
 # Exact 5 categories and 19 subtypes from Picrew/ConStory-Bench (`constory/judge.py`)
@@ -191,17 +191,6 @@ def _normalize_category_payload(
     return grouped
 
 
-def _safe_filename(story_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", story_id).strip("_") or "story"
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-
-
 class ConStoryChecker:
     """Resumable wrapper for MIT ConStory-Checker (5 categories, 19 subtypes, CED)."""
 
@@ -238,10 +227,8 @@ class ConStoryChecker:
         checkpoint_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """Run all 5 ConStory consistency categories on one story with per-category resume."""
-        ckpt_path = (
-            Path(checkpoint_dir) / "constory" / f"{_safe_filename(story_id)}.json"
-            if checkpoint_dir is not None
-            else None
+        ckpt_path = checkpoint_path(
+            checkpoint_dir, "constory", self.client, story_id, story_text
         )
 
         word_count = len(story_text.split())
@@ -284,7 +271,7 @@ class ConStoryChecker:
             state["completed_categories"] = sorted(done_cats)
             state["categories"] = categories_data
             if ckpt_path is not None:
-                _atomic_write_json(ckpt_path, state)
+                atomic_write_json(ckpt_path, state)
 
         # Compute CED metrics (official subtype-level matching constory/metrics.py + instance-level)
         denom_10k = max(word_count / 10_000.0, 1e-9)
@@ -331,7 +318,7 @@ class ConStoryChecker:
             }
         )
         if ckpt_path is not None:
-            _atomic_write_json(ckpt_path, state)
+            atomic_write_json(ckpt_path, state)
         return state
 
     def score_batch(

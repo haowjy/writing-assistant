@@ -349,3 +349,13 @@ def test_prompts_3k_5k_panel_structure_diversity_and_zero_leakage() -> None:
         assert not overlap, (
             f"8-gram overlap detected for {r['prompt_id']}: {list(overlap)[:3]}"
         )
+
+
+@pytest.mark.parametrize("scorer", [StoryScopeScorer, ConStoryChecker])
+def test_resume_requires_matching_text_and_annotator(tmp_path, scorer):
+    for model, text in [("a", "one"), ("a", "two words"), ("b", "two words")]:
+        client = MockAnnotatorClient(model=model)
+        state = scorer(client).score_story("same", text, checkpoint_dir=tmp_path)
+        assert client.call_count > 0
+        assert state["annotator_model"] == model
+        assert state["word_count"] == len(text.split())

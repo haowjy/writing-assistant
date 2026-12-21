@@ -17,7 +17,6 @@ Primary references:
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +26,7 @@ import numpy as np
 import xgboost as xgb
 
 from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT, resolve_storyscope_assets
+from evals.longform_structural.checkpoints import atomic_write_json, checkpoint_path
 from evals.longform_structural.llm_client import AnnotatorClient
 
 CORE30_MANIFEST_PATH = Path(__file__).resolve().parent / "storyscope_core30.json"
@@ -440,17 +440,6 @@ Return a single JSON object with feature IDs as keys."""
     ]
 
 
-def _safe_filename(story_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", story_id).strip("_") or "story"
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def _extract_core30_summary(
     story_feature_rows: list[dict[str, Any]],
     taxonomy: StoryScopeTaxonomy,
@@ -582,10 +571,8 @@ class StoryScopeScorer:
         checkpoint_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """Extract features and score one story, checkpointing atomically after each dimension."""
-        ckpt_path = (
-            Path(checkpoint_dir) / "storyscope" / f"{_safe_filename(story_id)}.json"
-            if checkpoint_dir is not None
-            else None
+        ckpt_path = checkpoint_path(
+            checkpoint_dir, "storyscope", self.client, story_id, story_text, self.mode
         )
 
         state: dict[str, Any] = {
@@ -628,7 +615,7 @@ class StoryScopeScorer:
             state["completed_dimensions"] = sorted(done_dims)
             state["features"] = features
             if ckpt_path is not None:
-                _atomic_write_json(ckpt_path, state)
+                atomic_write_json(ckpt_path, state)
 
         expected_ids = [f.id for d in dims for f in d.features]
         present_count = sum(1 for fid in expected_ids if fid in features)
@@ -650,7 +637,7 @@ class StoryScopeScorer:
             }
         )
         if ckpt_path is not None:
-            _atomic_write_json(ckpt_path, state)
+            atomic_write_json(ckpt_path, state)
         return state
 
     def score_batch(
