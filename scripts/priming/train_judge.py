@@ -7,15 +7,16 @@ import argparse
 import json
 from pathlib import Path
 
-from writing_assistant.priming.judge.calibrate import DEFAULT_BASE_MODEL
-from writing_assistant.priming.judge.train_judge import (
+from writing_assistant.judges.pairwise.scoring import DEFAULT_BASE_MODEL
+from writing_assistant.judges.pairwise.train_verdict import (
     DEFAULT_GGUF_BASE_MODEL_ID,
     DEFAULT_GGUF_CONVERTER,
     export_lora_to_gguf,
-    train_judge,
+    train_pairwise_judge,
 )
+from writing_assistant.priming.judge.prompts import format_fiction_messages
 
-DEFAULT_DATA_DIR = Path("/data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v1")
+DEFAULT_DATA_DIR = Path("/data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v2")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,10 +87,11 @@ def main(argv: list[str] | None = None) -> int:
 
     train_path = args.train or (args.data_dir / "train_pairs.jsonl")
     val_path = args.val or (args.data_dir / "val_pairs.jsonl")
-    summary = train_judge(
+    summary = train_pairwise_judge(
         train_path=train_path,
         val_path=val_path,
         output_dir=args.output_dir,
+        format_messages=format_fiction_messages,
         model_name=args.model,
         max_seq_length=args.max_seq_length,
         load_in_4bit=not args.no_4bit,

@@ -1,57 +1,76 @@
 """Paired Writer + Judge Reinforced Adversarial Learning (RAL) pilot.
 
-Implements the Edison RAL (`arXiv:2610.38851`, §3 & Appendix C.5) co-training loop
-for local RTX 3090 (24 GB VRAM) with:
-- Separate Writer LoRA (`Qwen/Qwen3-8B`) and Judge LoRA (`Qwen/Qwen3-14B`)
-- Alternating-phase GPU execution to fit 24 GB VRAM cleanly
-- Sliding-window replay buffer (replayed samples excluded from gate accuracy)
-- Polyak EMA shadow copy of the Judge for reward scoring (with folded skip-streak decay)
-- Accuracy-EMA judge update gate with warmup and max skip streak
-- Dr. GRPO group advantage normalization (no std division, fixed-horizon token normalization)
-- Track 1 uniform 1–2 idea + 1-line gloss priming
-- Before/after frozen evaluation (`WQRM-PRE`, `Jina` diversity, frozen cold-start judge, surface diagnostics)
+Decomposed into:
+- `rollout.py`: two-stage thinking/prose budget generation with `token_loss_mask`, Track 1
+  gloss priming, human reference pool, and split-safe prompt loaders.
+- `loop.py`: alternating-phase RAL loop, calibrated `JudgeUpdateGate` (`frozen_ema` vs
+  `online_gated`), Polyak EMA blending, replay buffer, and masked Dr. GRPO update.
+- `eval_before_after.py`: frozen before/after evaluation with persisted `pair_scores.jsonl`
+  and paired register strata.
 """
 
-from writing_assistant.priming.ral.pilot import (
-    DESCRIPTIONS_PATH,
-    REQUIRED_TEMPLATE,
-    HumanReferencePool,
+from writing_assistant.priming.ral.eval_before_after import (
+    assign_stratum,
+    run_before_after_eval,
+    summarize_and_render_eval,
+)
+from writing_assistant.priming.ral.loop import (
     JudgeUpdateGate,
+    JudgeUpdateMode,
     RALConfig,
     RALState,
     ReplayBuffer,
     ReplayItem,
-    RolloutRecord,
-    Track1GlossSampler,
     blend_lora_checkpoints,
     compute_dr_grpo_advantages,
+    compute_masked_dr_grpo_loss,
     effective_polyak_tau,
+    find_latest_completed_step,
     polyak_blend_state_dicts,
-    run_before_after_eval,
     run_ral_pilot,
+)
+from writing_assistant.priming.ral.rollout import (
+    DEFAULT_JUDGE_MODEL,
+    DEFAULT_WRITER_MODEL,
+    DESCRIPTIONS_PATH,
+    REQUIRED_TEMPLATE,
+    VOCAB_PATH,
+    HumanReferencePool,
+    RolloutRecord,
+    Track1GlossSampler,
+    assemble_two_stage_rollout,
     strip_thinking,
     surface_diagnostics,
     validate_rollout,
 )
 
 __all__ = [
+    "DEFAULT_JUDGE_MODEL",
+    "DEFAULT_WRITER_MODEL",
     "DESCRIPTIONS_PATH",
     "REQUIRED_TEMPLATE",
+    "VOCAB_PATH",
     "HumanReferencePool",
     "JudgeUpdateGate",
+    "JudgeUpdateMode",
     "RALConfig",
     "RALState",
     "ReplayBuffer",
     "ReplayItem",
     "RolloutRecord",
     "Track1GlossSampler",
+    "assemble_two_stage_rollout",
+    "assign_stratum",
     "blend_lora_checkpoints",
     "compute_dr_grpo_advantages",
+    "compute_masked_dr_grpo_loss",
     "effective_polyak_tau",
+    "find_latest_completed_step",
     "polyak_blend_state_dicts",
     "run_before_after_eval",
     "run_ral_pilot",
     "strip_thinking",
+    "summarize_and_render_eval",
     "surface_diagnostics",
     "validate_rollout",
 ]

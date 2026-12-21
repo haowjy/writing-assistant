@@ -7,13 +7,13 @@ Examples:
       --out /data/jimyao/research/writing-assistant/creative-priming/v0/ral/pilot-v1 \
       --judge-init-lora /data/jimyao/research/writing-assistant/creative-priming/v0/judge/run-v1/best_lora \
       --judge-temperature 1.25 \
-      --human-pool /data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v1/train_pairs.jsonl
+      --human-pool /data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v2/train_pairs.jsonl
 
   # Run frozen before/after evaluation only on a finished pilot checkpoint:
   .venv/bin/python scripts/priming/run_ral_pilot.py \
       --out /data/jimyao/research/writing-assistant/creative-priming/v0/ral/pilot-v1 \
       --judge-init-lora /data/jimyao/research/writing-assistant/creative-priming/v0/judge/run-v1/best_lora \
-      --human-pool /data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v1/train_pairs.jsonl \
+      --human-pool /data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v2/train_pairs.jsonl \
       --eval-only
 """
 
@@ -26,13 +26,13 @@ import signal
 import sys
 from pathlib import Path
 
-from writing_assistant.priming.ral.pilot import (
+from writing_assistant.priming.ral import (
     DEFAULT_JUDGE_MODEL,
     DEFAULT_WRITER_MODEL,
     DESCRIPTIONS_PATH,
     VOCAB_PATH,
     RALConfig,
-    _find_latest_completed_step,
+    find_latest_completed_step,
     run_before_after_eval,
     run_ral_pilot,
 )
@@ -51,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=20, help="Total RAL co-training steps")
     p.add_argument("--prompts-per-step", type=int, default=8, help="Prompts sampled per RAL step (B)")
     p.add_argument("--group-size", type=int, default=4, help="Rollouts per prompt (G)")
-    p.add_argument("--max-new-tokens", type=int, default=1536, help="Max new tokens per writer rollout")
-    p.add_argument("--thinking-budget", type=int, default=768, help="Thinking-token budget before forcing </think>")
+    p.add_argument("--thinking-budget", type=int, default=768, help="Stage-1 thinking-token budget before forcing </think>")
+    p.add_argument("--max-prose-tokens", type=int, default=1024, help="Stage-2 prose-token budget after </think>")
     p.add_argument("--temperature", type=float, default=1.0, help="Writer sampling temperature")
     p.add_argument("--writer-lr", type=float, default=5e-6, help="Writer LoRA learning rate")
     p.add_argument("--kl-beta", type=float, default=0.02, help="KL penalty coefficient vs frozen base Qwen3-8B")
@@ -60,6 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--within-group-weight", type=float, default=0.0, help="Weight on within-group pairwise win rate [0, 1]")
     # Edison RAL stabilization
     p.add_argument("--polyak-tau", type=float, default=0.05, help="Polyak EMA step size tau for Judge shadow copy")
+    p.add_argument(
+        "--judge-update-mode",
+        choices=("frozen_ema", "online_gated"),
+        default="online_gated",
+        help="Judge update mode: keep cold-start EMA frozen or gate online learner updates",
+    )
     p.add_argument("--gate-threshold", type=float, default=0.75, help="Judge accuracy EMA threshold to skip updates")
     p.add_argument("--gate-ema-decay", type=float, default=0.95, help="Decay for judge accuracy EMA")
     p.add_argument("--gate-warmup-steps", type=int, default=2, help="Steps before update gate can skip")
@@ -96,14 +102,15 @@ def main() -> None:
         num_steps=args.steps,
         prompts_per_step=args.prompts_per_step,
         group_size=args.group_size,
-        max_new_tokens=args.max_new_tokens,
         thinking_budget=args.thinking_budget,
+        max_prose_tokens=args.max_prose_tokens,
         temperature=args.temperature,
         writer_lr=args.writer_lr,
         kl_beta=args.kl_beta,
         judge_lr=args.judge_lr,
         within_group_weight=args.within_group_weight,
         polyak_tau=args.polyak_tau,
+        judge_update_mode=args.judge_update_mode,
         gate_threshold=args.gate_threshold,
         gate_ema_decay=args.gate_ema_decay,
         gate_warmup_steps=args.gate_warmup_steps,
@@ -123,7 +130,7 @@ def main() -> None:
     if args.eval_only:
         final_lora = args.final_writer_lora
         if final_lora is None:
-            last_step = _find_latest_completed_step(cfg.out_dir)
+            last_step = find_latest_completed_step(cfg.out_dir)
             if last_step < 0:
                 raise FileNotFoundError(
                     f"No completed step checkpoints in {cfg.out_dir}; pass --final-writer-lora"

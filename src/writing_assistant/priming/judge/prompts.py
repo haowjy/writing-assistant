@@ -1,17 +1,19 @@
-"""Shared pairwise prompt templates and logit-difference swap debiasing.
+"""Fiction prose and plot pairwise judge prompt templates.
 
-Contract aligned with `creative-priming` and `fireworks-inkling-small` (`c23112`):
-- OpenAI-compatible `/v1/chat/completions`
-- `enable_thinking=false`, `max_tokens=1`, `temperature=0`, `logprobs=true`, `top_logprobs=5`
-- Single verdict token `A` or `B`
-- Debiased logit: `delta_ab = 0.5 * ((lA_fwd - lB_fwd) - (lA_rev - lB_rev))`
-- Calibrated probability: `P(A > B) = sigmoid(delta_ab / T)`
+Shared verdict scoring, swap debiasing, calibration, and training live in
+`writing_assistant.judges.pairwise`.
 """
 
 from __future__ import annotations
 
-import math
-from typing import Literal
+from typing import Any, Literal
+
+from writing_assistant.judges.pairwise.scoring import (
+    Order,
+    extract_ab_logprobs,
+    sigmoid,
+    swap_debiased_score,
+)
 
 PairKind = Literal["prose", "plot"]
 
@@ -37,7 +39,7 @@ def format_pairwise_messages(
     context: str = "",
     kind: PairKind = "prose",
 ) -> list[dict[str, str]]:
-    """Build chat messages for a single pairwise A/B comparison."""
+    """Build chat messages for a single fiction pairwise A/B comparison."""
     ctx_block = f"[Context]\n{context.strip()}\n\n" if context and context.strip() else ""
     if kind == "plot":
         sys_msg = PLOT_SYSTEM_PROMPT
@@ -54,72 +56,25 @@ def format_pairwise_messages(
             f"[Passage B]\n{text_b.strip()}\n\n"
             "Which passage is better? Reply with A or B only."
         )
-    return [
-        {"role": "system", "content": sys_msg},
-        {"role": "user", "content": user_msg},
-    ]
+    return [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
 
 
-def extract_ab_logprobs(top_logprobs: list[dict] | dict[str, float]) -> tuple[float, float]:
-    """Extract logprobs for verdict tokens 'A' and 'B' from OpenAI top_logprobs.
-
-    Accepts either a list of `{"token": str, "logprob": float}` dicts (OpenAI / llama.cpp format)
-    or a `{token: logprob}` mapping. Missing token falls back to `min_lp - 10.0` (or `-20.0`).
-    """
-    lp_a: float | None = None
-    lp_b: float | None = None
-    all_lps: list[float] = []
-
-    if isinstance(top_logprobs, dict):
-        items = list(top_logprobs.items())
-    else:
-        items = [(d.get("token", ""), float(d.get("logprob", -20.0))) for d in top_logprobs]
-
-    for tok, lp in items:
-        all_lps.append(lp)
-        t = tok.strip()
-        if t == "A" and (lp_a is None or lp > lp_a):
-            lp_a = lp
-        elif t == "B" and (lp_b is None or lp > lp_b):
-            lp_b = lp
-
-    floor = (min(all_lps) - 10.0) if all_lps else -20.0
-    return (lp_a if lp_a is not None else floor, lp_b if lp_b is not None else floor)
+def format_fiction_messages(pair: dict[str, Any], order: Order = "fwd") -> list[dict[str, str]]:
+    """`MessageFormatter` adapter for fiction prose/plot pairs."""
+    first = str(pair.get("chosen", pair.get("text_a", "")))
+    second = str(pair.get("rejected", pair.get("text_b", "")))
+    text_a, text_b = (first, second) if order == "fwd" else (second, first)
+    kind: PairKind = "plot" if pair.get("kind") == "plot" else "prose"
+    return format_pairwise_messages(text_a, text_b, context=str(pair.get("context") or ""), kind=kind)
 
 
-def sigmoid(x: float) -> float:
-    if x >= 0:
-        z = math.exp(-x)
-        return 1.0 / (1.0 + z)
-    z = math.exp(x)
-    return z / (1.0 + z)
-
-
-def swap_debiased_score(
-    la_fwd: float,
-    lb_fwd: float,
-    la_rev: float,
-    lb_rev: float,
-    *,
-    temperature: float = 1.0,
-) -> dict[str, float]:
-    """Cancel additive position bias in logit space and apply temperature scaling.
-
-    - Forward call shows (A=first, B=second): `margin_fwd = la_fwd - lb_fwd`
-    - Reverse call shows (A=second, B=first): `margin_rev = la_rev - lb_rev`
-    - Debiased logit favoring first over second: `delta_ab = 0.5 * (margin_fwd - margin_rev)`
-    - Estimated additive position-A bias: `pos_bias = 0.5 * (margin_fwd + margin_rev)`
-    """
-    margin_fwd = la_fwd - lb_fwd
-    margin_rev = la_rev - lb_rev
-    delta_ab = 0.5 * (margin_fwd - margin_rev)
-    pos_bias = 0.5 * (margin_fwd + margin_rev)
-    t = max(float(temperature), 1e-4)
-    p_a = sigmoid(delta_ab / t)
-    return {
-        "delta_ab": delta_ab,
-        "pos_bias": pos_bias,
-        "margin_fwd": margin_fwd,
-        "margin_rev": margin_rev,
-        "p_a": p_a,
-    }
+__all__ = [
+    "PLOT_SYSTEM_PROMPT",
+    "PairKind",
+    "SYSTEM_PROMPT",
+    "extract_ab_logprobs",
+    "format_fiction_messages",
+    "format_pairwise_messages",
+    "sigmoid",
+    "swap_debiased_score",
+]

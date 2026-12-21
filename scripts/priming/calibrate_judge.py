@@ -7,15 +7,18 @@ import argparse
 import json
 from pathlib import Path
 
-from writing_assistant.priming.judge.calibrate import (
-    DEFAULT_BASE_MODEL,
-    DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MODEL,
+from writing_assistant.judges.pairwise.calibration import (
     run_calibration,
     run_parity_check,
 )
+from writing_assistant.judges.pairwise.scoring import (
+    DEFAULT_BASE_MODEL,
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL,
+)
+from writing_assistant.priming.judge.prompts import format_fiction_messages
 
-DEFAULT_DATA_DIR = Path("/data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v1")
+DEFAULT_DATA_DIR = Path("/data/jimyao/research/writing-assistant/creative-priming/v0/judge/data-v2")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -60,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_parity_check(
             pairs_path=pairs_path,
             output_dir=args.output_dir,
+            format_messages=format_fiction_messages,
             base_model=args.base_model,
             lora_path=args.lora_path,
             base_url=args.base_url,
@@ -80,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_calibration(
         backend=args.backend,
         output_dir=args.output_dir,
+        format_messages=format_fiction_messages,
         val_path=val_path,
         calib_path=calib_path,
         base_rollout_path=rollout_path,

@@ -1,7 +1,7 @@
-"""Qwen3-14B QLoRA pairwise judge trainer with verdict-token loss masking and GGUF export.
+"""Domain-agnostic pairwise QLoRA verdict trainer with verdict-token loss masking and GGUF export.
 
-Important: `unsloth` is imported at the top of this module before `torch`/`transformers`/`peft`/`trl`
-so Unsloth's kernel and memory patches apply cleanly.
+Note: `unsloth` is imported at the top of this module before `torch`/`transformers`/`peft`
+so Unsloth's kernel and memory patches apply cleanly when GPU training is invoked.
 """
 
 from __future__ import annotations
@@ -26,16 +26,20 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 from transformers import Trainer, TrainerCallback, TrainingArguments
 
-from writing_assistant.priming.judge.calibrate import (
-    DEFAULT_BASE_MODEL,
+from writing_assistant.judges.pairwise.calibration import (
     compute_pair_metrics,
-    encode_verdict_prompt,
+    find_latest_checkpoint,
     fit_temperature,
     load_pairs_jsonl,
+)
+from writing_assistant.judges.pairwise.scoring import (
+    DEFAULT_BASE_MODEL,
+    MessageFormatter,
+    encode_verdict_prompt,
+    forward_verdict_logits,
     resolve_ab_token_ids,
     score_pairs_with_loaded_model,
 )
-from writing_assistant.priming.judge.prompts import PairKind
 
 DEFAULT_LORA_TARGET_MODULES = [
     "q_proj",
@@ -52,53 +56,38 @@ DEFAULT_GGUF_BASE_MODEL_ID = "Qwen/Qwen3-14B"
 LossMode = Literal["ce2", "masked_lm"]
 
 
-# ---------------------------------------------------------------------------
-# Symmetric A/B + B/A expansion & verdict-token dataset
-# ---------------------------------------------------------------------------
-
-
 def build_symmetric_examples(
     pairs: Sequence[dict[str, Any]],
     *,
     seed: int = 42,
     shuffle: bool = True,
 ) -> list[dict[str, Any]]:
-    """Expand each `(chosen, rejected)` pair into two symmetric training examples.
-
-    - Forward: `(A=chosen, B=rejected)` -> target `'A'` (`verdict_label=0`)
-    - Reverse: `(A=rejected, B=chosen)` -> target `'B'` (`verdict_label=1`)
-    """
+    """Expand each pair into two symmetric verdict examples (`fwd` -> `'A'`, `rev` -> `'B'`)."""
     examples: list[dict[str, Any]] = []
     for pair in pairs:
-        kind: PairKind = "plot" if pair.get("kind") == "plot" else "prose"
-        context = str(pair.get("context") or "")
         pid = str(pair["pair_id"])
+        bucket = str(pair.get("bucket", "unknown"))
+        subsource = str(pair.get("subsource", "unknown"))
         examples.append(
             {
                 "pair_id": pid,
                 "order": "fwd",
-                "text_a": str(pair["chosen"]),
-                "text_b": str(pair["rejected"]),
-                "context": context,
-                "kind": kind,
+                "pair": pair,
                 "verdict": "A",
                 "verdict_label": 0,
-                "bucket": str(pair.get("bucket", "unknown")),
-                "subsource": str(pair.get("subsource", "unknown")),
+                "bucket": bucket,
+                "subsource": subsource,
             }
         )
         examples.append(
             {
                 "pair_id": pid,
                 "order": "rev",
-                "text_a": str(pair["rejected"]),
-                "text_b": str(pair["chosen"]),
-                "context": context,
-                "kind": kind,
+                "pair": pair,
                 "verdict": "B",
                 "verdict_label": 1,
-                "bucket": str(pair.get("bucket", "unknown")),
-                "subsource": str(pair.get("subsource", "unknown")),
+                "bucket": bucket,
+                "subsource": subsource,
             }
         )
     if shuffle:
@@ -115,24 +104,19 @@ class VerdictPairwiseDataset(Dataset):
         examples: Sequence[dict[str, Any]],
         tokenizer: Any,
         *,
+        format_messages: MessageFormatter,
         max_seq_length: int = 4096,
     ) -> None:
         self.items: list[dict[str, Any]] = []
         for ex in examples:
             prompt_ids = encode_verdict_prompt(
                 tokenizer,
-                ex["text_a"],
-                ex["text_b"],
-                context=ex.get("context", ""),
-                kind=ex.get("kind", "prose"),
+                ex["pair"],
+                ex["order"],
+                format_messages=format_messages,
                 max_seq_length=max_seq_length,
             )
-            self.items.append(
-                {
-                    "input_ids": prompt_ids,
-                    "verdict_label": int(ex["verdict_label"]),
-                }
-            )
+            self.items.append({"input_ids": prompt_ids, "verdict_label": int(ex["verdict_label"])})
 
     def __len__(self) -> int:
         return len(self.items)
@@ -171,11 +155,6 @@ class VerdictDataCollator:
         }
 
 
-# ---------------------------------------------------------------------------
-# Verdict-token-only loss & Trainer
-# ---------------------------------------------------------------------------
-
-
 def compute_verdict_loss(
     logits: torch.Tensor,
     verdict_pos: torch.Tensor,
@@ -187,20 +166,21 @@ def compute_verdict_loss(
 ) -> torch.Tensor:
     """Compute cross-entropy loss ONLY at the single verdict token position.
 
-    - `ce2`: exact 2-class cross-entropy over `[logit(A), logit(B)]` at `verdict_pos`.
-    - `masked_lm`: full-vocabulary cross-entropy at `verdict_pos` against `token_id_a`/`token_id_b`
-      (equivalent to CausalLM loss with all prompt tokens masked to `-100`).
+    Accepts either 3D `(B, T, V)` logits indexed by `verdict_pos`, or 2D `(B, V)` already
+    projected at the verdict position.
     """
-    bsz = logits.shape[0]
-    batch_idx = torch.arange(bsz, device=logits.device)
-    verdict_logits = logits[batch_idx, verdict_pos, :].float()
+    if logits.ndim == 2:
+        verdict_logits = logits.float()
+    else:
+        batch_idx = torch.arange(logits.shape[0], device=logits.device)
+        verdict_logits = logits[batch_idx, verdict_pos, :].float()
 
+    labels = verdict_label.to(logits.device)
     if loss_mode == "ce2":
-        ab_logits = verdict_logits[:, [token_id_a, token_id_b]]
-        return F.cross_entropy(ab_logits, verdict_label.to(logits.device))
+        return F.cross_entropy(verdict_logits[:, [token_id_a, token_id_b]], labels)
     if loss_mode == "masked_lm":
         target_ids = torch.where(
-            verdict_label.to(logits.device) == 0,
+            labels == 0,
             torch.tensor(token_id_a, device=logits.device, dtype=torch.long),
             torch.tensor(token_id_b, device=logits.device, dtype=torch.long),
         )
@@ -223,7 +203,6 @@ class VerdictPairwiseTrainer(Trainer):
         self.token_id_a = token_id_a
         self.token_id_b = token_id_b
         self.loss_mode: LossMode = loss_mode
-        # Ensure Trainer.training_step divides our mean-reduced loss by grad_accum steps.
         self.model_accepts_loss_kwargs = False
 
     def compute_loss(
@@ -235,41 +214,21 @@ class VerdictPairwiseTrainer(Trainer):
     ) -> torch.Tensor | tuple[torch.Tensor, Any]:
         verdict_pos = inputs["verdict_pos"]
         verdict_label = inputs["verdict_label"]
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
-        if hasattr(base, "model") and hasattr(base, "lm_head"):
-            hidden = base.model(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-                use_cache=False,
-            ).last_hidden_state
-            batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
-            last_hidden = hidden[batch_idx, verdict_pos.to(hidden.device), :]
-            verdict_logits = base.lm_head(last_hidden).float()
-            # Wrap into (B, 1, V) so compute_verdict_loss works identically.
-            zero_pos = torch.zeros_like(verdict_pos, device=verdict_logits.device)
-            loss = compute_verdict_loss(
-                verdict_logits.unsqueeze(1),
-                zero_pos,
-                verdict_label,
-                token_id_a=self.token_id_a,
-                token_id_b=self.token_id_b,
-                loss_mode=self.loss_mode,
-            )
-            outputs = verdict_logits
-        else:
-            outputs = model(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-            )
-            loss = compute_verdict_loss(
-                outputs.logits,
-                verdict_pos,
-                verdict_label,
-                token_id_a=self.token_id_a,
-                token_id_b=self.token_id_b,
-                loss_mode=self.loss_mode,
-            )
-        return (loss, outputs) if return_outputs else loss
+        verdict_logits = forward_verdict_logits(
+            model,
+            inputs["input_ids"],
+            inputs["attention_mask"],
+            verdict_pos,
+        )
+        loss = compute_verdict_loss(
+            verdict_logits,
+            verdict_pos,
+            verdict_label,
+            token_id_a=self.token_id_a,
+            token_id_b=self.token_id_b,
+            loss_mode=self.loss_mode,
+        )
+        return (loss, verdict_logits) if return_outputs else loss
 
 
 class SwapDebiasedEvalCallback(TrainerCallback):
@@ -282,6 +241,7 @@ class SwapDebiasedEvalCallback(TrainerCallback):
         tokenizer: Any,
         output_dir: Path,
         eval_steps: int,
+        format_messages: MessageFormatter,
         eval_batch_size: int = 4,
         max_seq_length: int = 4096,
     ) -> None:
@@ -289,6 +249,7 @@ class SwapDebiasedEvalCallback(TrainerCallback):
         self.tokenizer = tokenizer
         self.output_dir = output_dir
         self.eval_steps = eval_steps
+        self.format_messages = format_messages
         self.eval_batch_size = eval_batch_size
         self.max_seq_length = max_seq_length
         self.best_nll = float("inf")
@@ -304,7 +265,6 @@ class SwapDebiasedEvalCallback(TrainerCallback):
                 pass
 
     def _publish_pending_best(self) -> None:
-        # The pending metrics file commits a complete adapter. Finish either rename on resume.
         pending = self.output_dir / ".best_metrics.pending"
         if not pending.exists():
             return
@@ -325,6 +285,7 @@ class SwapDebiasedEvalCallback(TrainerCallback):
             model,
             self.tokenizer,
             self.val_pairs,
+            format_messages=self.format_messages,
             max_seq_length=self.max_seq_length,
             batch_size=self.eval_batch_size,
         )
@@ -380,30 +341,6 @@ class SwapDebiasedEvalCallback(TrainerCallback):
         self.evaluate_and_save(kwargs["model"], int(state.global_step))
 
 
-# ---------------------------------------------------------------------------
-# Checkpoint resume & GGUF LoRA export
-# ---------------------------------------------------------------------------
-
-
-def find_latest_checkpoint(output_dir: Path | str) -> str | None:
-    """Return the newest completed `checkpoint-*` directory inside `output_dir`, if any."""
-    out = Path(output_dir)
-    candidates = sorted(
-        out.glob("checkpoint-*/trainer_state.json"),
-        key=lambda p: int(p.parent.name.split("-")[1]),
-    )
-    for path in reversed(candidates):
-        # Trainer writes state last, but a kill can leave the JSON itself incomplete.
-        try:
-            state = json.loads(path.read_bytes())
-            if state["global_step"] == int(path.parent.name.split("-")[1]):
-                return str(path.parent)
-        except (ValueError, KeyError, TypeError):
-            pass
-        print(f"[resume] skipping incomplete {path}", flush=True)
-    return None
-
-
 def build_gguf_export_cmd(
     lora_dir: Path | str,
     outfile: Path | str,
@@ -416,9 +353,8 @@ def build_gguf_export_cmd(
     dry_run: bool = False,
 ) -> list[str]:
     """Construct the exact `convert_lora_to_gguf.py` command line."""
-    py = python_exe or sys.executable
     cmd = [
-        py,
+        python_exe or sys.executable,
         str(converter_path),
         str(lora_dir),
         "--outfile",
@@ -469,16 +405,12 @@ def export_lora_to_gguf(
     return out_path
 
 
-# ---------------------------------------------------------------------------
-# Main training entry point
-# ---------------------------------------------------------------------------
-
-
-def train_judge(
+def train_pairwise_judge(
     *,
     train_path: Path | str,
     val_path: Path | str | None,
     output_dir: Path | str,
+    format_messages: MessageFormatter,
     model_name: str = DEFAULT_BASE_MODEL,
     max_seq_length: int = 4096,
     load_in_4bit: bool = True,
@@ -507,7 +439,7 @@ def train_judge(
     limit_train: int | None = None,
     limit_val: int | None = None,
 ) -> dict[str, Any]:
-    """Train Qwen3-14B QLoRA pairwise judge with symmetric expansion and verdict-only loss."""
+    """Train a QLoRA pairwise verdict judge with symmetric expansion and verdict-only loss."""
     from unsloth import FastLanguageModel
 
     out = Path(output_dir)
@@ -572,15 +504,16 @@ def train_judge(
     train_dataset = VerdictPairwiseDataset(
         train_examples,
         tokenizer,
+        format_messages=format_messages,
         max_seq_length=max_seq_length,
     )
     collator = VerdictDataCollator(pad_token_id=int(tokenizer.pad_token_id))
-
     eval_cb = SwapDebiasedEvalCallback(
         val_pairs=val_pairs,
         tokenizer=tokenizer,
         output_dir=out,
         eval_steps=eval_steps,
+        format_messages=format_messages,
         eval_batch_size=eval_batch_size,
         max_seq_length=max_seq_length,
     )
@@ -604,7 +537,7 @@ def train_judge(
         save_strategy="steps",
         save_steps=save_steps,
         save_total_limit=3,
-        eval_strategy="no",  # Handled by SwapDebiasedEvalCallback for exact swap-debiased metrics
+        eval_strategy="no",
         remove_unused_columns=False,
         report_to="none",
         dataloader_num_workers=0,
@@ -631,7 +564,6 @@ def train_judge(
         print(f"[resume] resuming from {resume_arg}", flush=True)
 
     train_result = trainer.train(resume_from_checkpoint=resume_arg)
-
     final_eval = eval_cb.evaluate_and_save(model, int(trainer.state.global_step))
 
     final_dir = out / "final_lora"
