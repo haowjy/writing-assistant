@@ -38,7 +38,7 @@ def load_tokenizer(name):
     return AutoTokenizer.from_pretrained(name)
 
 
-def trace_length(raw, expected, meta, tokenizer):
+def trace_length(raw, expected, meta, tokenizer, max_think_tokens=350):
     match = TRACE.fullmatch(raw)
     if (
         not match
@@ -50,10 +50,10 @@ def trace_length(raw, expected, meta, tokenizer):
     if span_recall(match[1], meta, explanation=True) == 0:
         return None
     size = len(tokenizer.encode(match[1], add_special_tokens=False))
-    return size if size <= 350 else None
+    return size if size <= max_think_tokens else None
 
 
-def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900):
+def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900, max_think_tokens=350):
     examples = []
     for reverse in (False, True):
         messages = prompt(pair, reverse, arm)
@@ -72,7 +72,9 @@ def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900):
                 parsed = parse_cot_response(raw)
                 if parsed["think"] and parsed["verdict"]:
                     raw = f"<think>{parsed['think']}</think>\nVerdict: {parsed['verdict']}"
-            size = trace_length(raw, expected, pair["meta"], tokenizer)
+            size = trace_length(
+                raw, expected, pair["meta"], tokenizer, max_think_tokens=max_think_tokens
+            )
             if size is not None:
                 candidates.append((size, raw))
         if not candidates:
@@ -104,12 +106,13 @@ def main():
     p.add_argument("--tokenizer", default=BASE)
     p.add_argument("-k", "--samples", type=int, default=4)
     p.add_argument("--max-tokens", type=int, default=900)
+    p.add_argument("--max-think-tokens", type=int, default=600)
     p.add_argument("--concurrency", type=int, default=4)
     args = p.parse_args()
     if args.samples < 1:
         p.error("Expected positive sample count")
-    if args.max_tokens < 1 or args.concurrency < 1:
-        p.error("Expected positive --max-tokens and --concurrency")
+    if args.max_tokens < 1 or args.concurrency < 1 or args.max_think_tokens < 1:
+        p.error("Expected positive --max-tokens, --max-think-tokens, and --concurrency")
     concurrency = 1 if args.backend == "local" else args.concurrency
     tokenizer = load_tokenizer(args.tokenizer)
     request = Requests(args)
@@ -128,6 +131,7 @@ def main():
                         args.samples,
                         tokenizer,
                         args.max_tokens,
+                        args.max_think_tokens,
                     ): pair
                     for pair in pairs
                 }
@@ -149,6 +153,7 @@ def main():
                     args.samples,
                     tokenizer,
                     args.max_tokens,
+                    args.max_think_tokens,
                 )
                 bucket = pair["bucket"]
                 totals[bucket] += 1
