@@ -126,10 +126,6 @@ _HEADER_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 STOCK_CAST_RE = re.compile(r"\b(?:Ysolde|Lio|Bren|Corin|Orin|Dace|Mira|Tam|Jory|Fennick|Ash)\b")
-_TITLE_SAFE_SENT_SPLIT_RE = re.compile(
-    r"(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)(?<!\bProf)(?<!\bCapt)(?<!\bSgt)"
-    r"(?<!\bLt)(?<!\bGen)(?<!\bRev)(?<!\bCol)(?<!\bSr)(?<!\bJr)(?<=[.!?\"”])\s+(?=[A-Z\"“])"
-)
 
 
 def sha256_short(text: str, length: int = 12) -> str:
@@ -1304,7 +1300,7 @@ def load_chapterbreak_ao3(
     normalize_typo: bool = False,
     bucket: str = "craft_quality",
     kind: str = "prose",
-    fix_title_splits: bool = False,
+    include_prose: bool = True,
 ) -> tuple[list[Passage], dict[str, list[JudgePair]]]:
     """Load ChapterBreak AO3 split (PG-19 skipped): continuity pairs + clean prose chunks."""
     raw = json.loads(cb_path.read_text(encoding="utf-8"))
@@ -1366,6 +1362,10 @@ def load_chapterbreak_ao3(
                     cont_pairs[sp].append(normed)
                     break
 
+        # ChapterBreak flattens AO3 paragraphs. Only v2 reconstructs artificial breaks.
+        if not include_prose:
+            continue
+
         added = 0
         for ii, item in enumerate(items[:2]):
             if added >= max_passages_per_work:
@@ -1373,11 +1373,7 @@ def load_chapterbreak_ao3(
             ctx_raw = strip_leading_headings(item.get("ctx") or "")
             chunks = chunk_passage(ctx_raw, min_words=220, max_words=640, max_chunks=1, rng=rng)
             if not chunks and word_count(ctx_raw) >= 240:
-                sents = (
-                    _TITLE_SAFE_SENT_SPLIT_RE.split(ctx_raw)
-                    if fix_title_splits
-                    else re.split(r"(?<=[.!?\"”])\s+(?=[A-Z\"“])", ctx_raw)
-                )
+                sents = re.split(r"(?<=[.!?\"”])\s+(?=[A-Z\"“])", ctx_raw)
                 cur_s: list[str] = []
                 cur_w = 0
                 sent_chunks: list[str] = []

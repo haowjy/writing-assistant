@@ -1,10 +1,11 @@
-"""Recipe-driven, uniformly-stratified pairwise judge dataset builder ($0, zero leakage).
+"""Recipe-driven pairwise judge dataset builder.
 
 Replaces the duplicated v1/v2 scripts with ONE declarative `DatasetRecipe` pipeline:
 - `prose_narration` & `prose_dialogue`: multi-source modern human vs multi-family AI,
-  strictly length/register matched, <=25% LitBench cap, tag-stratified.
+  length/register matched, <=25% LitBench cap. V3 prose is diagnostic only.
 - `craft_quality`: LAMP official splits + LitBench H-vs-H + RoyalRoad good-vs-weak +
-  FlawedFictions + ChapterBreak AO3 + MovieSum continuity.
+  FlawedFictions + ChapterBreak AO3 + MovieSum continuity in v2. V3 drops RoyalRoad
+  quality labels and moves the last three sources to their own continuity bucket.
 - `plot_concept`: human vs multi-family AI stories summarized directly by the same neutral
   summarizer (no fragile dependency on a prior `data-v1` build).
 - `surface_hack`: 4 equal slices (`dialogue_stripped`, `asterisk_rp`, `truncated`, `slop_tricolon`).
@@ -34,8 +35,9 @@ from writing_assistant.priming.judge.corruptions import (
 )
 from writing_assistant.priming.judge.gates import (
     check_near_duplicate_leakage,
+    check_source_residue,
     extract_formatting_features,
-    run_formatting_probe_gate,
+    run_formatting_probes,
 )
 from writing_assistant.priming.judge.sources import (
     DEFAULT_CACHE_DIR,
@@ -96,9 +98,8 @@ class DatasetRecipe:
     excluded_source_ids: frozenset[str] = frozenset()
     format_match_prose: bool = False
     enforce_gates: bool = False
-    max_probe_acc: float = 0.60
     flawed_fictions_v3: bool = False
-    fix_ao3_title_splits: bool = False
+    include_ao3_prose: bool = True
     group_local_by_project: bool = False
     strip_dialogue_only: bool = False
 
@@ -180,9 +181,8 @@ RECIPES: dict[str, DatasetRecipe] = {
         excluded_source_ids=frozenset({"litbench:37315"}),
         format_match_prose=True,
         enforce_gates=True,
-        max_probe_acc=0.60,
         flawed_fictions_v3=True,
-        fix_ao3_title_splits=True,
+        include_ao3_prose=False,
         group_local_by_project=True,
         strip_dialogue_only=True,
     ),
@@ -960,19 +960,17 @@ def _stats_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def assert_gates_passed(manifest: dict[str, Any]) -> None:
-    """Raise AssertionError if either the formatting probe gate or near-duplicate leakage gate failed."""
-    near_dup = (manifest.get("leakage_checks") or {}).get("near_duplicate") or {}
-    if not near_dup.get("passed", True):
+    """Raise AssertionError if either the source residue gate or near-duplicate leakage gate failed."""
+    near_dup = manifest["leakage_checks"]["near_duplicate"]
+    if not near_dup["passed"]:
         raise AssertionError(
             f"Near-duplicate cross-split leakage gate FAILED: {near_dup.get('cross_split_count')} "
             f"cross-split matches ({near_dup.get('cross_split_by_splits')}), "
             f"examples={near_dup.get('cross_split_examples', [])[:3]}"
         )
-    probe = manifest.get("formatting_probe") or {}
-    if not probe.get("passed", True):
-        raise AssertionError(
-            f"Formatting probe gate FAILED (threshold={probe.get('threshold')}): {probe.get('failures')}"
-        )
+    residue = manifest["source_residue"]
+    if not residue["passed"]:
+        raise AssertionError(f"Source residue gate FAILED: {residue['failures']}")
 
 
 def verify_dataset(
@@ -983,7 +981,6 @@ def verify_dataset(
     recipe_name: str = "data-v2",
     max_litbench_frac: float = 0.25,
     enforce_gates: bool = False,
-    max_probe_acc: float = 0.60,
     excluded_source_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Run strict assertions on schema, anti-confounds, LitBench cap, headings, and zero leakage."""
@@ -1066,14 +1063,27 @@ def verify_dataset(
                 lb_frac = sum(1 for r in brows if r.get("chosen_source") == "litbench") / len(brows)
                 assert lb_frac <= max_litbench_frac + 0.005, f"{sp}/{bkt} litbench share {lb_frac:.3f} > {max_litbench_frac}"
 
-    probe_report = run_formatting_probe_gate(splits["train"], splits["calib"], max_prose_acc=max_probe_acc)
+    probe_report = run_formatting_probes(splits["train"], splits["calib"])
     near_dup_report = check_near_duplicate_leakage(splits)
 
-    manifest: dict[str, Any] = {
+    manifest: dict[str, Any] = {}
+    if recipe_name == "data-v3":
+        counts = []
+        for bucket in ("prose_narration", "prose_dialogue"):
+            train = [r for r in splits["train"] if r["bucket"] == bucket]
+            rr = sum(r.get("chosen_source") == "royalroad" for r in train)
+            calib = sum(r["bucket"] == bucket for r in splits["calib"])
+            counts.append(f"{bucket}: RoyalRoad {rr}/{len(train)} human train passages, {calib} calibration pairs")
+        manifest["warning"] = (
+            "Prose pairs are not for training or scoring. RoyalRoad dominates the human side and "
+            "calibration is too small. " + "; ".join(counts) + ". " + probe_report["interpretation"]
+        )
+    manifest.update({
         "version": recipe_name,
         "splits": {},
         "base_rollout": _stats_summary(base_rollouts),
         "formatting_probe": probe_report,
+        "source_residue": check_source_residue(splits),
         "leakage_checks": {
             "train_val_atomic_group_overlap": len(ov_tv),
             "train_calib_atomic_group_overlap": len(ov_tc),
@@ -1082,7 +1092,7 @@ def verify_dataset(
             "near_duplicate": near_dup_report,
             "all_passed": bool(near_dup_report["passed"]),
         },
-    }
+    })
     for sp, rows in splits.items():
         by_bkt = defaultdict(list)
         for r in rows:
@@ -1091,6 +1101,9 @@ def verify_dataset(
             "total": len(rows),
             "by_bucket": {b: _stats_summary(brows) for b, brows in sorted(by_bkt.items())},
         }
+    if "warning" in manifest:
+        print(manifest["warning"])
+    print("Source residue:", json.dumps(manifest["source_residue"], indent=2))
     if enforce_gates:
         assert_gates_passed(manifest)
     return manifest
@@ -1101,9 +1114,9 @@ def write_readme(output_dir: Path, manifest: dict[str, Any]) -> None:
     train_rows = read_jsonl(output_dir / "train_pairs.jsonl")
     version = manifest.get("version", "data-v2")
     lines = [
-        f"# Multi-Source, Uniformly-Stratified Pairwise Judge Dataset (`{version}`)",
+        f"# Multi-Source Pairwise Judge Dataset (`{version}`)",
         "",
-        "Zero-spend, leakage-free pairwise training, validation, and held-out calibration dataset.",
+        manifest.get("warning", "Pairwise training, validation, and held-out calibration dataset."),
         "",
         "## Split Summary",
         "",
@@ -1157,23 +1170,36 @@ def write_readme(output_dir: Path, manifest: dict[str, Any]) -> None:
             "",
         ]
     )
-    if probe.get("slices"):
-        lines.extend(
-            [
-                f"## Formatting Probe Gate (prose threshold <= {probe.get('threshold', 0.60)}, passed={probe.get('passed')})",
-                "",
-                "| Slice | Train n | Calib n | Probe Acc | Gated | Top Features |",
-                "|---|---:|---:|---:|:---:|---|",
-            ]
-        )
-        for sl_name, sl in probe["slices"].items():
-            top_s = ", ".join(f"{fn}:{wt:+.2f}" for fn, wt in (sl.get("top_features") or [])[:3])
-            acc_s = f"{sl['accuracy']:.3f}" if sl.get("accuracy") is not None else "-"
-            lines.append(
-                f"| `{sl_name}` | {sl.get('n_train', 0)} | {sl.get('n_eval', 0)} | {acc_s} "
-                f"| {'yes' if sl.get('gated') else 'no'} | {top_s} |"
-            )
-        lines.append("")
+    residue = manifest["source_residue"]
+    lines.extend([
+        f"## Source residue (at most 1% per cell; passed={residue['passed']})",
+        "",
+        "Share of passages with each artifact. A missing prose bucket fails the gate.",
+        "",
+    ])
+    rates = residue["rates"]
+    if rates:
+        names = list(next(iter(rates.values())))
+        lines.extend(["| Split/bucket/side | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)])
+        for key, values in rates.items():
+            lines.append(f"| {key} | " + " | ".join(f"{values[name]:.2%}" for name in names) + " |")
+
+    lines.extend([
+        "",
+        "## Source diagnostics (not gates)",
+        "",
+        *([] if "warning" in manifest else [probe["interpretation"], ""]),
+        "Train → calib accuracy. Linear and ExtraTrees use 20 formatting features. "
+        "The punctuation model uses punctuation and whitespace 1–5-grams. "
+        "Controls pair LitBench with RoyalRoad in the same bucket within 15% word count.",
+        "",
+        "| Slice | Train n | Calib n | Linear | ExtraTrees | Punctuation |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for key, sl in probe["slices"].items():
+        scores = [f"{sl[k]:.3f}" if sl.get(k) is not None else "-" for k in ("accuracy", "extra_trees", "punctuation")]
+        lines.append(f"| {key} | {sl['n_train']} | {sl['n_eval']} | " + " | ".join(scores) + " |")
+    lines.append("")
     for bkt in all_buckets:
         ex = next((r for r in train_rows if r["bucket"] == bkt), None)
         if not ex:
@@ -1259,7 +1285,7 @@ def build_dataset(
         normalize_typo=recipe.normalize_typography,
         bucket=cont_bucket,
         kind=cont_kind,
-        fix_title_splits=recipe.fix_ao3_title_splits,
+        include_prose=recipe.include_ao3_prose,
     )
     ff_pairs = load_flawed_fictions_pairs(
         cache_paths["flawed_fictions"],
@@ -1560,7 +1586,6 @@ def build_dataset(
         recipe_name=recipe.name,
         max_litbench_frac=recipe.max_litbench_frac,
         enforce_gates=False,
-        max_probe_acc=recipe.max_probe_acc,
         excluded_source_ids=recipe.excluded_source_ids,
     )
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

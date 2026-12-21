@@ -53,7 +53,6 @@ def main() -> None:
             recipe_name=recipe.name,
             max_litbench_frac=recipe.max_litbench_frac,
             enforce_gates=recipe.enforce_gates,
-            max_probe_acc=recipe.max_probe_acc,
             excluded_source_ids=recipe.excluded_source_ids,
         )
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

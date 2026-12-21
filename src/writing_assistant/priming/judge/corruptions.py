@@ -27,7 +27,7 @@ _AO3_INLINE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_MD_HEADING_LINE_RE = re.compile(r"(?m)^\s*#{1,6}\s+[^\n]+\n*")
-_DIVIDER_LINE_RE = re.compile(r"(?m)^\s*(?:[-=*_~]{3,}|(?:\*\s+){2,}\*)\s*$")
+_DIVIDER_LINE_RE = re.compile(r"(?m)^[ \t]*(?:\\?[-=*_~]{3,}|(?:\*[ \t]+){2,}\*)[ \t]*$")
 
 _TYPO_TRANS = str.maketrans(
     {
@@ -61,7 +61,7 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]|&?#?x200B;?")
 _UNDERSCORE_ITALIC_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
 _HARD_WRAP_RE = re.compile(r"([a-z,;—\-])\n([a-z])")
 _TITLE_BREAK_RE = re.compile(r"\b(Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\.\s*\n+\s*(?=[A-Z])")
-_DETACHED_PUNCT_RE = re.compile(r"(\w)[ \t]+([.,])(?=\s|$|\n|[\"'])")
+_DETACHED_PUNCT_RE = re.compile(r"([\w*])[ \t]+([.,!?])(?=\s|$|\n|[\"'])")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 _FF_END_RESIDUE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -107,10 +107,10 @@ def normalize_typography(text: str) -> str:
     s = s.translate(_TYPO_TRANS)
     s = s.replace("\u2026", "...")
     s = re.sub(r"\.\s+\.\s+\.", "...", s)
+    # Strip scene dividers before a run of hyphens becomes a single em dash.
+    s = _DIVIDER_LINE_RE.sub("\n", s)
     # Normalize spaced em-dashes / double-hyphens to tight em-dash.
     s = re.sub(r"[ \t]*(?:\u2014|--+)[ \t]*", "\u2014", s)
-    # Collapse ornamental scene-break dividers to a plain paragraph break.
-    s = _DIVIDER_LINE_RE.sub("", s)
     s = _DETACHED_PUNCT_RE.sub(r"\1\2", s)
     s = _MULTI_SPACE_RE.sub(" ", s)
     s = re.sub(r"[ \t]+\n", "\n", s)
@@ -193,6 +193,9 @@ def normalize_pair_headings(
         return None
     wc, wr = _word_count(c), _word_count(r)
     if min(wc, wr) < 40:
+        return None
+    # Tightening screenplay punctuation can move a scene outside the original length cap.
+    if pair.kind == "continuity" and abs(wc - wr) / max(wc, wr) > 0.20:
         return None
     drc, _ = _dialogue_stats(c)
     drr, _ = _dialogue_stats(r)

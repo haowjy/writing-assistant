@@ -1,9 +1,10 @@
-"""Build-time quality gates for pairwise judge datasets: formatting probe and 8-gram leakage."""
+"""Build-time quality gates for pairwise judge datasets: source residue and 8-gram leakage."""
 
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -152,70 +153,127 @@ def _slice_key(row: dict[str, Any]) -> str:
     return bkt
 
 
-def run_formatting_probe_gate(
-    train_rows: list[dict[str, Any]],
-    calib_rows: list[dict[str, Any]],
-    *,
-    max_prose_acc: float = 0.60,
-) -> dict[str, Any]:
-    """Run the formatting probe on all slices; fail only if a prose bucket exceeds `max_prose_acc`."""
-    slices: dict[str, dict[str, Any]] = {}
+# Detect artifacts directly. Punctuation frequencies also vary between human
+# authors, so probe accuracy below is diagnostic, never a cleanliness test.
+_RESIDUE = {
+    "double_space": re.compile(r"[ \t]{2,}"),
+    "detached_punctuation": re.compile(r"""[\w*][ \t]+[.,!?](?=\s|$|["'])"""),
+    "broken_title": re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\.\s*\n\s*[A-Z]"),
+    "divider": re.compile(r"(?m)^[ \t]*\\?(?:[-=*_~]{3,}|—|(?:\*[ \t]+){2,}\*)[ \t]*$"),
+    "entity": re.compile(r"&(?:#\d+|#[xX][\da-fA-F]+|\w+);|x200B|[\u200b-\u200d\ufeff]"),
+    "hard_wrap": re.compile(r"[a-z,;—-]\n[a-z]"),
+    "curly_quote": re.compile(r"[“”„‘’‚]"),
+    "ellipsis": re.compile(r"…|\.\s+\.\s+\."),
+    "underscore_italic": re.compile(r"(?<!\w)_[^_\n]+_(?!\w)"),
+    "dash": re.compile(r"--|–|[ \t]—|—[ \t]"),
+}
 
-    # 1. Gated prose buckets + combined prose_all
-    for bkt in PROSE_BUCKETS:
-        tr = [r for r in train_rows if r.get("bucket") == bkt]
-        ca = [r for r in calib_rows if r.get("bucket") == bkt]
-        if tr and ca:
-            res = fit_formatting_probe(tr, ca)
-            res["gated"] = True
-            res["passed"] = bool(res["accuracy"] is not None and res["accuracy"] <= max_prose_acc)
-            slices[bkt] = res
 
-    tr_prose_all = [r for r in train_rows if r.get("bucket") in PROSE_BUCKETS]
-    ca_prose_all = [r for r in calib_rows if r.get("bucket") in PROSE_BUCKETS]
-    if tr_prose_all and ca_prose_all:
-        res = fit_formatting_probe(tr_prose_all, ca_prose_all)
-        res["gated"] = False
-        slices["prose_all"] = res
+def check_source_residue(splits: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """At most 1% of passages may contain each artifact, separately per split, bucket and side."""
+    rates = {}
+    failures = []
+    for split, rows in splits.items():
+        for bucket in PROSE_BUCKETS:
+            subset = [r for r in rows if r["bucket"] == bucket]
+            for side in ("chosen", "rejected"):
+                key = f"{split}/{bucket}/{side}"
+                if not subset:
+                    failures.append(f"{key}: no passages")
+                    continue
+                rates[key] = {}
+                for name, pattern in _RESIDUE.items():
+                    hits = sum(bool(pattern.search(r[side])) for r in subset)
+                    rates[key][name] = hits / len(subset)
+                    if hits * 100 > len(subset):
+                        failures.append(f"{key}/{name}: {hits}/{len(subset)}")
+    return {"threshold": 0.01, "rates": rates, "passed": not failures, "failures": failures}
 
-    # 2. All other bucket / subsource slices (reported without failing)
-    other_keys = sorted(
-        {_slice_key(r) for r in calib_rows if r.get("bucket") not in PROSE_BUCKETS}
-    )
-    for key in other_keys:
-        tr = [r for r in train_rows if _slice_key(r) == key]
-        ca = [r for r in calib_rows if _slice_key(r) == key]
-        if tr and ca:
-            res = fit_formatting_probe(tr, ca)
-            res["gated"] = False
-            slices[key] = res
 
-    # Also report aggregate craft_quality and continuity buckets if present
-    for agg_bkt in ("craft_quality", "continuity"):
-        tr = [r for r in train_rows if r.get("bucket") == agg_bkt]
-        ca = [r for r in calib_rows if r.get("bucket") == agg_bkt]
-        if tr and ca:
-            res = fit_formatting_probe(tr, ca)
-            res["gated"] = False
-            slices[agg_bkt] = res
+def _human_control(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Pair LitBench with the closest unused RoyalRoad passage within the prose length cap."""
+    pool = [r for r in rows if r["chosen_source"] == "royalroad"]
+    pairs = []
+    for r in rows:
+        if r["chosen_source"] != "litbench" or not pool:
+            continue
+        words = r["chosen_words"]
 
-    failures: list[dict[str, Any]] = []
-    for bkt in PROSE_BUCKETS:
-        info = slices.get(bkt)
-        if info and not info.get("passed", True):
-            failures.append(
-                {
-                    "slice": bkt,
-                    "accuracy": info["accuracy"],
-                    "threshold": max_prose_acc,
-                    "top_features": info["top_features"],
-                }
-            )
+        def distance(other: dict[str, Any]) -> float:
+            n = other["chosen_words"]
+            return abs(words - n) / max(words, n)
 
+        other = min(pool, key=distance)
+        if distance(other) <= 0.15:
+            pool.remove(other)
+            pairs.append({"chosen": r["chosen"], "rejected": other["chosen"]})
+    return pairs
+
+
+def _ngrams(text: str) -> Iterable[str]:
+    # sklearn's built-in char analyzer collapses whitespace runs.
+    text = re.sub(r"\w+", "", text)
+    for n in range(1, 6):
+        for i in range(len(text) - n + 1):
+            yield text[i : i + n]
+
+
+def _prose_probes(train: list[dict[str, Any]], calib: list[dict[str, Any]]) -> dict[str, Any]:
+    from scipy.sparse import vstack
+    from sklearn.ensemble import ExtraTreesClassifier
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+
+    result = fit_formatting_probe(train, calib)
+    if not train or not calib:
+        return result
+    texts = [r[side] for r in train + calib for side in ("chosen", "rejected")]
+    n = len(train)
+    features = np.array([extract_formatting_features(t) for t in texts])
+    trees = ExtraTreesClassifier(n_estimators=100, random_state=7, min_samples_leaf=4)
+    trees.fit(features[: 2 * n], np.tile([1, 0], n))
+    scores = trees.predict_proba(features[2 * n :])[:, 1]
+    result["extra_trees"] = float(np.mean(scores[::2] > scores[1::2]))
+
+    vec = TfidfVectorizer(analyzer=_ngrams, min_df=min(4, 2 * n))
+    vec.fit(texts[: 2 * n])
+    x = vec.transform(texts)
+    diff = x[::2] - x[1::2]
+    model = LogisticRegression(fit_intercept=False)
+    model.fit(vstack([diff[:n], -diff[:n]]), np.repeat([1, 0], n))
+    result["punctuation"] = float(np.mean(model.decision_function(diff[n:]) > 0))
+    return result
+
+
+def run_formatting_probes(train: list[dict[str, Any]], calib: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare train-to-calib source recognition with a human-only control."""
+    slices = {}
+    for bucket in PROSE_BUCKETS:
+        tr = [r for r in train if r["bucket"] == bucket]
+        ca = [r for r in calib if r["bucket"] == bucket]
+        slices[bucket] = _prose_probes(tr, ca)
+        slices[f"{bucket}:litbench_vs_royalroad"] = _prose_probes(_human_control(tr), _human_control(ca))
+
+    def groups(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        grouped = defaultdict(list)
+        for r in rows:
+            if r["bucket"] in PROSE_BUCKETS:
+                grouped["prose_all"].append(r)
+            else:
+                grouped[_slice_key(r)].append(r)
+                if r["bucket"] in ("craft_quality", "continuity"):
+                    grouped[r["bucket"]].append(r)
+        return grouped
+
+    train_groups = groups(train)
+    for key, rows in sorted(groups(calib).items()):
+        slices[key] = fit_formatting_probe(train_groups[key], rows)
     return {
-        "threshold": max_prose_acc,
-        "passed": len(failures) == 0,
-        "failures": failures,
+        "interpretation": (
+            "Punctuation rhythm can distinguish sources, even among human writers. "
+            "High judge accuracy on human vs AI prose can reflect source recognition; "
+            "it does not establish craft judgment."
+        ),
         "slices": slices,
     }
 
