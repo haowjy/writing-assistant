@@ -41,24 +41,18 @@ class ConStoryAssets:
     prompts_dir: Path
 
 
-def _ensure_git_checkout(repo_url: str, dest: Path, commit: str) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _ensure_git_checkout(repo_url: str, dest: Path, commit: str, *, download: bool = True) -> None:
     if not (dest / ".git").exists():
-        subprocess.run(
-            ["git", "clone", "--no-checkout", repo_url, str(dest)],
-            check=True,
-        )
-    cur = subprocess.run(
-        ["git", "-C", str(dest), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    if cur.returncode != 0 or cur.stdout.strip() != commit:
-        subprocess.run(
-            ["git", "-C", str(dest), "checkout", "--quiet", commit],
-            check=True,
-        )
-    return dest
+        if not download:
+            raise FileNotFoundError(f"Missing {dest}; run python -m evals.longform_structural.assets --ensure")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "--no-checkout", repo_url, str(dest)], check=True)
+        subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", commit], check=True)
+    git = ["git", "-C", str(dest)]
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    if head != commit:
+        raise ValueError(f"Expected {repo_url} at {commit} in {dest}; use a fresh --assets-dir")
+    subprocess.run([*git, "diff", "--quiet", "HEAD", "--", "data", "prompts"], check=True)
 
 
 def resolve_storyscope_assets(
@@ -68,8 +62,7 @@ def resolve_storyscope_assets(
 ) -> StoryScopeAssets:
     """Resolve local StoryScope asset paths (optionally cloning pinned commit)."""
     root = Path(assets_root) / "storyscope"
-    if download_if_missing and not (root / "data" / "taxonomy.json").exists():
-        _ensure_git_checkout(STORYSCOPE_REPO, root, STORYSCOPE_COMMIT)
+    _ensure_git_checkout(STORYSCOPE_REPO, root, STORYSCOPE_COMMIT, download=download_if_missing)
 
     assets = StoryScopeAssets(
         root=root,
@@ -94,8 +87,7 @@ def resolve_constory_assets(
 ) -> ConStoryAssets:
     """Resolve local ConStory-Bench asset paths (optionally cloning pinned commit)."""
     root = Path(assets_root) / "constory-bench"
-    if download_if_missing and not (root / "prompts" / "timeline_plot.md").exists():
-        _ensure_git_checkout(CONSTORY_REPO, root, CONSTORY_COMMIT)
+    _ensure_git_checkout(CONSTORY_REPO, root, CONSTORY_COMMIT, download=download_if_missing)
 
     assets = ConStoryAssets(
         root=root,

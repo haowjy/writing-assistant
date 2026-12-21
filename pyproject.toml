@@ -24,6 +24,10 @@ bench = [
     "wordfreq>=3.1",
 ]
 evals = [
+    "en-core-web-sm",
+    "httpx>=0.27",
+    "numpy>=2.0",
+    "spacy>=3.8,<3.9",
     "pyarrow>=18.0",
     "scikit-learn>=1.5",
     "xgboost-cpu>=3.0",
