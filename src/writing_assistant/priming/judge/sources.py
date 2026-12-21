@@ -18,7 +18,6 @@ from typing import Any, Iterable
 
 import pyarrow.parquet as pq
 import requests
-from huggingface_hub import hf_hub_download
 
 from writing_assistant.episode.store import append_jsonl
 from writing_assistant.priming.judge.corruptions import normalize_pair_headings, strip_leading_headings
@@ -337,6 +336,8 @@ def load_exclusion_index(
 
 def ensure_caches(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str, Any]:
     """Download and cache all active HF/GitHub datasets under `cache_dir`."""
+    from huggingface_hub import hf_hub_download
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Any] = {}
 
