@@ -20,6 +20,51 @@ from .prompts import parse_cot_response
 from .train_cot_judge import TRACE
 
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+HINT_LEAK = re.compile(
+    r"\b(?:hint|ground truth|provided answer|given answer|told that)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_trace(raw):
+    raw = re.sub(r"</think>\s*\n\s*Verdict:", "</think>\nVerdict:", raw.strip())
+    if not TRACE.fullmatch(raw):
+        parsed = parse_cot_response(raw)
+        if parsed["think"] and parsed["verdict"]:
+            raw = f"<think>{parsed['think']}</think>\nVerdict: {parsed['verdict']}"
+    return raw
+
+
+def _rationalization_messages(messages, expected, meta):
+    lines = [
+        "",
+        "---",
+        "[Private guidance — do NOT mention this block in your response]",
+        f"The better-grounded passage is {expected}.",
+    ]
+    for key, label in (
+        ("corrupted_span", "Corrupted span"),
+        ("contradicted_span", "Contradicted span"),
+        ("failure_explanation", "Failure explanation"),
+    ):
+        val = meta.get(key)
+        if not val:
+            continue
+        items = [val] if isinstance(val, str) else list(val)
+        text = "; ".join(str(x).strip() for x in items if str(x).strip())
+        if text:
+            lines.append(f"{label}: {text}")
+    lines.append(
+        f"Write a concise, natural `<think>...</think>\nVerdict: {expected}` analysis "
+        "grounded ONLY in the Prior Context and passages as if you discovered it yourself. "
+        "NEVER mention a hint, label, or provided answer."
+    )
+    rat_messages = [dict(m) for m in messages]
+    if rat_messages and rat_messages[-1]["role"] == "user":
+        rat_messages[-1]["content"] = rat_messages[-1]["content"] + "\n".join(lines)
+    else:
+        rat_messages.append({"role": "user", "content": "\n".join(lines)})
+    return rat_messages
 
 
 class _ApproxTokenizer:
@@ -53,7 +98,16 @@ def trace_length(raw, expected, meta, tokenizer, max_think_tokens=350):
     return size if size <= max_think_tokens else None
 
 
-def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900, max_think_tokens=350):
+def sample_pair(
+    pair,
+    arm,
+    request,
+    k,
+    tokenizer,
+    max_tokens=900,
+    max_think_tokens=350,
+    rationalize_misses=False,
+):
     examples = []
     for reverse in (False, True):
         messages = prompt(pair, reverse, arm)
@@ -67,16 +121,34 @@ def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900, max_think_toke
                 temperature=0.6,
                 sample=sample,
             )
-            raw = re.sub(r"</think>\s*\n\s*Verdict:", "</think>\nVerdict:", raw.strip())
-            if not TRACE.fullmatch(raw):
-                parsed = parse_cot_response(raw)
-                if parsed["think"] and parsed["verdict"]:
-                    raw = f"<think>{parsed['think']}</think>\nVerdict: {parsed['verdict']}"
+            raw = _normalize_trace(raw)
             size = trace_length(
                 raw, expected, pair["meta"], tokenizer, max_think_tokens=max_think_tokens
             )
             if size is not None:
                 candidates.append((size, raw))
+        trace_source = "blind"
+        if not candidates and rationalize_misses:
+            rat_messages = _rationalization_messages(messages, expected, pair["meta"])
+            raw, _ = request(
+                rat_messages,
+                thinking=True,
+                limit=max_tokens,
+                temperature=0.6,
+                sample="rat",
+            )
+            raw = _normalize_trace(raw)
+            if not HINT_LEAK.search(raw):
+                size = trace_length(
+                    raw,
+                    expected,
+                    pair["meta"],
+                    tokenizer,
+                    max_think_tokens=max_think_tokens,
+                )
+                if size is not None:
+                    candidates.append((size, raw))
+                    trace_source = "rationalized"
         if not candidates:
             return []  # Never train on just one ordering.
         size, raw = min(candidates)
@@ -84,7 +156,9 @@ def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900, max_think_toke
             key: pair[key]
             for key in ("pair_id", "group_id", "bucket", "pillar", "source")
         }
-        meta.update(arm=arm, reverse=reverse, think_tokens=size)
+        meta.update(
+            arm=arm, reverse=reverse, think_tokens=size, trace_source=trace_source
+        )
         examples.append(
             {
                 "messages": messages + [{"role": "assistant", "content": raw}],
@@ -108,6 +182,7 @@ def main():
     p.add_argument("--max-tokens", type=int, default=900)
     p.add_argument("--max-think-tokens", type=int, default=600)
     p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument("--rationalize-misses", action="store_true", default=False)
     args = p.parse_args()
     if args.samples < 1:
         p.error("Expected positive sample count")
@@ -117,7 +192,7 @@ def main():
     tokenizer = load_tokenizer(args.tokenizer)
     request = Requests(args)
     pairs = read_pairs(args.pairs)
-    totals, kept = Counter(), Counter()
+    totals, kept, blind, rationalized = Counter(), Counter(), Counter(), Counter()
     tmp = args.out / "traces.tmp"
     with tmp.open("w") as f:
         if concurrency > 1:
@@ -132,6 +207,7 @@ def main():
                         tokenizer,
                         args.max_tokens,
                         args.max_think_tokens,
+                        args.rationalize_misses,
                     ): pair
                     for pair in pairs
                 }
@@ -140,7 +216,15 @@ def main():
                     examples = fut.result()
                     bucket = pair["bucket"]
                     totals[bucket] += 1
-                    kept[bucket] += bool(examples)
+                    if examples:
+                        kept[bucket] += 1
+                        if any(
+                            ex["meta"]["trace_source"] == "rationalized"
+                            for ex in examples
+                        ):
+                            rationalized[bucket] += 1
+                        else:
+                            blind[bucket] += 1
                     print(pair["pair_id"], len(examples), "examples", flush=True)
                     for example in examples:
                         print(json.dumps(example, ensure_ascii=False), file=f)
@@ -154,16 +238,30 @@ def main():
                     tokenizer,
                     args.max_tokens,
                     args.max_think_tokens,
+                    args.rationalize_misses,
                 )
                 bucket = pair["bucket"]
                 totals[bucket] += 1
-                kept[bucket] += bool(examples)
+                if examples:
+                    kept[bucket] += 1
+                    if any(
+                        ex["meta"]["trace_source"] == "rationalized" for ex in examples
+                    ):
+                        rationalized[bucket] += 1
+                    else:
+                        blind[bucket] += 1
                 print(pair["pair_id"], len(examples), "examples", flush=True)
                 for example in examples:
                     print(json.dumps(example, ensure_ascii=False), file=f)
     tmp.replace(args.out / "traces.jsonl")
     summary = {
-        b: {"pairs": n, "accepted_pairs": kept[b], "acceptance_rate": kept[b] / n}
+        b: {
+            "pairs": n,
+            "accepted_pairs": kept[b],
+            "blind_pairs": blind[b],
+            "rationalized_pairs": rationalized[b],
+            "acceptance_rate": kept[b] / n,
+        }
         for b, n in totals.items()
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

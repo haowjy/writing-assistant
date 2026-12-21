@@ -4,7 +4,7 @@ from writing_assistant.grounding.eval_judge import (
     span_recall,
     verdict_logprobs,
 )
-from writing_assistant.grounding.generate_traces import trace_length
+from writing_assistant.grounding.generate_traces import sample_pair, trace_length
 from writing_assistant.grounding.train_cot_judge import encode_example
 
 
@@ -81,3 +81,70 @@ def test_completion_mask():
         raw.encode()
     )
     assert example["input_ids"][-len(raw) :] == list(raw.encode())
+
+
+def test_rationalize_misses():
+    pair = {
+        "pair_id": "p1",
+        "group_id": "g1",
+        "bucket": "cf_knowledge_leak",
+        "pillar": "knowledge",
+        "source": "cf",
+        "context": "Mara left the key in the desk.",
+        "chosen": "Mara reached into her empty pocket.",
+        "rejected": "Mara unlocked the door with the key.",
+        "meta": {"corrupted_span": "unlocked the door with the key"},
+    }
+
+    def make_request(rat_think_by_verdict):
+        seen = []
+
+        def req(messages, *, thinking, limit, temperature, sample):
+            seen.append((sample, messages[-1]["content"]))
+            if sample != "rat":
+                return "<think>unrelated guess</think>\nVerdict: A", None
+            verdict = "B" if "The better-grounded passage is B." in messages[-1]["content"] else "A"
+            return f"<think>{rat_think_by_verdict[verdict]}</think>\nVerdict: {verdict}", None
+
+        return req, seen
+
+    # Rescues pair with hint-free messages and trace_source="rationalized"
+    req, seen = make_request(
+        {
+            "A": "Passage B wrongly says unlocked the door with the key.",
+            "B": "Passage A wrongly says unlocked the door with the key.",
+        }
+    )
+    examples = sample_pair(
+        pair, "armA_plain_cot", req, k=1, tokenizer=Characters(), rationalize_misses=True
+    )
+    assert len(examples) == 2
+    assert [s for s, _ in seen] == [0, "rat", 0, "rat"]
+    for ex in examples:
+        assert ex["meta"]["trace_source"] == "rationalized"
+        user_content = ex["messages"][-2]["content"]
+        assert "Private guidance" not in user_content
+        assert "better-grounded passage" not in user_content
+
+    # Rejects rationalized trace that leaks "hint" or "ground truth"
+    for leaked in (
+        "Based on the hint, unlocked the door with the key.",
+        "The ground truth says unlocked the door with the key.",
+    ):
+        req_leak, _ = make_request(
+            {
+                "A": leaked,
+                "B": "Passage A wrongly says unlocked the door with the key.",
+            }
+        )
+        assert (
+            sample_pair(
+                pair,
+                "armA_plain_cot",
+                req_leak,
+                k=1,
+                tokenizer=Characters(),
+                rationalize_misses=True,
+            )
+            == []
+        )
