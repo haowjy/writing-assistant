@@ -19,7 +19,7 @@ import random
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,8 @@ DEFAULT_DEV41_EVAL_PATH = Path(
 )
 DEFAULT_DEV41_RUNS_DIR = Path("/data/jimyao/research/writing-assistant/blog-data/dev41-final-v2")
 DEFAULT_OUTPUT_DIR = Path("/data/jimyao/research/writing-assistant/lane2-grounding/data-v1")
+DEFAULT_BUNDLE_MAX_RR = 1200
+DEFAULT_BUNDLE_MAX_MS = 800
 
 LONGFORM_CONTINUITY_URL = (
     "https://huggingface.co/datasets/silica-sapiens/longform-continuity-bench-v0/"
@@ -1459,12 +1461,13 @@ def generate_counterfactual_buckets(
     cache_path: Path,
     concurrency: int = 4,
     rng: random.Random,
+    initial_used_groups: set[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], set[str]]:
     """Generate all 5 counterfactual buckets with strict group-level disjointness."""
     cache = ResumableJsonlCache(cache_path)
     out: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "eval": []}
     stats: dict[str, dict[str, Any]] = {}
-    used_window_groups: set[str] = set()
+    used_window_groups: set[str] = set(initial_used_groups or ())
 
     # Order cf_umwelt_violation first so genuine non-human scenes are reserved for it
     bucket_order = [
@@ -1659,36 +1662,48 @@ def _render_readme(manifest: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_grounding_dataset(
-    *,
-    output_dir: Path = DEFAULT_OUTPUT_DIR,
-    base_url: str = "http://minibox:8400/v1",
-    model: str = "qwen3-32b",
-    concurrency: int = 4,
-    smoke: bool = False,
-    skip_cf: bool = False,
-    cf_scale: float = 1.0,
-    seed: int = 42,
-    cp_root: Path = DEFAULT_CP_ROOT,
-    cache_dir: Path = DEFAULT_CACHE_DIR,
-    data_v2_dir: Path = DEFAULT_DATA_V2_DIR,
-    local_cache_dir: Path = DEFAULT_LOCAL_CACHE_DIR,
-    dev41_eval_path: Path = DEFAULT_DEV41_EVAL_PATH,
-    dev41_runs_dir: Path = DEFAULT_DEV41_RUNS_DIR,
-) -> dict[str, Any]:
-    """Build the complete leakage-checked grounding dataset and write artifacts."""
-    rng = random.Random(seed)
-    base_quotas = SMOKE_QUOTAS if smoke else FULL_QUOTAS
-    quotas = {
-        b: (
-            tuple(max(1, round(q * cf_scale)) if q > 0 else 0 for q in qs)
-            if b.startswith("cf_") and cf_scale != 1.0
-            else qs
-        )
-        for b, qs in base_quotas.items()
-    }
-    output_dir.mkdir(parents=True, exist_ok=True)
+def _decontaminate_windows(
+    windows: list[SceneWindow],
+    exclusions: GroundingExclusionIndex,
+) -> list[SceneWindow]:
+    return [
+        w
+        for w in windows
+        if not exclusions.is_group_excluded(w.group_id)
+        and not exclusions.is_text_excluded(w.scene)
+        and not (w.alt_clean_scene and exclusions.is_text_excluded(w.alt_clean_scene))
+    ]
 
+
+def _cap_windows(
+    windows: list[SceneWindow],
+    max_count: int,
+    rng: random.Random,
+) -> list[SceneWindow]:
+    """Keep up to `max_count` windows, preserving all `has_nonhuman=True` windows first."""
+    nonhuman = [w for w in windows if w.has_nonhuman]
+    other = [w for w in windows if not w.has_nonhuman]
+    rng.shuffle(nonhuman)
+    rng.shuffle(other)
+    if len(nonhuman) >= max_count:
+        return nonhuman[:max_count]
+    return nonhuman + other[: max_count - len(nonhuman)]
+
+
+def _prepare_natural_and_windows(
+    *,
+    quotas: dict[str, tuple[int, int, int]],
+    rng: random.Random,
+    smoke: bool,
+    cp_root: Path,
+    cache_dir: Path,
+    data_v2_dir: Path,
+    local_cache_dir: Path,
+    dev41_eval_path: Path,
+    dev41_runs_dir: Path,
+    max_rr_windows: int | None = None,
+    max_ms_windows: int | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], list[SceneWindow], GroundingExclusionIndex]:
     print("[1/6] Loading zero-leakage exclusion index (m6 + LitBench-Test + data-v2)...", flush=True)
     exclusions = load_grounding_exclusions(cp_root, cache_dir, data_v2_dir)
 
@@ -1725,9 +1740,24 @@ def build_grounding_dataset(
     eval_rows.extend(dev41)
 
     print("[4/6] Extracting RoyalRoad + MovieSum scene windows...", flush=True)
-    max_per_source = 120 if smoke else 1600
-    rr_windows = _extract_royalroad_windows(cache_dir, max_windows=max_per_source, rng=rng)
-    ms_windows = _extract_moviesum_windows(cache_dir, max_windows=max_per_source, rng=rng)
+    default_max = 120 if smoke else 1600
+    rr_cap = max_rr_windows if max_rr_windows is not None else default_max
+    ms_cap = max_ms_windows if max_ms_windows is not None else default_max
+    # Over-extract slightly when capping so has_nonhuman=True windows are preserved
+    rr_extract_max = rr_cap if max_rr_windows is None else max(rr_cap, 1600)
+    ms_extract_max = ms_cap if max_ms_windows is None else max(ms_cap, 1200)
+    rr_windows = _decontaminate_windows(
+        _extract_royalroad_windows(cache_dir, max_windows=rr_extract_max, rng=rng),
+        exclusions,
+    )
+    ms_windows = _decontaminate_windows(
+        _extract_moviesum_windows(cache_dir, max_windows=ms_extract_max, rng=rng),
+        exclusions,
+    )
+    if max_rr_windows is not None:
+        rr_windows = _cap_windows(rr_windows, max_rr_windows, rng)
+    if max_ms_windows is not None:
+        ms_windows = _cap_windows(ms_windows, max_ms_windows, rng)
     all_windows = rr_windows + ms_windows
     rng.shuffle(all_windows)
     print(
@@ -1736,8 +1766,178 @@ def build_grounding_dataset(
         flush=True,
     )
 
+    natural_splits = {"train": train_rows, "val": val_rows, "eval": eval_rows}
+    return natural_splits, all_windows, exclusions
+
+
+def _load_bundle(
+    bundle_dir: Path,
+) -> tuple[dict[str, list[dict[str, Any]]], list[SceneWindow], GroundingExclusionIndex]:
+    """Load pre-extracted bundle (`natural_splits.json`, `windows.jsonl`, `exclusions_meta.json`)."""
+    natural_splits = json.loads((bundle_dir / "natural_splits.json").read_text(encoding="utf-8"))
+    windows: list[SceneWindow] = []
+    with (bundle_dir / "windows.jsonl").open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                windows.append(SceneWindow(**json.loads(line)))
+    ex_raw = json.loads((bundle_dir / "exclusions_meta.json").read_text(encoding="utf-8"))
+    exclusions = GroundingExclusionIndex(
+        excluded_group_ids=set(ex_raw.get("excluded_groups") or ()),
+        excluded_text_hashes=set(ex_raw.get("excluded_text_hashes") or ()),
+    )
+    return natural_splits, windows, exclusions
+
+
+def export_grounding_bundle(
+    *,
+    bundle_dir: Path,
+    smoke: bool = False,
+    seed: int = 42,
+    max_rr_windows: int = DEFAULT_BUNDLE_MAX_RR,
+    max_ms_windows: int = DEFAULT_BUNDLE_MAX_MS,
+    cp_root: Path = DEFAULT_CP_ROOT,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    data_v2_dir: Path = DEFAULT_DATA_V2_DIR,
+    local_cache_dir: Path = DEFAULT_LOCAL_CACHE_DIR,
+    dev41_eval_path: Path = DEFAULT_DEV41_EVAL_PATH,
+    dev41_runs_dir: Path = DEFAULT_DEV41_RUNS_DIR,
+) -> dict[str, Any]:
+    """Export a compact, zero-leakage bundle for fast remote CF generation (no LLM calls)."""
+    rng = random.Random(seed)
+    quotas = SMOKE_QUOTAS if smoke else FULL_QUOTAS
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    natural_splits, all_windows, exclusions = _prepare_natural_and_windows(
+        quotas=quotas,
+        rng=rng,
+        smoke=smoke,
+        cp_root=cp_root,
+        cache_dir=cache_dir,
+        data_v2_dir=data_v2_dir,
+        local_cache_dir=local_cache_dir,
+        dev41_eval_path=dev41_eval_path,
+        dev41_runs_dir=dev41_runs_dir,
+        max_rr_windows=120 if smoke else max_rr_windows,
+        max_ms_windows=120 if smoke else max_ms_windows,
+    )
+
+    # Prefer human windows for clean_human_fp so non-human RR windows stay available for cf_umwelt_violation
+    human_first = [w for w in all_windows if not w.has_nonhuman] + [w for w in all_windows if w.has_nonhuman]
+    clean_fp = build_clean_human_fp(human_first, set(), quota=quotas["clean_human_fp"][2])
+    natural_splits["eval"].extend(clean_fp)
+
+    # Verify zero leakage on natural splits before saving
+    leakage = verify_zero_leakage(
+        natural_splits["train"],
+        natural_splits["val"],
+        natural_splits["eval"],
+        exclusions,
+    )
+
+    natural_path = bundle_dir / "natural_splits.json"
+    windows_path = bundle_dir / "windows.jsonl"
+    exclusions_path = bundle_dir / "exclusions_meta.json"
+
+    natural_path.write_text(
+        json.dumps(natural_splits, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    _write_jsonl(windows_path, [asdict(w) for w in all_windows])
+    exclusions_meta = {
+        "excluded_groups": sorted(exclusions.excluded_group_ids | exclusions.excluded_source_ids),
+        "excluded_text_hashes": sorted(exclusions.excluded_text_hashes),
+        "counts": {
+            "excluded_groups": len(exclusions.excluded_group_ids),
+            "excluded_source_ids": len(exclusions.excluded_source_ids),
+            "excluded_text_hashes": len(exclusions.excluded_text_hashes),
+            "excluded_prompts": len(exclusions.excluded_prompts),
+            "excluded_litbench_ids": len(exclusions.excluded_litbench_ids),
+        },
+    }
+    exclusions_path.write_text(
+        json.dumps(exclusions_meta, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    total_bytes = sum(p.stat().st_size for p in (natural_path, windows_path, exclusions_path))
+    return {
+        "bundle_dir": str(bundle_dir),
+        "natural_counts": {sp: len(natural_splits[sp]) for sp in ("train", "val", "eval")},
+        "window_counts": {
+            "total": len(all_windows),
+            "royalroad": sum(1 for w in all_windows if w.source == "royalroad"),
+            "moviesum": sum(1 for w in all_windows if w.source == "moviesum"),
+            "has_nonhuman": sum(1 for w in all_windows if w.has_nonhuman),
+        },
+        "exclusion_counts": exclusions_meta["counts"],
+        "leakage_checks": leakage,
+        "total_bytes": total_bytes,
+    }
+
+
+def build_grounding_dataset(
+    *,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    base_url: str = "http://minibox:8400/v1",
+    model: str = "qwen3-32b",
+    concurrency: int = 4,
+    smoke: bool = False,
+    skip_cf: bool = False,
+    cf_scale: float = 1.0,
+    seed: int = 42,
+    from_bundle: Path | None = None,
+    cp_root: Path = DEFAULT_CP_ROOT,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    data_v2_dir: Path = DEFAULT_DATA_V2_DIR,
+    local_cache_dir: Path = DEFAULT_LOCAL_CACHE_DIR,
+    dev41_eval_path: Path = DEFAULT_DEV41_EVAL_PATH,
+    dev41_runs_dir: Path = DEFAULT_DEV41_RUNS_DIR,
+) -> dict[str, Any]:
+    """Build the complete leakage-checked grounding dataset and write artifacts."""
+    rng = random.Random(seed)
+    base_quotas = SMOKE_QUOTAS if smoke else FULL_QUOTAS
+    quotas = {
+        b: (
+            tuple(max(1, round(q * cf_scale)) if q > 0 else 0 for q in qs)
+            if b.startswith("cf_") and cf_scale != 1.0
+            else qs
+        )
+        for b, qs in base_quotas.items()
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if from_bundle is not None:
+        print(f"[1-4/6] Loading pre-extracted bundle from {from_bundle}...", flush=True)
+        natural_splits, all_windows, exclusions = _load_bundle(from_bundle)
+        print(
+            f"        Loaded natural splits "
+            f"(train={len(natural_splits['train'])}, val={len(natural_splits['val'])}, "
+            f"eval={len(natural_splits['eval'])}) and {len(all_windows)} windows "
+            f"({sum(1 for w in all_windows if w.has_nonhuman)} with non-human actors).",
+            flush=True,
+        )
+    else:
+        natural_splits, all_windows, exclusions = _prepare_natural_and_windows(
+            quotas=quotas,
+            rng=rng,
+            smoke=smoke,
+            cp_root=cp_root,
+            cache_dir=cache_dir,
+            data_v2_dir=data_v2_dir,
+            local_cache_dir=local_cache_dir,
+            dev41_eval_path=dev41_eval_path,
+            dev41_runs_dir=dev41_runs_dir,
+        )
+
+    train_rows = list(natural_splits["train"])
+    val_rows = list(natural_splits["val"])
+    eval_rows = list(natural_splits["eval"])
+    used_window_groups: set[str] = {
+        gid
+        for r in (train_rows + val_rows + eval_rows)
+        for gid in atomic_group_ids(str(r.get("group_id") or ""))
+    }
+    has_clean_fp = any(r.get("bucket") == "clean_human_fp" for r in eval_rows)
+
     cf_stats: dict[str, dict[str, Any]] = {}
-    used_window_groups: set[str] = set()
     if not skip_cf:
         print(f"[5/6] Generating subtle counterfactuals via {model} at {base_url}...", flush=True)
         cf_splits, cf_stats, used_window_groups = generate_counterfactual_buckets(
@@ -1749,6 +1949,7 @@ def build_grounding_dataset(
             cache_path=output_dir / "cf_cache.jsonl",
             concurrency=concurrency,
             rng=rng,
+            initial_used_groups=used_window_groups,
         )
         train_rows.extend(cf_splits["train"])
         val_rows.extend(cf_splits["val"])
@@ -1756,10 +1957,11 @@ def build_grounding_dataset(
     else:
         print("[5/6] Skipping counterfactual generation (--skip-cf).", flush=True)
 
-    clean_fp = build_clean_human_fp(
-        all_windows, used_window_groups, quota=quotas["clean_human_fp"][2]
-    )
-    eval_rows.extend(clean_fp)
+    if not has_clean_fp:
+        clean_fp = build_clean_human_fp(
+            all_windows, used_window_groups, quota=quotas["clean_human_fp"][2]
+        )
+        eval_rows.extend(clean_fp)
 
     print("[6/6] Running zero-leakage assertions & surface-shortcut audit...", flush=True)
     leakage = verify_zero_leakage(train_rows, val_rows, eval_rows, exclusions)

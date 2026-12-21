@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 import pytest
 
 from writing_assistant.grounding.dataset import (
     GroundingExclusionIndex,
+    SceneWindow,
+    _cap_windows,
+    _load_bundle,
+    build_grounding_dataset,
+    export_grounding_bundle,
     make_pair_record,
     run_surface_shortcut_audit,
     text_prefix_hash,
@@ -222,3 +229,166 @@ def test_surface_shortcut_audit_sanity() -> None:
     res_matched = run_surface_shortcut_audit(matched_pairs, n_splits=5, seed=42)
     acc = res_matched["cf_overall"]["balanced_accuracy"]
     assert acc is not None and acc <= 0.65
+
+
+def test_bundle_export_load_roundtrip_skip_cf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import random
+
+    from writing_assistant.grounding import dataset as ds_mod
+
+    # Synthetic exclusions: one forbidden group and one forbidden text
+    forbidden_text = "Forbidden held out passage that must never enter the exported bundle pool. " * 4
+    ex = GroundingExclusionIndex(
+        excluded_group_ids={"rr:banned"},
+        excluded_text_hashes={text_prefix_hash(forbidden_text)},
+    )
+    monkeypatch.setattr(ds_mod, "load_grounding_exclusions", lambda *a, **kw: ex)
+
+    tr_pair = make_pair_record(
+        pair_id="ff_tr_0",
+        group_id="ff:tr0",
+        bucket="flawed_fictions_short",
+        pillar="established_facts_causal",
+        source="kahuja/flawed-fictions",
+        context="",
+        chosen="Clean train chosen text from flawed fictions with enough words for hashing.",
+        rejected="Clean train rejected text from flawed fictions with enough words for hashing.",
+    )
+    va_pair = make_pair_record(
+        pair_id="ff_va_0",
+        group_id="ff:va0",
+        bucket="flawed_fictions_short",
+        pillar="established_facts_causal",
+        source="kahuja/flawed-fictions",
+        context="",
+        chosen="Clean val chosen text from flawed fictions with distinct prefix for hashing.",
+        rejected="Clean val rejected text from flawed fictions with distinct prefix for hashing.",
+    )
+    ev_pair = make_pair_record(
+        pair_id="lcb_0",
+        group_id="lcb_v0:0",
+        bucket="longform_continuity_v0",
+        pillar="established_facts_kb",
+        source="silica-sapiens/longform-continuity-bench-v0",
+        context="Earlier chapter context.",
+        chosen="Clean eval chosen text from longform continuity with distinct prefix hash.",
+        rejected="Clean eval rejected text from longform continuity with distinct prefix hash.",
+    )
+    monkeypatch.setattr(
+        ds_mod,
+        "load_flawed_fictions",
+        lambda *a, **kw: {"train": [tr_pair], "val": [va_pair], "eval": []},
+    )
+    monkeypatch.setattr(
+        ds_mod,
+        "load_chapterbreak_ao3",
+        lambda *a, **kw: {"train": [], "val": [], "eval": []},
+    )
+    monkeypatch.setattr(ds_mod, "load_longform_continuity_v0", lambda *a, **kw: [ev_pair])
+    monkeypatch.setattr(ds_mod, "load_dev41_transfer", lambda *a, **kw: [])
+
+    rr_windows = [
+        SceneWindow(
+            group_id="rr:banned",
+            source="royalroad",
+            context="ctx",
+            scene="This window has a banned group id and must be stripped during export.",
+            has_nonhuman=False,
+        ),
+        SceneWindow(
+            group_id="rr:nonhuman_1",
+            source="royalroad",
+            context="Prior wolf pack context.",
+            scene="The wolf sniffed the cold wind, claws digging into frozen bark as the pack moved.",
+            has_nonhuman=True,
+            alt_clean_scene="The wolf circled the hollow cedar tree and waited for the raven to drop.",
+        ),
+        SceneWindow(
+            group_id="rr:human_1",
+            source="royalroad",
+            context="Prior human tavern context.",
+            scene="Elena set the pewter cup beside the candle and watched the doorway across the room.",
+            has_nonhuman=False,
+            alt_clean_scene="Elena folded the parchment slip twice and tucked it inside her wool sleeve.",
+        ),
+    ]
+    ms_windows = [
+        SceneWindow(
+            group_id="ms:forbidden_text",
+            source="moviesum",
+            context="ctx",
+            scene=forbidden_text,
+            has_nonhuman=False,
+        ),
+        SceneWindow(
+            group_id="ms:human_1",
+            source="moviesum",
+            context="Prior station context.",
+            scene="DETECTIVE: \"You left the locker unlocked.\" MARA: \"Nobody knew the number.\"",
+            has_nonhuman=False,
+            alt_clean_scene="DETECTIVE: \"Train leaves in ten.\" MARA: \"Then stop checking my bag.\"",
+        ),
+    ]
+    monkeypatch.setattr(ds_mod, "_extract_royalroad_windows", lambda *a, **kw: rr_windows)
+    monkeypatch.setattr(ds_mod, "_extract_moviesum_windows", lambda *a, **kw: ms_windows)
+
+    bundle_dir = tmp_path / "bundle"
+    export_summary = export_grounding_bundle(
+        bundle_dir=bundle_dir,
+        smoke=True,
+        seed=7,
+        max_rr_windows=10,
+        max_ms_windows=10,
+        cp_root=tmp_path / "missing_cp",
+        cache_dir=tmp_path / "missing_cache",
+        data_v2_dir=tmp_path / "missing_data_v2",
+        local_cache_dir=tmp_path / "missing_local",
+        dev41_eval_path=tmp_path / "missing_dev41.jsonl",
+        dev41_runs_dir=tmp_path / "missing_runs",
+    )
+
+    assert (bundle_dir / "natural_splits.json").exists()
+    assert (bundle_dir / "windows.jsonl").exists()
+    assert (bundle_dir / "exclusions_meta.json").exists()
+    assert export_summary["window_counts"]["total"] == 3
+    assert export_summary["window_counts"]["has_nonhuman"] == 1
+    assert export_summary["leakage_checks"]["passed"] is True
+
+    # Ensure cap helper preserves has_nonhuman=True windows first
+    capped = _cap_windows(rr_windows[1:] + ms_windows[1:], 1, random.Random(7))
+    assert len(capped) == 1 and capped[0].has_nonhuman is True
+
+    # Loading from bundle must never call raw cache loaders
+    def _fail(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Raw cache loader must not be called in --from-bundle mode")
+
+    monkeypatch.setattr(ds_mod, "load_grounding_exclusions", _fail)
+    monkeypatch.setattr(ds_mod, "load_flawed_fictions", _fail)
+    monkeypatch.setattr(ds_mod, "_extract_royalroad_windows", _fail)
+
+    out_dir = tmp_path / "out"
+    manifest = build_grounding_dataset(
+        output_dir=out_dir,
+        smoke=True,
+        skip_cf=True,
+        seed=7,
+        from_bundle=bundle_dir,
+    )
+    assert manifest["leakage_checks"]["passed"] is True
+    assert manifest["counts"] == export_summary["natural_counts"]
+    assert (out_dir / "train_pairs.jsonl").exists()
+    assert (out_dir / "val_pairs.jsonl").exists()
+    assert (out_dir / "eval_pairs.jsonl").exists()
+    assert (out_dir / "manifest.json").exists()
+    assert (out_dir / "README.md").exists()
+
+    # Verify clean_human_fp was not duplicated
+    eval_rows = [json.loads(line) for line in (out_dir / "eval_pairs.jsonl").read_text().splitlines() if line.strip()]
+    clean_fp_ids = [r["pair_id"] for r in eval_rows if r["bucket"] == "clean_human_fp"]
+    assert len(clean_fp_ids) == len(set(clean_fp_ids))
+
+    # Loaded bundle exclusions still catch intentional overlap
+    _, _, loaded_ex = _load_bundle(bundle_dir)
+    leaked_tr = [dict(tr_pair, group_id="rr:banned")]
+    with pytest.raises(ValueError, match="train_excluded_groups"):
+        verify_zero_leakage(leaked_tr, [va_pair], [ev_pair], loaded_ex)
