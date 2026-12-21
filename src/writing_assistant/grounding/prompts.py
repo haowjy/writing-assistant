@@ -284,6 +284,12 @@ def parse_cot_response(raw_text: str) -> dict[str, Any]:
     elif verdict is None:
         verdict = _extract_verdict_from_text(raw)
 
+    # Fallback when backend strips <think> tags and emits plain-text reasoning beside Verdict
+    if not think and raw.strip():
+        stripped_rationale = _VERDICT_EXPLICIT_RE.sub("", raw).strip()
+        if len(stripped_rationale) >= 20:
+            think = stripped_rationale
+
     return {
         "think": think,
         "verdict": verdict,

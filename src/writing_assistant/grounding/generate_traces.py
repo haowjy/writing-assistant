@@ -16,6 +16,7 @@ from .eval_judge import (
     read_pairs,
     span_recall,
 )
+from .prompts import parse_cot_response
 from .train_cot_judge import TRACE
 
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]")
@@ -67,6 +68,10 @@ def sample_pair(pair, arm, request, k, tokenizer, max_tokens=900):
                 sample=sample,
             )
             raw = re.sub(r"</think>\s*\n\s*Verdict:", "</think>\nVerdict:", raw.strip())
+            if not TRACE.fullmatch(raw):
+                parsed = parse_cot_response(raw)
+                if parsed["think"] and parsed["verdict"]:
+                    raw = f"<think>{parsed['think']}</think>\nVerdict: {parsed['verdict']}"
             size = trace_length(raw, expected, pair["meta"], tokenizer)
             if size is not None:
                 candidates.append((size, raw))
