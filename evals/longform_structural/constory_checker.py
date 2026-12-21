@@ -114,6 +114,8 @@ def _split_chatml_prompt(template_text: str) -> tuple[str, str]:
 def _locate_quote(story_text: str, quote: str) -> tuple[bool, float | None]:
     q = quote.strip()
     idx = story_text.find(q) if q else -1
+    if idx >= 0 and story_text.rfind(q) != idx:
+        return True, None  # Verbatim but not uniquely located.
     return (True, idx / len(story_text)) if idx >= 0 else (False, None)
 
 

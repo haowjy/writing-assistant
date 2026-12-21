@@ -1641,11 +1641,13 @@ def _map_constory_errors_to_chapters(
         for subtype, items in sub_map.items():
             for item in items:
                 quote = item.get("exact_quote", "")
-                idx = stitched_text.find(quote.strip()) if quote else -1
+                # A repeated phrase identifies a chapter only if all matches fall in it.
+                first = stitched_text.find(quote) if quote else -1
+                last_end = stitched_text.rfind(quote) + len(quote)
                 ch_hit: int | None = None
-                if idx >= 0:
+                if first >= 0:
                     for sp in chapter_spans:
-                        if sp["start_char"] <= idx < sp["end_char"]:
+                        if sp["start_char"] <= first and last_end <= sp["end_char"]:
                             ch_hit = sp["chapter_num"]
                             per_ch_counts[str(ch_hit)] += 1
                             break

@@ -622,3 +622,18 @@ def test_luar_npz_and_invalid_vectors(tmp_path):
     for vec in (np.zeros((1, 0)), [[0]], [[np.nan]]):
         with pytest.raises(ValueError):
             _compute_luar_trajectory(["text"], luar_embeddings=vec)
+
+
+def test_repeated_constory_quote_has_no_unique_chapter():
+    from evals.longform_structural.constory_checker import _locate_quote
+    from evals.longform_structural.rolling_chapters import _map_constory_errors_to_chapters, _stitch_manuscript
+
+    text, spans = _stitch_manuscript([
+        dict(chapter_num=1, pov_character="A", text="Same refrain."),
+        dict(chapter_num=2, pov_character="B", text="Same refrain. Unique ending."),
+    ])
+    assert _locate_quote(text, "Same refrain.") == (True, None)
+    errors = [{"exact_quote": q, "quote_verified": True} for q in ("Same refrain.", "Unique ending.")]
+    counts = _map_constory_errors_to_chapters({"categories": {"cat": {"sub": errors}}}, text, spans)
+    assert counts["chapter_error_counts"] == {"1": 0, "2": 1}
+    assert counts["unlocated_error_count"] == 1
