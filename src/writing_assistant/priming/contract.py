@@ -147,6 +147,21 @@ class Receipt(BaseModel):
     notes: str = ""
 
 
+class Term(BaseModel):
+    """One canonical registry row: a term in one source's tree."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    term_id: str  # "<source>:<the source's own id>", or a path hash where the source has none
+    source: str  # registry source key, e.g. "scholarly/thompson", "loc/lcgft_fiction_subtrees"
+    path: list[str]  # branch, ..., term: the source's own hierarchy, ending with `term`
+    term: str
+    gloss: str = ""
+    parent_ids: list[str] = Field(default_factory=list)  # the path's parent first; resolved ids only
+    licence: str
+    purpose: dict[str, bool]
+
+
 class Row(BaseModel):
     """One prompt, text or generated item in the manifest."""
 

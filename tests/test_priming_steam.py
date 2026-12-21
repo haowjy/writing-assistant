@@ -1,7 +1,8 @@
-"""Offline tests for the Steam store tag crawler (`writing_assistant.priming.steam`)."""
+"""Offline tests for the Steam store tag crawler (`scripts/steam_crawl.py`)."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -9,12 +10,17 @@ import httpx
 import pytest
 
 from writing_assistant.priming.contract import Receipt
-from writing_assistant.priming.steam import (
-    PoliteClient,
-    RobotsDisallowedError,
-    crawl,
-    parse_app_page,
-)
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "steam_crawl.py"
+_SPEC = importlib.util.spec_from_file_location("steam_crawl", _SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+_MOD = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MOD)
+
+PoliteClient = _MOD.PoliteClient
+RobotsDisallowedError = _MOD.RobotsDisallowedError
+crawl = _MOD.crawl
+parse_app_page = _MOD.parse_app_page
 
 ROBOTS_TXT = """\
 Host: store.steampowered.com

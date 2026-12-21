@@ -68,8 +68,7 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         ("cp-qwen3-8b", "skywork-v2-llama-8b", "wqrm"),
         "bias preference rates (Skywork & WQRM), Skywork-vs-WQRM fiction Spearman, PG-19 human-vs-model AUC",
         "acceptable bias below Flattery/Fluff/Fog v0.2 rates (list 89.5%, verbose 60.1%) and fiction agreement "
-        "with WQRM; decides whether Skywork-8B stays default or needs WQRM co-gating", 1.0,
-        argv=("job", "quality-validation", "--dir", "{dir}", "--count", "60", "--agree-count", "30")),
+        "with WQRM; decides whether Skywork-8B stays default or needs WQRM co-gating (completed 2026-12-19)", 1.0),
     Preflight(
         "guard-check", "base", "loop surface: ~200 cal-check primers from the pilot arms + ~30 adjudicated by Jimmy",
         ("cp-qwen3-8b", "Llama-3.3-70B on the Mac mini"),
@@ -81,8 +80,7 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "(train/reward-ref) vs conditioning books (different-book ceiling) and cross-author pairs (floor); "
         "never audit-dev or locked books", ("luar-mud", "styledistance"),
         "same-author (human ceiling) and cross-author (floor) similarity distributions (1v1 and 5v5)",
-        "AV similarity is calibrated between floor and ceiling before AV-GRPO uses it", 0.5,
-        argv=("job", "av-ceiling-floor", "--dir", "{dir}", "--passages-per-work", "20")),
+        "AV similarity is calibrated between floor and ceiling before AV-GRPO uses it (completed 2026-12-19)", 0.5),
     Preflight(
         "wqrm-calibration", "base", "PG-19 reward-reference passages (paragraph chunks) vs stock Qwen3-8B "
         "continuations on the same plots (run inside flattery-probe / quality-validation)", ("wqrm",),
@@ -95,8 +93,8 @@ PREFLIGHT: dict[str, Preflight] = {p.name: p for p in (
         "per-prompt filtered distinct by arm; variance between prompts and arms; thinking on vs off arm order; "
         "within-prompt quality and style SD for floor margin calibration and prompt/k sizing",
         "freezes each track's prompt count, k, minimum detectable effect, QUALITY floor margin in within-prompt "
-        "SD units, and whether thinking can be off (arm order kept: Kendall tau >= 0.8 between on and off)", 6.0,
-        argv=("job", "spread-and-sizing", "--dir", "{dir}", "--count", "60", "--n", "16")),
+        "SD units, and whether thinking can be off (arm order kept: Kendall tau >= 0.8 between on and off; "
+        "completed 2026-12-19)", 6.0),
 )}
 
 # Table 1's two baseline rows, run once by the auditor: stock Qwen3-8B as writer (direct, the

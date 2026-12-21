@@ -30,8 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from writing_assistant.episode.store import DATA
-from writing_assistant.makers.taxonomy import Term
-from writing_assistant.priming.contract import CP, TAG_EDGES, Receipt, normalize, sha256, split_by_edges
+from writing_assistant.priming.contract import CP, TAG_EDGES, Receipt, Term, normalize, sha256, split_by_edges
 
 RAW = CP / "registry" / "raw"
 RECEIPTS = CP / "registry" / "receipts"
