@@ -16,7 +16,7 @@ ALLOWED = {
     "harness": {"episode", "llm"},
     "run": {"episode", "llm", "search", "judges", "corpus", "suites", "harness"},
     "makers": {"episode", "llm", "search", "suites", "harness", "run"},
-    "priming": {"episode", "llm", "makers"},
+    "priming": {"episode", "llm", "makers", "judges"},
     "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "makers", "priming"},
     "label_ui": set(),
 }
