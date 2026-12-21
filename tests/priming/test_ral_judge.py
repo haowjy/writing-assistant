@@ -172,3 +172,48 @@ def test_gguf_export_cmd_flags():
     assert "--outtype" in cmd and "f16" in cmd
     assert "--base-model-id" in cmd and "Qwen/Qwen3-14B" in cmd
     assert "--dry-run" in cmd
+
+
+def test_empty_judge_batch_counts_as_skip_without_fabricating_accuracy():
+    from writing_assistant.priming.ral import JudgeUpdateGate, effective_polyak_tau
+
+    gate = JudgeUpdateGate(acc_ema=0.6, skip_streak=4)
+    assert not gate.step_decision(10, None)[0]
+    assert gate.acc_ema == 0.6
+    update, _, skipped = gate.step_decision(11, 0.6)
+    assert update and skipped == 5
+    assert math.isclose(effective_polyak_tau(0.1, skipped), 1 - 0.9**6)
+
+
+def test_excluded_task_is_not_available_for_prose_or_plot_matching(tmp_path: Path):
+    import json
+    import random
+
+    from writing_assistant.priming.judge.dataset import ExclusionIndex, load_local_ai_dumps
+
+    source = tmp_path / "baseline-jsonl-originals/base-1a-gemma-4-26b"
+    source.mkdir(parents=True)
+    episode = {"task_id": "dev:1", "calls": [{"response": "a story. " * 150}]}
+    (source / "episodes.jsonl").write_text(json.dumps(episode))
+    index = ExclusionIndex(set(), set(), {"dev:1"}, set())
+    assert index.excludes_group("human:2__local:bench1a:dev:1")
+    assert load_local_ai_dumps(tmp_path, tmp_path, rng=random.Random(1), exclusions=index) == ([], [])
+
+
+def test_judge_resume_ignores_torn_state_and_finishes_best_publish(tmp_path: Path):
+    from writing_assistant.priming.judge.train_judge import SwapDebiasedEvalCallback, find_latest_checkpoint
+
+    for step, state in [(1, '{"global_step":1}'), (2, '{"global_step":')]:
+        checkpoint = tmp_path / f"checkpoint-{step}"
+        checkpoint.mkdir()
+        (checkpoint / "trainer_state.json").write_text(state)
+    assert find_latest_checkpoint(tmp_path) == str(tmp_path / "checkpoint-1")
+
+    (tmp_path / "best_lora").mkdir()
+    staged = tmp_path / ".best_lora.next"
+    staged.mkdir()
+    (staged / "adapter_model.safetensors").write_bytes(b"new")
+    (tmp_path / ".best_metrics.pending").write_text('{"nll":0.4}')
+    callback = SwapDebiasedEvalCallback(val_pairs=[], tokenizer=None, output_dir=tmp_path, eval_steps=1)
+    assert callback.best_nll == 0.4
+    assert (tmp_path / "best_lora/adapter_model.safetensors").read_bytes() == b"new"
