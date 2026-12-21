@@ -34,11 +34,13 @@ and source importers (`sources/`). Harness and trainer notes live in
 ## Judge data
 
 - Accuracy on the human-vs-AI prose pairs is not evidence of craft judgment. Punctuation rhythm alone picks
-  the human side in 91-94% of dialogue calib pairs, in `data-v2` and `data-v3`. Do not train or score on the
+  the human side in 99% of `data-v2` and 91% of `data-v3` dialogue calib pairs. Do not train or score on the
   `data-v3` prose pairs: about 70% of the human side is RoyalRoad.
-- `--recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
+  Its `continuity`, `craft_quality`, `plot_concept` and `surface_hack` buckets are usable.
+- `python scripts/priming/build_judge_data.py --recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
   calls the summarizer endpoint.
-- The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks). Style is
+- The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks)
+  and fails the build above 1% on either side of a prose bucket. Style is
   reported, never gated: matching or scrubbing pairs until a style probe fails removes real style.
-- `continuity` pairs have their own question. Judges trained on `data-v2` never saw it, so their scores on
+- `continuity` pairs have their own questions (`judge/prompts.py`). Judges trained on `data-v2` never saw it, so their scores on
   those pairs are not comparable.

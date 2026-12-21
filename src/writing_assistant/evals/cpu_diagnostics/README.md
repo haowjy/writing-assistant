@@ -37,11 +37,11 @@ This installs pure-CPU dependencies (`scikit-learn`, `spacy` + `en_core_web_sm`,
 The rates for clichés, filter verbs, named emotions and moral endings have no correct value. They move with genre,
 style, mood and what the scene needs: a quiet first-person scene uses `felt` more than a chase does.
 
-- **A human average is not a target.** It mixes many kinds of writing, much of it amateur. In the
+- **A human average is not a target.** Our human passages mix many kinds of writing, much of it amateur. In the
   `data-v2` prose pairs, the middle 80% of human passages run from 1.8 to 14.5 filter verbs per 1,000 words,
-  and 77% of the AI passages fall inside that range. For named emotions it is 94%.
+  and 77% of the AI passages fall inside that range. For named emotions, 94% of AI passages fall inside the human range.
 - **Compare two runs on the same prompts**, so that genre, tone and scene are held fixed.
-- **Use a gap to pick passages to read.** Whether a word earns its place is a judgment about that scene.
+- **When two runs differ, read the passages behind the gap.** Whether a word earns its place is a judgment about that scene.
 
 ## What each metric measures
 
