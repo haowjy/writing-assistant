@@ -104,7 +104,16 @@ class Local:
             self.model = PeftModel.from_pretrained(self.model, adapter)
         self.model.eval()
 
-    def __call__(self, messages, thinking, limit, temperature, scores):
+    def __call__(
+        self,
+        messages,
+        thinking,
+        limit,
+        temperature,
+        scores,
+        top_p=None,
+        top_k=None,
+    ):
         import torch
 
         tok = self.tokenizer
@@ -117,7 +126,12 @@ class Local:
             return_dict=False,
         )
         sampling = (
-            {"do_sample": True, "temperature": temperature}
+            {
+                "do_sample": True,
+                "temperature": temperature,
+                **({"top_p": top_p} if top_p is not None else {}),
+                **({"top_k": top_k} if top_k is not None else {}),
+            }
             if temperature
             else {"do_sample": False}
         )
@@ -175,9 +189,26 @@ class Requests:
                 self.index[json.loads(line)["key"]] = start
 
     def __call__(
-        self, messages, *, thinking, limit, temperature=0, scores=False, sample=0
+        self,
+        messages,
+        *,
+        thinking,
+        limit,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        scores=False,
+        sample=0,
     ):
         args = self.args
+        # Official Qwen3 thinking defaults: NO greedy T=0 in thinking mode (avoids loops/degradation).
+        if temperature is None:
+            temperature = 0.6 if thinking else 0
+        if thinking and temperature > 0:
+            if top_p is None:
+                top_p = 0.95
+            if top_k is None:
+                top_k = 20
         body = {
             "messages": messages,
             "model": self.model,
@@ -185,6 +216,10 @@ class Requests:
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": thinking},
         }
+        if top_p is not None:
+            body["top_p"] = top_p
+        if top_k is not None:
+            body["top_k"] = top_k
         if scores:
             body.update(logprobs=True, top_logprobs=5)
         key = hashlib.sha256(
@@ -201,7 +236,9 @@ class Requests:
         if args.backend == "local":
             if self.local is None:
                 self.local = Local(self.model, args.adapter)
-            result = self.local(messages, thinking, limit, temperature, scores)
+            result = self.local(
+                messages, thinking, limit, temperature, scores, top_p=top_p, top_k=top_k
+            )
         else:
             import httpx
 
