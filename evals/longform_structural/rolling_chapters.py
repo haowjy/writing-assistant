@@ -453,6 +453,8 @@ def build_chapter_messages(
         raise ValueError(f"pov_scoping must be one of {POV_SCOPING_MODES}, got {pov_scoping!r}")
 
     pov_char = seed.pov_for_chapter(chapter_num)
+    if not 1 <= chapter_num <= num_chapters:
+        raise ValueError("Chapter outside requested range")
     lo, hi = target_words or seed.target_words_per_chapter
 
     # Filter committed_canon strictly by visibility in strict mode; never include tentative_ideas!
@@ -483,7 +485,7 @@ def build_chapter_messages(
         return not any(term in normalized for term in protected)
 
     system_msg = (
-        f"You are writing Chapter {chapter_num} of {num_chapters} of '{seed.title}' "
+        f"You are writing Chapter {chapter_num} of '{seed.title}' "
         f"({seed.genre}, POV: {seed.pov}, tense: {seed.tense}).\n"
         f"Style & craft constraints: {seed.style_guide}\n"
         f"Write continuous, dramatized prose ({lo}–{hi} words). Do not include Markdown headings, "
@@ -1399,7 +1401,7 @@ class MockWriterClient:
         user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
         sys_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
 
-        ch_match = re.search(r"Chapter\s+(\d+)\s+of\s+(\d+)", sys_text)
+        ch_match = re.search(r"Chapter\s+(\d+)", sys_text)
         ch_num = int(ch_match.group(1)) if ch_match else self.call_count
         pov_match = re.search(r"ACTIVE POV CHARACTER:\s*([^\n(]+)", user_text)
         pov_name = pov_match.group(1).strip() if pov_match else "The narrator"
@@ -1503,7 +1505,6 @@ class MockRollingAnnotatorClient(MockAnnotatorClient):
         if kind == "kb_update":
             self.call_count += 1
             ch_num = int(schema["chapter_num"])
-            num_chapters = int(schema["num_chapters"])
             pov_char = str(schema["pov_character"])
             chapter_text = str(schema["chapter_text"])
             sentences = [
@@ -1538,7 +1539,7 @@ class MockRollingAnnotatorClient(MockAnnotatorClient):
 
             resolved: list[dict[str, Any]] = []
             open_threads = schema.get("open_threads") or []
-            if ch_num == num_chapters and open_threads:
+            if ch_num == 5 and open_threads:
                 resolved.append(
                     {
                         "thread_id": open_threads[0]["thread_id"],
@@ -1642,11 +1643,14 @@ def _run_identity_hash(
         writer_client.model,
         getattr(writer_client, "base_url", None),
         getattr(writer_client, "temperature", None),
+        getattr(writer_client, "max_tokens", None),
         getattr(writer_client, "words_per_chapter", None),
         getattr(writer_client, "simulate_curse_of_knowledge", None),
         annotator_client.model,
         getattr(annotator_client, "base_url", None),
         getattr(annotator_client, "temperature", None),
+        getattr(annotator_client, "max_tokens", None),
+        getattr(annotator_client, "attempt_tentative_promotion", None),
         list(target_words),
     ]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()[:20]
@@ -1760,6 +1764,8 @@ class RollingChapterHarness:
             raise ValueError(f"pov_scoping must be one of {POV_SCOPING_MODES}, got {pov_scoping!r}")
 
         eff_target_words = target_words or seed.target_words_per_chapter
+        if not 0 < eff_target_words[0] <= eff_target_words[1]:
+            raise ValueError(f"Invalid chapter word target: {eff_target_words}")
         run_hash = _run_identity_hash(
             seed,
             pov_scoping=pov_scoping,
@@ -1858,7 +1864,6 @@ class RollingChapterHarness:
                     expected_schema={
                         "kind": "kb_update",
                         "chapter_num": ch_num,
-                        "num_chapters": num_chapters,
                         "pov_character": pov_char,
                         "chapter_text": chapter_text,
                         "existing_tentative_ideas": [t.to_dict() for t in kb_before.tentative_ideas],
@@ -2338,11 +2343,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--luar-embeddings requires running a single bible (pass --bible-ids <id>)")
     luar_mat = load_embeddings(args.luar_embeddings) if args.luar_embeddings else None
 
-    target_words: tuple[int, int] | None = None
-    if args.target_words_min is not None or args.target_words_max is not None:
-        lo = args.target_words_min or 2800
-        hi = args.target_words_max or max(lo + 400, 3400)
-        target_words = (lo, hi)
+    def word_target(seed: SeedBible) -> tuple[int, int]:
+        lo, hi = seed.target_words_per_chapter
+        return (
+            args.target_words_min if args.target_words_min is not None else lo,
+            args.target_words_max if args.target_words_max is not None else hi,
+        )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2392,7 +2398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             num_chapters=args.num_chapters,
             pov_scoping=args.pov_scoping,
             checkpoint_dir=ckpt_dir,
-            target_words=target_words,
+            target_words=word_target(seed),
             luar_embeddings=luar_mat,
         )
         for seed in bibles

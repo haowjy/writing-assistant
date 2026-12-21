@@ -587,3 +587,16 @@ def test_rolling_history_cannot_bypass_visibility():
         )[1]["content"]
         assert idea not in prompt
         assert ("Northshore Parcel" in prompt) == (mode == "full")
+
+
+def test_extension_matches_uninterrupted_run(tmp_path):
+    seed = load_seed_bibles()[0]
+    writer = MockWriterClient(words_per_chapter=100)
+    harness = RollingChapterHarness(writer, MockRollingAnnotatorClient(), skip_constory=True)
+    harness.run_bible(seed, num_chapters=1, checkpoint_dir=tmp_path)
+    extended = harness.run_bible(seed, num_chapters=2, checkpoint_dir=tmp_path)
+    assert writer.call_count == 2
+    assert extended == harness.run_bible(seed, num_chapters=2)
+    writer.max_tokens = 1024
+    harness.run_bible(seed, num_chapters=2, checkpoint_dir=tmp_path)
+    assert writer.call_count == 6

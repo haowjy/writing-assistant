@@ -269,4 +269,4 @@ uv run python -m evals.longform_structural.rolling_chapters \
 ```
 
 Re-run with the same `--checkpoint-dir` to resume after an interruption or to extend a 5-chapter
-canary into a 10–30+ chapter manuscript. Writes `report.json` and `README.md` into `--out-dir`.
+canary into a 10–30+ chapter manuscript. The chapter count is a stopping point, not a writer instruction. Writes `report.json` and `README.md` into `--out-dir`.

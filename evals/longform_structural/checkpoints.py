@@ -22,7 +22,7 @@ def checkpoint_path(
         return None
     identity = [
         story_id, text, mode, client.model, getattr(client, "base_url", None),
-        getattr(client, "temperature", None), getattr(client, "inject_constory_error", None),
+        getattr(client, "temperature", None), getattr(client, "max_tokens", None), getattr(client, "inject_constory_error", None),
     ]
     digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", story_id)[:80]
