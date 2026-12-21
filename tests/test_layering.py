@@ -16,7 +16,8 @@ ALLOWED = {
     "harness": {"episode", "llm"},
     "run": {"episode", "llm", "search", "judges", "corpus", "suites", "harness"},
     "makers": {"episode", "llm", "search", "suites", "harness", "run"},
-    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "makers"},
+    "priming": {"episode", "llm", "makers"},
+    "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "makers", "priming"},
     "label_ui": set(),
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads
@@ -58,6 +59,17 @@ def test_what_plays_or_grows_a_world_imports_no_judging():
         if any(src == name or (name.endswith("/") and src.startswith(name)) for name in PLAYS):
             bad += [f"{src} -> {'.'.join(target)}" for target in _imports(path) if any(target[:len(j)] == j for j in JUDGING)]
     assert not bad, "play importing judging:\n" + "\n".join(bad)
+
+
+def test_single_top_level_package():
+    root = PKG.parents[1]
+    src_pkgs = [p.name for p in PKG.parent.iterdir() if p.is_dir() and (p / "__init__.py").is_file()]
+    assert src_pkgs == ["writing_assistant"], f"unexpected packages under src/: {src_pkgs}"
+    root_pkgs = [
+        p.name for p in root.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and p.name != "tests" and (p / "__init__.py").is_file()
+    ]
+    assert not root_pkgs, f"top-level Python packages outside src/writing_assistant/: {root_pkgs}"
 
 
 def test_imports_point_down():

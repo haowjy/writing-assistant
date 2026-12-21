@@ -26,3 +26,4 @@ meridian.local.toml
 
 # Built by `cd viewer && bun run build`
 src/writing_assistant/cli/view_dist/
+unsloth_compiled_cache/
