@@ -1,15 +1,19 @@
-# 3k–5k Word Long-Form Structural Evaluation Harness (`evals/longform_structural`)
+# Long-Form Structural & Rolling Multi-Chapter Evaluation Harness (`evals/longform_structural`)
 
-Resumable, OpenAI-compatible, **held-out diagnostic harness** for evaluating 3,000–5,000 word
-short stories and chapters (for example, base vs post-RL writer checkpoints). Local feature
-encoding, XGBoost scoring, quote verification, and `--mock` testing run **100% on CPU**; live
-annotation sends prompts to an OpenAI-compatible LLM endpoint (`--annotator-url`).
+Resumable, OpenAI-compatible, **held-out diagnostic harnesses** for evaluating both
+3,000–5,000 word short stories/chapters (`run_eval.py`) and **15k–100k+ word rolling
+multi-chapter manuscripts** (`rolling_chapters.py`, default 5 chapters ≈ 15k words; scales
+to 30+ chapters ≈ 90k–100k+ words). Local feature encoding, XGBoost scoring, quote
+verification, deterministic POV-leak checks, `evals/cpu_diagnostics` drift tracking, and
+`--mock` runs execute **100% on CPU**; live generation and annotation point at configurable
+OpenAI-compatible endpoints (`--writer-url`, `--annotator-url`).
 
-> **Held-out diagnostics only.** Never wire StoryScope features, XGBoost `p(human)`, or
-> ConStory CED into a GRPO reward loop. CraftAlign (`arXiv:2608.01377`) shows that editors
-> nudged toward targeted StoryScope features shift 55% of targets while causing 14% unintended
-> drift on other narrative features — making scalar optimization easy to game. Report the full
-> 30-core vector and CED category breakdown offline instead.
+> **Held-out diagnostics only.** Never wire StoryScope features, XGBoost `p(human)`,
+> ConStory CED, Curse-of-Knowledge POV leak rates, or chapter-drift metrics into a GRPO
+> reward loop. CraftAlign (`arXiv:2608.01377`) shows that editors nudged toward targeted
+> StoryScope features shift 55% of targets while causing 14% unintended drift on other
+> narrative features — making scalar optimization easy to game. Report the full vectors and
+> breakdowns offline instead.
 
 ## Install & fetch pinned MIT assets
 
@@ -170,3 +174,98 @@ uv run python -m evals.longform_structural.run_eval \
 ```
 
 Writes `report.json` and a plain-English `README.md` into `--out-dir`.
+
+---
+
+## Rolling Multi-Chapter Eval Harness (`rolling_chapters.py`, 15k–100k+ words)
+
+Generates and scores multi-chapter manuscripts chapter-by-chapter from a seed Story Bible and
+an explicit **2-layer Story KB**, scaling from 5-chapter (~15k-word) canaries up to 30+
+chapter (~90k–100k+ word) novels/serials.
+
+### 1. Explicit 2-Layer Story KB Schema
+
+Each seed bible and per-chapter KB snapshot stores five structured fields:
+
+| Field | Role | Invariants enforced by `apply_kb_update` |
+|---|---|---|
+| `committed_canon` | Settled world rules, events, setting, and character facts (`fact_id`, `category`, `visibility`, `source_chapter`, `fact`) | New facts are added only when backed by a verbatim `evidence_quote` located in the chapter prose. |
+| `tentative_ideas` | Uncommitted author brainstorms (`idea_id`, `status`, `idea`, `notes`) | **Never injected into writer prompts** (in either `strict` or `full` POV scoping) and **never auto-promoted** into `committed_canon`. Attempted promotions are blocked and logged in `blocked_promotion_attempts`. |
+| `character_knowledge` | Per-character `role`, `known_facts`, and `hidden_secrets` (`secret_id`, `holder`, `fact`, `leak_markers`, `learned_in_chapter`) | A `hidden_secret` marks `learned_in_chapter` only when an explicit on-page reveal cites a verbatim `evidence_quote` in the chapter. |
+| `active_threads` | Open setups-to-payoff (`thread_id`, `description`, `setup_chapter`, `status`, `resolved_chapter`, `payoff_evidence`) | Resolving an open thread requires a verbatim `payoff_evidence` quote from the chapter. |
+| `timeline_anchors` | Chronological checkpoints (`anchor_id`, `when`, `event`, `chapter`) | New chapter anchors require a verbatim `evidence_quote`. |
+
+### 2. Rolling Generation Loop, POV Scoping (`arXiv:2610.17327`), & Checkpointing
+
+- **`--pov-scoping strict` *(default)*:** Passes only `committed_canon` visible to the active POV
+  character plus that character's `known_facts`, withholding `hidden_secrets` and other
+  characters' private knowledge.
+- **`--pov-scoping full`:** Deliberately includes omniscient character knowledge and
+  `hidden_secrets` in context with an instruction not to let the POV character act on them,
+  reproducing the Curse-of-Knowledge contrast from Zhang (`arXiv:2610.17327`) so you can measure
+  leak-rate reduction between `full` and `strict`.
+- **Bounded rolling context (30+ chapters):** Keeps the most recent 5 chapter summaries in full
+  plus the closing ~350 words of the previous chapter, while compacting older chapters into
+  one-line ledger entries so prompt size stays bounded across 30+ chapters.
+- **Per-chapter atomic resume:** Saves `<checkpoint-dir>/rolling/<bible_id>__<pov_scoping>__<run_hash>/chapter_NNN.json`
+  across three atomic stages (`drafted` → `kb_updated` → `completed`). Re-running the same
+  command resumes from the last completed stage without regenerating finished chapters.
+
+### 3. Multi-Chapter Scoring Columns
+
+1. **ConStory-Checker (CED) on the stitched full manuscript:** Runs the 5-category / 19-subtype
+   checker across all stitched chapters, mapping each verified quote back to its chapter number
+   (`chapter_error_counts`) alongside early/middle/late thirds and subtype/instance CED per 10k words.
+2. **Curse-of-Knowledge POV leak check:** Combines a deterministic `leak_markers` scan (respecting
+   pre-reveal character offsets if a secret is legitimately learned mid-chapter) with a
+   quote-verified LLM-assisted semantic leak check.
+3. **Chapter-to-chapter voice & homogenization drift (`Ch.1 → Ch.N`):** Runs `evals/cpu_diagnostics`
+   per chapter and across the manuscript: intra-chapter and cross-chapter Shaib POS template density,
+   Elias 11-token rate, per-chapter and cumulative gzip compression ratio, n-gram diversity
+   (`distinct_1..4`), `not ..., but ...` rate, TF-IDF cosine to Ch.1 and adjacent chapters,
+   bigram Jaccard, adjacent ROUGE-L F1, manuscript SCR/Vendi, plus an optional **LUAR**
+   authorship-embedding trajectory (`--luar-embeddings path/to/chapter_vecs.npy` or Python
+   `luar_embedder` hook; stays cleanly disabled on CPU when not configured).
+
+### 4. Stratified Seed Bibles (`seed_bibles.jsonl`, N = 6)
+
+| Bible ID | Genre Bucket | Subgenre | POV / Tense | POV Cast | Asymmetric Secrets & Constraints |
+|---|---|---|---|---|---|
+| `rc_01_cedar_estate` | `literary_contemporary` | Contemporary family drama | 3rd alternating / past | Hannah, Owen | Sibling estate inventory; forged forbearance extension, earnest deposit check, hidden codicil |
+| `rc_02_verdigris_ledger` | `mystery_thriller` | Arson procedural mystery | 1st / past | Samira Haddad | Foundry fire forensics; culprit bronze-for-zinc swap, witness foglamp sighting, adjuster wire |
+| `rc_03_saffron_treaty` | `historical` | 1547 Genoese political intrigue | 3rd close / past | Lorenzo Cattaneo | Period chancery & coin constraints; bribed harbor pilot, hollowed lead-bulla cipher |
+| `rc_04_lagrange_greenhouse` | `scifi_hard_sf` | Hard SF orbital colony | 3rd ensemble / past | Dr. Mei-Ling Zhou, Chief Engineer Tariq Mansour | L5 torus (0.38g, 14 ppm nitrate rule, T-72h clock); unauthorized cyanobacteria vs scrubber ammonia bypass |
+| `rc_05_saltstone_compact` | `fantasy` | Secondary-world artisan (non-LitRPG) | 3rd close / past | Tavin Orv | Three Rules of Blood-Lime Masonry (no game stats); hidden stable siphon vs hollow keystone oath-debt |
+| `rc_06_kelp_current_umwelt` | `horror_weird` | Non-human *Umwelt* weird fiction | Non-human 1st / present | Ochre-Arm | Giant Pacific octopus chemoreception & polarization *Umwelt*; hidden surface cable-fault survey & ROV |
+
+Verified in `tests/test_eval_rolling_chapters.py`: **0 exact or 8-word shingle overlap** against
+`dev41`, `pilot-v2` (train & eval), `data-v2` (judge pairs & nonfiction prompts), and
+`prompts_3k_5k.jsonl`; **0 Elias 11-token triggers**; and **0 `leak_marker` contamination** in
+any strict chapter prompt.
+
+### 5. Rolling Harness Usage
+
+```bash
+# 1. Offline CPU 15k-word (5-chapter) canary mock run
+uv run python -m evals.longform_structural.rolling_chapters \
+  --bible-ids rc_01_cedar_estate \
+  --num-chapters 5 \
+  --pov-scoping strict \
+  --mock \
+  --mock-words-per-chapter 3000 \
+  --out-dir /tmp/rolling-mock-strict
+
+# 2. Live multi-chapter run (strict vs full POV scoping against OpenAI-compatible servers)
+uv run python -m evals.longform_structural.rolling_chapters \
+  --num-chapters 5 \
+  --pov-scoping strict \
+  --writer-url http://127.0.0.1:8000/v1 \
+  --writer-model my-writer-checkpoint \
+  --annotator-url http://127.0.0.1:8001/v1 \
+  --annotator-model Qwen/Qwen3-32B \
+  --checkpoint-dir path/to/rolling-run/checkpoints \
+  --out-dir path/to/rolling-run
+```
+
+Re-run with the same `--checkpoint-dir` to resume after an interruption or to extend a 5-chapter
+canary into a 10–30+ chapter manuscript. Writes `report.json` and `README.md` into `--out-dir`.

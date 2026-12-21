@@ -28,6 +28,22 @@ class AnnotatorClient(Protocol):
         ...
 
 
+class TextClient(Protocol):
+    """Minimal protocol for a prose/text-returning LLM writer."""
+
+    model: str
+
+    def complete_text(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_tag: str = "",
+        expected_schema: dict[str, Any] | None = None,
+    ) -> str:
+        """Return generated text from an LLM call."""
+        ...
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Strictly extract a JSON object from raw model output.
 
@@ -130,14 +146,12 @@ class OpenAICompatClient:
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
 
-    def complete_json(
+    def _post_chat_once(
         self,
         messages: list[dict[str, str]],
         *,
-        task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        del expected_schema  # Schema guidance is already inside messages
+        json_mode: bool,
+    ) -> str:
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Content-Type": "application/json",
@@ -148,25 +162,39 @@ class OpenAICompatClient:
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-            "response_format": {"type": "json_object"},
         }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
 
+        with httpx.Client(timeout=self.timeout_s) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            if resp.status_code == 400 and "response_format" in payload:
+                # Some local OpenAI-compatible servers reject response_format; retry once without it.
+                fallback_payload = dict(payload)
+                fallback_payload.pop("response_format", None)
+                resp = client.post(url, json=fallback_payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        choice = data["choices"][0]
+        if choice.get("finish_reason") not in (None, "stop"):
+            raise ValueError(f"Incomplete response: {choice['finish_reason']}")
+        content = choice["message"].get("content") or ""
+        if not content.strip():
+            raise ValueError("Empty response from endpoint")
+        return content
+
+    def complete_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_tag: str = "",
+        expected_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del expected_schema  # Schema guidance is already inside messages
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                with httpx.Client(timeout=self.timeout_s) as client:
-                    resp = client.post(url, json=payload, headers=headers)
-                    if resp.status_code == 400 and "response_format" in payload:
-                        # Some local OpenAI-compatible servers reject response_format; retry once without it.
-                        fallback_payload = dict(payload)
-                        fallback_payload.pop("response_format", None)
-                        resp = client.post(url, json=fallback_payload, headers=headers)
-                    resp.raise_for_status()
-                    data = resp.json()
-                choice = data["choices"][0]
-                if choice.get("finish_reason") not in (None, "stop"):
-                    raise ValueError(f"Incomplete annotation: {choice['finish_reason']}")
-                content = choice["message"].get("content") or ""
+                content = self._post_chat_once(messages, json_mode=True)
                 return extract_json_object(content)
             except Exception as exc:
                 last_err = exc
@@ -174,6 +202,26 @@ class OpenAICompatClient:
                     time.sleep(self.retry_backoff_s * attempt)
         raise RuntimeError(
             f"Annotator call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
+        ) from last_err
+
+    def complete_text(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        task_tag: str = "",
+        expected_schema: dict[str, Any] | None = None,
+    ) -> str:
+        del expected_schema
+        last_err: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                return self._post_chat_once(messages, json_mode=False)
+            except Exception as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_s * attempt)
+        raise RuntimeError(
+            f"Writer call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
         ) from last_err
 
 
