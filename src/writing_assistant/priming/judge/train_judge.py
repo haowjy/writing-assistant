@@ -13,6 +13,7 @@ except ImportError:  # pragma: no cover - allows CPU-only tooling without unslot
 
 import json
 import random
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -293,6 +294,7 @@ class SwapDebiasedEvalCallback(TrainerCallback):
         self.best_nll = float("inf")
         self.last_eval_step = -1
 
+        self._publish_pending_best()
         best_file = self.output_dir / "best_metrics.json"
         if best_file.exists():
             try:
@@ -300,6 +302,19 @@ class SwapDebiasedEvalCallback(TrainerCallback):
                 self.best_nll = float(prev.get("nll", float("inf")))
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
+
+    def _publish_pending_best(self) -> None:
+        # The pending metrics file commits a complete adapter. Finish either rename on resume.
+        pending = self.output_dir / ".best_metrics.pending"
+        if not pending.exists():
+            return
+        staged = self.output_dir / ".best_lora.next"
+        best = self.output_dir / "best_lora"
+        if staged.exists():
+            if best.exists():
+                shutil.rmtree(best)
+            staged.rename(best)
+        pending.replace(self.output_dir / "best_metrics.json")
 
     def evaluate_and_save(self, model: Any, step: int) -> dict[str, Any] | None:
         if not self.val_pairs or step == self.last_eval_step:
@@ -336,15 +351,17 @@ class SwapDebiasedEvalCallback(TrainerCallback):
 
         is_best = metrics["nll"] < self.best_nll
         if is_best:
+            staged = self.output_dir / ".best_lora.next"
+            if staged.exists():
+                shutil.rmtree(staged)
+            staged.mkdir()
+            model.save_pretrained(str(staged))
+            self.tokenizer.save_pretrained(str(staged))
+            tmp = self.output_dir / ".best_metrics.tmp"
+            tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.output_dir / ".best_metrics.pending")
+            self._publish_pending_best()
             self.best_nll = float(metrics["nll"])
-            best_dir = self.output_dir / "best_lora"
-            best_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(best_dir))
-            self.tokenizer.save_pretrained(str(best_dir))
-            (self.output_dir / "best_metrics.json").write_text(
-                json.dumps(record, indent=2) + "\n",
-                encoding="utf-8",
-            )
 
         print(
             f"[val step={step}] acc={record['acc']:.4f} auc={record['auc']:.4f} "
