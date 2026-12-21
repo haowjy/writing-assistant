@@ -469,14 +469,28 @@ def build_chapter_messages(
         c for c in kb.committed_canon if not strict or c.is_visible_to(pov_char)
     ]
     # The archivist can repeat protected text in any field, including a public fact.
-    withheld = [v for t in kb.tentative_ideas for v in (t.idea, t.idea_id, t.notes)]
+    withheld = [v for t in kb.tentative_ideas for v in (t.idea, t.idea_id)]
     if strict:
         for secret in pov_ck.active_hidden_secrets():
             withheld.extend([secret.fact, secret.secret_id, *secret.leak_markers])
         withheld.extend(c.fact for c in kb.committed_canon if not c.is_visible_to(pov_char))
-        visible = set(pov_ck.known_facts) | {c.fact for c in visible_canon if not c.source_chapter}
-        for other in kb.character_knowledge.values():
-            withheld.extend(f for f in other.known_facts if f not in visible)
+        seed_public = {_norm_compare(c.fact) for c in seed.kb.committed_canon if c.is_visible_to(pov_char)}
+        pov_known = {_norm_compare(f) for f in pov_ck.known_facts}
+        seed_private_other = {
+            _norm_compare(f)
+            for name, ck in seed.kb.character_knowledge.items()
+            if name != pov_char
+            for f in ck.known_facts
+            if _norm_compare(f) not in seed_public and _norm_compare(f) not in pov_known
+        }
+        visible = pov_known | {
+            _norm_compare(c.fact)
+            for c in visible_canon
+            if _norm_compare(c.fact) not in seed_private_other
+        }
+        for name, other in kb.character_knowledge.items():
+            if name != pov_char:
+                withheld.extend(f for f in other.known_facts if _norm_compare(f) not in visible)
     protected = {f" {norm} " for value in withheld if (norm := _norm_compare(value))}
 
     def safe(text: str) -> bool:

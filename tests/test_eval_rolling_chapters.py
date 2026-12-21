@@ -568,20 +568,29 @@ def test_bad_payload_resumes_at_failed_stage(tmp_path, stage, status):
 def test_rolling_history_cannot_bypass_visibility():
     seed = load_seed_bibles()[0]
     private = seed.kb.character_knowledge["Hannah"].known_facts[0]
+    shared = "The freezing rain knocked out the power across Superior Street."
     idea = "A neighbor owns a secret duplicate key."
     update = {
         "chapter_summary": private + " " + idea,
         "new_canon_facts": [
-            dict(fact=f, category="event", visibility="public", evidence_quote=private)
-            for f in (private, idea)
+            dict(fact=f, category="event", visibility="public", evidence_quote=private if f != shared else shared)
+            for f in (private, idea, shared)
         ],
-        "new_tentative_ideas": [{"idea": idea}],
+        "new_tentative_ideas": [{"idea": idea, "notes": "Chapter 2"}],
         "new_threads": [{"description": idea}],
         "new_timeline_anchors": [{"when": "Friday", "event": private, "evidence_quote": private}],
         "resolved_threads": [],
-        "character_updates": [],
+        "character_updates": [
+            {
+                "character": "Hannah",
+                "new_known_facts": [{"fact": shared, "evidence_quote": shared}],
+                "learned_secret_ids": [],
+            }
+        ],
     }
-    kb, summary, audit = apply_kb_update(seed.kb, chapter_num=1, chapter_text=private, raw_update=update)
+    kb, summary, audit = apply_kb_update(
+        seed.kb, chapter_num=1, chapter_text=f"{private} {shared}", raw_update=update
+    )
     assert audit["blocked_tentative_promotions"][0]["attempted_fact"] == idea
     for mode in ("strict", "full"):
         prompt = build_chapter_messages(
@@ -589,6 +598,7 @@ def test_rolling_history_cannot_bypass_visibility():
             prior_chapters=[dict(chapter_num=1, pov_character="Hannah", summary=summary, text=private)],
         )[1]["content"]
         assert idea not in prompt
+        assert shared in prompt
         assert ("Northshore Parcel" in prompt) == (mode == "full")
 
 
