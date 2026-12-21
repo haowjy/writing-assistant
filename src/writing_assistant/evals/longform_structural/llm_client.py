@@ -1,8 +1,7 @@
-"""Pluggable OpenAI-compatible JSON annotator client + deterministic CPU mock."""
+"""Pluggable OpenAI-compatible JSON annotator and text writer clients."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -17,12 +16,15 @@ class AnnotatorClient(Protocol):
 
     model: str
 
+    def fingerprint(self) -> dict[str, Any]:
+        """Return cache-relevant client configuration for checkpoint keys."""
+        ...
+
     def complete_json(
         self,
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Return a parsed JSON object from an LLM call."""
         ...
@@ -33,15 +35,34 @@ class TextClient(Protocol):
 
     model: str
 
+    def fingerprint(self) -> dict[str, Any]:
+        """Return cache-relevant client configuration for checkpoint keys."""
+        ...
+
     def complete_text(
         self,
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
     ) -> str:
         """Return generated text from an LLM call."""
         ...
+
+
+def resolve_api_key(
+    api_key: str | None,
+    *,
+    base_url: str,
+    env_var: str = "ANNOTATOR_API_KEY",
+) -> str:
+    """Resolve an API key from explicit arg, role-specific env var, or OpenAI fallback."""
+    clean_url = base_url.rstrip("/")
+    return (
+        api_key
+        or os.environ.get(env_var)
+        or (os.environ.get("OPENAI_API_KEY") if clean_url == "https://api.openai.com/v1" else None)
+        or "EMPTY"
+    )
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -74,7 +95,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
 
 class OpenAICompatClient:
-    """OpenAI-compatible `/chat/completions` JSON annotator with strict parsing & retries."""
+    """OpenAI-compatible `/chat/completions` client with strict JSON parsing & retries."""
 
     def __init__(
         self,
@@ -82,6 +103,7 @@ class OpenAICompatClient:
         model: str,
         *,
         api_key: str | None = None,
+        api_key_env: str = "ANNOTATOR_API_KEY",
         temperature: float = 0.0,
         max_tokens: int = 8192,
         timeout_s: float = 300.0,
@@ -90,17 +112,21 @@ class OpenAICompatClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.api_key = (
-            api_key
-            or os.environ.get("ANNOTATOR_API_KEY")
-            or (os.environ.get("OPENAI_API_KEY") if self.base_url == "https://api.openai.com/v1" else None)
-            or "EMPTY"
-        )
+        self.api_key = resolve_api_key(api_key, base_url=self.base_url, env_var=api_key_env)
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.retry_backoff_s = retry_backoff_s
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "client": "openai_compat",
+            "model": self.model,
+            "base_url": self.base_url,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
 
     def _post_chat_once(
         self,
@@ -144,9 +170,7 @@ class OpenAICompatClient:
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del expected_schema  # Schema guidance is already inside messages
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -165,9 +189,7 @@ class OpenAICompatClient:
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
     ) -> str:
-        del expected_schema
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -179,87 +201,3 @@ class OpenAICompatClient:
         raise RuntimeError(
             f"Writer call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
         ) from last_err
-
-
-class MockAnnotatorClient:
-    """Deterministic CPU-only mock annotator for offline testing of both harnesses.
-
-    Uses `expected_schema` to return schema-valid StoryScope feature assignments or
-    ConStory-Checker span-quoted consistency JSON without touching any GPU or network.
-    """
-
-    def __init__(self, *, model: str = "mock-cpu-annotator", inject_constory_error: bool = True) -> None:
-        self.model = model
-        self.inject_constory_error = inject_constory_error
-        self.call_count = 0
-
-    def _seed_int(self, key: str) -> int:
-        return int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
-
-    def complete_json(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        task_tag: str = "",
-        expected_schema: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        self.call_count += 1
-        user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
-        schema = expected_schema or {}
-        kind = schema.get("kind")
-
-        if kind == "storyscope_dimension":
-            out: dict[str, Any] = {}
-            story_digest = hashlib.sha256(user_text.encode("utf-8")).hexdigest()[:12]
-            for feat in schema["features"]:
-                fid = feat["id"]
-                ftype = feat["type"]
-                allowed = [str(v) for v in feat.get("values", [])]
-                h = self._seed_int(f"{story_digest}:{fid}")
-                if not allowed:
-                    out[fid] = "n/a"
-                elif ftype == "multi_select":
-                    pick = allowed[h % len(allowed)]
-                    out[fid] = [pick]
-                elif ftype == "scale":
-                    val = allowed[h % len(allowed)]
-                    m = re.match(r"^(\d+)", val)
-                    out[fid] = int(m.group(1)) if m else val
-                else:
-                    out[fid] = allowed[h % len(allowed)]
-            return out
-
-        if kind == "constory_category":
-            sub_keys: list[str] = list(schema["sub_criteria"])
-            story_text: str = schema.get("story_text", "")
-            category: str = schema.get("category", "")
-            out = {k: [] for k in sub_keys}
-
-            if self.inject_constory_error and category == "timeline_plot" and story_text:
-                # Pick a real verbatim sentence from the late third of the story so
-                # quote verification and positional tracking are exercised end-to-end.
-                sentences = [
-                    s.strip()
-                    for s in re.split(r"(?<=[.!?])\s+", story_text.strip())
-                    if len(s.strip()) >= 20
-                ]
-                if len(sentences) >= 2:
-                    early_quote = sentences[0]
-                    late_quote = sentences[-1]
-                    # Deliberately return the upstream prompt alias `duration_contradictions`
-                    # to verify alias normalization into `duration_timeline_contradictions`.
-                    out.pop("duration_timeline_contradictions", None)
-                    out["duration_contradictions"] = [
-                        {
-                            "exact_quote": late_quote,
-                            "location": "Late section",
-                            "contradiction_pair": early_quote,
-                            "contradiction_location": "Opening section",
-                            "error_element": "mock timeline span",
-                            "error_category": "duration_error",
-                            "context": "Synthetic mock contradiction for CPU verification.",
-                        }
-                    ]
-            return out
-
-        raise ValueError(f"MockAnnotatorClient received unsupported expected_schema={schema!r}")

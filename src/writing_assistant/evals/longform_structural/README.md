@@ -1,4 +1,4 @@
-# Long-Form Structural & Rolling Multi-Chapter Evaluation Harness (`evals/longform_structural`)
+# Long-Form Structural & Rolling Multi-Chapter Evaluation Harness (`writing_assistant.evals.longform_structural`)
 
 Resumable, OpenAI-compatible, **held-out diagnostic harnesses** (excluded from model training and
 GRPO rewards, with prompt and seed panels verified for zero overlap against existing local
@@ -6,7 +6,7 @@ training/eval dumps). Covers both 3,000–5,000 word short stories/chapters (`ru
 15k–100k+ word rolling multi-chapter manuscripts (`rolling_chapters.py`, default 5 chapters ≈ 15k
 words; scales to 30+ chapters ≈ 90k–100k+ words). Local feature encoding, XGBoost scoring, literal
 quote verification against chapter prose, deterministic POV-leak marker scans,
-`evals/cpu_diagnostics` drift tracking, and `--mock` runs execute **100% on CPU**; live generation
+`writing_assistant.evals.cpu_diagnostics` drift tracking, and `--mock` runs execute **100% on CPU**; live generation
 and annotation point at configurable OpenAI-compatible endpoints (`--writer-url`, `--annotator-url`).
 
 > **Held-out diagnostics only.** Never wire StoryScope features, XGBoost `p(human)`,
@@ -23,7 +23,7 @@ and annotation point at configurable OpenAI-compatible endpoints (`--writer-url`
 uv sync --extra evals   # or: uv sync --group dev
 
 # Clones and verifies exact pinned MIT commits (requires git + network on first run, ~90 MB)
-uv run python -m evals.longform_structural.assets --ensure
+uv run python -m writing_assistant.evals.longform_structural.assets --ensure
 ```
 
 Default cache path: `/data/jimyao/research/writing-assistant/eval-assets/` (override with
@@ -52,8 +52,6 @@ runs (StoryScope taxonomy + `binary_narrative.json` + ConStory prompt templates)
    - **Extraction modes (`--storyscope-mode`):**
      - `narrative_265` *(default)*: extracts all 9 non-style NarraBench dimensions (265 features)
        so both the 30-core vector and XGBoost `p(human)` are produced.
-     - `full_304`: extracts all 10 dimensions including `style` (304 features); XGBoost still
-       scores the 265 narrative slice.
      - `core30_only`: extracts only the 30 core features (skips XGBoost `p(human)`).
    - **Checkpointing:** Writes atomic per-story JSON files under `<checkpoint-dir>/storyscope/`
      after every completed NarraBench dimension (bound to story content hash, mode, and
@@ -152,7 +150,7 @@ StoryScope multi-hot encoding, frozen XGBoost `binary_narrative.json`, ConStory 
 verification, checkpointing, and report generation:
 
 ```bash
-uv run python -m evals.longform_structural.run_eval \
+uv run python -m writing_assistant.evals.longform_structural.run_eval \
   --input path/to/stories.jsonl \
   --mock \
   --out-dir /tmp/longform-mock-eval
@@ -166,7 +164,7 @@ endpoints; `OPENAI_API_KEY` is only used automatically for `api.openai.com`). Re
 same command with the same `--checkpoint-dir` to resume after an interruption:
 
 ```bash
-uv run python -m evals.longform_structural.run_eval \
+uv run python -m writing_assistant.evals.longform_structural.run_eval \
   --input path/to/generated_stories_3k_5k.jsonl \
   --annotator-url http://127.0.0.1:8000/v1 \
   --annotator-model Qwen/Qwen3-32B \
@@ -190,7 +188,7 @@ explicit **2-layer Story KB**, scaling from a 5-chapter (~15k-word) smoke run up
 The **two layers** are `committed_canon` (settled story facts) and `tentative_ideas` (uncommitted
 author brainstorms). Three companion fields track per-character knowledge, open plot threads, and
 chronological anchors. After each chapter, the `--annotator-url` model proposes a structured JSON
-update validated by `evals/longform_structural/rolling_payloads.py` and applied by
+update validated by `rolling_payloads.py` and applied by
 `apply_kb_update` in `rolling_chapters.py`. Proposed updates carry `evidence_quote` (or
 `payoff_evidence`) fields checked as literal substrings of the generated chapter prose before
 modifying the KB (`evidence_quote` is verified in the update audit, not stored on `CanonFact` or
@@ -245,8 +243,8 @@ modifying the KB (`evidence_quote` is verified in the update audit, not stored o
    Reports `chapter_leak_rate` (chapters with ≥1 verified leak / chapters checked) and
    `secret_leak_rate` (leaked `(chapter, secret)` pairs / active hidden-secret opportunities).
 3. **Chapter-to-chapter voice & homogenization drift (`Ch.1 → Ch.N`):** Runs
-   `evals/cpu_diagnostics` per chapter and across the manuscript (see
-   `evals/cpu_diagnostics/README.md` for full metric formulas): intra-chapter and cross-chapter
+   `writing_assistant.evals.cpu_diagnostics` per chapter and across the manuscript (see
+   `../cpu_diagnostics/README.md` for full metric formulas): intra-chapter and cross-chapter
    Shaib POS templates/token, Elias 11-token rate/1k words, per-chapter and cumulative gzip
    compression ratio, n-gram diversity (`sum(distinct_1..4)`), `not ..., but ...` rate/1k,
    TF-IDF cosine to Ch.1 and adjacent chapters, word-bigram Jaccard, adjacent ROUGE-L F1, and
@@ -274,11 +272,11 @@ triggers**; and **0 `leak_marker` collisions** in any strict chapter prompt.
 
 ### 5. Rolling Harness Usage
 
-Ensure pinned ConStory-Bench assets are present first (`uv run python -m evals.longform_structural.assets --ensure`), or pass `--skip-constory` to run without ConStory-Checker.
+Ensure pinned ConStory-Bench assets are present first (`uv run python -m writing_assistant.evals.longform_structural.assets --ensure`), or pass `--skip-constory` to run without ConStory-Checker.
 
 ```bash
 # 1. Offline CPU 15k-word (5-chapter) smoke run with --mock
-uv run python -m evals.longform_structural.rolling_chapters \
+uv run python -m writing_assistant.evals.longform_structural.rolling_chapters \
   --bible-ids rc_01_cedar_estate \
   --num-chapters 5 \
   --pov-scoping strict \
@@ -288,7 +286,7 @@ uv run python -m evals.longform_structural.rolling_chapters \
 
 # 2. Live multi-chapter run against OpenAI-compatible writer + annotator servers
 #    (rerun with --pov-scoping full and a second --out-dir to measure Curse-of-Knowledge contrast)
-uv run python -m evals.longform_structural.rolling_chapters \
+uv run python -m writing_assistant.evals.longform_structural.rolling_chapters \
   --num-chapters 5 \
   --pov-scoping strict \
   --writer-url http://127.0.0.1:8000/v1 \

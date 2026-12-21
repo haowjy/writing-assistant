@@ -40,7 +40,7 @@ from sklearn.cluster import AgglomerativeClustering
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from evals.cpu_diagnostics.io import LoadedCorpus, StoryRecord, pair_corpora
+from writing_assistant.evals.cpu_diagnostics.io import LoadedCorpus, StoryRecord, pair_corpora
 
 # ---------------------------------------------------------------------------
 # Constants & primary-source reference baselines
@@ -87,7 +87,7 @@ _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S", re.MULTILINE)
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _tokenize_words(text: str) -> list[str]:
+def tokenize_words(text: str) -> list[str]:
     return [m.group(0).lower() for m in _WORD_RE.finditer(text)]
 
 
@@ -98,6 +98,33 @@ def _get_pos_tagger() -> spacy.Language:
         "en_core_web_sm",
         disable=["parser", "ner", "lemmatizer", "attribute_ruler"],
     )
+
+
+def tag_pos_documents(texts: list[str]) -> tuple[list[list[str]], list[list[str]]]:
+    """Tag documents once with CPU spaCy PTB tagger, skipping pure whitespace tokens."""
+    nlp = _get_pos_tagger()
+    doc_pos_seqs: list[list[str]] = []
+    doc_tok_texts: list[list[str]] = []
+    for doc in nlp.pipe(texts, batch_size=32):
+        doc_pos_seqs.append([tok.tag_ for tok in doc if not tok.is_space])
+        doc_tok_texts.append([tok.text for tok in doc if not tok.is_space])
+    return doc_pos_seqs, doc_tok_texts
+
+
+def encode_token_sequences(word_docs: list[list[str]]) -> list[list[int]]:
+    """Map tokenized documents onto shared integer token IDs for fast LCS / ROUGE-L."""
+    vocab: dict[str, int] = {}
+    int_docs: list[list[int]] = []
+    for words in word_docs:
+        encoded: list[int] = []
+        for w in words:
+            vid = vocab.get(w)
+            if vid is None:
+                vid = len(vocab)
+                vocab[w] = vid
+            encoded.append(vid)
+        int_docs.append(encoded)
+    return int_docs
 
 
 def _lcs_length_fast(seq_a: list[int], seq_b: list[int]) -> int:
@@ -126,7 +153,7 @@ def _lcs_length_fast(seq_a: list[int], seq_b: list[int]) -> int:
     return len(tails)
 
 
-def _rougel_f1(tokens_a: list[int], tokens_b: list[int]) -> float:
+def rougel_f1(tokens_a: list[int], tokens_b: list[int]) -> float:
     """ROUGE-L F1 score between two integer-encoded token sequences."""
     if not tokens_a or not tokens_b:
         return 0.0
@@ -163,6 +190,7 @@ def compute_shaib_metrics(
     min_template_count: int = 2,
     top_n_templates: int = 100,
     max_rougel_pairs: int = 2000,
+    pretagged: tuple[list[list[str]], list[list[str]]] | None = None,
 ) -> dict[str, Any]:
     """Compute Shaib et al. (2024) POS syntactic template reuse & homogenization.
 
@@ -176,15 +204,10 @@ def compute_shaib_metrics(
         return {"n_docs": 0, "error": "empty_corpus"}
 
     # --- POS tagging & syntactic template extraction ---
-    nlp = _get_pos_tagger()
-    doc_pos_seqs: list[list[str]] = []
-    doc_tok_texts: list[list[str]] = []
-    for doc in nlp.pipe(texts, batch_size=32):
-        # Skip pure whitespace tokens so newline formatting doesn't pollute POS n-grams.
-        tags = [tok.tag_ for tok in doc if not tok.is_space]
-        toks = [tok.text for tok in doc if not tok.is_space]
-        doc_pos_seqs.append(tags)
-        doc_tok_texts.append(toks)
+    if pretagged is not None:
+        doc_pos_seqs, doc_tok_texts = pretagged
+    else:
+        doc_pos_seqs, doc_tok_texts = tag_pos_documents(texts)
 
     pattern_total_counts: Counter[tuple[str, ...]] = Counter()
     pattern_doc_counts: Counter[tuple[str, ...]] = Counter()
@@ -276,7 +299,7 @@ def compute_shaib_metrics(
             per_doc_cr.append(1.0)
 
     # --- N-gram diversity (distinct-1..4 & Shaib sum) ---
-    word_docs = [_tokenize_words(t) for t in texts]
+    word_docs = [tokenize_words(t) for t in texts]
     distinct_n: dict[str, float] = {}
     for n in (1, 2, 3, 4):
         all_ngrams: list[tuple[str, ...]] = []
@@ -291,17 +314,7 @@ def compute_shaib_metrics(
     ngram_diversity_score = sum(distinct_n.values())
 
     # --- Pairwise ROUGE-L homogenization ---
-    vocab: dict[str, int] = {}
-    int_docs: list[list[int]] = []
-    for words in word_docs:
-        encoded = []
-        for w in words:
-            vid = vocab.get(w)
-            if vid is None:
-                vid = len(vocab)
-                vocab[w] = vid
-            encoded.append(vid)
-        int_docs.append(encoded)
+    int_docs = encode_token_sequences(word_docs)
 
     all_pairs = [(i, j) for i in range(n_docs) for j in range(i + 1, n_docs)]
     if len(all_pairs) > max_rougel_pairs:
@@ -318,7 +331,7 @@ def compute_shaib_metrics(
     across_prompt_rougel: list[float] = []
 
     for i, j in eval_pairs:
-        score = _rougel_f1(int_docs[i], int_docs[j])
+        score = rougel_f1(int_docs[i], int_docs[j])
         rougel_scores.append(score)
         if prompt_ids is not None:
             if prompt_ids[i] == prompt_ids[j]:
@@ -388,7 +401,7 @@ def compute_elias_collapse(texts: list[str]) -> dict[str, Any]:
     token_story_counts: Counter[str] = Counter()
 
     for text in texts:
-        words = _tokenize_words(text)
+        words = tokenize_words(text)
         total_words += len(words)
         hit_any = False
         for tok, regex in _ELIAS_REGEXES.items():
@@ -442,10 +455,34 @@ def compute_elias_collapse(texts: list[str]) -> dict[str, Any]:
 # 3. Single-Cluster Rate (SCR), cosine spread, and Vendi
 # ---------------------------------------------------------------------------
 
-def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+def l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     norms = np.where(norms > 1e-12, norms, 1.0)
     return (mat / norms).astype(np.float32)
+
+
+def tfidf_cosine_matrix(texts: list[str], *, max_features: int = 25_000) -> np.ndarray:
+    """Pairwise cosine similarity matrix over sublinear TF-IDF (1,2)-grams."""
+    n = len(texts)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if n == 1:
+        return np.ones((1, 1), dtype=np.float64)
+    vec = TfidfVectorizer(
+        lowercase=True,
+        ngram_range=(1, 2),
+        min_df=1,
+        max_features=max_features,
+        sublinear_tf=True,
+    )
+    try:
+        mat = vec.fit_transform(texts)
+    except ValueError:
+        return np.eye(n, dtype=np.float64)
+    sim = (mat @ mat.T).toarray().astype(np.float64)
+    sim = np.clip(sim, -1.0, 1.0)
+    np.fill_diagonal(sim, 1.0)
+    return sim
 
 
 def _compute_tfidf_svd_embeddings(texts: list[str], n_components: int = 128) -> np.ndarray:
@@ -470,7 +507,7 @@ def _compute_tfidf_svd_embeddings(texts: list[str], n_components: int = 128) -> 
         dense = svd.fit_transform(tfidf)
     else:
         dense = tfidf.toarray()
-    return _l2_normalize_rows(np.asarray(dense, dtype=np.float32))
+    return l2_normalize_rows(np.asarray(dense, dtype=np.float32))
 
 
 def _agglomerative_n_clusters(sim_matrix: np.ndarray, tau: float) -> tuple[int, float]:
@@ -512,11 +549,11 @@ def _vendi_score_from_cosine(sim_matrix: np.ndarray) -> float:
     return float(math.exp(entropy))
 
 
-def _jaccard_bigram_sim_matrix(texts: list[str]) -> np.ndarray:
+def jaccard_bigram_sim_matrix(texts: list[str]) -> np.ndarray:
     """Word-bigram Jaccard similarity matrix (Alignment Tax primary SCR baseline)."""
     bigram_sets: list[set[tuple[str, str]]] = []
     for t in texts:
-        words = _tokenize_words(t)
+        words = tokenize_words(t)
         if len(words) >= 2:
             bigram_sets.append(set(zip(words[:-1], words[1:])))
         else:
@@ -564,7 +601,7 @@ def compute_scr_and_spread(
             raise ValueError(
                 f"Embeddings count ({embeddings.shape[0]}) != texts count ({n})"
             )
-        emb = _l2_normalize_rows(np.asarray(embeddings, dtype=np.float32))
+        emb = l2_normalize_rows(np.asarray(embeddings, dtype=np.float32))
         embedding_source = "precomputed"
     else:
         emb = _compute_tfidf_svd_embeddings(texts)
@@ -622,7 +659,7 @@ def compute_scr_and_spread(
             groups[pid].append(idx)
     multi_groups = {pid: idxs for pid, idxs in groups.items() if len(idxs) >= 2}
 
-    jaccard_sim = _jaccard_bigram_sim_matrix(texts)
+    jaccard_sim = jaccard_bigram_sim_matrix(texts)
     corpus_jaccard_n_clusters, corpus_jaccard_largest = _agglomerative_n_clusters(
         jaccard_sim, jaccard_tau
     )
@@ -712,7 +749,7 @@ def compute_surface_craft(records: list[StoryRecord]) -> dict[str, Any]:
     md_headings_stories = 0
 
     for rec in records:
-        wc = len(_tokenize_words(rec.text))
+        wc = len(tokenize_words(rec.text))
         text_word_counts.append(float(wc))
         if rec.reported_prose_words is not None:
             reported_word_counts.append(float(rec.reported_prose_words))
@@ -852,8 +889,8 @@ def compare_corpora(
     right_rep_wcs: list[float] = []
 
     for lrec, rrec in pairs:
-        lwc = float(len(_tokenize_words(lrec.text)))
-        rwc = float(len(_tokenize_words(rrec.text)))
+        lwc = float(len(tokenize_words(lrec.text)))
+        rwc = float(len(tokenize_words(rrec.text)))
         left_text_wcs.append(lwc)
         right_text_wcs.append(rwc)
         text_deltas.append(rwc - lwc)

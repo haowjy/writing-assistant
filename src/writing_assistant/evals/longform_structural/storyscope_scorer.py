@@ -25,9 +25,15 @@ from typing import Any
 import numpy as np
 import xgboost as xgb
 
-from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT, resolve_storyscope_assets
-from evals.longform_structural.checkpoints import atomic_write_json, checkpoint_path
-from evals.longform_structural.llm_client import AnnotatorClient
+from writing_assistant.evals.longform_structural.assets import (
+    DEFAULT_ASSETS_ROOT,
+    resolve_storyscope_assets,
+)
+from writing_assistant.evals.longform_structural.checkpoints import (
+    atomic_write_json,
+    checkpoint_path,
+)
+from writing_assistant.evals.longform_structural.llm_client import AnnotatorClient
 
 CORE30_MANIFEST_PATH = Path(__file__).resolve().parent / "storyscope_core30.json"
 
@@ -276,7 +282,6 @@ def encode_feature_rows(
     taxonomy: StoryScopeTaxonomy,
     *,
     feature_set: str = "narrative",
-    mode: str = "multi_hot",
 ) -> tuple[np.ndarray, list[str]]:
     """Encode feature dicts into the exact float32 matrix expected by StoryScope XGBoost.
 
@@ -300,7 +305,7 @@ def encode_feature_rows(
             for row in rows
         ]
 
-        if spec.type == "multi_select" and mode in ("multi_hot", "multi_hot_count"):
+        if spec.type == "multi_select":
             for val in allowed:
                 col = np.empty(n_rows, dtype=np.float32)
                 for idx, vset in enumerate(parsed):
@@ -312,17 +317,6 @@ def encode_feature_rows(
                         col[idx] = 1.0 if val in vset else 0.0
                 col_arrays.append(col)
                 col_names.append(f"{fid}__{val}")
-            if mode == "multi_hot_count":
-                col = np.empty(n_rows, dtype=np.float32)
-                for idx, vset in enumerate(parsed):
-                    if vset is None:
-                        col[idx] = np.nan
-                    elif vset == "n/a":
-                        col[idx] = 0.0
-                    else:
-                        col[idx] = float(len(vset))
-                col_arrays.append(col)
-                col_names.append(f"{fid}__count")
         else:
             val_index = {v: float(i) for i, v in enumerate(allowed)}
             col = np.empty(n_rows, dtype=np.float32)
@@ -370,7 +364,6 @@ class FrozenStoryScopeXGBoost:
             rows,
             self.taxonomy,
             feature_set=self.feature_set,
-            mode="multi_hot",
         )
         if self.expected_feature_names and col_names != self.expected_feature_names:
             raise ValueError(
@@ -534,9 +527,9 @@ class StoryScopeScorer:
         mode: str = "narrative_265",
         download_assets: bool = False,
     ) -> None:
-        if mode not in ("narrative_265", "full_304", "core30_only"):
+        if mode not in ("narrative_265", "core30_only"):
             raise ValueError(
-                f"Unknown StoryScope mode {mode!r}; use narrative_265, full_304, or core30_only"
+                f"Unknown StoryScope mode {mode!r}; use narrative_265 or core30_only"
             )
         self.client = client
         self.mode = mode
@@ -550,7 +543,7 @@ class StoryScopeScorer:
                 self.taxonomy,
                 feature_set="narrative",
             )
-            if mode in ("narrative_265", "full_304")
+            if mode == "narrative_265"
             else None
         )
 
@@ -559,8 +552,6 @@ class StoryScopeScorer:
             return self.taxonomy.get_dimensions(
                 feature_set="narrative", only_feature_ids=self.core30_ids
             )
-        if self.mode == "full_304":
-            return self.taxonomy.get_dimensions(feature_set="full")
         return self.taxonomy.get_dimensions(feature_set="narrative")
 
     def score_story(
@@ -600,13 +591,6 @@ class StoryScopeScorer:
             raw_dim = self.client.complete_json(
                 messages,
                 task_tag=f"storyscope:{story_id}:{dim.key}",
-                expected_schema={
-                    "kind": "storyscope_dimension",
-                    "dimension": dim.key,
-                    "features": [
-                        {"id": f.id, "type": f.type, "values": f.values} for f in dim.features
-                    ],
-                },
             )
             requested = {f.id: raw_dim.get(f.id) for f in dim.features}
             norm_dim = normalize_extracted_features(requested, self.taxonomy)

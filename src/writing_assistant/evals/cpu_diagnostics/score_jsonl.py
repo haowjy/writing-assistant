@@ -2,13 +2,13 @@
 
 Examples:
     # Paired pilot JSONLs (uses `prose`, pairs on prompt_id + sample_idx)
-    python -m evals.cpu_diagnostics.score_jsonl \
+    python -m writing_assistant.evals.cpu_diagnostics.score_jsonl \
         --left before_generations.jsonl --left-label before \
         --right after_generations.jsonl --right-label after \
         --out-dir /path/to/out
 
     # Paired dev41 JSONLs (uses `prose_text` or `prose_excerpt`, pairs on task_id)
-    python -m evals.cpu_diagnostics.score_jsonl \
+    python -m writing_assistant.evals.cpu_diagnostics.score_jsonl \
         --left glm53-flash-base-narrative.jsonl --left-label glm53-flash \
         --right base-v3-narrative.jsonl --right-label inkling-2-small \
         --out-dir /path/to/out
@@ -17,13 +17,16 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Sequence
 
-from evals.cpu_diagnostics.io import load_embeddings, load_jsonl_corpus
-from evals.cpu_diagnostics.metrics import compare_corpora
-from evals.cpu_diagnostics.report import render_comparison_markdown
+from writing_assistant.evals.cpu_diagnostics.io import (
+    atomic_write_json,
+    load_embeddings,
+    load_jsonl_corpus,
+)
+from writing_assistant.evals.cpu_diagnostics.metrics import compare_corpora
+from writing_assistant.evals.cpu_diagnostics.report import render_comparison_markdown
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--text-field",
         default=None,
         help="Override text field (default: auto-detect prose / prose_text / prose_excerpt)",
+    )
+    parser.add_argument(
+        "--skip-empty",
+        action="store_true",
+        help="Skip rows with missing or empty prose text instead of aborting (useful for dev41 read-only advice rows)",
     )
     parser.add_argument(
         "--left-embeddings",
@@ -97,10 +105,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     left_corpus = load_jsonl_corpus(
-        args.left, label=args.left_label, text_field=args.text_field
+        args.left, label=args.left_label, text_field=args.text_field, skip_empty=args.skip_empty
     )
     right_corpus = load_jsonl_corpus(
-        args.right, label=args.right_label, text_field=args.text_field
+        args.right, label=args.right_label, text_field=args.text_field, skip_empty=args.skip_empty
     )
 
     left_emb = (
@@ -136,7 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = out_dir / args.report_name
-    json_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_json(json_path, result)
 
     readme_path = out_dir / "README.md"
     readme_path.write_text(

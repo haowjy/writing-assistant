@@ -6,7 +6,7 @@ Downloads and verifies exact pinned commits under a local cache directory
 - `Picrew/ConStory-Bench` @ `3f4195adda94d977ad9bd56f58ec51eaf1a1cd93` (MIT)
 
 Usage:
-    python -m evals.longform_structural.assets --ensure
+    python -m writing_assistant.evals.longform_structural.assets --ensure
 """
 
 from __future__ import annotations
@@ -44,7 +44,9 @@ class ConStoryAssets:
 def _ensure_git_checkout(repo_url: str, dest: Path, commit: str, *, download: bool = True) -> None:
     if not (dest / ".git").exists():
         if not download:
-            raise FileNotFoundError(f"Missing {dest}; run python -m evals.longform_structural.assets --ensure")
+            raise FileNotFoundError(
+                f"Missing {dest}; run python -m writing_assistant.evals.longform_structural.assets --ensure"
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "--no-checkout", repo_url, str(dest)], check=True)
         subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", commit], check=True)
@@ -75,7 +77,7 @@ def resolve_storyscope_assets(
         if not req.exists():
             raise FileNotFoundError(
                 f"Missing StoryScope asset {req}. Run "
-                "`python -m evals.longform_structural.assets --ensure` first."
+                "`python -m writing_assistant.evals.longform_structural.assets --ensure` first."
             )
     return assets
 
@@ -96,7 +98,7 @@ def resolve_constory_assets(
     if not assets.prompts_dir.exists():
         raise FileNotFoundError(
             f"Missing ConStory-Bench prompts at {assets.prompts_dir}. Run "
-            "`python -m evals.longform_structural.assets --ensure` first."
+            "`python -m writing_assistant.evals.longform_structural.assets --ensure` first."
         )
     return assets
 

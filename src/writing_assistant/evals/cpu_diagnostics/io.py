@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,15 @@ class LoadedCorpus:
     text_field: str
     is_excerpt: bool
     records: list[StoryRecord]
+    skipped_empty_count: int = 0
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write a JSON object via sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _detect_schema_and_text_field(rows: list[dict[str, Any]], override: str | None) -> tuple[str, str, bool]:
@@ -69,9 +79,14 @@ def _detect_schema_and_text_field(rows: list[dict[str, Any]], override: str | No
 
 
 def _extract_pair_and_prompt_id(
-    row: dict[str, Any], schema: str, idx: int
+    row: dict[str, Any], schema: str, idx: int, *, id_field: str | None = None
 ) -> tuple[str, str]:
     """Return (pair_key, prompt_id) for pairing and within-prompt grouping."""
+    if id_field is not None:
+        raw_id = row.get(id_field)
+        sid = str(raw_id if raw_id is not None else f"row:{idx}")
+        return sid, sid
+
     if schema == "dev41":
         tid = row.get("task_id") or row.get("situation_id") or f"row:{idx}"
         return str(tid), str(tid)
@@ -86,7 +101,14 @@ def _extract_pair_and_prompt_id(
         gkey = row.get("generation_key") or f"row:{idx}"
         return str(gkey), str(pid if pid is not None else gkey)
 
-    pid = row.get("prompt_id") or row.get("task_id") or row.get("id") or f"row:{idx}"
+    pid = (
+        row.get("story_id")
+        or row.get("prompt_id")
+        or row.get("task_id")
+        or row.get("id")
+        or row.get("generation_key")
+        or f"row:{idx}"
+    )
     sidx = row.get("sample_idx")
     if sidx is not None:
         return f"{pid}::sample={sidx}", str(pid)
@@ -97,6 +119,9 @@ def load_jsonl_corpus(
     path: str | Path,
     label: str | None = None,
     text_field: str | None = None,
+    *,
+    id_field: str | None = None,
+    skip_empty: bool = False,
 ) -> LoadedCorpus:
     """Load a dev41, pilot, or generic JSONL into a LoadedCorpus."""
     p = Path(path)
@@ -118,16 +143,20 @@ def load_jsonl_corpus(
 
     records: list[StoryRecord] = []
     seen_pair_keys: dict[str, int] = {}
+    skipped_empty = 0
     for idx, row in enumerate(rows):
         raw_text = row.get(chosen_field)
         if raw_text is None and chosen_field == "prose_text":
             raw_text = row.get("prose_excerpt")
             is_excerpt = True
         if not isinstance(raw_text, str) or not raw_text.strip():
+            if skip_empty:
+                skipped_empty += 1
+                continue
             raise ValueError(f"Missing or empty {chosen_field} at {p} record {idx + 1}")
         text = raw_text
 
-        pair_key, prompt_id = _extract_pair_and_prompt_id(row, schema, idx)
+        pair_key, prompt_id = _extract_pair_and_prompt_id(row, schema, idx, id_field=id_field)
         if pair_key in seen_pair_keys:
             seen_pair_keys[pair_key] += 1
             pair_key = f"{pair_key}#{seen_pair_keys[pair_key]}"
@@ -162,6 +191,7 @@ def load_jsonl_corpus(
         text_field=chosen_field,
         is_excerpt=is_excerpt,
         records=records,
+        skipped_empty_count=skipped_empty,
     )
 
 

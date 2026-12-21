@@ -1,4 +1,4 @@
-# CPU Anti-Slop & Corpus Homogenization Diagnostics (`evals/cpu_diagnostics`)
+# CPU Anti-Slop & Corpus Homogenization Diagnostics (`writing_assistant.evals.cpu_diagnostics`)
 
 Fast, 100% CPU-only **held-out evaluation diagnostics** for paired fiction JSONLs.
 "Held-out" means these metrics are reported strictly for offline evaluation — **never wire
@@ -48,13 +48,13 @@ This installs pure-CPU dependencies (`scikit-learn`, `spacy` + `en_core_web_sm`,
 
 ```bash
 # Paired pilot or dev41 JSONLs (TF-IDF/SVD CPU fallback)
-uv run python -m evals.cpu_diagnostics.score_jsonl \
+uv run python -m writing_assistant.evals.cpu_diagnostics.score_jsonl \
   --left path/to/baseline.jsonl --left-label baseline \
   --right path/to/candidate.jsonl --right-label candidate \
   --out-dir path/to/output-dir
 
 # Optional: pass precomputed Jina embeddings (.npy or .npz) aligned to JSONL rows
-uv run python -m evals.cpu_diagnostics.score_jsonl \
+uv run python -m writing_assistant.evals.cpu_diagnostics.score_jsonl \
   --left path/to/baseline.jsonl --left-embeddings path/to/baseline_jina.npy \
   --right path/to/candidate.jsonl --right-embeddings path/to/candidate_jina.npy \
   --out-dir path/to/output-dir

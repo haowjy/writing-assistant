@@ -1,4 +1,4 @@
-"""Tests for Part A CPU anti-slop & homogenization diagnostics (evals/cpu_diagnostics)."""
+"""Tests for Part A CPU anti-slop & homogenization diagnostics."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from evals.cpu_diagnostics.io import load_embeddings, load_jsonl_corpus
-from evals.cpu_diagnostics.metrics import (
+from writing_assistant.evals.cpu_diagnostics.io import load_embeddings, load_jsonl_corpus
+from writing_assistant.evals.cpu_diagnostics.metrics import (
     ELIAS_CORE_TOKENS,
     compare_corpora,
     compute_elias_collapse,
@@ -17,7 +17,7 @@ from evals.cpu_diagnostics.metrics import (
     compute_shaib_metrics,
     compute_surface_craft,
 )
-from evals.cpu_diagnostics.score_jsonl import main as cli_main
+from writing_assistant.evals.cpu_diagnostics.score_jsonl import main as cli_main
 
 
 def test_shaib_metrics_detect_syntactic_and_lexical_collapse() -> None:
@@ -249,3 +249,31 @@ def test_custom_prompt_scr_threshold_and_negative_cosines():
     )
     assert result["prompt_scr_at_default"] == 0
     assert result["vendi_score"] == pytest.approx(1)
+
+
+def test_skip_empty_flag_skips_blank_advice_rows(tmp_path: Path) -> None:
+    left = tmp_path / "left.jsonl"
+    right = tmp_path / "right.jsonl"
+    rows_l = [
+        {"task_id": "dev4-001/scene", "prose_text": "Rain tapped on the tin roof all afternoon."},
+        {"task_id": "dev4-002/proposed-2", "prose_text": ""},
+    ]
+    rows_r = [
+        {"task_id": "dev4-001/scene", "prose_text": "Cold rain drummed against the shutters."},
+        {"task_id": "dev4-002/proposed-2", "prose_text": "   "},
+    ]
+    left.write_text("\n".join(map(json.dumps, rows_l)) + "\n", encoding="utf-8")
+    right.write_text("\n".join(map(json.dumps, rows_r)) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Missing or empty"):
+        load_jsonl_corpus(left)
+
+    loaded = load_jsonl_corpus(left, skip_empty=True)
+    assert len(loaded.records) == 1
+    assert loaded.skipped_empty_count == 1
+
+    out_dir = tmp_path / "out_skip"
+    rc = cli_main(["--left", str(left), "--right", str(right), "--skip-empty", "--out-dir", str(out_dir)])
+    assert rc == 0
+    rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert rep["pairing"]["n_paired"] == 1

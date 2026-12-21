@@ -12,28 +12,50 @@ Primary references:
   (arXiv:2609.33936v2); Friedman & Dieng, 2022, Vendi Score (arXiv:2210.02410v2).
 """
 
-from evals.cpu_diagnostics.io import LoadedCorpus, StoryRecord, load_embeddings, load_jsonl_corpus, pair_corpora
-from evals.cpu_diagnostics.metrics import (
+from writing_assistant.evals.cpu_diagnostics.io import (
+    LoadedCorpus,
+    StoryRecord,
+    atomic_write_json,
+    load_embeddings,
+    load_jsonl_corpus,
+    pair_corpora,
+)
+from writing_assistant.evals.cpu_diagnostics.metrics import (
     ELIAS_CORE_TOKENS,
     compare_corpora,
     compute_elias_collapse,
     compute_scr_and_spread,
     compute_shaib_metrics,
     compute_surface_craft,
+    encode_token_sequences,
+    jaccard_bigram_sim_matrix,
+    l2_normalize_rows,
+    rougel_f1,
     score_corpus,
+    tag_pos_documents,
+    tfidf_cosine_matrix,
+    tokenize_words,
 )
 
 __all__ = [
     "ELIAS_CORE_TOKENS",
     "LoadedCorpus",
     "StoryRecord",
+    "atomic_write_json",
     "compare_corpora",
     "compute_elias_collapse",
     "compute_scr_and_spread",
     "compute_shaib_metrics",
     "compute_surface_craft",
+    "encode_token_sequences",
+    "jaccard_bigram_sim_matrix",
+    "l2_normalize_rows",
     "load_embeddings",
     "load_jsonl_corpus",
     "pair_corpora",
+    "rougel_f1",
     "score_corpus",
+    "tag_pos_documents",
+    "tfidf_cosine_matrix",
+    "tokenize_words",
 ]

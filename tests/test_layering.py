@@ -18,6 +18,7 @@ ALLOWED = {
     "makers": {"episode", "llm", "search", "suites", "harness", "run"},
     "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "makers"},
     "label_ui": set(),
+    "evals": set(),
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads
 # runs through the run loader and `report`'s aggregation (one reading of a run, not two),
@@ -48,7 +49,7 @@ def _imports(path: Path) -> list[tuple[str, ...]]:
 # scoring code, so nothing it reaches can score or read a score row. `run/__init__` holds
 # `Runner`; the other two are covered from the day they exist.
 PLAYS = ("run/__init__", "run/control", "makers/")
-JUDGING = (("judges",), ("run", "scoring"))
+JUDGING = (("judges",), ("run", "scoring"), ("evals",))
 
 
 def test_what_plays_or_grows_a_world_imports_no_judging():

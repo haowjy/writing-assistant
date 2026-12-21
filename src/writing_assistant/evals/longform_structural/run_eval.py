@@ -6,12 +6,12 @@ story JSONL using any OpenAI-compatible annotator endpoint or `--mock` for CPU t
 
 Examples:
     # Offline CPU mock end-to-end verification
-    python -m evals.longform_structural.run_eval \
+    python -m writing_assistant.evals.longform_structural.run_eval \
         --input stories.jsonl --mock \
         --checkpoint-dir /tmp/lf-ckpt --out-dir /tmp/lf-out
 
     # Live run against a local OpenAI-compatible vLLM / Fireworks annotator
-    python -m evals.longform_structural.run_eval \
+    python -m writing_assistant.evals.longform_structural.run_eval \
         --input generated_3k_5k.jsonl \
         --annotator-url http://127.0.0.1:8000/v1 \
         --annotator-model Qwen/Qwen3-32B \
@@ -22,21 +22,21 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT
-from evals.longform_structural.constory_checker import CONSTORY_TAXONOMY, ConStoryChecker
-from evals.longform_structural.llm_client import (
+from writing_assistant.evals.cpu_diagnostics.io import atomic_write_json, load_jsonl_corpus
+from writing_assistant.evals.longform_structural.assets import DEFAULT_ASSETS_ROOT
+from writing_assistant.evals.longform_structural.constory_checker import (
+    CONSTORY_TAXONOMY,
+    ConStoryChecker,
+)
+from writing_assistant.evals.longform_structural.llm_client import (
     AnnotatorClient,
-    MockAnnotatorClient,
     OpenAICompatClient,
 )
-from evals.longform_structural.storyscope_scorer import StoryScopeScorer
-
-_STORY_TEXT_CANDIDATES = ("story", "generated_story", "prose", "prose_text", "text", "content")
-_STORY_ID_CANDIDATES = ("story_id", "prompt_id", "task_id", "id", "generation_key")
+from writing_assistant.evals.longform_structural.mocks import MockAnnotatorClient
+from writing_assistant.evals.longform_structural.storyscope_scorer import StoryScopeScorer
 
 
 def load_story_jsonl(
@@ -45,45 +45,9 @@ def load_story_jsonl(
     text_field: str | None = None,
     id_field: str | None = None,
 ) -> list[dict[str, str]]:
-    """Load `[{"story_id": ..., "text": ...}]` from a JSONL file."""
-    p = Path(path)
-    out: list[dict[str, str]] = []
-    seen_ids: dict[str, int] = {}
-    with p.open("r", encoding="utf-8") as f:
-        for idx, line in enumerate(f, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            row = json.loads(stripped)
-            if text_field is not None:
-                raw_text = row.get(text_field)
-            else:
-                raw_text = None
-                for cand in _STORY_TEXT_CANDIDATES:
-                    if row.get(cand):
-                        raw_text = row[cand]
-                        break
-            if not isinstance(raw_text, str) or not raw_text.strip():
-                raise ValueError(
-                    f"No story text found in {p}:{idx}; checked {text_field or _STORY_TEXT_CANDIDATES}"
-                )
-
-            if id_field is not None:
-                raw_id = row.get(id_field)
-            else:
-                raw_id = None
-                for cand in _STORY_ID_CANDIDATES:
-                    if row.get(cand) is not None:
-                        raw_id = row[cand]
-                        break
-            sid = str(raw_id if raw_id is not None else f"story_{idx:04d}")
-            if sid in seen_ids:
-                seen_ids[sid] += 1
-                sid = f"{sid}__dup{seen_ids[sid]}"
-            else:
-                seen_ids[sid] = 0
-            out.append({"story_id": sid, "text": raw_text})
-    return out
+    """Load `[{"story_id": ..., "text": ...}]` from a JSONL via the shared corpus loader."""
+    corpus = load_jsonl_corpus(path, text_field=text_field, id_field=id_field)
+    return [{"story_id": rec.pair_key, "text": rec.text} for rec in corpus.records]
 
 
 def render_longform_markdown(
@@ -251,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--storyscope-mode",
-        choices=("narrative_265", "full_304", "core30_only"),
+        choices=("narrative_265", "core30_only"),
         default="narrative_265",
         help="StoryScope feature extraction scope (default: narrative_265 for binary_narrative.json)",
     )
@@ -308,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["constory"] = cs.score_batch(stories, checkpoint_dir=ckpt_dir)
 
     json_path = out_dir / "report.json"
-    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_json(json_path, report)
 
     readme_path = out_dir / "README.md"
     readme_path.write_text(render_longform_markdown(report), encoding="utf-8")

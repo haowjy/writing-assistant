@@ -18,9 +18,15 @@ from typing import Any
 
 import numpy as np
 
-from evals.longform_structural.assets import DEFAULT_ASSETS_ROOT, resolve_constory_assets
-from evals.longform_structural.checkpoints import atomic_write_json, checkpoint_path
-from evals.longform_structural.llm_client import AnnotatorClient
+from writing_assistant.evals.longform_structural.assets import (
+    DEFAULT_ASSETS_ROOT,
+    resolve_constory_assets,
+)
+from writing_assistant.evals.longform_structural.checkpoints import (
+    atomic_write_json,
+    checkpoint_path,
+)
+from writing_assistant.evals.longform_structural.llm_client import AnnotatorClient
 
 # Exact 5 categories and 19 subtypes from Picrew/ConStory-Bench (`constory/judge.py`)
 CONSTORY_TAXONOMY: dict[str, dict[str, Any]] = {
@@ -111,7 +117,7 @@ def _split_chatml_prompt(template_text: str) -> tuple[str, str]:
     )
 
 
-def _locate_quote(story_text: str, quote: str) -> tuple[bool, float | None]:
+def locate_quote(story_text: str, quote: str) -> tuple[bool, float | None]:
     q = quote.strip()
     idx = story_text.find(q) if q else -1
     if idx >= 0 and story_text.rfind(q) != idx:
@@ -159,7 +165,7 @@ def _normalize_category_payload(
             quote = entry.get("exact_quote") if isinstance(entry, dict) else None
             if not isinstance(quote, str) or not quote.strip():
                 raise ValueError(f"Missing exact_quote in {raw_k}")
-            verified, rel_pos = _locate_quote(story_text, quote)
+            verified, rel_pos = locate_quote(story_text, quote)
             clean_item = {field: _as_clean_str(entry.get(field)) for field in _REQUIRED_SPAN_FIELDS}
             clean_item["quote_verified"] = verified
             clean_item["relative_position"] = rel_pos
@@ -238,12 +244,6 @@ class ConStoryChecker:
             raw_resp = self.client.complete_json(
                 messages,
                 task_tag=f"constory:{story_id}:{cat}",
-                expected_schema={
-                    "kind": "constory_category",
-                    "category": cat,
-                    "sub_criteria": cfg["sub_criteria"],
-                    "story_text": story_text,
-                },
             )
             categories_data[cat] = _normalize_category_payload(
                 raw_resp, cfg["sub_criteria"], story_text
