@@ -1,0 +1,32 @@
+# priming/ — what the code doesn't show
+
+Shared contract (`contract.py`), prompt dedup (`dedup.py`), split manifest (`manifest.py`),
+and source importers (`sources/`). Harness and trainer notes live in
+`priming/harness/.context/CONTEXT.md`; tag-matrix commands live in
+`docs/creative-priming-tags.md`; manifest build commands live in
+`docs/creative-priming-manifest.md`.
+
+## Building a manifest
+
+- Never rebuild a manifest without a parent unless you are intentionally starting a brand-new
+  root split (`--parent none`). `wa-bench cp-manifest build --name <N>` defaults to
+  `--parent latest` (the highest-numbered built `m<N>` manifest under `CP/manifest/`).
+- The active lineage is anchored at `m3` (`dedup-v1`, `fiction-kw-v1`). `m1 -> m2` and
+  `m2 -> m3` were pre-lineage rebuilds that reshuffled held-out splits before any experiment
+  read held-out prompts; from `m5` onward, every build preserves its parent's splits, train
+  subroles, and group ids.
+- `manifest.assign()` treats parent `(split, subrole)` assignments as the primary input before
+  claim priority. When dedup or grouping merges differing parent assignments,
+  `strictest_split_drops_looser` (`test` > `audit-dev` > `loop-dev` > `train/label-holdout` >
+  `train/cal-check` > `train/reward-ref` > `train/cal-fit` > `train/fit`) keeps the strictest assignment and drops
+  differing parent members (and any new member stricter than the inherited split, or any textless
+  row whose source split/subrole disagrees with its parent) as `parent_conflict`. The one way to
+  move a textless source's rows is a `manifest.REASSIGN` entry for the manifest being built,
+  with the reason it is safe (m6 moved PG-19 roles; `docs/creative-priming-manifest.md`). Disappeared
+  parent rows are counted by split in `report.json["lineage"]["missing_parent_rows_by_split"]`.
+- `wa-bench cp-manifest check --name <N>` reads `"parent"` from `<N>/MANIFEST.json` and
+  rebuilds beside `<N>` with that exact parent (not `latest`, which would otherwise resolve to
+  `<N>` itself).
+- `wa-bench cp-manifest build` also rewrites `CP/surface/{loop,audit}/`. For throwaway or
+  diagnostic builds that must not move the live surfaces, call `manifest.build(...)` directly
+  in Python and delete the throwaway directory and `.log` when done.

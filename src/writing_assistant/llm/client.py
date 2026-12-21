@@ -92,10 +92,13 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         seed: int | None = None,
+        params: dict[str, Any] | None = None,
     ) -> CallRecord:
+        """`params`: extra request-body fields for this call (top_p, chat_template_kwargs ...),
+        over the endpoint's own `params`; openai endpoints only."""
         ep = self._guard(endpoint)
         if ep["kind"] == "openai":
-            adapter, options = _openai_compat, {"seed": seed}
+            adapter, options = _openai_compat, {"seed": seed, "params": params or {}}
         elif ep["kind"] == "anthropic":
             adapter, options = _anthropic, {}
         else:
@@ -272,14 +275,14 @@ def _usage(usage: dict[str, Any], names: tuple[tuple[str, str], ...]) -> dict[st
     return out
 
 
-async def _openai_compat(http, ep, headers, messages, temperature, max_tokens, *, seed=None) -> CallRecord:
+async def _openai_compat(http, ep, headers, messages, temperature, max_tokens, *, seed=None, params=None) -> CallRecord:
     body: dict[str, Any] = {
         "model": ep["model"],
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    body |= ep.get("params", {})  # per-endpoint extras, e.g. chat_template_kwargs
+    body |= ep.get("params", {}) | (params or {})  # per-endpoint, then per-call extras
     if seed is not None:
         body["seed"] = seed
     body["stream"] = True
