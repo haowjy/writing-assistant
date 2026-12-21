@@ -30,3 +30,15 @@ and source importers (`sources/`). Harness and trainer notes live in
 - `wa-bench cp-manifest build` also rewrites `CP/surface/{loop,audit}/`. For throwaway or
   diagnostic builds that must not move the live surfaces, call `manifest.build(...)` directly
   in Python and delete the throwaway directory and `.log` when done.
+
+## Judge data
+
+- Accuracy on the human-vs-AI prose pairs is not evidence of craft judgment. Punctuation rhythm alone picks
+  the human side in 91-94% of dialogue calib pairs, in `data-v2` and `data-v3`. Do not train or score on the
+  `data-v3` prose pairs: about 70% of the human side is RoyalRoad.
+- `--recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
+  calls the summarizer endpoint.
+- The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks). Style is
+  reported, never gated: matching or scrubbing pairs until a style probe fails removes real style.
+- `continuity` pairs have their own question. Judges trained on `data-v2` never saw it, so their scores on
+  those pairs are not comparable.
