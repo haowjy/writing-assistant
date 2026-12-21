@@ -40,7 +40,8 @@ from typing import Any
 import numpy as np
 
 from writing_assistant.priming.contract import CP, sha256
-from writing_assistant.priming.judge.prompts import format_pairwise_messages, swap_debiased_score
+from writing_assistant.priming.judge.calibrate import encode_verdict_prompt, resolve_ab_token_ids
+from writing_assistant.priming.judge.prompts import swap_debiased_score
 
 # Track 1 settled baseline constants (matching scripts/priming/draws.py & draws_gloss.py).
 REQUIRED_TEMPLATE = (
@@ -851,14 +852,6 @@ def _load_judge_4bit(
     return model, tok
 
 
-def _verdict_token_ids(tokenizer: Any) -> tuple[int, int]:
-    ids_a = tokenizer.encode("A", add_special_tokens=False)
-    ids_b = tokenizer.encode("B", add_special_tokens=False)
-    if len(ids_a) != 1 or len(ids_b) != 1:
-        raise ValueError(f"Expected single-token A/B ids, got A={ids_a}, B={ids_b}")
-    return ids_a[0], ids_b[0]
-
-
 def _judge_ab_logits(
     model: Any,
     tokenizer: Any,
@@ -873,19 +866,8 @@ def _judge_ab_logits(
     """Single forward pass returning `(logit_A, logit_B)` at the verdict position."""
     import torch
 
-    messages = format_pairwise_messages(text_a, text_b, context=context, kind="prose")
-    prompt_str = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    enc = tokenizer(
-        prompt_str,
-        return_tensors="pt",
-        truncation=True,
-        max_length=max_seq_len,
-    ).to(model.device)
+    ids = encode_verdict_prompt(tokenizer, text_a, text_b, context=context, max_seq_length=max_seq_len)
+    enc = {"input_ids": torch.tensor([ids], device=model.device)}
     with torch.inference_mode():
         base = model.get_base_model() if hasattr(model, "get_base_model") else model
         if hasattr(base, "model") and hasattr(base, "lm_head"):
@@ -1015,7 +997,7 @@ def _phase_bc_score_and_update_judge(
 
     rng = random.Random(cfg.seed + step * 997 + 17)
     model, tok = _load_judge_4bit(cfg, adapter_dir=ema_lora_dir, adapter_name="ema", is_trainable=False)
-    id_a, id_b = _verdict_token_ids(tok)
+    id_a, id_b = resolve_ab_token_ids(tok)
     judge_metrics: dict[str, Any] = {}
 
     try:
@@ -1145,19 +1127,8 @@ def _phase_bc_score_and_update_judge(
             ab_idx = torch.tensor([id_a, id_b], device=model.device)
             accum = max(1, cfg.judge_grad_accum)
             for idx, (ctx, text_a, text_b, label) in enumerate(train_examples):
-                messages = format_pairwise_messages(text_a, text_b, context=ctx, kind="prose")
-                prompt_str = tok.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
-                )
-                enc = tok(
-                    prompt_str,
-                    return_tensors="pt",
-                    truncation=True,
-                    max_length=cfg.judge_max_seq_len,
-                ).to(model.device)
+                ids = encode_verdict_prompt(tok, text_a, text_b, context=ctx, max_seq_length=cfg.judge_max_seq_len)
+                enc = {"input_ids": torch.tensor([ids], device=model.device)}
                 base = model.get_base_model() if hasattr(model, "get_base_model") else model
                 if hasattr(base, "model") and hasattr(base, "lm_head"):
                     hidden = base.model(**enc, use_cache=False).last_hidden_state
@@ -1718,7 +1689,7 @@ def run_before_after_eval(
     rng = random.Random(cfg.seed + 2026)
     pair_scores: list[dict[str, Any]] = []
     model, tok = _load_judge_4bit(cfg, adapter_dir=cfg.judge_init_lora, adapter_name="frozen", is_trainable=False)
-    id_a, id_b = _verdict_token_ids(tok)
+    id_a, id_b = resolve_ab_token_ids(tok)
     try:
         model.eval()
         for br, ar in zip(before_rows, after_rows, strict=True):
