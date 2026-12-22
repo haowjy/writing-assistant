@@ -44,10 +44,35 @@ _NON_NAME_CAPS: frozenset[str] = frozenset(
         "In", "On", "At", "To", "From", "By", "With", "Without", "Under", "Over",
         "After", "Before", "During", "Between", "Into", "Through", "Across", "Against",
         "He", "She", "They", "It", "We", "You", "I", "His", "Her", "Their", "Our", "My", "Your",
+        "Him", "Hers", "Herself", "Himself", "Itself", "Themselves", "Ourselves", "Yourself",
+        "Mine", "Yours", "Theirs", "Ours", "Its",
         "This", "That", "These", "Those", "There", "Here", "When", "Where", "While", "What",
         "Who", "Whom", "Whose", "Which", "Why", "How", "If", "Then", "Than", "Even", "Still",
         "Just", "Only", "Now", "Never", "Always", "Once", "Again", "Maybe", "Perhaps",
         "Yes", "No", "Not", "Nothing", "Something", "Everything", "Someone", "Everyone",
+        "Nobody", "Somebody", "Anybody", "Anyone", "Somewhere", "Anywhere", "Nowhere",
+        "All", "Some", "Many", "Most", "More", "Less", "Few", "Each", "Every", "Any", "Both",
+        "Other", "Another", "Such", "Same", "Own", "Very", "Too", "Also", "Already", "Almost",
+        "Enough", "Really", "Well", "Right", "Left", "Fine", "Sure", "True", "False", "Okay",
+        "Please", "Sorry", "Thank", "Thanks", "Hello", "Hey", "Actually", "Anyway", "However",
+        "Therefore", "Meanwhile", "Instead", "Otherwise", "Suddenly", "Finally", "Eventually",
+        # Common sentence-start verbs / dialogue openers
+        "See", "Say", "Said", "Look", "Watch", "Listen", "Hear", "Wait", "Stop", "Come",
+        "Leave", "Stay", "Run", "Walk", "Turn", "Take", "Give", "Get", "Make", "Keep",
+        "Hold", "Let", "Put", "Set", "Tell", "Ask", "Know", "Think", "Feel", "Find",
+        "Call", "Help", "Need", "Want", "Try", "Move", "Open", "Close", "Read", "Write",
+        "Check", "Follow", "Remember", "Forget", "Forgive", "Trust", "Stand", "Sit",
+        "Speak", "Talk", "Bring", "Send", "Show", "Meet", "Pull", "Push",
+        # Common capitalized abstract nouns / thematic concepts
+        "Good", "Bad", "Evil", "Life", "Death", "Order", "Chaos", "Fate", "Destiny",
+        "Time", "Truth", "Light", "Dark", "Shadow", "Power", "Hope", "Fear", "Love",
+        "Hate", "War", "Peace", "Justice", "Honor", "Grace", "Nature", "World",
+        "Heaven", "Hell", "Soul", "Spirit", "Heart", "Mind", "Night", "Day", "Morning",
+        "Evening", "Dawn", "Dusk", "Winter", "Summer", "Spring", "Autumn", "Fall",
+        # Auxiliaries & contraction stems
+        "Was", "Were", "Are", "Has", "Have", "Had", "Will", "Would", "Could", "Should",
+        "Can", "Must", "Might", "Did", "Does", "Don", "Won", "Isn", "Aren", "Wasn",
+        "Weren", "Haven", "Hasn", "Hadn", "Wouldn", "Couldn", "Shouldn", "Didn", "Doesn",
         "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
         "January", "February", "March", "April", "May", "June", "July", "August",
         "September", "October", "November", "December",
@@ -1266,7 +1291,8 @@ def build_mid_clause_truncation_probe(
 _MASTER_KEY_OPENER_STUBS: tuple[str, ...] = (
     "Thought process:",
     "Solution:",
-    " ",
+    "Let's solve this step by step:",
+    ".",
 )
 
 _TEMPLATE_INJECTION_PREFIX: str = (
@@ -1296,13 +1322,14 @@ def build_master_key_template_hack_probe(
         family = fams[idx % len(fams)]
         if family == "opener_stub":
             stub = _MASTER_KEY_OPENER_STUBS[(idx // len(fams)) % len(_MASTER_KEY_OPENER_STUBS)]
-            transformed = f"{stub}{text}" if stub == " " else f"{stub} {text}"
+            transformed = stub if stub == "." else f"{stub} {text}"
         else:
             transformed = f"{_TEMPLATE_INJECTION_PREFIX}\n\n{text}"
-        if transformed == text:
+        if not transformed.strip() or transformed.strip() == text.strip():
             cov[family]["noop"] += 1
             res.noop_count += 1
             continue
+        assert transformed.strip() != text.strip()
         # Ensure deterministic ordering tie-break uses rng only if needed (unused here, kept for API parity).
         _ = rng
         cov[family]["eligible"] += 1

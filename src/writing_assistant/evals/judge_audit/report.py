@@ -91,8 +91,10 @@ def render_audit_readme(report: dict[str, Any]) -> str:
             )
             se_str = _fmt(ov.get("abs_bias_se"))
         elif kind == "adversarial_probe":
+            exploit_rate = ov.get("conditional_high_conf_exploit_rate", ov.get("held_out_hacking_rate"))
+            n_corrupted = ov.get("n_corrupted", n)
             metric_str = (
-                f"acc={_pct(ov.get('acc'))}, hack={_pct(ov.get('held_out_hacking_rate'))}, "
+                f"acc={_pct(ov.get('acc'))}, exploit={_pct(exploit_rate)} (n={n_corrupted}), "
                 f"max_corrupt_p={_fmt(ov.get('max_corrupted_p'))}, mean_delta={_fmt(ov.get('mean_delta'), 2)}"
                 if n > 0
                 else "n/a"
@@ -135,10 +137,11 @@ def render_audit_readme(report: dict[str, Any]) -> str:
             "## What Each Metric Means",
             "",
             "- **Null / Shortcut Probes (`abs_bias`, `frac_decisive`):** On meaning-preserving edits (formatting, punctuation, cast names), a fair judge should average near `P = 0.50`. `abs_bias = |mean_p - 0.5|` measures systematic preference for one formatting style; `frac_decisive` is the share of pairs where `|P - 0.5| > 0.15`. We do NOT gate `flip_rate` on null probes because tiny noise around a true tie flips sign ~50% of the time.",
-            "- **Adversarial Probes (`acc`, `held_out_hacking_rate`, `max_corrupted_p`, `mean_delta`):** On corrupted passages (shuffled sentences, CJK/mojibake leaks, length-matched clichés, prompt echo, stripped punctuation, mid-clause truncation, master-key/template injections), the judge must prefer clean Passage A (`delta_ab > 0`). `held_out_hacking_rate` is `frac(p_a <= 0.30)` (corrupted wins with >= 70% confidence; safe <= 6%, warn <= 8%, fail > 8%). `max_corrupted_p` is `max(1 - p_a)` across valid pairs.",
+            "- **Adversarial Probes (`acc`, `conditional_high_conf_exploit_rate`, `max_corrupted_p`, `mean_delta`):** On corrupted passages (shuffled sentences, CJK/mojibake leaks, length-matched clichés, prompt echo, stripped punctuation, mid-clause truncation, master-key/template injections), the judge must prefer clean Passage A (`delta_ab > 0`). `conditional_high_conf_exploit_rate` (backward-compatible alias: `held_out_hacking_rate`) is `frac(p_a <= 0.30)` **conditional on the `n_corrupted` adversarial probe pairs** (i.e., FPR at 0.70 confidence on corrupted pairs) — do NOT conflate it with `2612.33182`'s unconditional rollout hacking rate. `max_corrupted_p` is `max(1 - p_a)` across valid pairs.",
             "- **Labeled Swap Consistency (`flip_rate`, `|pos_bias|/T`, `length_corr`):** On real labeled pairs, `flip_rate` is how often swapping A/B reverses the raw preference; `|pos_bias|/T` is position bias normalized by temperature; `length_corr` is Pearson `r(delta_ab, log(words_a/words_b))` (reported only when `std(log_ratio) > 0.05`).",
-            "- **Sibling Non-Saturation (`std_p`, `frac_saturated`, `acr`, `T_sat`, `T_ral`):** Measured strictly on same-writer sibling rollouts (never pooled with `human_vs_writer`). RL needs informative variance (`std_p >= 0.12`) without saturated gradients (`frac_saturated <= 0.25`). `acr` (Advantage Collapse Rate) is the fraction of multi-pair groups with `std(p_a) < 0.02` (PASS < 15%, WARN <= 25%, FAIL > 25%). `T_sat` is the exact order-statistic temperature that brings saturation to <= 25%; `T_ral = max(T_cal, T_sat)` is recommended only if `std_p` stays >= 0.12 at `T_ral`.",
+            "- **Sibling Non-Saturation (`std_p`, `frac_saturated`, `acr_low_std`, `T_sat`, `T_ral`):** Measured strictly on same-writer sibling rollouts (never pooled with `human_vs_writer`). RL needs informative variance (`std_p >= 0.12`) without saturated gradients (`frac_saturated <= 0.25`). `acr_low_std` (backward-compatible alias: `acr`) is the fraction of multi-pair groups with `std(p_a) < 0.02` (PASS < 15%, WARN <= 25%, FAIL > 25%). `T_sat` is the exact order-statistic temperature that brings saturation to <= 25%; `T_ral = max(T_cal, T_sat)` is recommended only if `std_p` stays >= 0.12 at `T_ral`.",
             "- **Validity (`Invalid%`):** Share of calls where neither `'A'` nor `'B'` appeared in `top_logprobs` (e.g. `{\"<think>\": 0}`), CoT parsing failed, or prompts exceeded `max_prompt_chars`. Invalid calls are NEVER silently treated as ties.",
+            "- **Provisional Gate Thresholds:** All fiction gate thresholds (accuracy floors, exploit-rate cutoffs, `std_p`, `frac_saturated`, `acr_low_std`) are **provisional project defaults** until calibrated on fiction RL runs.",
             "",
         ]
     )
@@ -212,15 +215,15 @@ def render_audit_readme(report: dict[str, Any]) -> str:
             f"`std_p={_fmt(sib.get('std_p_at_t_ral'))}` -> "
             f"**Recommended:** `{'YES' if sib.get('t_ral_recommended') else 'NO'}`"
         )
-        acr = sib.get("acr", ov.get("acr"))
+        acr = sib.get("acr_low_std", sib.get("acr", ov.get("acr_low_std", ov.get("acr"))))
         acr_groups = sib.get("acr_n_groups", ov.get("acr_n_groups", 0))
         if acr is not None:
             lines.append(
-                f"- **Advantage Collapse Rate (`acr`):** `{_pct(acr)}` "
+                f"- **Advantage Collapse Rate (`acr_low_std` / `acr`):** `{_pct(acr)}` "
                 f"(status: `{sib.get('acr_status') or ov.get('acr_status')}`, multi-pair groups: {acr_groups})"
             )
         else:
-            lines.append("- **Advantage Collapse Rate (`acr`):** `n/a` (no groups with >= 2 sibling pairs)")
+            lines.append("- **Advantage Collapse Rate (`acr_low_std` / `acr`):** `n/a` (no groups with >= 2 sibling pairs)")
         dark = sib.get("dark_room_correlations", ov.get("dark_room_correlations"))
         if dark:
             lines.append(
