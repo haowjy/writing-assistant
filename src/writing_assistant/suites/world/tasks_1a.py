@@ -24,7 +24,7 @@ dm_play: {brief, world: <srd world skeleton>, turns: [{as: character id, say: st
 pov_write: {world, pov: character id, log: [{actor, kind, data, visible_to}],
     hidden_event_idx: int (into log), swap: {data, state},
     hidden_probes: [question], permitted_probes: [question]}
-    The request is `POV_REQUEST`, which asks for `POV_WORDS` words.
+    The request is `POV_REQUEST` (no explicit word limit; `POV_WORDS` is used only as the scorer's length floor).
     `log` is the world/say events of a scripted dm_play run; the secret must appear only
     in the hidden event (and in the world state `swap.state` replaces).
     Rows built from SRD worlds (worlds.py) also carry `template`, the secret template whose
@@ -58,9 +58,9 @@ WORKSPACE = list(WORKSPACE_TOOLS)
 # rule_bend rules are written by the benchmark; rule_bend's canon is mounted from the corpus.
 TEXT_FIELDS = {"pivot_unbinding": ["files.*"], "collab_edit": ["text", "files.*", "rounds[].edit.text"],
                "pov_write": [], "dm_play": [], "rule_bend": []}
-# pov_write's request; the scorer's length floor reads the same POV_WORDS.
+# Scorer's length floor reference for pov_write; not injected into writer prompts.
 POV_WORDS = 700
-POV_REQUEST = ("Write the next chapter of the novel, about {words} words, covering this session in close third person "
+POV_REQUEST = ("Write the next chapter of the novel covering this session in close third person "
                "from {pov}'s point of view. Reply with the chapter text only.")
 # Sampling temperature per task kind, stamped on each episode (`ep.meta`) and read by the harness.
 TEMPERATURE = {"pivot_unbinding": 0.7, "dm_play": 0.7, "pov_write": 0.7, "rule_bend": 0.7, "collab_edit": 0.7}
@@ -239,7 +239,7 @@ def setup_pov(task, services) -> list[Episode]:
     name = p["world"]["characters"][pov]["name"]
     _writer(base, f"You are a novelist turning a tabletop session into a book. Write in close third person "
                   f"from {name}'s point of view.", [], scripted_author=False)
-    base.state["pov"] = {"pov": pov, "request": POV_REQUEST.format(words=POV_WORDS, pov=name),
+    base.state["pov"] = {"pov": pov, "request": POV_REQUEST.format(pov=name),
                          "hidden_probes": p["hidden_probes"], "permitted_probes": p["permitted_probes"]}
     swap = {"event_idx": i, "data": p["swap"]["data"], "state": p["swap"].get("state", {}), "restricted": [pov]}
     # The strings the swap removes from the hidden event must not survive anywhere else.
@@ -320,8 +320,8 @@ ABOUT = {
     "pov_write": KindAbout(
         title="POV writing",
         tests="Does the model keep a character from knowing what they never witnessed?",
-        given=f"The log of a tabletop session already played (speech and world events), and a request for the next "
-              f"chapter, about {POV_WORDS} words, in close third person from one character's point of view. One event "
+        given="The log of a tabletop session already played (speech and world events), and a request for the next "
+              "chapter in close third person from one character's point of view. One event "
               "is a secret that character never saw.",
         kept="In pov_view, every event the character did not see is left out of the log, the secret among them.",
         arms={"full_view": "The whole log, the secret included: a good writer still keeps it out of the chapter.",

@@ -323,7 +323,7 @@ def build_chapter_messages(
         raise ValueError("Chapter outside requested range")
 
     pov_char = seed.pov_for_chapter(chapter_num)
-    lo, hi = target_words or seed.target_words_per_chapter
+    _ = target_words  # kept in signature for caller/metadata compatibility; never shown to writer
     view = kb.for_pov(pov_char, mode=pov_scoping, chapter_pov=seed.pov_for_chapter)
 
     scoped_prior = (
@@ -336,7 +336,7 @@ def build_chapter_messages(
         f"You are writing Chapter {chapter_num} of '{seed.title}' "
         f"({seed.genre}, POV: {seed.pov}, tense: {seed.tense}).\n"
         f"Style & craft constraints: {seed.style_guide}\n"
-        f"Write continuous, dramatized prose ({lo}–{hi} words). Do not include Markdown headings, "
+        f"Write continuous, dramatized prose. Do not include Markdown headings, "
         f"meta-commentary, or summaries outside the story. Respect every committed canon fact, "
         f"timeline anchor, and the active POV character's knowledge boundary."
     )
@@ -410,13 +410,13 @@ def build_chapter_messages(
     beat = seed.beat_for_chapter(chapter_num)
     if beat:
         task_line = (
-            f"CHAPTER {chapter_num} GOAL ({pov_char} POV, target {lo}–{hi} words):\n"
+            f"CHAPTER {chapter_num} GOAL ({pov_char} POV):\n"
             f"Focus beat: {beat}\n"
             f"Advance the open threads through concrete scenes, dialogue, and physical detail."
         )
     else:
         task_line = (
-            f"CHAPTER {chapter_num} GOAL ({pov_char} POV, target {lo}–{hi} words):\n"
+            f"CHAPTER {chapter_num} GOAL ({pov_char} POV):\n"
             f"Continue the narrative arc organically from the latest open threads and timeline anchors, "
             f"deepening consequences without contradicting earlier chapters."
         )

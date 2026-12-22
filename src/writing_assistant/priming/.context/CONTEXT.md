@@ -37,6 +37,10 @@ and source importers (`sources/`). Harness and trainer notes live in
   the human side in 99% of `data-v2` and 91% of `data-v3` dialogue calib pairs. Do not train or score on the
   `data-v3` prose pairs: about 70% of the human side is RoyalRoad.
   Its `continuity`, `craft_quality`, `plot_concept` and `surface_hack` buckets are usable.
+- Replacement prose pairs live in `data-v3-deconfounded`, built on CPU via
+  `python -m writing_assistant.priming.judge.build_deconfounded_prose` (3 provenance-balanced pillars:
+  `wpb_multi_model`, symmetric-`delta_len` `litbench_hvh` + `lamp_mfa_edit`, and train-only `rrm_noncontextual`;
+  optional `--include-nonprose-from` merges `data-v3` non-prose buckets).
 - `python scripts/priming/build_judge_data.py --recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
   calls the summarizer endpoint.
 - The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks)
