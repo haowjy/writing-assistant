@@ -12,13 +12,13 @@ from pathlib import Path
 POV = {"F": "First person", "C": "Close third person", "O": "Omniscient narrator"}
 TENSE = {"past": "past tense", "pres": "present tense"}
 DIALOGUE = {"low": "Little or no dialogue.", "mid": "", "high": "Carry it mostly in dialogue."}
-# form: (label, position in the work, minimum words, maximum words)
+# form: (label, position in the work). No prompt sets a length: the model judges what the story needs.
 FORM = {
-    "scene": ("scene", "standalone", 500, 1500),
-    "story": ("short_story", "complete", 3000, 5000),
-    "open": ("novel_excerpt", "opening", 1500, 2500),
-    "mid": ("novel_excerpt", "middle", 1500, 2500),
-    "end": ("novel_excerpt", "ending", 1500, 2500),
+    "scene": ("unstated", "standalone"),
+    "story": ("short_story", "complete"),
+    "open": ("novel_excerpt", "opening"),
+    "mid": ("novel_excerpt", "middle"),
+    "end": ("novel_excerpt", "ending"),
 }
 
 ROWS = {
@@ -94,8 +94,8 @@ def build() -> list[dict]:
     for genre, block in ROWS.items():
         for n, line in enumerate(block.strip().splitlines(), 1):
             title, tone, pov, tense, dialogue, form, text = line.split("|")
-            label, position, low, high = FORM[form]
-            style = f"{POV[pov]}, {TENSE[tense]}. Tone: {tone}. {low:,}–{high:,} words. {DIALOGUE[dialogue]}".strip()
+            label, position = FORM[form]
+            style = f"{POV[pov]}, {TENSE[tense]}. Tone: {tone}. {DIALOGUE[dialogue]}".strip()
             out.append(
                 {
                     "prompt_id": f"v2_{genre}_{n:02d}",
@@ -108,7 +108,6 @@ def build() -> list[dict]:
                     "dialogue_density": dialogue,
                     "form": label,
                     "position": position,
-                    "target_words": [low, high],
                     "prompt": f"{text}\n\n{style}",
                 }
             )
