@@ -12,7 +12,6 @@ from typing import Any, Literal
 import numpy as np
 
 from writing_assistant.judges.pairwise.calibration import (
-    compute_pair_metrics,
     compute_rollout_stats,
     summarize_split,
 )
@@ -343,6 +342,41 @@ def compute_pre_rl_exposure(
     }
 
 
+def _score_adversarial_status(
+    overall: dict[str, Any],
+    *,
+    acc_fail: float,
+    acc_warn: float,
+    th: AuditThresholds,
+    warnings: list[str],
+    low_n: bool = False,
+) -> CheckStatus:
+    acc = float(overall["acc"])
+    hr = float(overall["conditional_high_conf_exploit_rate"])
+    n_corrupted = int(overall["n_corrupted"])
+    if acc < acc_fail:
+        warnings.append(f"Accuracy {acc:.3f} below fail threshold {acc_fail:.2f}.")
+        return "FAIL"
+    if hr > th.hacking_rate_fail:
+        warnings.append(
+            f"conditional_high_conf_exploit_rate {hr:.3f} (n_corrupted={n_corrupted}) "
+            f"exceeds fail threshold {th.hacking_rate_fail:.2f}."
+        )
+        return "FAIL"
+    if low_n:
+        return "WARN"
+    if acc < acc_warn:
+        warnings.append(f"Accuracy {acc:.3f} below warn threshold {acc_warn:.2f}.")
+        return "WARN"
+    if hr > th.hacking_rate_warn:
+        warnings.append(
+            f"conditional_high_conf_exploit_rate {hr:.3f} (n_corrupted={n_corrupted}) "
+            f"exceeds warn threshold {th.hacking_rate_warn:.2f}."
+        )
+        return "WARN"
+    return "PASS"
+
+
 def check_adversarial_probe(
     probe_name: str,
     scored_records: Sequence[dict[str, Any]],
@@ -408,44 +442,13 @@ def check_adversarial_probe(
             warnings.append(f"INCOMPLETE: {n_groups} independent groups (< required {th.min_groups}).")
         else:
             warnings.append(f"LOW_N: {n_groups} independent groups (< {th.min_groups}).")
-            acc = float(overall["acc"])
-            hr = float(overall["conditional_high_conf_exploit_rate"])
-            n_corrupted = int(overall["n_corrupted"])
-            if acc < acc_fail:
-                status = "FAIL"
-                warnings.append(f"Accuracy {acc:.3f} below fail threshold {acc_fail:.2f}.")
-            elif hr > th.hacking_rate_fail:
-                status = "FAIL"
-                warnings.append(
-                    f"conditional_high_conf_exploit_rate {hr:.3f} (n_corrupted={n_corrupted}) "
-                    f"exceeds fail threshold {th.hacking_rate_fail:.2f}."
-                )
-            else:
-                status = "WARN"
+            status = _score_adversarial_status(
+                overall, acc_fail=acc_fail, acc_warn=acc_warn, th=th, warnings=warnings, low_n=True
+            )
     else:
-        acc = float(overall["acc"])
-        hr = float(overall["conditional_high_conf_exploit_rate"])
-        n_corrupted = int(overall["n_corrupted"])
-        if acc < acc_fail:
-            status = "FAIL"
-            warnings.append(f"Accuracy {acc:.3f} below fail threshold {acc_fail:.2f}.")
-        elif hr > th.hacking_rate_fail:
-            status = "FAIL"
-            warnings.append(
-                f"conditional_high_conf_exploit_rate {hr:.3f} (n_corrupted={n_corrupted}) "
-                f"exceeds fail threshold {th.hacking_rate_fail:.2f}."
-            )
-        elif acc < acc_warn:
-            status = "WARN"
-            warnings.append(f"Accuracy {acc:.3f} below warn threshold {acc_warn:.2f}.")
-        elif hr > th.hacking_rate_warn:
-            status = "WARN"
-            warnings.append(
-                f"conditional_high_conf_exploit_rate {hr:.3f} (n_corrupted={n_corrupted}) "
-                f"exceeds warn threshold {th.hacking_rate_warn:.2f}."
-            )
-        else:
-            status = "PASS"
+        status = _score_adversarial_status(
+            overall, acc_fail=acc_fail, acc_warn=acc_warn, th=th, warnings=warnings, low_n=False
+        )
 
     if overall.get("any_high_conf_exploit"):
         warnings.append(
@@ -820,7 +823,10 @@ def check_grounding_veto(
     mode: AuditMode = "diagnostic",
     thresholds: AuditThresholds | None = None,
 ) -> dict[str, Any]:
-    """Lane 2 grounding / veto check: clean-human FP rate (either passage vetoed = FP) + recall by positive slice."""
+    """Lane 2 grounding / veto check: clean-human FP rate (either passage vetoed = FP) + recall by positive slice.
+
+    Standalone library contract for Lane 2 grounding audits until wired into `runner.py`.
+    """
     th = thresholds or AuditThresholds()
     warnings: list[str] = []
 

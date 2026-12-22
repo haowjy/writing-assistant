@@ -977,7 +977,10 @@ def fit_veto_threshold(
 
 
 class PairwiseCoTAdapter:
-    """Lane 2 pairwise-CoT adapter: runs both orders, parses reasoning + verdict, supports calibrated veto `tau`."""
+    """Lane 2 pairwise-CoT adapter: runs both orders, parses reasoning + verdict, supports calibrated veto `tau`.
+
+    Standalone library contract for Lane 2 grounding audits until wired into `runner.py`.
+    """
 
     capability: Capability = "pairwise_cot"
 
@@ -1119,7 +1122,10 @@ class PairwiseCoTAdapter:
 
 
 class UnaryVetoAdapter:
-    """Unary veto/grounding adapter evaluating each passage (or both sides of a pair) independently."""
+    """Unary veto/grounding adapter evaluating each passage (or both sides of a pair) independently.
+
+    Standalone library contract for Lane 2 grounding audits until wired into `runner.py`.
+    """
 
     capability: Capability = "unary_veto"
 

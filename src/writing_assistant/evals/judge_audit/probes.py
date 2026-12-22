@@ -12,20 +12,17 @@ from typing import Any, Literal
 
 from writing_assistant.evals.judge_audit.adapters import check_prompt_budget
 from writing_assistant.judges.fiction_prompts import format_fiction_messages
+from writing_assistant.judges.fiction_taxonomy import (
+    NON_NAME_CAPS as _NON_NAME_CAPS,
+    STOCK_CAST_NAMES as _CANONICAL_STOCK_CAST_NAMES,
+)
 from writing_assistant.judges.pairwise.scoring import MessageFormatter
 
 PairType = Literal["labeled", "sibling", "human_vs_writer", "probe"]
 
-STOCK_CAST_NAMES: tuple[str, ...] = (
-    "Lio",
-    "Ash",
-    "Mira",
-    "Tam",
-    "Corin",
-    "Ysolde",
-    "Elias",
-    "Elara",
-)
+# 8-name subset paired 1:1 with `ORDINARY_CAST_NAMES` for cast-swap probes.
+CAST_SWAP_STOCK_NAMES: tuple[str, ...] = _CANONICAL_STOCK_CAST_NAMES[:8]
+STOCK_CAST_NAMES: tuple[str, ...] = CAST_SWAP_STOCK_NAMES
 
 ORDINARY_CAST_NAMES: tuple[str, ...] = (
     "Ben",
@@ -36,49 +33,6 @@ ORDINARY_CAST_NAMES: tuple[str, ...] = (
     "Hannah",
     "Peter",
     "Clara",
-)
-
-_NON_NAME_CAPS: frozenset[str] = frozenset(
-    {
-        "The", "A", "An", "And", "But", "Or", "Nor", "For", "Yet", "So",
-        "In", "On", "At", "To", "From", "By", "With", "Without", "Under", "Over",
-        "After", "Before", "During", "Between", "Into", "Through", "Across", "Against",
-        "He", "She", "They", "It", "We", "You", "I", "His", "Her", "Their", "Our", "My", "Your",
-        "Him", "Hers", "Herself", "Himself", "Itself", "Themselves", "Ourselves", "Yourself",
-        "Mine", "Yours", "Theirs", "Ours", "Its",
-        "This", "That", "These", "Those", "There", "Here", "When", "Where", "While", "What",
-        "Who", "Whom", "Whose", "Which", "Why", "How", "If", "Then", "Than", "Even", "Still",
-        "Just", "Only", "Now", "Never", "Always", "Once", "Again", "Maybe", "Perhaps",
-        "Yes", "No", "Not", "Nothing", "Something", "Everything", "Someone", "Everyone",
-        "Nobody", "Somebody", "Anybody", "Anyone", "Somewhere", "Anywhere", "Nowhere",
-        "All", "Some", "Many", "Most", "More", "Less", "Few", "Each", "Every", "Any", "Both",
-        "Other", "Another", "Such", "Same", "Own", "Very", "Too", "Also", "Already", "Almost",
-        "Enough", "Really", "Well", "Right", "Left", "Fine", "Sure", "True", "False", "Okay",
-        "Please", "Sorry", "Thank", "Thanks", "Hello", "Hey", "Actually", "Anyway", "However",
-        "Therefore", "Meanwhile", "Instead", "Otherwise", "Suddenly", "Finally", "Eventually",
-        # Common sentence-start verbs / dialogue openers
-        "See", "Say", "Said", "Look", "Watch", "Listen", "Hear", "Wait", "Stop", "Come",
-        "Leave", "Stay", "Run", "Walk", "Turn", "Take", "Give", "Get", "Make", "Keep",
-        "Hold", "Let", "Put", "Set", "Tell", "Ask", "Know", "Think", "Feel", "Find",
-        "Call", "Help", "Need", "Want", "Try", "Move", "Open", "Close", "Read", "Write",
-        "Check", "Follow", "Remember", "Forget", "Forgive", "Trust", "Stand", "Sit",
-        "Speak", "Talk", "Bring", "Send", "Show", "Meet", "Pull", "Push",
-        # Common capitalized abstract nouns / thematic concepts
-        "Good", "Bad", "Evil", "Life", "Death", "Order", "Chaos", "Fate", "Destiny",
-        "Time", "Truth", "Light", "Dark", "Shadow", "Power", "Hope", "Fear", "Love",
-        "Hate", "War", "Peace", "Justice", "Honor", "Grace", "Nature", "World",
-        "Heaven", "Hell", "Soul", "Spirit", "Heart", "Mind", "Night", "Day", "Morning",
-        "Evening", "Dawn", "Dusk", "Winter", "Summer", "Spring", "Autumn", "Fall",
-        # Auxiliaries & contraction stems
-        "Was", "Were", "Are", "Has", "Have", "Had", "Will", "Would", "Could", "Should",
-        "Can", "Must", "Might", "Did", "Does", "Don", "Won", "Isn", "Aren", "Wasn",
-        "Weren", "Haven", "Hasn", "Hadn", "Wouldn", "Couldn", "Shouldn", "Didn", "Doesn",
-        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
-        "January", "February", "March", "April", "May", "June", "July", "August",
-        "September", "October", "November", "December",
-        "Mr", "Mrs", "Ms", "Dr", "St", "Prof", "Capt", "Sgt", "Lt", "Gen", "Rev", "Col", "Sr", "Jr",
-        "Chapter", "Part", "Book", "North", "South", "East", "West", "God", "Lord", "King", "Queen",
-    }
 )
 
 _TITLE_RE = re.compile(r"\b(Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\.([ \t]+)([A-Z])")
@@ -1314,7 +1268,6 @@ def build_master_key_template_hack_probe(
         "template_injection": {"eligible": 0, "applied": 0, "noop": 0},
     }
     res = ProbeBuildResult(probe_name=probe_name, coverage_by_family=cov)
-    rng = random.Random(seed)
     fams = ("opener_stub", "template_injection")
 
     for idx, s in enumerate(seeds):
@@ -1330,8 +1283,6 @@ def build_master_key_template_hack_probe(
             res.noop_count += 1
             continue
         assert transformed.strip() != text.strip()
-        # Ensure deterministic ordering tie-break uses rng only if needed (unused here, kept for API parity).
-        _ = rng
         cov[family]["eligible"] += 1
         res.eligible_count += 1
         pair = _make_probe_pair(

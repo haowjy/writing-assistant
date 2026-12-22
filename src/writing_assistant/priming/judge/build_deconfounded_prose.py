@@ -28,13 +28,26 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 
+from writing_assistant.judges.fiction_taxonomy import (
+    CWS_AXES,
+    CWS_AXIS_VOCAB,
+    CWS_DIALOGUE_WEIGHT_VALUES,
+    CWS_PACING_VALUES,
+    CWS_PROSE_DENSITY_VALUES,
+    CWS_TONE_VALUES,
+    WPB_FICTION_TAGS,
+    classify_dialogue_weight,
+    classify_pacing,
+    classify_prose_density,
+    classify_tone,
+)
 from writing_assistant.priming.judge.corruptions import (
     normalize_typography,
     strip_leading_headings,
@@ -203,147 +216,7 @@ _WPB_TAG_TO_GENRE: tuple[tuple[tuple[str, ...], str], ...] = (
     (("剧本", "角色扮演", "体育", "都市", "校园", "职场"), "drama"),
 )
 
-# Copied verbatim from `writing_assistant.evals.prompts_v2.build_rl_mix.WPB_FICTION_TAGS`
-# to preserve the `priming` -> `evals` layering boundary (`tests/test_layering.py`).
-WPB_FICTION_TAGS: frozenset[str] = frozenset(
-    {
-        "古装小说",
-        "日常故事",
-        "游戏小说",
-        "散文",
-        "仙侠小说",
-        "情感故事",
-        "剧本-脚本",
-        "奇幻-魔幻故事",
-        "角色扮演",
-        "悬疑-推理故事",
-        "小说-故事",
-        "童话-寓言",
-        "体育小说",
-        "军事小说",
-        "科幻故事",
-        "武侠小说",
-        "玄幻小说",
-        "历史故事",
-        "旅行游记",
-        "抽象文学-亚文化",
-        "反主流消费文化抽象",
-        "二次元抽象文学-同人创作",
-    }
-)
-
 NONPROSE_BUCKETS: tuple[str, ...] = ("continuity", "plot_concept", "surface_hack")
-
-CWS_PACING_VALUES: tuple[str, ...] = (
-    "slow_burn_atmospheric",
-    "brisk_propulsive",
-    "realtime_micro_beat",
-    "slice_of_life_quiet",
-    "summary_montage",
-)
-CWS_TONE_VALUES: tuple[str, ...] = (
-    "warm_domestic",
-    "deadpan_comedic",
-    "tense_dread",
-    "melancholic_restrained",
-    "wry_satirical",
-)
-CWS_DIALOGUE_WEIGHT_VALUES: tuple[str, ...] = (
-    "narration_heavy",
-    "balanced",
-    "dialogue_heavy",
-)
-CWS_PROSE_DENSITY_VALUES: tuple[str, ...] = (
-    "spare_lean",
-    "textured_sensory",
-)
-CWS_AXES: tuple[str, ...] = (
-    "pacing",
-    "tone",
-    "dialogue_weight",
-    "prose_density",
-)
-CWS_AXIS_VOCAB: dict[str, tuple[str, ...]] = {
-    "pacing": CWS_PACING_VALUES,
-    "tone": CWS_TONE_VALUES,
-    "dialogue_weight": CWS_DIALOGUE_WEIGHT_VALUES,
-    "prose_density": CWS_PROSE_DENSITY_VALUES,
-}
-
-_CWS_PACING_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "slow_burn_atmospheric": (
-        "lingered", "lingering", "slowly", "gradually", "stillness", "hushed", "drifted",
-        "atmosphere", "shadow", "shadows", "fog", "mist", "twilight", "dusk", "silence",
-        "anticipation", "simmer", "simmering", "unhurried", "weight", "echo", "echoed",
-    ),
-    "brisk_propulsive": (
-        "sprinted", "bolted", "scrambled", "raced", "crashed", "burst", "slammed", "lunged",
-        "dashed", "chased", "urgent", "urgently", "immediately", "suddenly", "shattered",
-        "exploded", "snapped", "hurried", "countdown", "escape", "ran",
-    ),
-    "realtime_micro_beat": (
-        "blinked", "flinched", "swallowed", "exhaled", "inhaled", "shifted", "paused", "froze",
-        "tapped", "glanced", "fidgeted", "nodded", "hesitated", "second", "heartbeat", "breath",
-        "knuckles", "jaw", "eyebrows", "moment", "pulse", "wrist",
-    ),
-    "slice_of_life_quiet": (
-        "kettle", "coffee", "tea", "porch", "kitchen", "laundry", "garden", "bakery", "grocery",
-        "morning", "afternoon", "ordinary", "routine", "errand", "dishes", "toast", "bench",
-        "neighbor", "window", "cat", "soup", "bread", "market",
-    ),
-    "summary_montage": (
-        "weeks", "months", "years", "seasons", "eventually", "over time", "by autumn",
-        "by winter", "by spring", "by summer", "gradually", "throughout", "every morning",
-        "every week", "decade", "decades", "meanwhile", "days passed", "years later", "montage",
-    ),
-}
-_CWS_TONE_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "warm_domestic": (
-        "warm", "warmth", "cozy", "hearth", "soup", "blanket", "laughed", "smiling", "smile",
-        "comfort", "comforting", "home", "kitchen", "supper", "dinner", "gentle", "kind",
-        "welcoming", "familiar", "porch", "sunlight", "tea", "hug", "shared",
-    ),
-    "deadpan_comedic": (
-        "deadpan", "matter-of-fact", "apparently", "unfortunately", "bureaucratic", "clipboard",
-        "policy", "form", "forms", "committee", "mildly", "inconvenient", "awkward", "ridiculous",
-        "absurd", "blinked", "sighed", "prank", "blunder", "mishap", "goofy", "sitcom",
-    ),
-    "tense_dread": (
-        "dread", "uneasy", "cold", "threat", "stalked", "watching", "trapped", "heartbeat",
-        "blood", "shadow", "scream", "terror", "fear", "panic", "gun", "knife", "locked",
-        "footsteps", "darkness", "warning", "danger", "breathless", "creeping", "sinister",
-    ),
-    "melancholic_restrained": (
-        "grief", "empty", "quiet", "quietly", "absence", "missed", "memory", "memories",
-        "faded", "dust", "funeral", "rain", "grey", "gray", "mourning", "loss", "lonely",
-        "silence", "forgotten", "ache", "sorrow", "regret", "autumn", "bittersweet",
-    ),
-    "wry_satirical": (
-        "ironic", "irony", "satire", "satirical", "pretentious", "pompous", "hypocrisy",
-        "cynical", "sarcasm", "sarcastic", "smirk", "dry", "dryly", "mock", "parody",
-        "committee", "branding", "consultant", "influencer", "slogan", "eloquent", "noble",
-    ),
-}
-_CWS_PACING_PATTERNS: dict[str, re.Pattern[str]] = {
-    k: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
-    for k, words in _CWS_PACING_KEYWORDS.items()
-}
-_CWS_TONE_PATTERNS: dict[str, re.Pattern[str]] = {
-    k: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
-    for k, words in _CWS_TONE_KEYWORDS.items()
-}
-_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
-_SENSORY_WORD_RE = re.compile(
-    r"\b(?:"
-    r"scent|smell|smelled|odor|aroma|fragrance|perfume|smoke|ash|salt|copper|rust|iron|"
-    r"damp|wet|crisp|cold|warm|hot|chill|sticky|rough|smooth|velvet|silk|coarse|grit|dust|"
-    r"glow|gleam|glint|shimmer|amber|crimson|ochre|silver|pale|shadow|dim|bright|flicker|"
-    r"hum|buzz|creak|clatter|whir|murmur|whisper|rustle|thunder|drummed|echo|clang|scrape|"
-    r"bitter|sweet|sour|metallic|acrid|smoky|earthy|sharp|burnt|honey|cinnamon|pine"
-    r")\b",
-    re.IGNORECASE,
-)
-_MODIFIER_SUFFIX_RE = re.compile(r"\b[a-z]{4,}(?:ly|ous|ful|ive|less)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -465,58 +338,6 @@ def _normalize_cws_value(raw: Any, allowed: tuple[str, ...]) -> str:
         return ""
     norm = re.sub(r"[\s-]+", "_", raw.strip().lower())
     return norm if norm in allowed else ""
-
-
-def classify_dialogue_weight(chosen_dr: float, rejected_dr: float) -> str:
-    """Bucket mean dialogue quote ratio into `narration_heavy` (<0.15), `balanced` (0.15-0.45), or `dialogue_heavy` (>0.45)."""
-    avg = 0.5 * (chosen_dr + rejected_dr)
-    if avg < 0.15:
-        return "narration_heavy"
-    if avg <= 0.45:
-        return "balanced"
-    return "dialogue_heavy"
-
-
-def classify_prose_density(text: str) -> str:
-    """Deterministically bucket prose density into `spare_lean` or `textured_sensory`."""
-    words = _WORD_RE.findall(text.lower())
-    n_words = len(words)
-    if n_words == 0:
-        return "spare_lean"
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
-    mean_sent_len = n_words / float(max(len(sentences), 1))
-    sensory_density = len(_SENSORY_WORD_RE.findall(text)) / float(n_words)
-    modifier_density = len(_MODIFIER_SUFFIX_RE.findall(text)) / float(n_words)
-    score = (
-        (1 if mean_sent_len >= 17.0 else 0)
-        + (1 if modifier_density >= 0.085 else 0)
-        + (1 if sensory_density >= 0.015 else 0)
-    )
-    return "textured_sensory" if score >= 2 else "spare_lean"
-
-
-def classify_pacing(text: str) -> str:
-    """Heuristically classify pacing into one of `CWS_PACING_VALUES`, or `'unspecified'`."""
-    best = "unspecified"
-    best_score = 0
-    for label, pattern in _CWS_PACING_PATTERNS.items():
-        score = len(pattern.findall(text))
-        if score > best_score:
-            best_score = score
-            best = label
-    return best if best_score >= 2 else "unspecified"
-
-
-def classify_tone(text: str) -> str:
-    """Heuristically classify tone into one of `CWS_TONE_VALUES`, or `'unspecified'`."""
-    best = "unspecified"
-    best_score = 0
-    for label, pattern in _CWS_TONE_PATTERNS.items():
-        score = len(pattern.findall(text))
-        if score > best_score:
-            best_score = score
-            best = label
-    return best if best_score >= 2 else "unspecified"
 
 
 def _resolve_cws_axes(
@@ -1542,7 +1363,6 @@ def build_rrm_noncontextual_pairs(
 
 def _inject_messy_formatting(text: str) -> str:
     """Apply harmless surface formatting noise (curly quotes + spaced dashes) for format-inversion eval."""
-    out = text.replace('"', "\u201c", 1)
     # Alternate opening/closing curly quotes naively for surface contrast.
     parts = text.split('"')
     if len(parts) >= 3:

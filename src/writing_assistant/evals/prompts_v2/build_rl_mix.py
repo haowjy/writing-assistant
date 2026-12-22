@@ -24,6 +24,20 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
+from writing_assistant.judges.fiction_taxonomy import (
+    CWS_AXES,
+    CWS_AXIS_VOCAB,
+    CWS_DIALOGUE_WEIGHT_VALUES,
+    CWS_PACING_VALUES,
+    CWS_PROSE_DENSITY_VALUES,
+    CWS_TONE_VALUES,
+    ELIAS_11_RE,
+    WPB_FICTION_TAGS,
+    classify_pacing,
+    classify_prose_density,
+    classify_tone,
+)
+
 # ---------------------------------------------------------------------------
 # Default paths & ratios
 # ---------------------------------------------------------------------------
@@ -65,12 +79,6 @@ WORD_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Exact Elias-11 collapse tokens from build_prose.py.
-ELIAS_11_RE = re.compile(
-    r"\b(lighthouse|mara|elias|elara|keeper|baker|mayor|clockmaker|fisherman|librarian|conductor)\b",
-    re.IGNORECASE,
-)
-
 TAXONOMY_TAG_RE = re.compile(
     r"(?:\b(?:polti|motif|trope)\s*:|\((?:polti|motif|trope)\))",
     re.IGNORECASE,
@@ -80,34 +88,6 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
 _REDDIT_TAG_RE = re.compile(r"^(?:\[(?:WP|EU|TT|CW|RF|SP|MP|OT)\]\s*)+", re.IGNORECASE)
 _DISALLOWED_REDDIT_RE = re.compile(r"^\[(?:IP|PI|PM|MOD|META)\]", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://|www\.|imgur\.com|reddit\.com", re.IGNORECASE)
-
-# WPB tags that represent fiction, creative narrative, or roleplay.
-WPB_FICTION_TAGS = frozenset(
-    {
-        "古装小说",
-        "日常故事",
-        "游戏小说",
-        "散文",
-        "仙侠小说",
-        "情感故事",
-        "剧本-脚本",
-        "奇幻-魔幻故事",
-        "角色扮演",
-        "悬疑-推理故事",
-        "小说-故事",
-        "童话-寓言",
-        "体育小说",
-        "军事小说",
-        "科幻故事",
-        "武侠小说",
-        "玄幻小说",
-        "历史故事",
-        "旅行游记",
-        "抽象文学-亚文化",
-        "反主流消费文化抽象",
-        "二次元抽象文学-同人创作",
-    }
-)
 
 WPB_TAG_TO_GENRE: dict[str, str] = {
     "古装小说": "historical",
@@ -322,43 +302,6 @@ ALL_GENRES: tuple[str, ...] = (
     "literary",
 )
 
-# Copied locally to preserve the `priming` / `evals` layering boundary (`tests/test_layering.py`).
-CWS_PACING_VALUES: tuple[str, ...] = (
-    "slow_burn_atmospheric",
-    "brisk_propulsive",
-    "realtime_micro_beat",
-    "slice_of_life_quiet",
-    "summary_montage",
-)
-CWS_TONE_VALUES: tuple[str, ...] = (
-    "warm_domestic",
-    "deadpan_comedic",
-    "tense_dread",
-    "melancholic_restrained",
-    "wry_satirical",
-)
-CWS_DIALOGUE_WEIGHT_VALUES: tuple[str, ...] = (
-    "narration_heavy",
-    "balanced",
-    "dialogue_heavy",
-)
-CWS_PROSE_DENSITY_VALUES: tuple[str, ...] = (
-    "spare_lean",
-    "textured_sensory",
-)
-CWS_AXES: tuple[str, ...] = (
-    "pacing",
-    "tone",
-    "dialogue_weight",
-    "prose_density",
-)
-CWS_AXIS_VOCAB: dict[str, tuple[str, ...]] = {
-    "pacing": CWS_PACING_VALUES,
-    "tone": CWS_TONE_VALUES,
-    "dialogue_weight": CWS_DIALOGUE_WEIGHT_VALUES,
-    "prose_density": CWS_PROSE_DENSITY_VALUES,
-}
-
 # Natural phrasing cues drawn from CWS craft resources (zero word limits, zero craft jargon).
 _CWS_PACING_CUES: dict[str, str] = {
     "slow_burn_atmospheric": "Let anticipation build through small shifts, near misses, and what goes unsaid.",
@@ -383,71 +326,6 @@ _CWS_PROSE_DENSITY_CUES: dict[str, str] = {
     "spare_lean": "Use lean, plain sentences with only the details that earn their place.",
     "textured_sensory": "Ground the room in rich, particular sensory detail and varied sentence rhythm.",
 }
-
-_CWS_PACING_PATTERNS: dict[str, re.Pattern[str]] = {
-    "slow_burn_atmospheric": re.compile(
-        r"\b(lingered|lingering|slowly|stillness|hushed|atmosphere|shadow|shadows|fog|mist|"
-        r"twilight|dusk|silence|anticipation|simmer|unhurried|echo|echoed)\b",
-        re.I,
-    ),
-    "brisk_propulsive": re.compile(
-        r"\b(sprinted|bolted|scrambled|raced|crashed|burst|slammed|lunged|dashed|chased|"
-        r"urgent|immediately|suddenly|shattered|exploded|snapped|hurried|countdown|escape|ran)\b",
-        re.I,
-    ),
-    "realtime_micro_beat": re.compile(
-        r"\b(blinked|flinched|swallowed|exhaled|inhaled|shifted|paused|froze|tapped|glanced|"
-        r"nodded|hesitated|second|heartbeat|breath|knuckles|jaw|moment|pulse|wrist)\b",
-        re.I,
-    ),
-    "slice_of_life_quiet": re.compile(
-        r"\b(kettle|coffee|tea|porch|kitchen|laundry|garden|grocery|morning|afternoon|"
-        r"ordinary|routine|errand|dishes|toast|bench|neighbor|window|soup|bread|market)\b",
-        re.I,
-    ),
-    "summary_montage": re.compile(
-        r"\b(weeks|months|years|seasons|eventually|over time|by autumn|by winter|by spring|"
-        r"by summer|gradually|throughout|every morning|every week|decade|meanwhile|montage)\b",
-        re.I,
-    ),
-}
-_CWS_TONE_PATTERNS: dict[str, re.Pattern[str]] = {
-    "warm_domestic": re.compile(
-        r"\b(warm|warmth|cozy|hearth|soup|blanket|laughed|smiling|smile|comfort|comforting|"
-        r"home|kitchen|supper|dinner|gentle|kind|familiar|porch|sunlight|tea|hug)\b",
-        re.I,
-    ),
-    "deadpan_comedic": re.compile(
-        r"\b(deadpan|matter-of-fact|apparently|unfortunately|bureaucratic|clipboard|policy|"
-        r"committee|mildly|inconvenient|awkward|ridiculous|absurd|prank|blunder|mishap|sitcom)\b",
-        re.I,
-    ),
-    "tense_dread": re.compile(
-        r"\b(dread|uneasy|cold|threat|stalked|watching|trapped|heartbeat|blood|shadow|scream|"
-        r"terror|fear|panic|gun|knife|locked|footsteps|darkness|warning|danger|creeping|sinister)\b",
-        re.I,
-    ),
-    "melancholic_restrained": re.compile(
-        r"\b(grief|empty|quiet|quietly|absence|missed|memory|memories|faded|dust|funeral|rain|"
-        r"grey|gray|mourning|loss|lonely|silence|forgotten|ache|sorrow|regret|autumn|bittersweet)\b",
-        re.I,
-    ),
-    "wry_satirical": re.compile(
-        r"\b(ironic|irony|satire|satirical|pretentious|pompous|hypocrisy|cynical|sarcasm|"
-        r"sarcastic|smirk|dry|dryly|mock|parody|branding|consultant|slogan)\b",
-        re.I,
-    ),
-}
-_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
-_SENSORY_WORD_RE = re.compile(
-    r"\b(scent|smell|smelled|odor|aroma|smoke|ash|salt|copper|rust|iron|damp|wet|crisp|cold|"
-    r"warm|hot|chill|sticky|rough|smooth|velvet|silk|coarse|grit|dust|glow|gleam|glint|"
-    r"shimmer|amber|crimson|silver|pale|shadow|dim|bright|flicker|hum|buzz|creak|clatter|"
-    r"whir|murmur|whisper|rustle|thunder|echo|clang|scrape|bitter|sweet|sour|metallic|acrid)\b",
-    re.I,
-)
-_MODIFIER_SUFFIX_RE = re.compile(r"\b[a-z]{4,}(?:ly|ous|ful|ive|less)\b", re.I)
-_WORD_LOWER_RE = re.compile(r"[a-z']+")
 
 _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -650,45 +528,6 @@ def classify_dialogue_weight(text: str, *, excerpt: str | None = None, register:
     if register == "dialogue_heavy":
         return "dialogue_heavy"
     return "narration_heavy"
-
-
-def classify_prose_density(text: str) -> str:
-    words = _WORD_LOWER_RE.findall(text.lower())
-    n_words = len(words)
-    if n_words == 0:
-        return "spare_lean"
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
-    mean_sent_len = n_words / float(max(len(sentences), 1))
-    sensory_density = len(_SENSORY_WORD_RE.findall(text)) / float(n_words)
-    modifier_density = len(_MODIFIER_SUFFIX_RE.findall(text)) / float(n_words)
-    score = (
-        (1 if mean_sent_len >= 17.0 else 0)
-        + (1 if modifier_density >= 0.085 else 0)
-        + (1 if sensory_density >= 0.015 else 0)
-    )
-    return "textured_sensory" if score >= 2 else "spare_lean"
-
-
-def classify_pacing(text: str) -> str:
-    best = "unspecified"
-    best_score = 0
-    for label, pat in _CWS_PACING_PATTERNS.items():
-        score = len(pat.findall(text))
-        if score > best_score:
-            best_score = score
-            best = label
-    return best if best_score >= 2 else "unspecified"
-
-
-def classify_tone(text: str) -> str:
-    best = "unspecified"
-    best_score = 0
-    for label, pat in _CWS_TONE_PATTERNS.items():
-        score = len(pat.findall(text))
-        if score > best_score:
-            best_score = score
-            best = label
-    return best if best_score >= 2 else "unspecified"
 
 
 def _sample_cws_axes(idx: int, *, force_dialogue_weight: str | None = None) -> dict[str, str]:

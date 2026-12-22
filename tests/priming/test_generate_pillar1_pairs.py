@@ -23,7 +23,6 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     ELIAS11_RE,
     PACING_CHOICES,
     PROSE_DENSITY_CHOICES,
-    QWEN32_MODEL_ID,
     QWEN_MODEL_ID,
     STARVED_GENRES,
     STOCK_NAMES_RE,
@@ -33,14 +32,10 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     CandidatePair,
     FatalAPIError,
     TinkerFreeSampler,
-    _parse_args,
     append_jsonl_record,
-    assemble_consensus_pairs,
     assemble_two_family_from_caches,
-    assert_safe_local_endpoint,
     assert_safe_local_url,
     assert_safe_tinker_free_model,
-    build_batched_judge_jobs,
     build_chat_request,
     build_judge_messages_brief_cot,
     build_prompt_locked_briefs,
@@ -60,6 +55,32 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     validate_rollout,
     write_assembled_outputs,
 )
+
+
+def _make_candidate(**overrides: object) -> CandidatePair:
+    defaults: dict[str, object] = {
+        "pair_key": "cand_0",
+        "source_bucket": "source_a_storyscope",
+        "subsource": "pillar1_storyscope",
+        "group_id": "g_0",
+        "prompt": "Prompt 0",
+        "text_a": "Alpha prose 0",
+        "text_b": "Beta prose 0",
+        "model_a": "storyscope:gpt",
+        "model_b": "storyscope:claude",
+        "genre": "mystery",
+        "pov": "third_limited",
+        "tense": "past",
+        "pacing": "slow_burn_atmospheric",
+        "tone": "tense_dread",
+        "dialogue_weight": "balanced",
+        "prose_density": "spare_lean",
+        "same_model": False,
+        "words_a": 200,
+        "words_b": 200,
+    }
+    defaults.update(overrides)
+    return CandidatePair(**defaults)  # type: ignore[arg-type]
 
 
 def _sample_prose(n_words: int, *, token: str) -> str:
@@ -127,14 +148,14 @@ def test_prompt_locked_briefs_hygiene_and_stratification():
 
 def test_fail_closed_fireworks_rejection_and_local_qwen_payloads():
     with pytest.raises(ValueError, match="paid remote endpoint"):
-        assert_safe_local_endpoint("https://api.fireworks.ai/inference/v1/chat/completions")
+        assert_safe_local_url("https://api.fireworks.ai/inference/v1/chat/completions")
 
     msgs = [{"role": "user", "content": "Write a scene."}]
     with pytest.raises(ValueError, match="paid remote endpoint"):
-        build_chat_request(QWEN_MODEL_ID, msgs, mode="judge", base_url="https://api.fireworks.ai/inference/v1")
+        build_chat_request(QWEN_MODEL_ID, msgs, mode="generate", base_url="https://api.fireworks.ai/inference/v1")
 
     with pytest.raises(ValueError, match="Unsupported local"):
-        build_chat_request("accounts/fireworks/models/glm-5p3-flash", msgs, mode="judge")
+        build_chat_request("accounts/fireworks/models/glm-5p3-flash", msgs, mode="generate")
 
     url_14, p_14 = build_chat_request(QWEN_MODEL_ID, msgs, mode="generate")
     assert "minibox:8400" in url_14
@@ -143,11 +164,6 @@ def test_fail_closed_fireworks_rejection_and_local_qwen_payloads():
     assert p_14["top_k"] == 20
     assert p_14["chat_template_kwargs"] == {"enable_thinking": False}
     assert p_14["max_tokens"] == 2048
-
-    url_32, p_32 = build_chat_request(QWEN32_MODEL_ID, msgs, mode="judge")
-    assert "minibox:8400" in url_32
-    assert p_32["model"] == QWEN32_MODEL_ID
-    assert p_32["max_tokens"] == 16
 
 
 @pytest.mark.parametrize("status_code", [401, 402, 403, 412])
@@ -165,8 +181,8 @@ def test_fail_fast_on_fatal_http_status(status_code: int):
             await call_chat_completion(
                 client,
                 model_id=QWEN_MODEL_ID,
-                messages=[{"role": "user", "content": "A or B?"}],
-                mode="judge",
+                messages=[{"role": "user", "content": "Write a scene."}],
+                mode="generate",
                 semaphore=asyncio.Semaphore(2),
                 max_retries=5,
             )
@@ -174,39 +190,6 @@ def test_fail_fast_on_fatal_http_status(status_code: int):
     with pytest.raises(FatalAPIError, match=f"HTTP {status_code}"):
         asyncio.run(_run())
     assert calls == 1  # Must abort immediately without retrying.
-
-
-def test_batched_judge_jobs_groups_by_model_for_single_swap():
-    cands = [
-        CandidatePair(
-            pair_key=f"c_{i}",
-            source_bucket="source_a_storyscope",
-            subsource="pillar1_storyscope",
-            group_id=f"g_{i}",
-            prompt="Prompt",
-            text_a="A",
-            text_b="B",
-            model_a="storyscope:gpt",
-            model_b="storyscope:claude",
-            genre="mystery",
-            pov="third_limited",
-            tense="past",
-            pacing="slow_burn_atmospheric",
-            tone="tense_dread",
-            dialogue_weight="balanced",
-            prose_density="spare_lean",
-            same_model=False,
-            words_a=200,
-            words_b=200,
-        )
-        for i in range(3)
-    ]
-    batches = build_batched_judge_jobs(cands, cache={})
-    assert [m for m, _ in batches] == [QWEN_MODEL_ID, QWEN32_MODEL_ID]
-    assert len(batches[0][1]) == 6  # 3 candidates x 2 orders (AB, BA)
-    assert len(batches[1][1]) == 6
-    assert all(j[2] == QWEN_MODEL_ID for j in batches[0][1])
-    assert all(j[2] == QWEN32_MODEL_ID for j in batches[1][1])
 
 
 def test_four_way_consensus_rejects_flips_and_disagreements():
@@ -228,87 +211,6 @@ def test_four_way_consensus_rejects_flips_and_disagreements():
 
     # Missing/None verdict.
     assert evaluate_four_way_consensus("A", "B", "A", None) is None
-
-
-def test_assemble_consensus_pairs_and_extra_multimodel_compatibility(tmp_path: Path):
-    cands: list[CandidatePair] = []
-    judgments: dict[str, dict[str, object]] = {}
-
-    # 10 same-model pairs + 20 cross-model pairs (some with flips/disagreements).
-    for i in range(30):
-        same = i < 10
-        genre = STARVED_GENRES[i % len(STARVED_GENRES)]
-        m_a = "glm-5p3-flash" if same else ("storyscope:gpt" if i % 2 == 0 else "storyscope:claude")
-        m_b = m_a if same else ("storyscope:claude" if i % 2 == 0 else "storyscope:gpt")
-        pkey = f"cand_{i:02d}"
-        cands.append(
-            CandidatePair(
-                pair_key=pkey,
-                source_bucket="source_b_live" if same else "source_a_storyscope",
-                subsource="pillar1_live_same_model" if same else "pillar1_storyscope",
-                group_id=f"grp_{i:02d}",
-                prompt=f"Scene brief number {i} in {genre} about Nadia and Hector.",
-                text_a=_sample_prose(180, token=f"alpha{i}"),
-                text_b=_sample_prose(175, token=f"beta{i}"),
-                model_a=m_a,
-                model_b=m_b,
-                genre=genre,
-                pov="third_limited",
-                tense="past",
-                pacing=PACING_CHOICES[i % len(PACING_CHOICES)],
-                tone=TONE_CHOICES[i % len(TONE_CHOICES)],
-                dialogue_weight=DIALOGUE_WEIGHT_CHOICES[i % len(DIALOGUE_WEIGHT_CHOICES)],
-                prose_density=PROSE_DENSITY_CHOICES[i % len(PROSE_DENSITY_CHOICES)],
-                same_model=same,
-                words_a=180,
-                words_b=175,
-            )
-        )
-        # Inject 2 flips and 2 disagreements among cross-model candidates.
-        if i in (26, 27):
-            v1_ab, v1_ba, v2_ab, v2_ba = "A", "A", "A", "B"  # flip
-        elif i in (28, 29):
-            v1_ab, v1_ba, v2_ab, v2_ba = "A", "B", "B", "A"  # cross-judge disagree
-        else:
-            v1_ab, v1_ba, v2_ab, v2_ba = ("A", "B", "A", "B") if i % 2 == 0 else ("B", "A", "B", "A")
-        for j_short, (v_ab, v_ba) in (
-            ("qwen3-14b", (v1_ab, v1_ba)),
-            ("qwen3-32b", (v2_ab, v2_ba)),
-        ):
-            judgments[f"{pkey}__{j_short}__AB"] = {"verdict": v_ab, "ok": True}
-            judgments[f"{pkey}__{j_short}__BA"] = {"verdict": v_ba, "ok": True}
-
-    records, stats = assemble_consensus_pairs(cands, judgments, seed=42)
-    assert stats["consensus_outcomes"]["position_flip"] == 2
-    assert stats["consensus_outcomes"]["cross_judge_disagreement"] == 2
-    assert stats["consensus_outcomes"]["consensus_4way"] == 26
-    assert 0.35 <= stats["final_same_model_frac"] <= 0.45
-
-    # Verify required schema fields and direct ingestion by build_deconfounded_prose.py.
-    out_jsonl = tmp_path / "pillar1_multimodel_pairs.jsonl"
-    with out_jsonl.open("w", encoding="utf-8") as fh:
-        for r in records:
-            for req_key in (
-                "pair_id", "group_id", "prompt", "chosen", "rejected",
-                "chosen_model", "rejected_model", "genre", "pov",
-                "pacing", "tone", "dialogue_weight", "prose_density",
-                "same_model", "consensus_judges",
-            ):
-                assert req_key in r
-            fh.write(json.dumps(r) + "\n")
-
-    splits, extra_stats = load_extra_multimodel_pairs(out_jsonl, heldout_ngrams=set(), seed=42)
-    assert sum(extra_stats["kept_by_split"].values()) == len(records)
-    assert all(p.genre in STARVED_GENRES for sp in splits.values() for p in sp)
-
-    # Heuristic CWS axis tagger for StoryScope pairs returns valid enum values.
-    p, t, dw, pd = infer_cws_axes(
-        _sample_prose(180, token="oak"), _sample_prose(180, token="slate"), genre="mystery"
-    )
-    assert p in PACING_CHOICES
-    assert t in TONE_CHOICES
-    assert dw in DIALOGUE_WEIGHT_CHOICES
-    assert pd in PROSE_DENSITY_CHOICES
 
 
 def test_cache_resume_and_rollout_validation(tmp_path: Path):
@@ -395,7 +297,7 @@ def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
 
     # Build 4 candidates across subsources and verify stratified selection + cache resume.
     cands = [
-        CandidatePair(
+        _make_candidate(
             pair_key=f"cand_{i}",
             source_bucket="source_a_storyscope" if i < 2 else "source_b_live",
             subsource="pillar1_storyscope" if i < 2 else ("pillar1_live_same_model" if i == 2 else "pillar1_live_cross_family"),
@@ -406,15 +308,7 @@ def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
             model_a="storyscope:gpt" if i < 2 else "glm-5p3-flash",
             model_b="storyscope:claude" if i < 2 else ("glm-5p3-flash" if i == 2 else "qwen3-14b"),
             genre=STARVED_GENRES[i],
-            pov="third_limited",
-            tense="past",
-            pacing="slow_burn_atmospheric",
-            tone="tense_dread",
-            dialogue_weight="balanced",
-            prose_density="spare_lean",
             same_model=(i == 2),
-            words_a=200,
-            words_b=200,
         )
         for i in range(4)
     ]
@@ -585,7 +479,7 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
 
     # End-to-end resumable mock vLLM HTTP flow.
     cands = [
-        CandidatePair(
+        _make_candidate(
             pair_key=f"lt_cand_{i}",
             source_bucket="source_a_storyscope" if i < 2 else "source_b_live",
             subsource="pillar1_storyscope" if i < 2 else "pillar1_live_same_model",
@@ -596,15 +490,7 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
             model_a="storyscope:gpt" if i < 2 else "qwen3-14b",
             model_b="storyscope:claude" if i < 2 else "qwen3-14b",
             genre=STARVED_GENRES[i],
-            pov="third_limited",
-            tense="past",
-            pacing="slow_burn_atmospheric",
-            tone="tense_dread",
-            dialogue_weight="balanced",
-            prose_density="spare_lean",
             same_model=(i >= 2),
-            words_a=200,
-            words_b=200,
         )
         for i in range(4)
     ]
@@ -742,7 +628,7 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
         m_b = m_a if same else ("storyscope:claude" if i % 2 == 0 else "storyscope:gpt")
         pkey = f"tf_cand_{i:02d}"
         cands.append(
-            CandidatePair(
+            _make_candidate(
                 pair_key=pkey,
                 source_bucket="source_b_live" if same else "source_a_storyscope",
                 subsource="pillar1_live_same_model" if same else "pillar1_storyscope",
@@ -753,8 +639,6 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
                 model_a=m_a,
                 model_b=m_b,
                 genre=genre,
-                pov="third_limited",
-                tense="past",
                 pacing=PACING_CHOICES[i % len(PACING_CHOICES)],
                 tone=TONE_CHOICES[i % len(TONE_CHOICES)],
                 dialogue_weight=DIALOGUE_WEIGHT_CHOICES[i % len(DIALOGUE_WEIGHT_CHOICES)],
@@ -880,31 +764,13 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
 
     splits, extra_stats = load_extra_multimodel_pairs(out_jsonl, heldout_ngrams=set(), seed=42)
     assert sum(extra_stats["kept_by_split"].values()) == len(records)
+    assert all(p.genre in STARVED_GENRES for sp in splits.values() for p in sp)
 
-    # CLI flags parse cleanly for both `local_thinking` and `--assemble-caches` / `assemble_two_family`.
-    ns_lt = _parse_args([
-        "--judge-backend", "local_thinking",
-        "--local-judge-url", "http://127.0.0.1:8000/v1",
-        "--local-judge-model", "Qwen/Qwen3-14B",
-        "--local-judge-max-tokens", "1536",
-        "--local-judge-concurrency", "24",
-        "--smoke-test-pairs", "20",
-    ])
-    assert ns_lt.judge_backend == "local_thinking"
-    assert ns_lt.local_judge_url == "http://127.0.0.1:8000/v1"
-    assert ns_lt.local_judge_model == "Qwen/Qwen3-14B"
-    assert ns_lt.local_judge_max_tokens == 1536
-    assert ns_lt.local_judge_concurrency == 24
-    assert ns_lt.smoke_test_pairs == 20
-
-    ns_asm = _parse_args(["--assemble-caches", str(f1_cache), str(f2_cache)])
-    assert ns_asm.assemble_caches == [f1_cache, f2_cache]
-
-    ns_asm2 = _parse_args([
-        "--judge-backend", "assemble_two_family",
-        "--family1-cache", str(f1_cache),
-        "--family2-cache", str(f2_cache),
-    ])
-    assert ns_asm2.judge_backend == "assemble_two_family"
-    assert ns_asm2.family1_cache == f1_cache
-    assert ns_asm2.family2_cache == f2_cache
+    # Heuristic CWS axis tagger for StoryScope pairs returns valid enum values.
+    p, t, dw, pd = infer_cws_axes(
+        _sample_prose(180, token="oak"), _sample_prose(180, token="slate"), genre="mystery"
+    )
+    assert p in PACING_CHOICES
+    assert t in TONE_CHOICES
+    assert dw in DIALOGUE_WEIGHT_CHOICES
+    assert pd in PROSE_DENSITY_CHOICES

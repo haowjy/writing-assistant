@@ -33,46 +33,15 @@ from sklearn.ensemble import ExtraTreesClassifier
 from sklearn.feature_extraction import DictVectorizer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupKFold, KFold
+from sklearn.model_selection import GroupKFold
 from sklearn.preprocessing import StandardScaler
 
-# Documented stock cast names (all 14 specified for shortcut auditing).
-STOCK_CAST_NAMES: tuple[str, ...] = (
-    "Lio",
-    "Ash",
-    "Mira",
-    "Tam",
-    "Corin",
-    "Ysolde",
-    "Elias",
-    "Elara",
-    "Mara",
-    "Kael",
-    "Elena",
-    "Marcus",
-    "Eleanor",
-    "Vance",
+from writing_assistant.judges.fiction_taxonomy import (
+    NON_NAME_CAPS as _NON_NAME_CAPS,
+    STOCK_CAST_NAMES,
 )
 
 _STOCK_CAST_SET: frozenset[str] = frozenset(STOCK_CAST_NAMES)
-
-_NON_NAME_CAPS: frozenset[str] = frozenset(
-    {
-        "The", "A", "An", "And", "But", "Or", "Nor", "For", "Yet", "So",
-        "In", "On", "At", "To", "From", "By", "With", "Without", "Under", "Over",
-        "After", "Before", "During", "Between", "Into", "Through", "Across", "Against",
-        "He", "She", "They", "It", "We", "You", "I", "His", "Her", "Their", "Our", "My", "Your",
-        "This", "That", "These", "Those", "There", "Here", "When", "Where", "While", "What",
-        "Who", "Whom", "Whose", "Which", "Why", "How", "If", "Then", "Than", "Even", "Still",
-        "Just", "Only", "Now", "Never", "Always", "Once", "Again", "Maybe", "Perhaps",
-        "Yes", "No", "Not", "Nothing", "Something", "Everything", "Someone", "Everyone",
-        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
-        "January", "February", "March", "April", "May", "June", "July", "August",
-        "September", "October", "November", "December",
-        "Mr", "Mrs", "Ms", "Dr", "St", "Prof", "Capt", "Sgt", "Lt", "Gen", "Rev", "Col", "Sr", "Jr",
-        "Chapter", "Part", "Book", "North", "South", "East", "West", "God", "Lord", "King", "Queen",
-    }
-)
 
 # 20 surface/formatting feature names in deterministic order.
 FORMAT_FEATURE_NAMES: tuple[str, ...] = (
@@ -166,17 +135,14 @@ def _orient_labels(n: int, seed: int) -> np.ndarray:
 
 
 def _make_group_splits(groups: Sequence[str], n_splits: int = 5) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Build deterministic group-aware CV folds (falling back to KFold if too few groups)."""
+    """Build deterministic group-aware CV folds."""
     n = len(groups)
     unique_groups = len(set(groups))
     k = min(n_splits, unique_groups, n)
     if k < 2:
         return []
-    if unique_groups >= 2:
-        splitter = GroupKFold(n_splits=k)
-        return list(splitter.split(np.arange(n), groups=np.asarray(groups)))
-    splitter = KFold(n_splits=k, shuffle=False)
-    return list(splitter.split(np.arange(n)))
+    splitter = GroupKFold(n_splits=k)
+    return list(splitter.split(np.arange(n), groups=np.asarray(groups)))
 
 
 # ---------------------------------------------------------------------------
