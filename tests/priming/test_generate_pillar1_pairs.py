@@ -21,8 +21,7 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     DEFAULT_LOCAL_THINKING_MODEL_ID,
     DIALOGUE_WEIGHT_CHOICES,
     ELIAS11_RE,
-    FIREWORKS_FREE_BASE_URL,
-    FIREWORKS_GLM53_MODEL_ID,
+    JUDGE_BACKENDS,
     PACING_CHOICES,
     PROSE_DENSITY_CHOICES,
     QWEN_MODEL_ID,
@@ -33,11 +32,10 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     WORD_LIMIT_RE,
     CandidatePair,
     FatalAPIError,
-    FireworksFreeSampler,
     TinkerFreeSampler,
+    _parse_args,
     append_jsonl_record,
     assemble_two_family_from_caches,
-    assert_safe_fireworks_free_config,
     assert_safe_local_url,
     assert_safe_tinker_free_model,
     build_chat_request,
@@ -49,11 +47,9 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     extract_thinking_and_content,
     infer_cws_axes,
     load_jsonl_cache,
-    make_fireworks_judgment_key,
     make_local_thinking_judgment_key,
     make_tinker_judgment_key,
     parse_ab_verdict,
-    score_candidates_fireworks_free,
     score_candidates_local_thinking,
     score_candidates_tinker_free,
     select_stratified_candidates,
@@ -155,6 +151,12 @@ def test_prompt_locked_briefs_hygiene_and_stratification():
 def test_fail_closed_fireworks_rejection_and_local_qwen_payloads():
     with pytest.raises(ValueError, match="paid remote endpoint"):
         assert_safe_local_url("https://api.fireworks.ai/inference/v1/chat/completions")
+    with pytest.raises(ValueError, match="paid remote endpoint"):
+        assert_safe_local_url("https://api.fireworks.ai/training/v1/serverless")
+
+    assert set(JUDGE_BACKENDS) == {"tinker_free", "local_thinking", "assemble_two_family"}
+    with pytest.raises(SystemExit):
+        _parse_args(["--judge-backend", "fireworks_free"])
 
     msgs = [{"role": "user", "content": "Write a scene."}]
     with pytest.raises(ValueError, match="paid remote endpoint"):
@@ -780,183 +782,3 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
     assert t in TONE_CHOICES
     assert dw in DIALOGUE_WEIGHT_CHOICES
     assert pd in PROSE_DENSITY_CHOICES
-
-
-@pytest.mark.parametrize(
-    ("bad_url", "bad_tier", "bad_model"),
-    [
-        ("https://api.fireworks.ai/inference/v1", "free", FIREWORKS_GLM53_MODEL_ID),
-        ("https://api.fireworks.ai/inference/v1/chat/completions", "free", FIREWORKS_GLM53_MODEL_ID),
-        ("https://api.fireworks.ai/v1", "free", FIREWORKS_GLM53_MODEL_ID),
-        ("", "free", FIREWORKS_GLM53_MODEL_ID),
-        (FIREWORKS_FREE_BASE_URL, "paid", FIREWORKS_GLM53_MODEL_ID),
-        (FIREWORKS_FREE_BASE_URL, "standard", FIREWORKS_GLM53_MODEL_ID),
-        (FIREWORKS_FREE_BASE_URL, "", FIREWORKS_GLM53_MODEL_ID),
-        (FIREWORKS_FREE_BASE_URL, "free", "accounts/fireworks/models/deepseek-v3"),
-        (FIREWORKS_FREE_BASE_URL, "free", "accounts/fireworks/models/qwen3-235b"),
-        (FIREWORKS_FREE_BASE_URL, "free", ""),
-    ],
-)
-def test_fireworks_free_guard_rejects_unsafe_configs_fail_closed(
-    bad_url: str, bad_tier: str, bad_model: str, tmp_path: Path
-):
-    with pytest.raises(ValueError):
-        assert_safe_fireworks_free_config(bad_url, bad_tier, bad_model)
-    with pytest.raises(ValueError):
-        FireworksFreeSampler(base_url=bad_url, training_tier=bad_tier, base_model=bad_model)
-    with pytest.raises(ValueError):
-        asyncio.run(
-            score_candidates_fireworks_free(
-                [],
-                cache_path=tmp_path / "judgments_glm53_free.jsonl",
-                base_url=bad_url,
-                training_tier=bad_tier,
-                model_id=bad_model,
-            )
-        )
-
-    assert assert_safe_fireworks_free_config(
-        FIREWORKS_FREE_BASE_URL, "free", FIREWORKS_GLM53_MODEL_ID
-    ) == (FIREWORKS_FREE_BASE_URL, "free", FIREWORKS_GLM53_MODEL_ID)
-    assert assert_safe_fireworks_free_config(
-        FIREWORKS_FREE_BASE_URL + "/", "free", "accounts/fireworks/models/inkling-2-small"
-    ) == (FIREWORKS_FREE_BASE_URL, "free", "accounts/fireworks/models/inkling-2-small")
-
-
-def test_fireworks_free_rejects_invalid_glm53_reasoning_effort(tmp_path: Path):
-    for bad_effort in ("none", "medium", "disabled", "xhigh", ""):
-        with pytest.raises(ValueError, match="reasoning_effort"):
-            FireworksFreeSampler(reasoning_effort=bad_effort)
-        with pytest.raises(ValueError, match="reasoning_effort"):
-            asyncio.run(
-                score_candidates_fireworks_free(
-                    [],
-                    cache_path=tmp_path / "judgments_glm53_free.jsonl",
-                    reasoning_effort=bad_effort,
-                )
-            )
-
-
-def test_fireworks_free_parsing_cache_resume_and_summary(tmp_path: Path):
-    cands = [
-        _make_candidate(
-            pair_key=f"fw_cand_{i}",
-            source_bucket="source_a_storyscope" if i < 2 else "source_b_live",
-            subsource="pillar1_storyscope" if i < 2 else "pillar1_live_same_model",
-            group_id=f"g_{i}",
-            prompt=f"Prompt {i}",
-            text_a=f"Alpha prose {i}",
-            text_b=f"Beta prose {i}",
-            model_a="storyscope:gpt" if i < 2 else "glm-5p3-flash",
-            model_b="storyscope:claude" if i < 2 else "glm-5p3-flash",
-            genre=STARVED_GENRES[i],
-            same_model=(i >= 2),
-        )
-        for i in range(4)
-    ]
-
-    cache_path = tmp_path / "judgments_glm53_free.jsonl"
-    k_ok = make_fireworks_judgment_key("fw_cand_0", FIREWORKS_GLM53_MODEL_ID, "low", "AB")
-    k_fail = make_fireworks_judgment_key("fw_cand_0", FIREWORKS_GLM53_MODEL_ID, "low", "BA")
-    append_jsonl_record(
-        cache_path,
-        {
-            "judgment_key": k_ok,
-            "pair_key": "fw_cand_0",
-            "judge_model": FIREWORKS_GLM53_MODEL_ID,
-            "order": "AB",
-            "ok": True,
-            "verdict": "A",
-            "finish_reason": "stop",
-        },
-    )
-    append_jsonl_record(
-        cache_path,
-        {
-            "judgment_key": k_fail,
-            "pair_key": "fw_cand_0",
-            "judge_model": FIREWORKS_GLM53_MODEL_ID,
-            "order": "BA",
-            "ok": False,
-            "verdict": None,
-            "finish_reason": "error",
-        },
-    )
-
-    calls: list[str] = []
-
-    class _FakeFireworksSampler:
-        async def sample_judge(
-            self, messages: list[dict[str, str]], *, max_tokens: int = 4096
-        ) -> dict[str, object]:
-            user_msg = messages[-1]["content"]
-            calls.append(user_msg)
-            if "Alpha prose 3" in user_msg:
-                verdict = "A"
-            else:
-                a_idx = user_msg.index("--- Passage A ---")
-                b_idx = user_msg.index("--- Passage B ---")
-                alpha_idx = user_msg.index("Alpha prose")
-                verdict = "A" if a_idx < alpha_idx < b_idx else "B"
-            return {
-                "ok": True,
-                "content": f"<think>Weighing craft and voice.</think>\n{verdict}",
-                "thinking_chars": 26,
-                "n_tokens": 35,
-                "finish_reason": "stop",
-            }
-
-    cache, _ = asyncio.run(
-        score_candidates_fireworks_free(
-            cands,
-            cache_path=cache_path,
-            model_id=FIREWORKS_GLM53_MODEL_ID,
-            reasoning_effort="low",
-            max_tokens=4096,
-            concurrency=4,
-            sampler=_FakeFireworksSampler(),
-        )
-    )
-    assert len(calls) == 7  # 8 total minus 1 pre-cached ok (failed row retried)
-
-    # Second run at same reasoning_effort makes 0 calls.
-    calls.clear()
-    asyncio.run(
-        score_candidates_fireworks_free(
-            cands,
-            cache_path=cache_path,
-            model_id=FIREWORKS_GLM53_MODEL_ID,
-            reasoning_effort="low",
-            sampler=_FakeFireworksSampler(),
-        )
-    )
-    assert len(calls) == 0
-
-    # Different reasoning_effort uses distinct cache keys -> runs all 8 calls.
-    asyncio.run(
-        score_candidates_fireworks_free(
-            cands,
-            cache_path=cache_path,
-            model_id=FIREWORKS_GLM53_MODEL_ID,
-            reasoning_effort="high",
-            sampler=_FakeFireworksSampler(),
-        )
-    )
-    assert len(calls) == 8
-
-    summary = summarize_single_judge_stats(
-        cands,
-        cache,
-        judge_model=FIREWORKS_GLM53_MODEL_ID,
-        effort=None,
-        elapsed_s=10.0,
-        key_fn=lambda pkey, order: make_fireworks_judgment_key(
-            pkey, FIREWORKS_GLM53_MODEL_ID, "low", order
-        ),
-    )
-    assert summary["parse_rate"] == 1.0
-    assert summary["pairs_both_parsed"] == 4
-    assert summary["pairs_swap_consistent"] == 3
-    assert summary["swap_consistency_over_parsed"] == 0.75
-    assert summary["ab_position_bias"]["flip_aa"] == 1
-    assert summary["ab_position_bias"]["flip_bb"] == 0
