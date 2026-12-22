@@ -619,6 +619,7 @@ def run_e0_probe(
     train_shards_dir: str | Path | None = None,
     train_split_path: str | Path | None = None,
     ridge_alpha: float = 100.0,
+    probe_layers: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Run full E0 CPU analysis and linear probes and write ``report.json`` + ``README.md``."""
     from scipy.stats import spearmanr
@@ -751,17 +752,30 @@ def run_e0_probe(
         train_shards.attention.clear()
     hidden_probe_results: dict[str, Any] | None = None
     if train_shards is not None and train_y_cont is not None and train_y_disc is not None:
-        if train_shards.manifest.get("hidden_layers") != test_shards.manifest.get("hidden_layers"):
+        all_layers = [int(x) for x in test_shards.manifest["hidden_layers"]]
+        if [int(x) for x in train_shards.manifest.get("hidden_layers", [])] != all_layers:
             raise ValueError("train and test shards have different hidden_layers")
+        if probe_layers is not None:
+            wanted = set(int(x) for x in probe_layers)
+            keep_pos = [i for i, lyr in enumerate(all_layers) if lyr in wanted]
+            if not keep_pos:
+                raise ValueError(f"none of probe_layers {sorted(wanted)} found in shard layers {all_layers}")
+            tr_h = train_shards.hidden_states[:, keep_pos, :]
+            te_h = test_shards.hidden_states[:, keep_pos, :]
+            sel_layers = [all_layers[i] for i in keep_pos]
+        else:
+            tr_h = train_shards.hidden_states
+            te_h = test_shards.hidden_states
+            sel_layers = all_layers
         hidden_probe_results = evaluate_hidden_state_probes(
-            train_shards.hidden_states,
+            tr_h,
             train_y_cont,
             train_y_disc,
-            test_shards.hidden_states,
+            te_h,
             y_cont,
             y_disc,
             test_metas,
-            test_shards.manifest["hidden_layers"],
+            sel_layers,
             ridge_alpha=ridge_alpha,
         )
 
@@ -820,8 +834,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--train-shards", default=None, help="Optional directory with extracted train shards")
     parser.add_argument("--train-split", default=None, help="Optional Helsinki train .txt split for word-majority baseline")
     parser.add_argument("--ridge-alpha", type=float, default=100.0, help="Ridge regularization alpha (default: 100.0)")
+    parser.add_argument(
+        "--probe-layers",
+        default=None,
+        help="Optional comma-separated subset of extracted hidden layers to fit linear probes on",
+    )
     args = parser.parse_args(argv)
 
+    probe_layers = (
+        [int(x.strip()) for x in args.probe_layers.split(",") if x.strip()]
+        if args.probe_layers
+        else None
+    )
     report = run_e0_probe(
         test_shards_dir=args.test_shards,
         test_split_path=args.test_split,
@@ -829,6 +853,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         train_shards_dir=args.train_shards,
         train_split_path=args.train_split,
         ridge_alpha=args.ridge_alpha,
+        probe_layers=probe_layers,
     )
     print(f"E0 probe complete -> {args.out_dir}\nVerdict: {report['verdict']}")
 
