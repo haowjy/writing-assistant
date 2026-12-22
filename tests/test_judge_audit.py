@@ -917,3 +917,26 @@ def test_collapsed_siblings_fail_even_when_temperature_fixes_saturation() -> Non
     assert result["acr"] == 1
     assert result["status"] == "FAIL"
     assert result["recommended_temperature"] is None
+
+
+def test_local_token_budget_and_replay_missing_order_evidence():
+    from writing_assistant.evals.judge_audit.adapters import PairwiseLocalAdapter
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return str(messages)
+
+        def encode(self, text, **kwargs):
+            return list(text)
+
+    class Scorer:
+        model_tag = "test"
+        tokenizer = Tokenizer()
+        max_seq_length = 100
+
+    pair = dict(pair_id="x", chosen="abc " * 500, rejected="def " * 500)
+    row = PairwiseLocalAdapter(scorer=Scorer()).score_pairs([pair])[0]
+    assert not row["valid"] and row["verdict_status"] == "over_budget"
+    replay = OfflineReplayAdapter(checkpoint_id="test", records=[dict(pair_id="x", delta_ab=5)])
+    assert not replay.replay_all()[0]["valid"]
+    assert not check_layer0_veto("He didnâ€™t return.")["passed"]

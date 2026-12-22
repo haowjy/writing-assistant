@@ -126,6 +126,8 @@ def run_judge_audit(
     out.mkdir(parents=True, exist_ok=True)
     cache = AuditCache(out / "judge_audit_cache.jsonl")
     th = thresholds or AuditThresholds()
+    if mode == "readiness" and th.min_groups < 30:
+        raise ValueError("Readiness requires at least 30 independent groups per hard check")
     fmt = getattr(adapter, "format_messages", format_fiction_messages)
     eff_max_chars = max_prompt_chars if max_prompt_chars is not None else getattr(adapter, "max_prompt_chars", None)
 

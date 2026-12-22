@@ -21,6 +21,7 @@ _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
 _CONTROL_OR_REPLACE_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
 
+_MOJIBAKE_RE = re.compile(r"(?:â€.|Ã[\x80-\xbf]|Â[\x80-\xbf]|ðŸ..)")
 _WORD_RE = re.compile(r"\w+")
 _PARA_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -106,6 +107,8 @@ def check_layer0_veto(
     leaks: dict[str, int] = {}
     if ctrl_count > 0:
         leaks["control_or_replacement"] = ctrl_count
+    if mojibake := _MOJIBAKE_RE.findall(text):
+        leaks["mojibake"] = len(mojibake)
     if target_script.lower() == "latin":
         cjk_count = len(_CJK_RE.findall(text))
         cyr_count = len(_CYRILLIC_RE.findall(text))

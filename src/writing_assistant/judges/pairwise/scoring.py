@@ -171,7 +171,7 @@ def encode_verdict_prompt(
     order: Order = "fwd",
     *,
     format_messages: MessageFormatter,
-    max_seq_length: int = 4096,
+    max_seq_length: int | None = 4096,
 ) -> list[int]:
     """Format a pairwise prompt with `enable_thinking=False` and return prompt token IDs.
 
@@ -180,7 +180,6 @@ def encode_verdict_prompt(
     Over-budget pairs have their text fields symmetrically trimmed so the closing prompt and
     assistant generation suffix are never truncated.
     """
-    budget = max_seq_length - 1
 
     def _encode(cur_pair: dict[str, Any]) -> list[int]:
         msgs = format_messages(cur_pair, order)
@@ -193,6 +192,9 @@ def encode_verdict_prompt(
         return list(tokenizer.encode(rendered, add_special_tokens=False))
 
     ids = _encode(pair)
+    if max_seq_length is None:
+        return ids
+    budget = max_seq_length - 1
     if len(ids) <= budget:
         return ids
 

@@ -27,6 +27,7 @@ from writing_assistant.judges.pairwise.scoring import (
     LocalJudgeScorer,
     MessageFormatter,
     Order,
+    encode_verdict_prompt,
     extract_ab_logprobs,
     sigmoid,
     swap_debiased_score,
@@ -660,9 +661,10 @@ class PairwiseLocalAdapter:
         )
         self.inference_config = {
             "adapter": "pairwise_local",
+            "reject_truncation": True,
             "base_model": base_model,
             "lora_path": self.lora_path,
-            "max_seq_length": max_seq_length,
+            "max_seq_length": scorer.max_seq_length if scorer else max_seq_length,
             "load_in_4bit": load_in_4bit,
         }
         self.inference_config_hash = hash_inference_config(self.inference_config)
@@ -689,12 +691,20 @@ class PairwiseLocalAdapter:
         scorer = self._ensure_scorer()
 
         def _forward(batch: Sequence[dict[str, Any]], fmt: MessageFormatter) -> list[dict[str, Any]]:
-            return scorer.score_pairs(
-                batch,
-                format_messages=fmt,
-                batch_size=self.batch_size,
-                temperature=temp,
-            )
+            fits = [
+                all(len(encode_verdict_prompt(scorer.tokenizer, pair, order, format_messages=fmt,
+                                              max_seq_length=None)) < scorer.max_seq_length
+                    for order in ("fwd", "rev"))
+                for pair in batch
+            ]
+            eligible = [pair for pair, ok in zip(batch, fits) if ok]
+            scores = iter(scorer.score_pairs(
+                eligible, format_messages=fmt, batch_size=self.batch_size, temperature=temp,
+            ) if eligible else [])
+            return [
+                next(scores) if ok else {"valid": False, "verdict_status": "over_budget"}
+                for ok in fits
+            ]
 
         batch_adapter = PairwiseBatchAdapter(
             checkpoint_id=self.checkpoint_id,
@@ -784,11 +794,11 @@ def _normalize_external_token_row(
             prompt_chars=prompt_chars,
         )
 
-    # Case 4: delta_ab only (e.g. pre-aggregated Fireworks prediction row).
+    # Reconstruct both orders only when both independent statistics are available.
     delta = raw.get("delta_ab")
-    if delta is not None:
+    if delta is not None and raw.get("pos_bias") is not None:
         d = float(delta)
-        pb = float(raw.get("pos_bias", 0.0))
+        pb = float(raw["pos_bias"])
         # Reconstruct margins consistent with delta_ab = 0.5*(mf - mr) and pos_bias = 0.5*(mf + mr).
         mf_rec = pb + d
         mr_rec = pb - d
