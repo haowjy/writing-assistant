@@ -96,7 +96,7 @@ class Local:
 
         self.tokenizer = AutoTokenizer.from_pretrained(model)
         self.model = AutoModelForCausalLM.from_pretrained(
-            model, torch_dtype="auto", device_map="auto"
+            model, dtype="auto", device_map={"": 0}
         )
         if adapter:
             from peft import PeftModel
@@ -125,6 +125,8 @@ class Local:
             return_tensors="pt",
             return_dict=False,
         )
+        if not isinstance(ids, torch.Tensor):
+            ids = ids["input_ids"]
         sampling = (
             {
                 "do_sample": True,
@@ -146,17 +148,18 @@ class Local:
         generated = output.sequences[0, ids.shape[1] :].tolist()
         content = []
         if scores:
-            values, indices = torch.cat(output.scores).float().log_softmax(-1).topk(5)
-            for token, vs, ix in zip(generated, values.tolist(), indices.tolist()):
+            for token, step_logits in zip(generated, output.scores):
+                vs, ix = step_logits[0].float().log_softmax(-1).topk(5)
                 content.append(
                     {
                         "token": tok.decode([token]),
                         "top_logprobs": [
                             {"token": tok.decode([i]), "logprob": v}
-                            for i, v in zip(ix, vs)
+                            for i, v in zip(ix.tolist(), vs.tolist())
                         ],
                     }
                 )
+        del output
         return tok.decode(generated, skip_special_tokens=False).removesuffix(
             tok.eos_token
         ), content
