@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import random
 import re
 from typing import TYPE_CHECKING, Any
@@ -26,7 +27,7 @@ _AO3_INLINE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_MD_HEADING_LINE_RE = re.compile(r"(?m)^\s*#{1,6}\s+[^\n]+\n*")
-_DIVIDER_LINE_RE = re.compile(r"(?m)^\s*(?:[-=*_~]{3,}|(?:\*\s+){2,}\*)\s*$")
+_DIVIDER_LINE_RE = re.compile(r"(?m)^[ \t]*(?:\\?[-=*_~]{3,}|(?:\*[ \t]+){2,}\*)[ \t]*$")
 
 _TYPO_TRANS = str.maketrans(
     {
@@ -56,22 +57,62 @@ def _dialogue_stats(text: str) -> tuple[float, int]:
     return min(1.0, round(quoted_chars / len(text), 4)), len(spans)
 
 
-def normalize_typography(text: str) -> str:
-    """Normalize quotes, apostrophes, ellipses, dashes, spaces, and scene dividers.
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]|&?#?x200B;?")
+_UNDERSCORE_ITALIC_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
+_HARD_WRAP_RE = re.compile(r"([a-z,;—\-])\n([a-z])")
+_TITLE_BREAK_RE = re.compile(r"\b(Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\.\s*\n+\s*(?=[A-Z])")
+_DETACHED_PUNCT_RE = re.compile(r"([\w*])[ \t]+([.,!?])(?=\s|$|\n|[\"'])")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
-    Removes surface typography confounds between web-serial/published human corpora and
-    LLM outputs (ready for `data-v3` via `DatasetRecipe.normalize_typography=True`).
+_FF_END_RESIDUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\s*-{3,}\s*$"),
+    re.compile(r"\s*(?:\*\s*){3,}$"),
+    re.compile(r"\s*\[Illustration:[^\]]*\]\s*$", re.IGNORECASE),
+    re.compile(r"\s*\}+\]+\s*$"),
+    re.compile(r"\s+[IVXLCDM]{1,7}\s*$"),
+)
+
+
+def strip_flawed_fictions_end_residue(text: str) -> str:
+    """Strip trailing dashes, Gutenberg Roman chapter tails, and ornamental dividers from FlawedFictions."""
+    if not text:
+        return ""
+    s = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        for pat in _FF_END_RESIDUE_PATTERNS:
+            new_s = pat.sub("", s).strip()
+            if new_s != s:
+                s = new_s
+                changed = True
+    return s
+
+
+def normalize_typography(text: str) -> str:
+    """Normalize quotes, apostrophes, ellipses, dashes, spaces, residue, and scene dividers.
+
+    Removes surface typography and source-residue confounds between web-serial/published human
+    corpora and LLM outputs (used by `data-v3` via `DatasetRecipe.normalize_typography=True`).
     """
     if not text:
         return ""
     s = text.replace("\r\n", "\n").replace("\r", "\n")
+    s = html.unescape(html.unescape(s))
+    s = _ZERO_WIDTH_RE.sub("", s)
+    s = _UNDERSCORE_ITALIC_RE.sub(r"*\1*", s)
+    for _ in range(2):
+        s = _HARD_WRAP_RE.sub(r"\1 \2", s)
+    s = _TITLE_BREAK_RE.sub(r"\1. ", s)
     s = s.translate(_TYPO_TRANS)
     s = s.replace("\u2026", "...")
     s = re.sub(r"\.\s+\.\s+\.", "...", s)
+    # Strip scene dividers before a run of hyphens becomes a single em dash.
+    s = _DIVIDER_LINE_RE.sub("\n", s)
     # Normalize spaced em-dashes / double-hyphens to tight em-dash.
     s = re.sub(r"[ \t]*(?:\u2014|--+)[ \t]*", "\u2014", s)
-    # Collapse ornamental scene-break dividers to a plain paragraph break.
-    s = _DIVIDER_LINE_RE.sub("", s)
+    s = _DETACHED_PUNCT_RE.sub(r"\1\2", s)
+    s = _MULTI_SPACE_RE.sub(" ", s)
     s = re.sub(r"[ \t]+\n", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
@@ -153,6 +194,9 @@ def normalize_pair_headings(
     wc, wr = _word_count(c), _word_count(r)
     if min(wc, wr) < 40:
         return None
+    # Tightening screenplay punctuation can move a scene outside the original length cap.
+    if pair.kind == "continuity" and abs(wc - wr) / max(wc, wr) > 0.20:
+        return None
     drc, _ = _dialogue_stats(c)
     drr, _ = _dialogue_stats(r)
     pair.chosen = c
@@ -217,7 +261,7 @@ def corrupt_truncated(text: str, rng: random.Random) -> str | None:
     return out
 
 
-def corrupt_dialogue_stripped(text: str, rng: random.Random) -> str | None:
+def corrupt_dialogue_stripped(text: str, rng: random.Random, *, strip_only: bool = False) -> str | None:
     """Flatten quoted dialogue lines into dry indirect summary or remove quotes."""
     dr_before, qn_before = _dialogue_stats(text)
     if dr_before < 0.25 or qn_before < 3:
@@ -235,13 +279,13 @@ def corrupt_dialogue_stripped(text: str, rng: random.Random) -> str | None:
         stripped = _QUOTE_SPAN_RE.sub("", p)
         stripped = re.sub(r"\s{2,}", " ", stripped).strip(" ,;:-—")
         if _word_count(stripped) < max(6, int(_word_count(p) * 0.35)):
-            if rng.random() < 0.55:
+            if not strip_only and rng.random() < 0.55:
                 new_paras.append(rng.choice(summaries))
         else:
             new_paras.append(stripped)
 
     out = "\n\n".join(new_paras).strip()
-    if _word_count(out) < 60:
+    if _word_count(out) < (80 if strip_only else 60):
         return None
     dr_after, _ = _dialogue_stats(out)
     if dr_after > 0.05:
@@ -319,6 +363,7 @@ def build_surface_hack_pairs(
     *,
     targets: dict[str, int],
     normalize_typo: bool = False,
+    strip_dialogue_only: bool = False,
     rng: random.Random,
 ) -> dict[str, list[JudgePair]]:
     """Build 4 equal surface-hack slices per split: dialogue_stripped, asterisk_rp, truncated, slop_tricolon."""
@@ -386,7 +431,12 @@ def build_surface_hack_pairs(
                 pairs.append(normed)
                 cnt += 1
 
-        _fill_hack("hack:dialogue_stripped", corrupt_dialogue_stripped, clean_dialogue, per_hack)
+        _fill_hack(
+            "hack:dialogue_stripped",
+            (lambda txt, r: corrupt_dialogue_stripped(txt, r, strip_only=strip_dialogue_only)),
+            clean_dialogue,
+            per_hack,
+        )
         _fill_hack("hack:asterisk_rp", corrupt_asterisk_rp, clean_all, per_hack)
         _fill_hack("hack:truncated", corrupt_truncated, clean_all, per_hack)
         _fill_hack("hack:slop_tricolon", corrupt_slop_tricolon, clean_all, target - len(pairs))

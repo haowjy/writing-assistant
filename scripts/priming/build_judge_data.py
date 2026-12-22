@@ -37,6 +37,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--tag-batch-size", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cache-only", action="store_true", help="CPU-only offline build using local caches only (no minibox/GPU/HF network calls).")
     parser.add_argument("--verify-only", action="store_true", help="Only run verification assertions on existing output.")
     args = parser.parse_args()
 
@@ -51,6 +52,8 @@ def main() -> None:
             args.cache_dir,
             recipe_name=recipe.name,
             max_litbench_frac=recipe.max_litbench_frac,
+            enforce_gates=recipe.enforce_gates,
+            excluded_source_ids=recipe.excluded_source_ids,
         )
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         write_readme(out_dir, manifest)
@@ -70,12 +73,14 @@ def main() -> None:
             concurrency=args.concurrency,
             tag_batch_size=args.tag_batch_size,
             seed=args.seed,
+            cache_only=args.cache_only,
         )
         print("Build + Verification PASSED.")
 
     print(json.dumps(manifest["splits"], indent=2))
     print("Base rollout:", json.dumps(manifest["base_rollout"], indent=2))
     print("Leakage checks:", json.dumps(manifest["leakage_checks"], indent=2))
+    print("Formatting probe:", json.dumps(manifest.get("formatting_probe"), indent=2))
 
 
 if __name__ == "__main__":

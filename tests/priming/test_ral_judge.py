@@ -26,7 +26,9 @@ from writing_assistant.judges.pairwise import (
     summarize_split,
     swap_debiased_score,
 )
+from writing_assistant.priming.judge.build_dataset import assert_gates_passed
 from writing_assistant.priming.judge.corruptions import normalize_typography
+from writing_assistant.priming.judge.gates import check_near_duplicate_leakage, check_source_residue, run_formatting_probes
 from writing_assistant.priming.judge.prompts import format_fiction_messages, format_pairwise_messages
 from writing_assistant.priming.judge.sources import ExclusionIndex, load_local_ai_dumps
 from writing_assistant.priming.ral import (
@@ -383,6 +385,7 @@ def test_eval_persisted_pair_scores_and_paired_strata(tmp_path: Path):
 
 def test_normalize_typography_helper():
     raw = "“Wait,” she said — don’t go…\n\n* * *\n\nHe paused -- quiet."
+    assert normalize_typography("Wait !\n\\-----\n*Yes* , please.") == "Wait!\n\n*Yes*, please."
     norm = normalize_typography(raw)
     assert norm == '"Wait," she said—don\'t go...\n\nHe paused—quiet.'
 
@@ -418,3 +421,88 @@ def test_judge_resume_ignores_torn_state_and_finishes_best_publish(tmp_path: Pat
     )
     assert callback.best_nll == 0.4
     assert (tmp_path / "best_lora/adapter_model.safetensors").read_bytes() == b"new"
+
+
+def test_source_residue_gate_checks_each_split_bucket_and_side():
+    clean = {"chosen": "The rain stopped.", "rejected": "The night fell."}
+    rows = [
+        dict(clean, bucket=bucket)
+        for bucket in ("prose_narration", "prose_dialogue")
+        for _ in range(100)
+    ]
+    rows.append(dict(clean, bucket="surface_hack", chosen="I  waited."))
+    rows[0]["chosen"] = "I  waited."
+    rows[1]["rejected"] = "Wait ."
+    assert check_source_residue({"train": rows})["passed"]  # exactly 1% each
+
+    dirty = [*rows, dict(clean, bucket="prose_dialogue", rejected="I  waited.")]
+    dirty[100] = dict(clean, bucket="prose_dialogue", rejected="I  waited.")
+    result = check_source_residue({"train": rows, "calib": dirty})
+    assert result["failures"] == ["calib/prose_dialogue/rejected/double_space: 2/101"]
+    with pytest.raises(AssertionError, match="Source residue gate FAILED"):
+        assert_gates_passed({"source_residue": result, "leakage_checks": {"near_duplicate": {"passed": True}}})
+
+
+def test_style_probes_report_source_shortcuts_without_failing_the_gate():
+    rows = [
+        dict(bucket=bucket, chosen_source=source, chosen_words=20,
+             chosen="We went home! " * 6, rejected="We went home, then left." * 4)
+        for bucket in ("prose_narration", "prose_dialogue")
+        for source in ("litbench", "royalroad")
+        for _ in range(8)
+    ]
+    report = run_formatting_probes(rows, rows)
+    prose = report["slices"]["prose_narration"]
+    assert prose["accuracy"] == prose["extra_trees"] == prose["punctuation"] == 1.0
+    assert report["slices"]["prose_narration:litbench_vs_royalroad"]["n_eval"] == 8
+    assert_gates_passed({
+        "formatting_probe": report,
+        "source_residue": check_source_residue({"train": rows}),
+        "leakage_checks": {"near_duplicate": {"passed": True}},
+    })
+
+
+def test_near_duplicate_leakage_gate_fails_cross_split_and_reports_within_split():
+    shared = (
+        "The old lighthouse keeper climbed the narrow iron stairs carrying a brass lantern "
+        "while the autumn storm hammered against the salt-crusted glass panes above the rocky shore."
+    )
+    other_a = (
+        "Beneath the market awning a baker stacked warm loaves of rye bread onto cedar trays "
+        "as early commuters hurried past the puddles in the cobblestone alley."
+    )
+    other_b = (
+        "At the observatory dome the astronomer adjusted the brass vernier scale by hand "
+        "and logged the faint comet trail in a clothbound notebook before sunrise."
+    )
+
+    # Same passage reused within train only (and same-pair overlap): passes gate, reports within-split count.
+    clean_splits = {
+        "train": [
+            {"pair_id": "p1", "subsource": "lamp", "chosen": shared, "rejected": shared + " Extra sentence."},
+            {"pair_id": "p2", "subsource": "storyscope:gpt-5.4", "chosen": shared, "rejected": other_a},
+        ],
+        "val": [],
+        "calib": [
+            {"pair_id": "p3", "subsource": "storyscope:gpt-5.4", "chosen": other_b, "rejected": other_b + " Tail."},
+        ],
+    }
+    res_clean = check_near_duplicate_leakage(clean_splits, ngram_n=8, min_overlap=0.30)
+    assert res_clean["passed"]
+    assert res_clean["cross_split_count"] == 0
+    assert res_clean["within_split_count"] >= 1
+
+    # Add cross-split near-duplicate (train rejected vs calib chosen) -> gate must fail.
+    leaky_splits = {
+        **clean_splits,
+        "calib": [
+            *clean_splits["calib"],
+            {"pair_id": "p4", "subsource": "local:glm-5.2", "chosen": other_a, "rejected": other_b},
+        ],
+    }
+    res_leaky = check_near_duplicate_leakage(leaky_splits, ngram_n=8, min_overlap=0.30)
+    assert not res_leaky["passed"]
+    assert res_leaky["cross_split_count"] == 1
+    assert res_leaky["cross_split_by_splits"] == {"calib~train": 1}
+    with pytest.raises(AssertionError, match="Near-duplicate cross-split leakage gate FAILED"):
+        assert_gates_passed({"formatting_probe": {"passed": True}, "leakage_checks": {"near_duplicate": res_leaky}})

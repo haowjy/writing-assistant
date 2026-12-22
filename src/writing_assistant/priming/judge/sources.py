@@ -20,7 +20,11 @@ import pyarrow.parquet as pq
 import requests
 
 from writing_assistant.episode.store import append_jsonl
-from writing_assistant.priming.judge.corruptions import normalize_pair_headings, strip_leading_headings
+from writing_assistant.priming.judge.corruptions import (
+    normalize_pair_headings,
+    strip_flawed_fictions_end_residue,
+    strip_leading_headings,
+)
 
 DEFAULT_DATA_ROOT = Path("/data/jimyao/research/writing-assistant")
 DEFAULT_CP_ROOT = DEFAULT_DATA_ROOT / "creative-priming/v0"
@@ -84,6 +88,7 @@ class Passage:
     dialogue_ratio: float
     quoted_spans: int
     context: str = ""
+    tag_hash: str = ""
 
 
 @dataclass
@@ -91,7 +96,7 @@ class JudgePair:
     pair_id: str
     bucket: str
     subsource: str
-    kind: str  # "prose" | "plot"
+    kind: str  # "prose" | "plot" | "continuity"
     context: str
     chosen: str
     rejected: str
@@ -120,6 +125,7 @@ _HEADER_LINE_RE = re.compile(
     r"^\s*(#{1,6}\s+|\*{2,}.*\*{2,}\s*$|---+\s*$|===+\s*$|chapter\s+\w+|part\s+\w+|edit\s*:|thanks for the gold|r/\w+)",
     re.IGNORECASE,
 )
+STOCK_CAST_RE = re.compile(r"\b(?:Ysolde|Lio|Bren|Corin|Orin|Dace|Mira|Tam|Jory|Fennick|Ash)\b")
 
 
 def sha256_short(text: str, length: int = 12) -> str:
@@ -334,12 +340,38 @@ def load_exclusion_index(
 # ---------------------------------------------------------------------------
 
 
-def ensure_caches(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str, Any]:
-    """Download and cache all active HF/GitHub datasets under `cache_dir`."""
+def ensure_caches(cache_dir: Path = DEFAULT_CACHE_DIR, *, cache_only: bool = False) -> dict[str, Any]:
+    """Download and cache all active HF/GitHub datasets under `cache_dir` (or resolve local files when `cache_only`)."""
+    if cache_only:
+        paths: dict[str, Any] = {
+            "lamp": cache_dir / "LAMP-train-val-test.json",
+            "sigma": cache_dir / "sigma/data/test.jsonl",
+            "litbench_train": cache_dir / "litbench_train/data/train-00000-of-00001.parquet",
+            "storyscope_train": cache_dir / "storyscope/stories_train.parquet",
+            "storyscope_val": cache_dir / "storyscope/stories_val.parquet",
+            "storyscope_test": cache_dir / "storyscope/stories_test.parquet",
+            "royalroad_shards": [cache_dir / "royalroad" / shard for shard in ROYALROAD_PRE2022_SHARDS],
+            "moviesum_train": cache_dir / "moviesum/train.jsonl",
+            "moviesum_val": cache_dir / "moviesum/val.jsonl",
+            "moviesum_test": cache_dir / "moviesum/test.jsonl",
+            "chapterbreak": cache_dir / "chapterbreak/chapterbreak_ctx_2048.json",
+            "flawed_fictions": cache_dir / "flawed_fictions/data/flawed_fictions-00000-of-00001.parquet",
+            "flawed_fictions_long": cache_dir / "flawed_fictions/data/flawed_fictions_long-00000-of-00001.parquet",
+        }
+        missing: list[str] = []
+        for k, v in paths.items():
+            items = v if isinstance(v, list) else [v]
+            for item in items:
+                if not Path(item).exists():
+                    missing.append(f"{k}:{item}")
+        if missing:
+            raise FileNotFoundError(f"Missing cached dataset files in cache-only mode: {missing}")
+        return paths
+
     from huggingface_hub import hf_hub_download
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    paths: dict[str, Any] = {}
+    paths = {}
 
     lamp_path = cache_dir / "LAMP-train-val-test.json"
     if not lamp_path.exists():
@@ -439,6 +471,8 @@ def load_litbench_train(
     rng: random.Random,
     max_human_stories: int = 3500,
     max_hvh_pairs: int = 400,
+    excluded_source_ids: frozenset[str] = frozenset(),
+    preferred_story_ids: set[str] | None = None,
 ) -> tuple[list[Passage], list[dict[str, Any]], dict[str, list[JudgePair]]]:
     """Load LitBench-Train human prose chunks, full stories for plot summarization, and H-vs-H pairs."""
     tbl = pq.read_table(parquet_path)
@@ -458,6 +492,8 @@ def load_litbench_train(
     seen_hvh_groups: set[str] = set()
 
     for idx in indices:
+        if excluded_source_ids and f"litbench:{idx}" in excluded_source_ids:
+            continue
         prompt = prompts[idx] or ""
         if exclusions.is_prompt_excluded(prompt):
             continue
@@ -507,22 +543,25 @@ def load_litbench_train(
                 )
                 seen_hvh_groups.add(gid)
 
-        if len(full_stories) >= max_human_stories:
-            if sum(len(v) for v in hvh_pairs.values()) >= max_hvh_pairs:
-                break
-            continue
-
         if upv < 20:
             continue
         shash = sha256_short(c_story)
         if shash in seen_story_hashes:
             continue
+        sid = f"litbench:{shash}"
+        is_pref = bool(preferred_story_ids and sid in preferred_story_ids)
+
+        if len(full_stories) >= max_human_stories and not is_pref:
+            if not preferred_story_ids and sum(len(v) for v in hvh_pairs.values()) >= max_hvh_pairs:
+                break
+            continue
+
         seen_story_hashes.add(shash)
 
         if word_count(c_story) >= 250:
             full_stories.append(
                 {
-                    "story_id": f"litbench:{shash}",
+                    "story_id": sid,
                     "text": c_story,
                     "is_human": True,
                     "subsource": "litbench",
@@ -531,21 +570,22 @@ def load_litbench_train(
                 }
             )
 
-        for ci, ch in enumerate(chunk_passage(c_story, min_words=200, max_words=650, max_chunks=2, rng=rng)):
-            dr, qn = dialogue_stats(ch)
-            passages.append(
-                Passage(
-                    passage_id=f"litbench:{shash}:{ci}",
-                    text=ch,
-                    is_human=True,
-                    subsource="litbench",
-                    group_id=gid,
-                    split=sp,
-                    words=word_count(ch),
-                    dialogue_ratio=dr,
-                    quoted_spans=qn,
+        if len(full_stories) <= max_human_stories:
+            for ci, ch in enumerate(chunk_passage(c_story, min_words=200, max_words=650, max_chunks=2, rng=rng)):
+                dr, qn = dialogue_stats(ch)
+                passages.append(
+                    Passage(
+                        passage_id=f"litbench:{shash}:{ci}",
+                        text=ch,
+                        is_human=True,
+                        subsource="litbench",
+                        group_id=gid,
+                        split=sp,
+                        words=word_count(ch),
+                        dialogue_ratio=dr,
+                        quoted_spans=qn,
+                    )
                 )
-            )
 
     return passages, full_stories, hvh_pairs
 
@@ -583,6 +623,7 @@ def load_storyscope_ai(
     *,
     rng: random.Random,
     max_rows_per_split: dict[str, int] | None = None,
+    preferred_story_ids: set[str] | None = None,
 ) -> tuple[list[Passage], list[dict[str, Any]]]:
     """Load multi-family AI passages and full stories from StoryScope preserving official splits."""
     if max_rows_per_split is None:
@@ -592,22 +633,31 @@ def load_storyscope_ai(
     full_stories: list[dict[str, Any]] = []
     for sp, key in (("train", "storyscope_train"), ("val", "storyscope_val"), ("calib", "storyscope_test")):
         tbl = pq.read_table(cache_paths[key], columns=["prompt_id", *STORYSCOPE_COLS.keys()])
-        idxs = list(range(tbl.num_rows))
-        rng.shuffle(idxs)
-        idxs = idxs[: max_rows_per_split[sp]]
+        all_idxs = list(range(tbl.num_rows))
+        rng.shuffle(all_idxs)
+        sampled_set = set(all_idxs[: max_rows_per_split[sp]])
         prompt_ids = tbl["prompt_id"].to_pylist()
         col_data = {col: tbl[col].to_pylist() for col in STORYSCOPE_COLS}
 
-        for row_i in idxs:
+        for row_i in all_idxs:
             pid = str(prompt_ids[row_i])
+            in_sample = row_i in sampled_set
+            if not in_sample:
+                if not preferred_story_ids:
+                    continue
+                if not any(f"{sub}:{pid}" in preferred_story_ids for sub in STORYSCOPE_COLS.values()):
+                    continue
             gid = f"storyscope:{pid}"
             for col, subsource in STORYSCOPE_COLS.items():
+                sid = f"{subsource}:{pid}"
+                if not in_sample and (not preferred_story_ids or sid not in preferred_story_ids):
+                    continue
                 story = (col_data[col][row_i] or "").strip()
                 if not story or word_count(story) < 250:
                     continue
                 full_stories.append(
                     {
-                        "story_id": f"{subsource}:{pid}",
+                        "story_id": sid,
                         "text": story,
                         "is_human": False,
                         "subsource": subsource,
@@ -615,21 +665,22 @@ def load_storyscope_ai(
                         "split": sp,
                     }
                 )
-                for ci, ch in enumerate(chunk_passage(story, min_words=200, max_words=650, max_chunks=2, rng=rng)):
-                    dr, qn = dialogue_stats(ch)
-                    passages.append(
-                        Passage(
-                            passage_id=f"{subsource}:{pid}:{ci}",
-                            text=ch,
-                            is_human=False,
-                            subsource=subsource,
-                            group_id=gid,
-                            split=sp,
-                            words=word_count(ch),
-                            dialogue_ratio=dr,
-                            quoted_spans=qn,
+                if in_sample:
+                    for ci, ch in enumerate(chunk_passage(story, min_words=200, max_words=650, max_chunks=2, rng=rng)):
+                        dr, qn = dialogue_stats(ch)
+                        passages.append(
+                            Passage(
+                                passage_id=f"{subsource}:{pid}:{ci}",
+                                text=ch,
+                                is_human=False,
+                                subsource=subsource,
+                                group_id=gid,
+                                split=sp,
+                                words=word_count(ch),
+                                dialogue_ratio=dr,
+                                quoted_spans=qn,
+                            )
                         )
-                    )
     return passages, full_stories
 
 
@@ -639,13 +690,25 @@ def load_local_ai_dumps(
     *,
     rng: random.Random,
     exclusions: ExclusionIndex,
+    drop_stock_casts: bool = False,
+    group_by_project: bool = False,
 ) -> tuple[list[Passage], list[dict[str, Any]]]:
     """Load local multi-family AI prose from local dumps (strictly honoring `exclusions`)."""
     passages: list[Passage] = []
     full_stories: list[dict[str, Any]] = []
 
-    def _add_text(text: str, subsource: str, gid: str, sid: str, *, min_w: int = 200) -> None:
-        if not text or exclusions.excludes_group(gid):
+    def _add_text(
+        text: str,
+        subsource: str,
+        gid: str,
+        sid: str,
+        *,
+        min_w: int = 200,
+        excl_gid: str | None = None,
+    ) -> None:
+        if not text or exclusions.excludes_group(excl_gid or gid) or exclusions.excludes_group(gid):
+            return
+        if drop_stock_casts and STOCK_CAST_RE.search(text):
             return
         sp = assign_split_by_group(gid, train_prob=0.80, val_prob=0.10)
         if word_count(text) >= 220:
@@ -653,6 +716,8 @@ def load_local_ai_dumps(
                 {"story_id": sid, "text": text, "is_human": False, "subsource": subsource, "group_id": gid, "split": sp}
             )
         for ci, ch in enumerate(chunk_passage(text, min_words=min_w, max_words=650, max_chunks=3, rng=rng)):
+            if drop_stock_casts and STOCK_CAST_RE.search(ch):
+                continue
             dr, qn = dialogue_stats(ch)
             passages.append(
                 Passage(
@@ -678,14 +743,15 @@ def load_local_ai_dumps(
             for idx, line in enumerate(fh):
                 r = json.loads(line)
                 tid = str(r.get("task_id") or f"glm_{idx}")
-                gid = f"local:glm52:{tid}"
+                raw_gid = f"local:glm52:{tid}"
+                gid = f"local:glm52:{tid.split('/')[0]}" if group_by_project else raw_gid
                 for txt in (r.get("changed_files") or {}).values():
                     if not isinstance(txt, str) or word_count(txt) < 200:
                         continue
                     h = sha256_short(txt)
                     if h not in seen_glm:
                         seen_glm.add(h)
-                        _add_text(txt, "local:glm-5.2", gid, f"glm52:{tid}:{h}")
+                        _add_text(txt, "local:glm-5.2", gid, f"glm52:{tid}:{h}", excl_gid=raw_gid)
 
     b_root = data_root / "baseline-jsonl-originals"
     baseline_specs = [
@@ -732,7 +798,9 @@ def load_local_ai_dumps(
                         continue
                     seen_ink.add(h)
                     tid = str(r.get("task_id") or f"ink_{idx}")
-                    _add_text(txt, "local:inkling-2-small", f"local:glm52:{tid}", f"ink2s:{tid}:{h}", min_w=110)
+                    raw_gid = f"local:glm52:{tid}"
+                    gid = f"local:glm52:{tid.split('/')[0]}" if group_by_project else raw_gid
+                    _add_text(txt, "local:inkling-2-small", gid, f"ink2s:{tid}:{h}", min_w=110, excl_gid=raw_gid)
 
     r1_dir = data_root / "creative-priming/v0/records/1"
     if r1_dir.exists():
@@ -1072,6 +1140,8 @@ def load_moviesum_data(
     min_year: int = 1980,
     max_excerpts_per_film: int = 2,
     normalize_typo: bool = False,
+    bucket: str = "craft_quality",
+    kind: str = "prose",
 ) -> tuple[list[Passage], dict[str, list[JudgePair]]]:
     """Load MovieSum (`year >= 1980`): clean script excerpts + long-context continuity pairs."""
     split_map = {
@@ -1197,9 +1267,9 @@ def load_moviesum_data(
                         continue
                     pair = JudgePair(
                         pair_id=f"moviesum_cont_{sp}_{len(continuity_pairs[sp]):04d}",
-                        bucket="craft_quality",
+                        bucket=bucket,
                         subsource="moviesum:continuity",
-                        kind="prose",
+                        kind=kind,
                         context=ctx_text,
                         chosen=gold,
                         rejected=neg,
@@ -1228,6 +1298,9 @@ def load_chapterbreak_ao3(
     continuity_targets: dict[str, int],
     max_passages_per_work: int = 2,
     normalize_typo: bool = False,
+    bucket: str = "craft_quality",
+    kind: str = "prose",
+    include_prose: bool = True,
 ) -> tuple[list[Passage], dict[str, list[JudgePair]]]:
     """Load ChapterBreak AO3 split (PG-19 skipped): continuity pairs + clean prose chunks."""
     raw = json.loads(cb_path.read_text(encoding="utf-8"))
@@ -1271,9 +1344,9 @@ def load_chapterbreak_ao3(
                     ctx = " ".join(ctx_words[-1400:])
                 pair = JudgePair(
                     pair_id=f"cb_ao3_{sp}_{len(cont_pairs[sp]):04d}",
-                    bucket="craft_quality",
+                    bucket=bucket,
                     subsource="chapterbreak:ao3",
-                    kind="prose",
+                    kind=kind,
                     context=ctx,
                     chosen=pos,
                     rejected=best_neg,
@@ -1288,6 +1361,10 @@ def load_chapterbreak_ao3(
                 if normed is not None:
                     cont_pairs[sp].append(normed)
                     break
+
+        # ChapterBreak flattens AO3 paragraphs. Only v2 reconstructs artificial breaks.
+        if not include_prose:
+            continue
 
         added = 0
         for ii, item in enumerate(items[:2]):
@@ -1349,6 +1426,13 @@ def _clean_html_story(raw: str) -> str:
     return strip_leading_headings(s.strip())
 
 
+def _ff_word_shingles(text: str, n: int = 6) -> set[tuple[str, ...]]:
+    words = re.findall(r"[a-z']+", text.lower())
+    if len(words) < n:
+        return set()
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
 def load_flawed_fictions_pairs(
     short_path: Path,
     long_path: Path,
@@ -1356,70 +1440,288 @@ def load_flawed_fictions_pairs(
     rng: random.Random,
     targets: dict[str, int],
     normalize_typo: bool = False,
+    bucket: str = "craft_quality",
+    kind: str = "prose",
+    strip_end_residue: bool = False,
+    split_by_family: bool = False,
+    prefer_same_family: bool = False,
 ) -> dict[str, list[JudgePair]]:
     """Pair clean (`cont_error == 0`) vs human-verified plot-hole (`cont_error == 1`) stories."""
-    clean_by_split: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
-    flaw_by_split: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+    if not split_by_family and not prefer_same_family:
+        clean_by_split: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+        flaw_by_split: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
 
+        for path in (short_path, long_path):
+            tbl = pq.read_table(path)
+            for story, err, eid in zip(tbl["story"].to_pylist(), tbl["cont_error"].to_pylist(), tbl["example_id"].to_pylist()):
+                txt = _clean_html_story(story or "")
+                if strip_end_residue:
+                    txt = strip_flawed_fictions_end_residue(txt)
+                wc = word_count(txt)
+                if wc < 180 or wc > 1300:
+                    continue
+                gid = f"ff:{eid}"
+                sp = assign_split_by_group(gid, train_prob=0.80, val_prob=0.10)
+                if str(err).startswith("0"):
+                    clean_by_split[sp].append((gid, txt, wc))
+                elif str(err).startswith("1"):
+                    flaw_by_split[sp].append((gid, txt, wc))
+
+        out: dict[str, list[JudgePair]] = {"train": [], "val": [], "calib": []}
+        for sp in ("train", "val", "calib"):
+            target = targets[sp]
+            cleans = list(clean_by_split[sp])
+            flaws = list(flaw_by_split[sp])
+            rng.shuffle(cleans)
+            rng.shuffle(flaws)
+            used_flaw: set[str] = set()
+
+            for cgid, ctxt, cw in cleans:
+                if len(out[sp]) >= target:
+                    break
+                best: tuple[str, str, int] | None = None
+                best_ld = 1e9
+                for fgid, ftxt, fw in flaws:
+                    if fgid in used_flaw:
+                        continue
+                    ld = abs(cw - fw) / max(cw, fw)
+                    if ld <= 0.15 and ld < best_ld:
+                        best_ld, best = ld, (fgid, ftxt, fw)
+                        if ld < 0.04:
+                            break
+                if best is None:
+                    continue
+                fgid, ftxt, fw = best
+                used_flaw.add(fgid)
+                pair = JudgePair(
+                    pair_id=f"flawed_fictions_{sp}_{len(out[sp]):04d}",
+                    bucket=bucket,
+                    subsource="flawed_fictions",
+                    kind=kind,
+                    context="",
+                    chosen=ctxt,
+                    rejected=ftxt,
+                    chosen_words=cw,
+                    rejected_words=fw,
+                    chosen_dialogue_ratio=dialogue_stats(ctxt)[0],
+                    rejected_dialogue_ratio=dialogue_stats(ftxt)[0],
+                    group_id=f"{cgid}__{fgid}",
+                    chosen_source="flawed_fictions",
+                )
+                normed = normalize_pair_headings(pair, normalize_typo=normalize_typo)
+                if normed is not None:
+                    out[sp].append(normed)
+        return out
+
+    # v3 path: strip end residue, cluster near-duplicate story families, assign whole family to one split,
+    # and prefer clean-vs-flawed minimal pairs from the same story family.
+    records: list[dict[str, Any]] = []
     for path in (short_path, long_path):
         tbl = pq.read_table(path)
         for story, err, eid in zip(tbl["story"].to_pylist(), tbl["cont_error"].to_pylist(), tbl["example_id"].to_pylist()):
             txt = _clean_html_story(story or "")
+            if strip_end_residue:
+                txt = strip_flawed_fictions_end_residue(txt)
             wc = word_count(txt)
-            if wc < 180 or wc > 1300:
+            label = 0 if str(err).startswith("0") else (1 if str(err).startswith("1") else -1)
+            if label < 0 or wc < 180:
                 continue
-            gid = f"ff:{eid}"
-            sp = assign_split_by_group(gid, train_prob=0.80, val_prob=0.10)
-            if str(err).startswith("0"):
-                clean_by_split[sp].append((gid, txt, wc))
-            elif str(err).startswith("1"):
-                flaw_by_split[sp].append((gid, txt, wc))
+            records.append(
+                {
+                    "eid": str(eid),
+                    "label": label,
+                    "text": txt,
+                    "words": wc,
+                    "shingles": _ff_word_shingles(txt, n=6),
+                }
+            )
 
-    out: dict[str, list[JudgePair]] = {"train": [], "val": [], "calib": []}
+    parent = list(range(len(records)))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(records)):
+        sh_i = records[i]["shingles"]
+        if not sh_i:
+            continue
+        for j in range(i + 1, len(records)):
+            sh_j = records[j]["shingles"]
+            if not sh_j:
+                continue
+            ov = len(sh_i & sh_j) / min(len(sh_i), len(sh_j))
+            if ov >= 0.30:
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    parent[ri] = rj
+
+    families: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for i, rec in enumerate(records):
+        families[_find(i)].append(rec)
+
+    fam_by_split: dict[str, list[tuple[str, list[dict[str, Any]]]]] = defaultdict(list)
+    for members in families.values():
+        min_eid = min(m["eid"] for m in members)
+        fam_gid = f"ff_fam:{min_eid}"
+        sp = assign_split_by_group(fam_gid, train_prob=0.80, val_prob=0.10)
+        fam_by_split[sp].append((fam_gid, members))
+
+    out = {"train": [], "val": [], "calib": []}
     for sp in ("train", "val", "calib"):
         target = targets[sp]
-        cleans = list(clean_by_split[sp])
-        flaws = list(flaw_by_split[sp])
-        rng.shuffle(cleans)
-        rng.shuffle(flaws)
-        used_flaw: set[str] = set()
+        fams = list(fam_by_split[sp])
+        rng.shuffle(fams)
+        used_eids: set[str] = set()
+        rem_cleans: list[tuple[str, dict[str, Any]]] = []
+        rem_flaws: list[tuple[str, dict[str, Any]]] = []
 
-        for cgid, ctxt, cw in cleans:
-            if len(out[sp]) >= target:
-                break
-            best: tuple[str, str, int] | None = None
-            best_ld = 1e9
-            for fgid, ftxt, fw in flaws:
-                if fgid in used_flaw:
-                    continue
-                ld = abs(cw - fw) / max(cw, fw)
-                if ld <= 0.15 and ld < best_ld:
-                    best_ld, best = ld, (fgid, ftxt, fw)
-                    if ld < 0.04:
-                        break
-            if best is None:
-                continue
-            fgid, ftxt, fw = best
-            used_flaw.add(fgid)
+        def _make_pair(c_fam: str, c_rec: dict[str, Any], f_fam: str, f_rec: dict[str, Any]) -> JudgePair | None:
             pair = JudgePair(
                 pair_id=f"flawed_fictions_{sp}_{len(out[sp]):04d}",
-                bucket="craft_quality",
+                bucket=bucket,
                 subsource="flawed_fictions",
-                kind="prose",
+                kind=kind,
                 context="",
-                chosen=ctxt,
-                rejected=ftxt,
-                chosen_words=cw,
-                rejected_words=fw,
-                chosen_dialogue_ratio=dialogue_stats(ctxt)[0],
-                rejected_dialogue_ratio=dialogue_stats(ftxt)[0],
-                group_id=f"{cgid}__{fgid}",
+                chosen=c_rec["text"],
+                rejected=f_rec["text"],
+                chosen_words=c_rec["words"],
+                rejected_words=f_rec["words"],
+                chosen_dialogue_ratio=dialogue_stats(c_rec["text"])[0],
+                rejected_dialogue_ratio=dialogue_stats(f_rec["text"])[0],
+                group_id=c_fam if c_fam == f_fam else f"{c_fam}__{f_fam}",
                 chosen_source="flawed_fictions",
             )
             normed = normalize_pair_headings(pair, normalize_typo=normalize_typo)
+            if normed is None:
+                return None
+            ld = abs(normed.chosen_words - normed.rejected_words) / max(normed.chosen_words, normed.rejected_words, 1)
+            if ld > 0.15:
+                return None
+            return normed
+
+        # Pass 1: same-family clean-vs-flawed minimal pairs
+        if prefer_same_family:
+            for fam_gid, members in fams:
+                if len(out[sp]) >= target:
+                    break
+                cs = [m for m in members if m["label"] == 0 and m["words"] <= 1300]
+                fs = [m for m in members if m["label"] == 1 and m["words"] <= 1300]
+                if not cs or not fs:
+                    continue
+                best_pair_cand: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+                for c_rec in cs:
+                    for f_rec in fs:
+                        ld = abs(c_rec["words"] - f_rec["words"]) / max(c_rec["words"], f_rec["words"], 1)
+                        if ld > 0.15:
+                            continue
+                        sh_c, sh_f = c_rec["shingles"], f_rec["shingles"]
+                        ov = len(sh_c & sh_f) / max(1, min(len(sh_c), len(sh_f))) if sh_c and sh_f else 0.0
+                        if best_pair_cand is None or ov > best_pair_cand[0]:
+                            best_pair_cand = (ov, c_rec, f_rec)
+                if best_pair_cand is not None:
+                    _, c_rec, f_rec = best_pair_cand
+                    normed = _make_pair(fam_gid, c_rec, fam_gid, f_rec)
+                    if normed is not None:
+                        out[sp].append(normed)
+                        used_eids.add(c_rec["eid"])
+                        used_eids.add(f_rec["eid"])
+
+        # Pass 2: cross-family pairs within the same split to fill remaining quota
+        for fam_gid, members in fams:
+            for m in members:
+                if m["eid"] in used_eids or m["words"] > 1300:
+                    continue
+                if m["label"] == 0:
+                    rem_cleans.append((fam_gid, m))
+                else:
+                    rem_flaws.append((fam_gid, m))
+
+        rng.shuffle(rem_cleans)
+        rng.shuffle(rem_flaws)
+        used_flaw_fams: set[str] = set()
+        used_clean_fams: set[str] = set()
+        for c_fam, c_rec in rem_cleans:
+            if len(out[sp]) >= target:
+                break
+            if c_fam in used_clean_fams:
+                continue
+            best_f: tuple[str, dict[str, Any]] | None = None
+            best_ld = 1e9
+            for f_fam, f_rec in rem_flaws:
+                if f_rec["eid"] in used_eids or f_fam in used_flaw_fams or f_fam == c_fam:
+                    continue
+                ld = abs(c_rec["words"] - f_rec["words"]) / max(c_rec["words"], f_rec["words"], 1)
+                if ld <= 0.15 and ld < best_ld:
+                    best_ld, best_f = ld, (f_fam, f_rec)
+                    if ld < 0.04:
+                        break
+            if best_f is None:
+                continue
+            f_fam, f_rec = best_f
+            normed = _make_pair(c_fam, c_rec, f_fam, f_rec)
             if normed is not None:
                 out[sp].append(normed)
+                used_eids.add(c_rec["eid"])
+                used_eids.add(f_rec["eid"])
+                used_clean_fams.add(c_fam)
+                used_flaw_fams.add(f_fam)
     return out
+
+
+def load_cached_plot_summaries(
+    cache_path: Path,
+    *,
+    model: str | None = None,
+) -> dict[str, str]:
+    """Read cached plot summaries from a JSONL file without making any network or GPU calls."""
+    cached: dict[str, str] = {}
+    if not cache_path.exists():
+        return cached
+    with cache_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if model is not None and rec.get("model", DEFAULT_SUMMARIZER_MODEL) != model:
+                continue
+            if rec.get("story_id") and rec.get("summary"):
+                cached[str(rec["story_id"])] = str(rec["summary"])
+    return cached
+
+
+def load_cached_tags(
+    cache_paths: Iterable[Path],
+    *,
+    model: str = DEFAULT_SUMMARIZER_MODEL,
+) -> dict[str, dict[str, str]]:
+    """Read cached passage tags from one or more JSONL files without writing or calling minibox."""
+    cached: dict[str, dict[str, str]] = {}
+    for cache_path in cache_paths:
+        if not cache_path.exists():
+            continue
+        with cache_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    rec.get("model", DEFAULT_SUMMARIZER_MODEL) == model
+                    and rec.get("sha256")
+                    and isinstance(rec.get("tags"), dict)
+                ):
+                    cached.setdefault(str(rec["sha256"]), _normalize_tag_dict(rec["tags"]))
+    return cached
 
 
 # ---------------------------------------------------------------------------

@@ -21,17 +21,22 @@ Primary references:
    - Schaeffer et al. (2026), "Hivemind reeval", arXiv:2609.33936v2 (different-idea
      / across-prompt null alongside same-prompt similarity).
    - Friedman & Dieng (2022), "The Vendi Score", arXiv:2210.02410v2.
+4. AIStoryHub 758-entry cliché & stock-name corpus:
+   - LeBlanc (2025–2026), "The Corpus of AI Cliches", v1.7 (generated 2026-07-15),
+     MIT License, https://github.com/AIStoryHub/AIStoryHub_LLM_Cliche_Corpus.
 """
 
 from __future__ import annotations
 
 import bisect
 import gzip
+import json
 import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import replace
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -81,6 +86,127 @@ _NOT_BUT_BROAD_RE = re.compile(
     re.IGNORECASE,
 )
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S", re.MULTILINE)
+
+# AIStoryHub 758-entry cliché & stock-name corpus path (MIT License).
+_AISTORYHUB_CORPUS_PATH = Path(__file__).parent / "lexicons" / "ai_cliches_corpus.json"
+
+# Filter verbs (standard fiction-craft "filter words") and named emotion labels.
+# Reported as weak/descriptive held-out diagnostics only; tense and genre confound
+# raw rates (e.g., present-tense summaries vs past-tense fiction).
+FILTER_VERBS_PERCEPTION: tuple[str, ...] = (
+    "feel", "feels", "felt",
+    "see", "sees", "seen", "saw",
+    "hear", "hears", "heard",
+    "smell", "smells", "smelled", "smelt",
+    "taste", "tastes", "tasted",
+    "watch", "watched",
+    "notice", "noticed",
+    "realize", "realized",
+    "sense", "sensed",
+    "seem", "seemed",
+    "appear", "appeared",
+)
+
+FILTER_VERBS_BROAD: tuple[str, ...] = tuple(sorted({
+    *FILTER_VERBS_PERCEPTION,
+    "feeling", "watches", "listen", "listens", "listened",
+    "notices", "realizes", "wonder", "wonders", "wondered",
+    "decide", "decides", "decided", "know", "knows", "knew",
+    "seems", "appears", "remember", "remembers", "remembered",
+    "think", "thinks", "thought", "believe", "believes", "believed",
+    "understand", "understands", "understood", "senses",
+    "spot", "spots", "spotted", "observe", "observes", "observed",
+    "recognize", "recognizes", "recognized",
+}))
+
+EMOTION_LABELS: tuple[str, ...] = (
+    "anger", "angry", "rage", "fury", "furious", "frustration", "frustrated",
+    "irritation", "irritated", "annoyance", "annoyed", "resentment", "resentful",
+    "bitterness", "bitter", "fear", "afraid", "scared", "terror", "terrified",
+    "horror", "horrified", "dread", "panic", "panicked", "anxiety", "anxious",
+    "nervous", "nervousness", "worry", "worried", "unease", "uneasy",
+    "apprehension", "apprehensive", "sadness", "sad", "grief", "sorrow",
+    "despair", "melancholy", "heartbreak", "heartbroken", "loneliness", "lonely",
+    "joy", "joyful", "happiness", "happy", "elation", "elated", "relief",
+    "relieved", "delight", "delighted", "excitement", "excited", "euphoria",
+    "contentment", "hope", "hopeful", "hopeless", "hopelessness", "shame",
+    "ashamed", "guilt", "guilty", "embarrassment", "embarrassed", "humiliation",
+    "humiliated", "regret", "remorse", "pride", "proud", "jealousy", "jealous",
+    "envy", "envious", "disgust", "disgusted", "contempt", "love", "affection",
+    "awe", "surprise", "surprised", "shock", "shocked", "astonishment",
+    "astonished", "confusion", "confused", "boredom", "bored", "determination",
+    "determined", "gratitude", "grateful", "helplessness", "helpless",
+    "vulnerability", "vulnerable", "exhaustion", "exhausted", "numb", "numbness",
+    "overwhelmed", "conflicted",
+)
+
+_FILTER_PERC_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(FILTER_VERBS_PERCEPTION, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_FILTER_BROAD_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(FILTER_VERBS_BROAD, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_EMOTION_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(EMOTION_LABELS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+
+# Sentence-ending split and detachable aphorism / moral-stating closer patterns.
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"'\u201c\u2018])")
+_MORAL_ENDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "opening_gnomic",
+        re.compile(
+            r"^(?:sometimes|perhaps|after all|in the end|maybe,\s*just maybe|"
+            r"one thing was (?:certain|clear|true)|"
+            r"the truth (?:was|is)|"
+            r"no matter how|some things\b|not everything\b|nothing ever\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "lesson_or_reminder",
+        re.compile(
+            r"\b(?:the lesson|a reminder that|reminded (?:him|her|them|me|us) that|"
+            r"taught (?:him|her|them|me|us) that|learned that|"
+            r"proved that|the price of|the cost of|"
+            r"what it meant to|all that mattered|"
+            r"and that was (?:enough|the point|all|something)|"
+            r"would (?:never )?be the same|only the beginning|a new chapter|"
+            r"ready to face whatever|the road ahead|"
+            r"everything had changed|nothing would ever)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "not_about_but_about",
+        re.compile(
+            r"\b(?:wasn't|isn't|were not|are not|was not|is not) (?:just )?about\b"
+            r"[^.!?]{1,60},?\s*(?:it was|it's|but)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "it_takes_or_to_is_to",
+        re.compile(
+            r"^(?:it takes\b|to [a-z]+ is to\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "abstract_gnomic_is",
+        re.compile(
+            r"^(?:the )?(?:life|time|love|fear|grief|silence|memory|truth|hope|trust|"
+            r"change|loss|kindness|courage|power|survival|freedom|guilt|pain|home|"
+            r"mercy|faith|loyalty|forgiveness|happiness|wisdom|fate|history)"
+            r"\s+(?:is|isn't|was|wasn't|never|always|doesn't|has a way of|teaches|"
+            r"demands|takes|leaves|waits|finds)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -793,6 +919,285 @@ def compute_surface_craft(records: list[StoryRecord]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 5. AIStoryHub 758-entry cliché & stock-name corpus (MIT License)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=1)
+def _load_aistoryhub_matchers() -> dict[str, Any]:
+    """Load and compile single-pass regex matchers for AIStoryHub v1.7 (758 entries)."""
+    data = json.loads(_AISTORYHUB_CORPUS_PATH.read_text(encoding="utf-8"))
+    entries = data["entries"]
+
+    name_map: dict[str, dict[str, Any]] = {}
+    phrase_map: dict[str, dict[str, Any]] = {}
+    skipped_count = 0
+
+    for entry in entries:
+        term = str(entry["term"]).strip()
+        cat = entry["category_key"]
+        sub = entry["subcategory"]
+        if cat == "names_and_personas":
+            name_map[term] = entry
+        elif cat == "words_and_phrases":
+            if any(ch in term for ch in '"()[]'):
+                skipped_count += 1
+                continue
+            phrase_map[term.lower()] = entry
+        elif cat == "rhetorical_moves" and sub == "Fiction structural tells":
+            m = re.search(r"'([^']+)'", term)
+            lit = (m.group(1) if m else term).rstrip(":")
+            phrase_map[lit.lower()] = entry
+        else:
+            skipped_count += 1
+
+    name_re = re.compile(
+        r"\b(?:" + "|".join(re.escape(k) for k in sorted(name_map, key=len, reverse=True)) + r")\b"
+    )
+    phrase_re = re.compile(
+        r"\b(?:" + "|".join(re.escape(k) for k in sorted(phrase_map, key=len, reverse=True)) + r")\b",
+        re.IGNORECASE,
+    )
+    return {
+        "name": data["name"],
+        "version": data["version"],
+        "generated": data["generated"],
+        "entry_count": int(data["entry_count"]),
+        "name_map": name_map,
+        "phrase_map": phrase_map,
+        "name_re": name_re,
+        "phrase_re": phrase_re,
+        "skipped_count": skipped_count,
+    }
+
+
+def compute_aistoryhub_cliches(texts: list[str]) -> dict[str, Any]:
+    """Compute AIStoryHub 758-entry cliché and stock-name hit rates.
+
+    Source: AIStoryHub/AIStoryHub_LLM_Cliche_Corpus v1.7 (generated 2026-07-15, MIT License).
+    Matches all 86 `names_and_personas` entries case-sensitively and all literal
+    `words_and_phrases` + `Fiction structural tells` entries case-insensitively.
+    Non-literal meta-descriptions (formatting tells, rhetorical-move templates) are skipped.
+    """
+    m = _load_aistoryhub_matchers()
+    n_stories = len(texts)
+    if n_stories == 0:
+        return {
+            "n_stories": 0,
+            "corpus_version": m["version"],
+            "corpus_entry_count": m["entry_count"],
+        }
+
+    name_map = m["name_map"]
+    phrase_map = m["phrase_map"]
+    name_re = m["name_re"]
+    phrase_re = m["phrase_re"]
+
+    total_words = 0
+    term_counts: Counter[str] = Counter()
+    term_story_counts: Counter[str] = Counter()
+    term_meta: dict[str, dict[str, Any]] = {}
+
+    buckets = {
+        "all_literal": {"hits": 0, "stories": 0},
+        "red_confidence": {"hits": 0, "stories": 0},
+        "fiction_phrases": {"hits": 0, "stories": 0},
+        "names_and_personas": {"hits": 0, "stories": 0},
+    }
+
+    for text in texts:
+        total_words += len(tokenize_words(text))
+        seen_terms: set[str] = set()
+        hit_flags = {k: False for k in buckets}
+
+        for match in name_re.finditer(text):
+            entry = name_map[match.group(0)]
+            key = f"name:{entry['term']}"
+            term_counts[key] += 1
+            seen_terms.add(key)
+            term_meta.setdefault(key, entry)
+            buckets["all_literal"]["hits"] += 1
+            hit_flags["all_literal"] = True
+            buckets["names_and_personas"]["hits"] += 1
+            hit_flags["names_and_personas"] = True
+            if entry["confidence"] == "red":
+                buckets["red_confidence"]["hits"] += 1
+                hit_flags["red_confidence"] = True
+
+        for match in phrase_re.finditer(text):
+            entry = phrase_map[match.group(0).lower()]
+            key = f"phrase:{entry['term']}"
+            term_counts[key] += 1
+            seen_terms.add(key)
+            term_meta.setdefault(key, entry)
+            buckets["all_literal"]["hits"] += 1
+            hit_flags["all_literal"] = True
+            if entry["confidence"] == "red":
+                buckets["red_confidence"]["hits"] += 1
+                hit_flags["red_confidence"] = True
+            if "fiction" in entry["subcategory"].lower():
+                buckets["fiction_phrases"]["hits"] += 1
+                hit_flags["fiction_phrases"] = True
+
+        for key in seen_terms:
+            term_story_counts[key] += 1
+        for bname, flagged in hit_flags.items():
+            if flagged:
+                buckets[bname]["stories"] += 1
+
+    denom_1k = max(total_words / 1000.0, 1e-9)
+
+    def _pack(stats: dict[str, int]) -> dict[str, Any]:
+        return {
+            "total_hits": int(stats["hits"]),
+            "stories_with_hit": int(stats["stories"]),
+            "story_hit_rate": stats["stories"] / n_stories,
+            "rate_per_1k_words": stats["hits"] / denom_1k if total_words else 0.0,
+        }
+
+    top_terms = []
+    for key, cnt in term_counts.most_common(20):
+        entry = term_meta[key]
+        top_terms.append(
+            {
+                "term": entry["term"],
+                "category": entry["category_key"],
+                "subcategory": entry["subcategory"],
+                "confidence": entry["confidence"],
+                "count": int(cnt),
+                "story_count": int(term_story_counts[key]),
+                "rate_per_1k_words": cnt / denom_1k if total_words else 0.0,
+            }
+        )
+
+    return {
+        "n_stories": n_stories,
+        "total_words": total_words,
+        "corpus_name": m["name"],
+        "corpus_version": m["version"],
+        "corpus_generated": m["generated"],
+        "corpus_entry_count": m["entry_count"],
+        "matchable_names_count": len(name_map),
+        "matchable_phrases_count": len(phrase_map),
+        "skipped_meta_entries_count": m["skipped_count"],
+        "all_literal": _pack(buckets["all_literal"]),
+        "red_confidence": _pack(buckets["red_confidence"]),
+        "fiction_phrases": _pack(buckets["fiction_phrases"]),
+        "names_and_personas": _pack(buckets["names_and_personas"]),
+        "top_triggered_terms": top_terms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Filter verbs & named emotion labels (weak / tense-sensitive diagnostics)
+# ---------------------------------------------------------------------------
+
+def _score_word_list(
+    texts: list[str], word_counts: list[int], regex: re.Pattern[str]
+) -> dict[str, Any]:
+    n_stories = len(texts)
+    total_words = sum(word_counts)
+    total_hits = 0
+    stories_with_hit = 0
+    counts: Counter[str] = Counter()
+
+    for text in texts:
+        hits = [m.group(0).lower() for m in regex.finditer(text)]
+        if hits:
+            stories_with_hit += 1
+            total_hits += len(hits)
+            counts.update(hits)
+
+    denom_1k = max(total_words / 1000.0, 1e-9)
+    return {
+        "total_hits": total_hits,
+        "stories_with_hit": stories_with_hit,
+        "story_hit_rate": stories_with_hit / n_stories if n_stories else 0.0,
+        "rate_per_1k_words": total_hits / denom_1k if total_words else 0.0,
+        "top_terms": [{"term": t, "count": int(c)} for t, c in counts.most_common(12)],
+    }
+
+
+def compute_filter_and_emotion_rates(texts: list[str]) -> dict[str, Any]:
+    """Compute filter-verb and named-emotion label rates per 1,000 words.
+
+    Held-out diagnostic only — marked weak/descriptive: tense differences
+    (present-tense summaries vs past-tense fiction) strongly shift individual
+    filter-verb forms, and named emotions did not separate AI above human on
+    `calib_pairs.jsonl` `prose_*` (human 4.90/1k vs AI 3.60/1k).
+    """
+    n_stories = len(texts)
+    if n_stories == 0:
+        return {"n_stories": 0, "total_words": 0}
+
+    word_counts = [len(tokenize_words(t)) for t in texts]
+    return {
+        "n_stories": n_stories,
+        "total_words": sum(word_counts),
+        "filter_verbs_perception": _score_word_list(texts, word_counts, _FILTER_PERC_RE),
+        "filter_verbs_broad": _score_word_list(texts, word_counts, _FILTER_BROAD_RE),
+        "named_emotions": _score_word_list(texts, word_counts, _EMOTION_RE),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Moral / aphorism endings (low-recall heuristic, excerpt-limited)
+# ---------------------------------------------------------------------------
+
+def _extract_last_sentence(text: str) -> str:
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    last_para = lines[-1]
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split(last_para) if p.strip()]
+    return parts[-1] if parts else last_para
+
+
+def compute_moral_ending_rate(texts: list[str]) -> dict[str, Any]:
+    """Share of passages whose last sentence matches detachable-aphorism regexes.
+
+    Documents what regex heuristics catch: gnomic openings (`Sometimes`, `In the end`,
+    `The truth was`), explicit lesson/reminder formulas (`a reminder that`, `taught him
+    that`, `the road ahead`), `wasn't about X, it was Y` closers, `It takes...`/`To X
+    is to Y`, and abstract-noun gnomic statements (`Grief is...`, `Silence leaves...`).
+    A regex misses implicit, image-based, or ironic morals and produces false positives
+    on literal phrases (e.g. `kept his eyes on the road ahead`). Unreliable on
+    mid-scene excerpts.
+    """
+    n_stories = len(texts)
+    if n_stories == 0:
+        return {"n_stories": 0, "stories_with_hit": 0, "story_hit_rate": 0.0}
+
+    stories_with_hit = 0
+    pattern_counts: Counter[str] = Counter()
+    matched_examples: list[dict[str, Any]] = []
+
+    for text in texts:
+        last_sent = _extract_last_sentence(text)
+        stripped = last_sent.lstrip("\"'“‘—- ")
+        matched_pats = [
+            name for name, pat in _MORAL_ENDING_PATTERNS if pat.search(stripped)
+        ]
+        if matched_pats:
+            stories_with_hit += 1
+            pattern_counts.update(matched_pats)
+            if len(matched_examples) < 10:
+                matched_examples.append(
+                    {
+                        "patterns": matched_pats,
+                        "last_sentence": last_sent[:220],
+                    }
+                )
+
+    return {
+        "n_stories": n_stories,
+        "stories_with_hit": stories_with_hit,
+        "story_hit_rate": stories_with_hit / n_stories,
+        "pattern_counts": {name: int(pattern_counts[name]) for name, _ in _MORAL_ENDING_PATTERNS},
+        "matched_examples": matched_examples,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Corpus & paired comparison entry points
 # ---------------------------------------------------------------------------
 
@@ -831,6 +1236,9 @@ def score_corpus(
             tau_default=scr_tau,
         ),
         "surface_craft": compute_surface_craft(corpus.records),
+        "aistoryhub_cliches": compute_aistoryhub_cliches(texts),
+        "filter_and_emotion": compute_filter_and_emotion_rates(texts),
+        "moral_endings": compute_moral_ending_rate(texts),
     }
 
 
@@ -976,6 +1384,34 @@ def compare_corpora(
         "surface_markdown_heading_story_rate": _diff(
             left_res["surface_craft"]["markdown_heading_story_rate"],
             right_res["surface_craft"]["markdown_heading_story_rate"],
+        ),
+        "aistoryhub_red_per_1k": _diff(
+            left_res["aistoryhub_cliches"]["red_confidence"]["rate_per_1k_words"],
+            right_res["aistoryhub_cliches"]["red_confidence"]["rate_per_1k_words"],
+        ),
+        "aistoryhub_all_per_1k": _diff(
+            left_res["aistoryhub_cliches"]["all_literal"]["rate_per_1k_words"],
+            right_res["aistoryhub_cliches"]["all_literal"]["rate_per_1k_words"],
+        ),
+        "aistoryhub_fiction_per_1k": _diff(
+            left_res["aistoryhub_cliches"]["fiction_phrases"]["rate_per_1k_words"],
+            right_res["aistoryhub_cliches"]["fiction_phrases"]["rate_per_1k_words"],
+        ),
+        "aistoryhub_names_per_1k": _diff(
+            left_res["aistoryhub_cliches"]["names_and_personas"]["rate_per_1k_words"],
+            right_res["aistoryhub_cliches"]["names_and_personas"]["rate_per_1k_words"],
+        ),
+        "filter_verbs_perception_per_1k": _diff(
+            left_res["filter_and_emotion"]["filter_verbs_perception"]["rate_per_1k_words"],
+            right_res["filter_and_emotion"]["filter_verbs_perception"]["rate_per_1k_words"],
+        ),
+        "named_emotions_per_1k": _diff(
+            left_res["filter_and_emotion"]["named_emotions"]["rate_per_1k_words"],
+            right_res["filter_and_emotion"]["named_emotions"]["rate_per_1k_words"],
+        ),
+        "moral_endings_story_rate": _diff(
+            left_res["moral_endings"]["story_hit_rate"],
+            right_res["moral_endings"]["story_hit_rate"],
         ),
     }
 
