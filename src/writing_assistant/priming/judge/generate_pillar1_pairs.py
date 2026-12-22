@@ -13,8 +13,7 @@ combining 8 model families:
   `minibox:8400`. Paid remote endpoints (including `api.fireworks.ai`) are rejected
   fail-closed.
 - Labeling ($0): supports `tinker_free` (Judge Family 1, Inkling-2-Mini `:free` via SDK),
-  `fireworks_free` (Judge Family 2, GLM-5.3-Flash via Fireworks `training_tier="free"`
-  serverless SDK), `local_thinking` (local OpenAI-compatible vLLM Qwen3 with
+  `local_thinking` (Judge Family 2, local OpenAI-compatible vLLM Qwen3 with
   `enable_thinking=True` and Brief-CoT prompt), and `assemble_two_family` /
   `--assemble-caches` (4-way swap-invariant consensus across two family caches). Keeps ONLY
   pairs with 100% 4-way agreement across both judges and both `(A, B)` / `(B, A)` orders.
@@ -37,7 +36,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib import request as urlrequest
 from urllib.parse import urlparse
 
 import httpx
@@ -182,23 +180,12 @@ TINKER_FREE_MODEL_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 DEFAULT_TINKER_ENV_PATH = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
 DEFAULT_TINKER_JUDGE_CACHE_NAME = "judgments_tinker_free.jsonl"
 
-FIREWORKS_FREE_BASE_URL = "https://api.fireworks.ai/training/v1/serverless"
-FIREWORKS_GLM53_MODEL_ID = "accounts/fireworks/models/glm-5p3-flash"
-FIREWORKS_GLM53_TOKENIZER_ID = "zai-org/GLM-5.3-Flash"
-FIREWORKS_FREE_ALLOWLIST_MODELS: frozenset[str] = frozenset({
-    FIREWORKS_GLM53_MODEL_ID,
-    "accounts/fireworks/models/inkling-2-small",
-})
-FIREWORKS_GLM53_REASONING_EFFORTS: tuple[str, ...] = ("low", "high", "max")
-DEFAULT_FIREWORKS_GLM53_CACHE_NAME = "judgments_glm53_free.jsonl"
-
 DEFAULT_LOCAL_JUDGE_URL = "http://127.0.0.1:8000/v1"
 DEFAULT_LOCAL_THINKING_MODEL_ID = "Qwen/Qwen3-14B"
 DEFAULT_LOCAL_THINKING_CACHE_NAME = "judgments_qwen3_thinking.jsonl"
 
 JUDGE_BACKENDS: tuple[str, ...] = (
     "tinker_free",
-    "fireworks_free",
     "local_thinking",
     "assemble_two_family",
 )
@@ -211,6 +198,8 @@ MODEL_SHORT_NAME: dict[str, str] = {
 }
 
 FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({401, 402, 403, 412})
+# Fireworks FiretitanSamplingClient is also billed (`GLM 5.3 Flash RL Sampler`) even under
+# `training_tier="free"` and must never be used for $0 data generation.
 FORBIDDEN_REMOTE_HOSTS: frozenset[str] = frozenset({
     "api.fireworks.ai",
     "api.openai.com",
@@ -1806,34 +1795,28 @@ def assert_safe_tinker_free_model(model_id: str) -> str:
     return cleaned
 
 
-def _resolve_env_api_key(env_var: str, env_path: Path | None = None) -> str:
-    """Resolve an API key from environment, falling back to repo .env."""
-    existing = os.environ.get(env_var, "").strip()
+def resolve_tinker_api_key(env_path: Path | None = None) -> str:
+    """Resolve TINKER_API_KEY from environment, falling back to repo .env."""
+    existing = os.environ.get("TINKER_API_KEY", "").strip()
     if existing:
         return existing
 
     candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", DEFAULT_TINKER_ENV_PATH]
-    prefix = f"{env_var}="
     for path in candidates:
         if path is None or not path.is_file():
             continue
         for raw_line in path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("#") or not line.startswith(prefix):
+            if not line or line.startswith("#") or not line.startswith("TINKER_API_KEY="):
                 continue
             val = line.split("=", 1)[1].strip().strip('"').strip("'")
             if val:
-                os.environ[env_var] = val
+                os.environ["TINKER_API_KEY"] = val
                 return val
 
     raise RuntimeError(
-        f"{env_var} not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}."
+        f"TINKER_API_KEY not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}."
     )
-
-
-def resolve_tinker_api_key(env_path: Path | None = None) -> str:
-    """Resolve TINKER_API_KEY from environment, falling back to repo .env."""
-    return _resolve_env_api_key("TINKER_API_KEY", env_path=env_path)
 
 
 def make_tinker_judgment_key(pair_key: str, judge_model: str, effort: float, order: str) -> str:
@@ -2094,369 +2077,6 @@ async def score_candidates_tinker_free(
         banner=f"model={model_id} effort={effort:.2f} max_tokens={max_tokens}",
         on_before_run=_ensure_sampler,
     )
-
-
-# ---------------------------------------------------------------------------
-# Fireworks Free ($0) Judge Family 2 (GLM-5.3-Flash via FiretitanServiceClient)
-# ---------------------------------------------------------------------------
-
-
-def assert_safe_fireworks_free_config(
-    base_url: str,
-    training_tier: str,
-    base_model: str,
-) -> tuple[str, str, str]:
-    """Fail-closed guard: allow ONLY Fireworks serverless free-tier training SDK ($0).
-
-    Strictly requires:
-    - `base_url == "https://api.fireworks.ai/training/v1/serverless"` (never `/inference/v1`)
-    - `training_tier == "free"`
-    - `base_model in FIREWORKS_FREE_ALLOWLIST_MODELS`
-    """
-    cleaned_url = (base_url or "").strip().rstrip("/")
-    cleaned_tier = (training_tier or "").strip()
-    cleaned_model = (base_model or "").strip()
-
-    if cleaned_url != FIREWORKS_FREE_BASE_URL:
-        raise ValueError(
-            f"Refusing Fireworks base_url {base_url!r}: fireworks_free strictly requires "
-            f"{FIREWORKS_FREE_BASE_URL!r} (billed /inference/v1 endpoints are forbidden)."
-        )
-    if cleaned_tier != "free":
-        raise ValueError(
-            f"Refusing Fireworks training_tier {training_tier!r}: fireworks_free strictly requires 'free'."
-        )
-    if cleaned_model not in FIREWORKS_FREE_ALLOWLIST_MODELS:
-        raise ValueError(
-            f"Refusing Fireworks base_model {base_model!r}: must be one of "
-            f"{sorted(FIREWORKS_FREE_ALLOWLIST_MODELS)}."
-        )
-    return cleaned_url, cleaned_tier, cleaned_model
-
-
-def resolve_fireworks_api_key(env_path: Path | None = None) -> str:
-    """Resolve FIREWORKS_API_KEY from environment, falling back to repo .env."""
-    return _resolve_env_api_key("FIREWORKS_API_KEY", env_path=env_path)
-
-
-def make_fireworks_judgment_key(
-    pair_key: str,
-    judge_model: str,
-    reasoning_effort: str,
-    order: str,
-) -> str:
-    """Deterministic cache key for Fireworks free-tier AB/BA judge calls."""
-    return f"{pair_key}__{judge_model}__effort_{reasoning_effort}__{order}"
-
-
-def _validate_glm53_reasoning_effort(reasoning_effort: str) -> str:
-    cleaned = (reasoning_effort or "").strip().lower()
-    if cleaned not in FIREWORKS_GLM53_REASONING_EFFORTS:
-        raise ValueError(
-            f"Invalid GLM-5.3-Flash reasoning_effort {reasoning_effort!r}: "
-            f"must be one of {FIREWORKS_GLM53_REASONING_EFFORTS}."
-        )
-    return cleaned
-
-
-class FireworksFreeSampler:
-    """Async wrapper around Fireworks FiretitanServiceClient free-tier serverless sampler ($0).
-
-    Creates a free-tier LoRA training session on `https://api.fireworks.ai/training/v1/serverless`,
-    samples base weights via `create_sampling_client(base_model=..., training_client=...)`, and
-    releases the training session immediately in `aclose()`.
-    """
-
-    def __init__(
-        self,
-        *,
-        base_url: str = FIREWORKS_FREE_BASE_URL,
-        training_tier: str = "free",
-        base_model: str = FIREWORKS_GLM53_MODEL_ID,
-        tokenizer_model: str = FIREWORKS_GLM53_TOKENIZER_ID,
-        reasoning_effort: str = "low",
-        lora_rank: int = 32,
-        lora_alpha: int = 32,
-    ) -> None:
-        self.base_url, self.training_tier, self.base_model = assert_safe_fireworks_free_config(
-            base_url, training_tier, base_model
-        )
-        self.tokenizer_model = tokenizer_model
-        self.reasoning_effort = _validate_glm53_reasoning_effort(reasoning_effort)
-        self.lora_rank = int(lora_rank)
-        self.lora_alpha = int(lora_alpha)
-        self._api_key: str = ""
-        self._tokenizer: Any = None
-        self._stop_sequences: list[str] = []
-        self._service_client: Any = None
-        self._training_client: Any = None
-        self._sampling_client: Any = None
-        self._session_name: str | None = None
-        self._closed: bool = False
-
-    async def initialize(self) -> None:
-        """Lazily import fireworks.training.sdk + transformers and open a free serverless session."""
-        assert_safe_fireworks_free_config(self.base_url, self.training_tier, self.base_model)
-        self._api_key = resolve_fireworks_api_key()
-
-        from fireworks.training.sdk import FiretitanServiceClient
-        from transformers import AutoTokenizer
-
-        self._tokenizer = await asyncio.to_thread(AutoTokenizer.from_pretrained, self.tokenizer_model)
-        self._stop_sequences = ["<|endoftext|>", "<|user|>", "<|observation|>"]
-
-        t0 = time.monotonic()
-        self._service_client = FiretitanServiceClient(
-            api_key=self._api_key,
-            base_url=self.base_url,
-        )
-        try:
-            self._training_client = await asyncio.to_thread(
-                self._service_client.create_lora_training_client,
-                base_model=self.base_model,
-                rank=self.lora_rank,
-                alpha=self.lora_alpha,
-                train_attn=True,
-                train_mlp=False,
-                train_unembed=False,
-                training_tier=self.training_tier,
-            )
-            self._session_name = getattr(self._service_client, "training_session_name", None)
-            self._sampling_client = await asyncio.to_thread(
-                self._service_client.create_sampling_client,
-                base_model=self.base_model,
-                training_client=self._training_client,
-                tokenizer=self._tokenizer,
-            )
-        except Exception:
-            await self.aclose()
-            raise
-
-        print(
-            f"[fireworks_free] connected {self.base_model} (tier={self.training_tier}, "
-            f"session={self._session_name or self._training_client.run_id}) in {time.monotonic() - t0:.1f}s",
-            flush=True,
-        )
-
-    async def sample_judge(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        max_tokens: int = 4096,
-        max_retries: int = 6,
-    ) -> dict[str, Any]:
-        """Run one GLM-5.3-Flash sample call at T=1.0, top_p=0.95 with HF chat template."""
-        if self._sampling_client is None or self._tokenizer is None:
-            await self.initialize()
-
-        from fireworks.training.sdk import types
-
-        prompt_text = self._tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=self.reasoning_effort,
-            clear_thinking=True,
-        )
-        prompt_ids = self._tokenizer.encode(prompt_text, add_special_tokens=False)
-        model_input = types.ModelInput.from_ints(prompt_ids)
-        params = types.SamplingParams(
-            max_tokens=max_tokens,
-            temperature=1.0,
-            top_p=0.95,
-            stop=self._stop_sequences or None,
-        )
-        prompt_opens_think = prompt_text.rstrip().endswith("<think>")
-
-        last_err = ""
-        for attempt in range(max_retries):
-            try:
-                resp = await self._sampling_client.sample_async(
-                    prompt=model_input,
-                    num_samples=1,
-                    sampling_params=params,
-                )
-                seq = resp.sequences[0]
-                tokens = list(seq.tokens)
-                stop_reason = str(getattr(seq, "stop_reason", "") or "")
-                decoded = self._tokenizer.decode(tokens, skip_special_tokens=True)
-                raw_for_parse = (
-                    f"<think>{decoded}"
-                    if prompt_opens_think and not decoded.lstrip().startswith("<think>")
-                    else decoded
-                )
-                final_text, thinking_text = extract_thinking_and_content(raw_for_parse)
-                return {
-                    "ok": True,
-                    "content": final_text,
-                    "thinking_chars": len(thinking_text),
-                    "n_tokens": len(tokens),
-                    "finish_reason": stop_reason,
-                }
-            except Exception as exc:
-                if isinstance(exc, (ValueError, TypeError)):
-                    raise
-                status_code = getattr(exc, "status_code", None)
-                if status_code in FATAL_HTTP_STATUS_CODES:
-                    raise FatalAPIError(f"Fatal Fireworks HTTP {status_code}: {exc}") from exc
-                last_err = f"{type(exc).__name__}: {exc}"
-                is_retryable_status = status_code in (None, 408, 409, 429, 500, 502, 503, 504)
-                if not is_retryable_status:
-                    break
-                base_wait = (2.0 ** attempt) if status_code == 429 else (1.5 ** attempt)
-                backoff = min(30.0, base_wait + random.uniform(0.2, 1.0))
-                await asyncio.sleep(backoff)
-
-        return {
-            "ok": False,
-            "content": "",
-            "thinking_chars": 0,
-            "n_tokens": 0,
-            "finish_reason": "error",
-            "error": last_err,
-        }
-
-    async def aclose(self) -> None:
-        """Release the Fireworks free-tier training session so 0 active slots remain."""
-        if self._closed:
-            return
-        self._closed = True
-
-        if self._sampling_client is not None:
-            try:
-                await asyncio.to_thread(self._sampling_client.close)
-            except Exception:
-                pass
-
-        session_deleted = False
-        session_name = self._session_name or (
-            getattr(self._service_client, "training_session_name", None)
-            if self._service_client is not None
-            else None
-        )
-        if self._service_client is not None:
-            try:
-                await asyncio.to_thread(self._service_client.delete_training_session)
-                session_deleted = True
-                print(
-                    f"[fireworks_free] deleted training session {session_name or '(active)'}",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(
-                    f"[fireworks_free] SDK delete_training_session failed ({exc}); trying HTTP DELETE fallback",
-                    flush=True,
-                )
-            try:
-                await asyncio.to_thread(self._service_client.close)
-            except Exception:
-                pass
-
-        if not session_deleted and session_name and self._api_key:
-            def _http_delete_session() -> None:
-                del_req = urlrequest.Request(
-                    f"https://api.fireworks.ai/v1/{session_name}",
-                    method="DELETE",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                )
-                with urlrequest.urlopen(del_req, timeout=15):
-                    pass
-
-            try:
-                await asyncio.to_thread(_http_delete_session)
-                print(
-                    f"[fireworks_free] released training session via HTTP DELETE: {session_name}",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(
-                    f"[fireworks_free] WARNING: HTTP DELETE fallback failed for {session_name}: {exc}",
-                    flush=True,
-                )
-
-
-async def score_candidates_fireworks_free(
-    candidates: Sequence[CandidatePair],
-    *,
-    cache_path: Path,
-    base_url: str = FIREWORKS_FREE_BASE_URL,
-    training_tier: str = "free",
-    model_id: str = FIREWORKS_GLM53_MODEL_ID,
-    tokenizer_model: str = FIREWORKS_GLM53_TOKENIZER_ID,
-    reasoning_effort: str = "low",
-    max_tokens: int = 4096,
-    concurrency: int = 16,
-    sampler: Any | None = None,
-) -> tuple[dict[str, dict[str, Any]], float]:
-    """Run (or resume from cache) Fireworks free-tier GLM-5.3-Flash AB/BA judging into JSONL cache."""
-    base_url, training_tier, model_id = assert_safe_fireworks_free_config(
-        base_url, training_tier, model_id
-    )
-    reasoning_effort = _validate_glm53_reasoning_effort(reasoning_effort)
-    active_sampler = sampler
-    owns_sampler = sampler is None
-
-    async def _ensure_sampler() -> None:
-        nonlocal active_sampler
-        if active_sampler is None:
-            active_sampler = FireworksFreeSampler(
-                base_url=base_url,
-                training_tier=training_tier,
-                base_model=model_id,
-                tokenizer_model=tokenizer_model,
-                reasoning_effort=reasoning_effort,
-            )
-            await active_sampler.initialize()
-
-    async def _call_one(
-        jkey: str, cand: CandidatePair, order: str, sem: asyncio.Semaphore
-    ) -> dict[str, Any]:
-        pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
-        messages = build_judge_messages(cand.prompt, pa, pb)
-        async with sem:
-            res = await active_sampler.sample_judge(messages, max_tokens=max_tokens)
-
-        final_text = str(res.get("content") or "")
-        verdict = parse_ab_verdict(final_text) if res.get("ok") else None
-        return {
-            "judgment_key": jkey,
-            "pair_key": cand.pair_key,
-            "candidate_id": cand.pair_key,
-            "judge_model": model_id,
-            "backend": "fireworks_free",
-            "training_tier": training_tier,
-            "reasoning_effort": reasoning_effort,
-            "max_tokens": int(max_tokens),
-            "order": order,
-            "ok": bool(res.get("ok")),
-            "finish_reason": str(res.get("finish_reason") or ""),
-            "n_tokens": int(res.get("n_tokens") or 0),
-            "thinking_chars": int(res.get("thinking_chars") or 0),
-            "raw_content": final_text[:256],
-            "verdict": verdict,
-            "error": str(res.get("error") or ""),
-        }
-
-    try:
-        return await _run_resumable_judge_jobs(
-            candidates,
-            cache_path=cache_path,
-            key_fn=lambda pkey, order: make_fireworks_judgment_key(
-                pkey, model_id, reasoning_effort, order
-            ),
-            call_one=_call_one,
-            concurrency=concurrency,
-            log_tag="fireworks_free",
-            log_every=20,
-            banner=(
-                f"model={model_id} tier={training_tier} effort={reasoning_effort} "
-                f"max_tokens={max_tokens} concurrency={concurrency}"
-            ),
-            on_before_run=_ensure_sampler,
-        )
-    finally:
-        if owns_sampler and active_sampler is not None:
-            await active_sampler.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -3341,11 +2961,6 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     f2_cache_path: Path | None = None
     if effective_backend == "tinker_free":
         assert_safe_tinker_free_model(args.tinker_model)
-    elif effective_backend == "fireworks_free":
-        assert_safe_fireworks_free_config(
-            args.fireworks_base_url, args.fireworks_training_tier, args.fireworks_model
-        )
-        _validate_glm53_reasoning_effort(args.fireworks_reasoning_effort)
     elif effective_backend == "local_thinking":
         build_chat_request(
             args.local_judge_model,
@@ -3437,38 +3052,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         print("[tinker_free] summary:\n" + json.dumps(summary, indent=2), flush=True)
         return summary
 
-    # 3b. Fireworks Free Judge Family 2: cache-only, never overwrite pillar1_multimodel_pairs.jsonl.
-    if effective_backend == "fireworks_free":
-        cache_name = args.judge_cache_name or DEFAULT_FIREWORKS_GLM53_CACHE_NAME
-        fw_cache_path = args.cache_dir / cache_name
-        judgment_cache, elapsed_s = await score_candidates_fireworks_free(
-            all_candidates,
-            cache_path=fw_cache_path,
-            base_url=args.fireworks_base_url,
-            training_tier=args.fireworks_training_tier,
-            model_id=args.fireworks_model,
-            tokenizer_model=args.fireworks_tokenizer,
-            reasoning_effort=args.fireworks_reasoning_effort,
-            max_tokens=args.fireworks_max_tokens,
-            concurrency=args.fireworks_concurrency,
-        )
-        summary = summarize_single_judge_stats(
-            all_candidates,
-            judgment_cache,
-            judge_model=args.fireworks_model,
-            effort=None,
-            elapsed_s=elapsed_s,
-            key_fn=lambda pkey, order: make_fireworks_judgment_key(
-                pkey, args.fireworks_model, args.fireworks_reasoning_effort, order
-            ),
-        )
-        summary["judge_cache_path"] = str(fw_cache_path)
-        summary["training_tier"] = args.fireworks_training_tier
-        summary["reasoning_effort"] = args.fireworks_reasoning_effort
-        print("[fireworks_free] summary:\n" + json.dumps(summary, indent=2), flush=True)
-        return summary
-
-    # 3c. Local Thinking Judge Family 2: cache-only, never overwrite pillar1_multimodel_pairs.jsonl.
+    # 3b. Local Thinking Judge Family 2: cache-only, never overwrite pillar1_multimodel_pairs.jsonl.
     if effective_backend == "local_thinking":
         cache_name = args.judge_cache_name or DEFAULT_LOCAL_THINKING_CACHE_NAME
         local_thinking_cache_path = args.cache_dir / cache_name
@@ -3563,7 +3147,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="assemble_two_family",
         help=(
             "Judge backend: 'tinker_free' ($0 Inkling-2-Mini via SDK), "
-            "'fireworks_free' ($0 GLM-5.3-Flash via Fireworks serverless free-tier SDK), "
             "'local_thinking' (local vLLM Qwen3 thinking-mode Judge Family 2), or "
             "'assemble_two_family' (4-way consensus assembly from two family caches)"
         ),
@@ -3578,18 +3161,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tinker-effort", type=float, default=0.2)
     parser.add_argument("--tinker-max-tokens", type=int, default=4096)
     parser.add_argument("--tinker-concurrency", type=int, default=16)
-    parser.add_argument("--fireworks-model", type=str, default=FIREWORKS_GLM53_MODEL_ID)
-    parser.add_argument("--fireworks-tokenizer", type=str, default=FIREWORKS_GLM53_TOKENIZER_ID)
-    parser.add_argument("--fireworks-base-url", type=str, default=FIREWORKS_FREE_BASE_URL)
-    parser.add_argument("--fireworks-training-tier", type=str, default="free")
-    parser.add_argument(
-        "--fireworks-reasoning-effort",
-        type=str,
-        choices=FIREWORKS_GLM53_REASONING_EFFORTS,
-        default="low",
-    )
-    parser.add_argument("--fireworks-max-tokens", type=int, default=4096)
-    parser.add_argument("--fireworks-concurrency", type=int, default=16)
     parser.add_argument(
         "--local-judge-url",
         type=str,
