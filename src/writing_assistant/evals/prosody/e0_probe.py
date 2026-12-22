@@ -379,13 +379,14 @@ def evaluate_hidden_state_probes(
     logreg_c: float = 0.1,
 ) -> dict[str, Any]:
     """Train speaker-disjoint Ridge + LogisticRegression probes per layer and evaluate per stratum."""
-    from scipy.stats import spearmanr
+    import gc
     import inspect
+    from scipy.stats import spearmanr
     from sklearn.linear_model import LogisticRegression, Ridge
     from sklearn.metrics import r2_score
     from sklearn.preprocessing import StandardScaler
 
-    logreg_kwargs: dict[str, Any] = {"max_iter": 500}
+    logreg_kwargs: dict[str, Any] = {"max_iter": 200, "tol": 1e-3}
     if "alpha" in inspect.signature(LogisticRegression.__init__).parameters:
         logreg_kwargs["alpha"] = 1.0 / logreg_c
     else:
@@ -430,6 +431,16 @@ def evaluate_hidden_state_probes(
                 "logreg_acc_3way": float(np.mean(pred_3[m] == test_y_disc[m])),
             }
         per_layer.append(layer_res)
+        all_s = layer_res["strata"].get("all", {})
+        print(
+            f"[probe] layer {layer_idx} ({pos + 1}/{len(layer_indices)}): "
+            f"all rho={all_s.get('ridge_spearman_rho', float('nan')):.3f} "
+            f"2w={100 * all_s.get('logreg_acc_2way', float('nan')):.2f}% "
+            f"3w={100 * all_s.get('logreg_acc_3way', float('nan')):.2f}%",
+            flush=True,
+        )
+        del x_tr, x_te, ridge, clf2, clf3
+        gc.collect()
 
     best_by_stratum: dict[str, dict[str, Any]] = {}
     for s in STRATA:
@@ -704,6 +715,10 @@ def run_e0_probe(
                     }
 
     # Frozen hidden-state linear probes.
+    # Free large attention arrays before fitting high-dimensional linear probes.
+    test_shards.attention.clear()
+    if train_shards is not None:
+        train_shards.attention.clear()
     hidden_probe_results: dict[str, Any] | None = None
     if train_shards is not None and train_y_cont is not None and train_y_disc is not None:
         if train_shards.manifest.get("hidden_layers") != test_shards.manifest.get("hidden_layers"):
