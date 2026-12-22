@@ -958,14 +958,18 @@ def compute_residualized_acoustic_stats(
     acoustic_features: tuple[str, ...] = ACOUSTIC_FEATURES,
     covariates: tuple[str, ...] = RESIDUAL_COVARIATES,
 ) -> list[dict[str, Any]]:
-    """Compute paired Cohen's d on acoustic features after OLS-regressing out orthographic diffs.
+    """Compute paired-difference OLS regression of acoustic features on text covariates.
 
-    Fits delta_y = beta_0 + delta_X @ beta + eps via OLS. The residualized paired
-    difference is r = delta_y - delta_X @ beta_hat = beta_0_hat + eps_hat, whose mean
-    is beta_0_hat (the human-AI shift at zero orthographic difference).
+    Fits ``delta_y = beta_0 + delta_X @ beta + eps`` via OLS. The intercept ``beta_0`` is
+    the adjusted human-AI shift at zero covariate difference. Significance of ``beta_0 = 0``
+    is tested via heteroskedasticity-robust HC3 standard errors against a ``t(n - p)``
+    reference (accounting for the ``p = 1 + k`` estimated parameters rather than treating
+    fitted residuals as independent observations).
     """
     n = len(paired_rows)
-    if n <= len(covariates) + 2:
+    p_params = len(covariates) + 1
+    df = n - p_params
+    if df < 2:
         return []
     dx = np.column_stack(
         [
@@ -973,37 +977,65 @@ def compute_residualized_acoustic_stats(
             for c in covariates
         ]
     )
-    # Standardize covariate diffs for numerical stability (zero-mean not forced; intercept handles shift)
+    # Standardize covariate diffs for numerical stability (intercept handles shift).
     dx_std = np.std(dx, axis=0)
     dx_std[dx_std < 1e-12] = 1.0
     dx_norm = dx / dx_std
     design = np.column_stack([np.ones(n, dtype=np.float64), dx_norm])
+    xtx_inv = np.linalg.pinv(design.T @ design)
+    hat_diag = np.clip(np.sum((design @ xtx_inv) * design, axis=1), 0.0, 1.0 - 1e-12)
 
     out: list[dict[str, Any]] = []
-    p_vals: list[float] = []
+    p_vals_hc3: list[float] = []
+    p_vals_ols: list[float] = []
     for feat in acoustic_features:
         dy = np.array([r["human"][feat] - r["ai"][feat] for r in paired_rows], dtype=np.float64)
         coef, _, _, _ = np.linalg.lstsq(design, dy, rcond=None)
-        resid = dy - dx_norm @ coef[1:]
-        mean_r = float(np.mean(resid))
-        sd_r = float(np.std(resid, ddof=1))
+        eps = dy - design @ coef
+        resid_shifted = dy - dx_norm @ coef[1:]
+        mean_r = float(coef[0])
+        sd_r = float(np.std(resid_shifted, ddof=1))
         d_r = float(mean_r / sd_r) if sd_r > 1e-12 else 0.0
-        if np.all(np.abs(resid) <= 1e-12):
-            p = 1.0
+
+        # Conventional OLS intercept t-test (df = n - p).
+        s2 = float(np.dot(eps, eps) / df)
+        se_ols = float(np.sqrt(max(s2 * xtx_inv[0, 0], 0.0)))
+        if se_ols > 1e-12:
+            t_ols = mean_r / se_ols
+            p_ols = float(2.0 * stats.t.sf(abs(t_ols), df=df))
         else:
-            p = float(stats.wilcoxon(resid, zero_method="wilcox", alternative="two-sided").pvalue)
-        p_vals.append(p)
+            p_ols = 1.0
+
+        # HC3 heteroskedasticity-robust intercept t-test (df = n - p).
+        w_hc3 = (eps / (1.0 - hat_diag)) ** 2
+        cov_hc3 = xtx_inv @ (design.T * w_hc3) @ design @ xtx_inv
+        se_hc3 = float(np.sqrt(max(cov_hc3[0, 0], 0.0)))
+        if se_hc3 > 1e-12:
+            t_hc3 = mean_r / se_hc3
+            p_hc3 = float(2.0 * stats.t.sf(abs(t_hc3), df=df))
+        else:
+            p_hc3 = 1.0
+
+        p_vals_hc3.append(p_hc3)
+        p_vals_ols.append(p_ols)
         out.append(
             {
                 "feature": feat,
                 "n_pairs": n,
+                "df": df,
                 "resid_mean_diff": mean_r,
                 "resid_cohens_d": d_r,
-                "resid_wilcoxon_p": p,
+                "resid_ols_p": p_ols,
+                "resid_hc3_p": p_hc3,
             }
         )
-    for row, q in zip(out, benjamini_hochberg(p_vals)):
-        row["resid_fdr_q"] = q
+    for row, q_hc3, q_ols in zip(
+        out,
+        benjamini_hochberg(p_vals_hc3),
+        benjamini_hochberg(p_vals_ols),
+    ):
+        row["resid_fdr_q"] = q_hc3
+        row["resid_ols_fdr_q"] = q_ols
     return out
 
 
@@ -1327,13 +1359,15 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         f"**Sample:** {report['n_pairs']} length-matched human vs. AI fiction pairs "
         f"({', '.join(f'{k}: {v}' for k, v in sorted(report['bucket_counts'].items()))}; "
-        f"AI families: {', '.join(f'{k}: {v}' for k, v in sorted(report['ai_family_counts'].items()))}).",
+        f"source groups: {', '.join(f'{k}: {v}' for k, v in sorted(report['ai_family_counts'].items()))}).",
         "",
         f"**Verdict:** {verdict}",
         "",
-        "## Orthogonality Test (5-Fold Pair-Grouped CV)",
+        "## Orthogonality Test (5-Fold Pair-Grouped CV; Symmetric Pair-Difference Orientation AUC)",
         "",
-        "| Feature Set | Pairwise Acc | Pairwise ROC-AUC |",
+        "Note: Reported AUC is symmetric pair-difference orientation AUC (`P(human > ai | x_h - x_a)`), not standalone single-passage detection AUC; bootstrap 95% CIs resample fixed out-of-fold predictions (conditional on the fitted CV run).",
+        "",
+        "| Feature Set | Pairwise Acc | Orientation ROC-AUC |",
         "|---|---:|---:|",
         f"| `ortho_only` (11 orthographic & surface controls) | {orth['ortho_only']['accuracy']:.3f} | {orth['ortho_only']['roc_auc']:.4f} |",
         f"| `text_all` (11 ortho + 4 text-alternation = 15) | {orth['text_all']['accuracy']:.3f} | {orth['text_all']['roc_auc']:.4f} |",
@@ -1367,9 +1401,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "### By AI Source Family",
+            "### By Source Group (Dataset Subsource Prefix)",
             "",
-            "| AI Family | N | `ortho_only` | `text_all` | `acoustic_only` | `combined_all` | ΔAUC vs `ortho_only` | ΔAUC vs `text_all` |",
+            "| Source Group | N | `ortho_only` | `text_all` | `acoustic_only` | `combined_all` | ΔAUC vs `ortho_only` | ΔAUC vs `text_all` |",
             "|---|---:|---:|---:|---:|---:|---|---|",
         ]
     )
@@ -1398,19 +1432,20 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Acoustic / CWT Prosody Features (Paired Human − AI; Residualized vs `text_all`)",
+            "## Acoustic / CWT Prosody Features (Paired Human − AI; Residualized vs `text_all` via HC3 OLS Intercept)",
             "",
-            "| Feature | Human | AI | Cohen's d | Win% | FDR q | Resid d | Resid q |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Feature | Human | AI | Cohen's d | Win% | FDR q | Resid d | Resid HC3 p | Resid HC3 q |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for r in ac_stats:
         rr = resid_map.get(r["feature"], {})
         rd = f"{rr['resid_cohens_d']:+.3f}" if "resid_cohens_d" in rr else "n/a"
+        rp = f"{rr['resid_hc3_p']:.4f}" if "resid_hc3_p" in rr else "n/a"
         rq = f"{rr['resid_fdr_q']:.4f}" if "resid_fdr_q" in rr else "n/a"
         lines.append(
             f"| `{r['feature']}` | {r['human_mean']:.3f} | {r['ai_mean']:.3f} | "
-            f"{r['cohens_d']:+.3f} | {r['win_rate']*100:.1f}% | {r['fdr_q']:.4f} | {rd} | {rq} |"
+            f"{r['cohens_d']:+.3f} | {r['win_rate']*100:.1f}% | {r['fdr_q']:.4f} | {rd} | {rp} | {rq} |"
         )
 
     alt_stats = sorted(

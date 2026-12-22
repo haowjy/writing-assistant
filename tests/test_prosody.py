@@ -274,6 +274,29 @@ def test_vwa_norm_exact_identity_gqa_and_sinks() -> None:
     assert len(parse_hidden_layers("auto", 36)) == 10
     assert parse_hidden_layers("0, 12, 36", 36) == [0, 12, 36]
 
+    # Unequal-width GQA case (like Qwen3-0.6B where num_heads * head_dim != hidden_size).
+    nh_u, nkv_u, hd_u, hs_u, t_u = 8, 2, 6, 19, 6
+    logits_u = rng.normal(size=(nh_u, t_u, t_u))
+    causal_u = np.tril(np.ones((t_u, t_u), dtype=bool))
+    logits_u = np.where(causal_u[None, :, :], logits_u, -1e9)
+    exp_u = np.exp(logits_u - logits_u.max(axis=-1, keepdims=True))
+    attn_u = exp_u / exp_u.sum(axis=-1, keepdims=True)
+    v_u = rng.normal(size=(t_u, nkv_u * hd_u))
+    o_u = rng.normal(size=(hs_u, nh_u * hd_u))
+    sink_u = np.array([True, False, False, False, False, True], dtype=bool)
+    fast_u = compute_vwa_norm_numpy(attn_u, v_u, o_u, nh_u, nkv_u, sink_u)
+    vh_u = v_u.reshape(t_u, nkv_u, hd_u)
+    oh_u = o_u.reshape(hs_u, nh_u, hd_u)
+    exp_vwa_u = np.full((nh_u, t_u), np.nan)
+    for h in range(nh_u):
+        h_kv = h // (nh_u // nkv_u)
+        for j in range(t_u):
+            wo_vj = oh_u[:, h, :] @ vh_u[j, h_kv, :]
+            qs = [i for i in range(j + 1, t_u) if not sink_u[i]]
+            if qs:
+                exp_vwa_u[h, j] = np.mean([np.linalg.norm(attn_u[h, i, j] * wo_vj) for i in qs])
+    np.testing.assert_allclose(fast_u["vwa_strict_nosink"], exp_vwa_u, rtol=1e-5, atol=1e-5, equal_nan=True)
+
 
 def test_partial_spearman_removes_confound() -> None:
     rng = np.random.default_rng(7)

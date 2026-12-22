@@ -409,12 +409,24 @@ def evaluate_hidden_state_probes(
         clf2 = LogisticRegression(**logreg_kwargs)
         clf2.fit(x_tr, train_y2)
         pred_2 = clf2.predict(x_te)
+        n_iter_2 = [int(x) for x in np.atleast_1d(getattr(clf2, "n_iter_", []))]
 
         clf3 = LogisticRegression(**logreg_kwargs)
         clf3.fit(x_tr, train_y_disc)
         pred_3 = clf3.predict(x_te)
+        n_iter_3 = [int(x) for x in np.atleast_1d(getattr(clf3, "n_iter_", []))]
 
-        layer_res: dict[str, Any] = {"layer": int(layer_idx), "strata": {}}
+        max_it = int(logreg_kwargs["max_iter"])
+        layer_res: dict[str, Any] = {
+            "layer": int(layer_idx),
+            "solver": {
+                "logreg_2way_n_iter": n_iter_2,
+                "logreg_2way_converged": all(i < max_it for i in n_iter_2) if n_iter_2 else True,
+                "logreg_3way_n_iter": n_iter_3,
+                "logreg_3way_converged": all(i < max_it for i in n_iter_3) if n_iter_3 else True,
+            },
+            "strata": {},
+        }
         for s in STRATA:
             m = strata_masks[s]
             n = int(m.sum())
@@ -563,7 +575,9 @@ def render_e0_readme(report: dict[str, Any]) -> str:
 
     if report.get("hidden_state_probes"):
         lines += [
-            "## Frozen Hidden-State Linear Probes (Best Layer per Stratum)",
+            "## Frozen Hidden-State Linear Probes (Exploratory Test-Selected Best Layer per Stratum)",
+            "",
+            "Note: `Best Layer` maximizes test-set Ridge $\\rho$ within each stratum (exploratory); see the full per-layer profile below.",
             "",
             "| Stratum | Best Layer | Ridge $\\rho$ | Ridge $R^2$ | 2-way Acc | 3-way Acc |",
             "|---|---:|---:|---:|---:|---:|",
@@ -575,6 +589,22 @@ def render_e0_readme(report: dict[str, Any]) -> str:
             lines.append(
                 f"| `{s}` | L{b['layer']} | {b['ridge_spearman_rho']:.3f} | {b['ridge_r2']:.3f} | "
                 f"{100*b['logreg_acc_2way']:.2f}% | {100*b['logreg_acc_3way']:.2f}% |"
+            )
+        lines += [
+            "",
+            "### Full Per-Layer Profile (`all` & `internal_content`)",
+            "",
+            "| Layer | `all` Ridge $\\rho$ | `all` 3-way | `internal_content` Ridge $\\rho$ | `internal_content` $R^2$ | `internal_content` 3-way |",
+            "|---:|---:|---:|---:|---:|---:|",
+        ]
+        for row in report["hidden_state_probes"].get("per_layer", []):
+            a = row["strata"].get("all", {})
+            ic = row["strata"].get("internal_content", {})
+            if "ridge_spearman_rho" not in a or "ridge_spearman_rho" not in ic:
+                continue
+            lines.append(
+                f"| L{row['layer']} | {a['ridge_spearman_rho']:.3f} | {100*a['logreg_acc_3way']:.2f}% | "
+                f"{ic['ridge_spearman_rho']:.3f} | {ic['ridge_r2']:.3f} | {100*ic['logreg_acc_3way']:.2f}% |"
             )
         lines.append("")
 

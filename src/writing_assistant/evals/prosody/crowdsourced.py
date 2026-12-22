@@ -55,32 +55,46 @@ class AlignedWordPair:
 
 
 def load_crowdsourced_annotations(path: str | Path) -> dict[str, CrowdsourcedUtterance]:
-    """Load Zenodo 10402793 ``libritts-emphasis-annotations.json`` and aggregate raters per stem."""
+    """Load Zenodo 10402793 ``libritts-emphasis-annotations.json`` and aggregate raters per stem.
+
+    Repeated submissions by the same ``annotator_id`` on the same stem are averaged first so
+    each distinct annotator contributes one rating per stem.
+    """
     path = Path(path)
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
 
-    by_stem: dict[str, list[tuple[list[str], list[float]]]] = defaultdict(list)
-    for annotator_data in raw.values():
+    # Group by stem -> annotator_id -> list of (words, scores).
+    by_stem: dict[str, dict[str, list[tuple[list[str], list[float]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for ann_key, annotator_data in raw.items():
+        annotator_id = str(annotator_data.get("annotator_id", ann_key))
         for ann in annotator_data.get("annotations", []):
             stem = ann["stem"]
             words = [w[0] for w in ann["words"]]
             scores = [float(s) for s in ann["score"]]
             if len(words) != len(scores) or not words:
                 continue
-            by_stem[stem].append((words, scores))
+            by_stem[stem][annotator_id].append((words, scores))
 
     out: dict[str, CrowdsourcedUtterance] = {}
-    for stem, entries in by_stem.items():
-        # All raters for a stem should share the same word list; filter to modal length if needed.
-        ref_words = entries[0][0]
-        compat_scores = [scores for words, scores in entries if len(words) == len(ref_words)]
-        mean_scores = np.mean(np.asarray(compat_scores, dtype=np.float64), axis=0)
+    for stem, by_ann in by_stem.items():
+        first_entries = next(iter(by_ann.values()))
+        ref_words = first_entries[0][0]
+        per_rater_means: list[np.ndarray] = []
+        for entries in by_ann.values():
+            compat = [scores for words, scores in entries if words == ref_words]
+            if compat:
+                per_rater_means.append(np.mean(np.asarray(compat, dtype=np.float64), axis=0))
+        if not per_rater_means:
+            continue
+        mean_scores = np.mean(np.asarray(per_rater_means, dtype=np.float64), axis=0)
         out[stem] = CrowdsourcedUtterance(
             stem=stem,
             words=tuple(ref_words),
             human_mean=tuple(float(x) for x in mean_scores),
-            n_raters=len(compat_scores),
+            n_raters=len(per_rater_means),
         )
     return out
 

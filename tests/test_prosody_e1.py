@@ -196,8 +196,11 @@ def test_paired_stats_residualization_and_orthogonality_cv() -> None:
     # Confounded features should drop near zero after residualizing out full text_all covariates
     assert abs(resid["breath_unit_burstiness"]["resid_cohens_d"]) < 0.25
     assert abs(resid["prom_lag1_autocorr"]["resid_cohens_d"]) < 0.25
-    # Orthogonal acoustic feature should retain strong residual Cohen's d
+    # Orthogonal acoustic feature should retain strong residual Cohen's d and HC3 OLS intercept p/q
+    assert resid["prom_cv"]["df"] == 100 - (len(TEXT_ALL_FEATURES) + 1)
     assert resid["prom_cv"]["resid_cohens_d"] > 0.5
+    assert resid["prom_cv"]["resid_hc3_p"] < 0.001
+    assert resid["prom_cv"]["resid_ols_p"] < 0.001
     assert resid["prom_cv"]["resid_fdr_q"] < 0.01
 
     corrs = {
