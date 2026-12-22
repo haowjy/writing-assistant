@@ -125,6 +125,7 @@ def test_gate_heldout_leakage_catches_overlap_and_passes_disjoint() -> None:
     assert bad_res["violation_count"] == 1
     assert bad_res["sample_violations"][0]["prompt_id"] == "leaked_1"
 
+    assert not check_no_heldout_leakage([{**clean, "files": {"a": heldout_text}}], idx)["passed"]
     good_res = check_no_heldout_leakage([clean], idx, threshold=0.25)
     assert good_res["passed"]
     assert good_res["violation_count"] == 0
@@ -308,6 +309,8 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         encoding="utf-8",
     )
 
+    for i in range(1, 6):
+        (tmp_path / f"heldout{i}.jsonl").touch()
     out1 = tmp_path / "out1"
     out2 = tmp_path / "out2"
     rows1, manifest1 = build_rl_mix(
@@ -317,11 +320,10 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         cache_dir=cache_dir,
         train_pairs_path=tp_path,
         cascade_dir=cascade_dir,
-        heldout_prose=tmp_path / "missing1.jsonl",
-        heldout_cowriter=tmp_path / "missing2.jsonl",
-        heldout_longform=tmp_path / "missing3.jsonl",
-        heldout_val_pairs=tmp_path / "missing4.jsonl",
-        heldout_calib_pairs=tmp_path / "missing5.jsonl",
+        heldout_prose=tmp_path / "heldout1.jsonl",
+        heldout_cowriter=tmp_path / "heldout2.jsonl",
+        heldout_longform=tmp_path / "heldout3.jsonl",
+        heldout_pairs=(tmp_path / "heldout4.jsonl", tmp_path / "heldout5.jsonl"),
     )
     rows2, manifest2 = build_rl_mix(
         target_total=40,
@@ -330,11 +332,10 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         cache_dir=cache_dir,
         train_pairs_path=tp_path,
         cascade_dir=cascade_dir,
-        heldout_prose=tmp_path / "missing1.jsonl",
-        heldout_cowriter=tmp_path / "missing2.jsonl",
-        heldout_longform=tmp_path / "missing3.jsonl",
-        heldout_val_pairs=tmp_path / "missing4.jsonl",
-        heldout_calib_pairs=tmp_path / "missing5.jsonl",
+        heldout_prose=tmp_path / "heldout1.jsonl",
+        heldout_cowriter=tmp_path / "heldout2.jsonl",
+        heldout_longform=tmp_path / "heldout3.jsonl",
+        heldout_pairs=(tmp_path / "heldout4.jsonl", tmp_path / "heldout5.jsonl"),
     )
 
     assert len(rows1) == 40
@@ -439,3 +440,17 @@ def test_classify_genre_defaults_to_general_and_matches_expanded_cues() -> None:
     assert classify_genre("In the winter of 1924, a speakeasy pianist hides a revolver.") == "historical"
     assert classify_genre("An undercover mole leaves a dead drop at the safehouse.") == "thriller"
     assert classify_genre("Two estranged siblings meet after their mother's funeral to divide the orchard.") == "literary"
+
+
+def test_cascade_uses_task_tags_and_split_before_wrapping(tmp_path: Path) -> None:
+    from writing_assistant.evals.prompts_v2.build_rl_mix import _load_cascade_rows
+    prompt = "Before we write day two, I want the notes to stop guessing."
+    rows = [
+        dict(task_id="notes", prompt=prompt, task=json.dumps({"payload": {"tags": ["notes"]}})),
+        dict(task_id="heldout", split="val", prompt=prompt),
+        dict(task_id="draft", split="train", prompt="Continue the story from where the ferry docks."),
+    ]
+    for name in ("cascade_repair_story", "specialist_prose_v3_train"):
+        (tmp_path / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    pool = _build_cowrite_turn_pool(_load_cascade_rows(tmp_path), 10, HeldoutIndex.from_texts([]), random.Random(0))
+    assert [r["source_id"] for r in pool] == ["draft"]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import random
 import re
@@ -30,13 +31,17 @@ import pyarrow.parquet as pq
 DATA_ROOT = Path("/data/jimyao/research/writing-assistant")
 DEFAULT_OUTPUT_DIR = DATA_ROOT / "prompts-v2" / "rl_mix_v1"
 DEFAULT_CACHE_DIR = DATA_ROOT / "creative-priming" / "v0" / "judge" / "cache"
-DEFAULT_TRAIN_PAIRS = DATA_ROOT / "creative-priming" / "v0" / "judge" / "data-v3" / "train_pairs.jsonl"
+JUDGE_DIR = DEFAULT_CACHE_DIR.parent
+DEFAULT_TRAIN_PAIRS = JUDGE_DIR / "data-v3-deconfounded" / "train_pairs.jsonl"
 DEFAULT_CASCADE_DIR = DATA_ROOT / "fireworks-cascade"
 DEFAULT_HELDOUT_PROSE = Path(__file__).resolve().parent / "prose.jsonl"
 DEFAULT_HELDOUT_COWRITER = DATA_ROOT / "prompts-v2" / "cowriter.jsonl"
 DEFAULT_HELDOUT_LONGFORM = Path(__file__).resolve().parents[1] / "longform_structural" / "prompts_3k_5k.jsonl"
-DEFAULT_HELDOUT_VAL_PAIRS = DATA_ROOT / "creative-priming" / "v0" / "judge" / "data-v3" / "val_pairs.jsonl"
-DEFAULT_HELDOUT_CALIB_PAIRS = DATA_ROOT / "creative-priming" / "v0" / "judge" / "data-v3" / "calib_pairs.jsonl"
+DEFAULT_HELDOUT_PAIRS = tuple(
+    JUDGE_DIR / dataset / f"{split}_pairs.jsonl"
+    for dataset in ("data-v3", "data-v3-deconfounded")
+    for split in ("val", "calib")
+)
 
 TASK_RATIOS: dict[str, float] = {
     "fresh_draft": 0.40,
@@ -564,16 +569,13 @@ def load_heldout_texts(
     prose_path: Path = DEFAULT_HELDOUT_PROSE,
     cowriter_path: Path = DEFAULT_HELDOUT_COWRITER,
     longform_path: Path = DEFAULT_HELDOUT_LONGFORM,
-    val_pairs_path: Path = DEFAULT_HELDOUT_VAL_PAIRS,
-    calib_pairs_path: Path = DEFAULT_HELDOUT_CALIB_PAIRS,
+    pair_paths: tuple[Path, ...] = DEFAULT_HELDOUT_PAIRS,
 ) -> list[tuple[str, str]]:
     """Load all held-out eval prompts and val/calib passages for leakage gating."""
     out: list[tuple[str, str]] = []
 
     def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-        if not path.exists():
-            return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
 
     for row in _read_jsonl(prose_path):
         pid = row.get("prompt_id", "prose")
@@ -584,7 +586,8 @@ def load_heldout_texts(
     for row in _read_jsonl(longform_path):
         pid = row.get("prompt_id", "longform")
         out.append((f"heldout:longform:{pid}", f"{row.get('title', '')}\n{row.get('prompt', '')}"))
-    for tag, p in (("val_pairs", val_pairs_path), ("calib_pairs", calib_pairs_path)):
+    for p in pair_paths:
+        tag = f"{p.parent.name}:{p.stem}"
         for i, row in enumerate(_read_jsonl(p)):
             pid = row.get("pair_id") or f"row_{i}"
             for field in ("context", "chosen", "rejected"):
@@ -620,7 +623,10 @@ def check_no_heldout_leakage(
     violations = []
     max_seen = 0.0
     for r in rows:
-        ratio, label = heldout_index.max_overlap(r["prompt"], n=8)
+        ratio, label = max(
+            (heldout_index.max_overlap(text) for text in (r["prompt"], *r.get("files", {}).values())),
+            key=lambda match: match[0],
+        )
         if ratio > max_seen:
             max_seen = ratio
         if ratio >= threshold:
@@ -846,7 +852,11 @@ def _load_wpb_fiction(cache_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _load_litbench_train(cache_dir: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def _context_key(text: str) -> str:
+    return " ".join(_TOKEN_RE.findall(_REDDIT_TAG_RE.sub("", html.unescape(text)).lower()))
+
+
+def _load_litbench_train(cache_dir: Path, heldout_contexts: set[str]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Return (unique_prompts, story_openings) from LitBench train parquet."""
     pq_path = cache_dir / "litbench_train" / "data" / "train-00000-of-00001.parquet"
     if not pq_path.exists():
@@ -860,17 +870,20 @@ def _load_litbench_train(cache_dir: Path) -> tuple[list[tuple[str, str]], list[t
     stories: list[tuple[str, str]] = []
 
     for idx, (raw_p, raw_s) in enumerate(zip(prompts_col, stories_col)):
-        if isinstance(raw_p, str):
-            p_str = raw_p.strip()
-            if not _DISALLOWED_REDDIT_RE.match(p_str) and not _URL_RE.search(p_str):
-                cleaned_p = _REDDIT_TAG_RE.sub("", p_str).strip()
-                if 45 <= len(cleaned_p) <= 750:
-                    hp = prompt_hash(cleaned_p)
-                    if hp not in seen_p:
-                        seen_p.add(hp)
-                        unique_prompts.append((f"litbench_train:{idx}", cleaned_p))
+        if idx == 37315 or not isinstance(raw_p, str):
+            continue
+        p_str = html.unescape(raw_p).strip()
+        if _context_key(p_str) in heldout_contexts:
+            continue
+        if not _DISALLOWED_REDDIT_RE.match(p_str) and not _URL_RE.search(p_str):
+            cleaned_p = _REDDIT_TAG_RE.sub("", p_str).strip()
+            if 45 <= len(cleaned_p) <= 750:
+                hp = prompt_hash(cleaned_p)
+                if hp not in seen_p:
+                    seen_p.add(hp)
+                    unique_prompts.append((f"litbench_train:{idx}", cleaned_p))
         if isinstance(raw_s, str) and len(raw_s) >= 900:
-            stories.append((f"litbench_story:{idx}", raw_s))
+            stories.append((f"litbench_story:{idx}", html.unescape(raw_s)))
     return unique_prompts, stories
 
 
@@ -878,11 +891,15 @@ def _load_train_pairs_prose(train_pairs_path: Path) -> list[dict[str, Any]]:
     if not train_pairs_path.exists():
         return []
     rows = []
-    for line in train_pairs_path.read_text(encoding="utf-8").splitlines():
+    for line in train_pairs_path.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         r = json.loads(line)
         if r.get("kind") == "prose" and r.get("chosen"):
+            if r.get("bucket") == "rrm_noncontextual":
+                continue
+            if r.get("subsource") == "wpb_multi_model" and r["chosen_tags"].get("raw_tag") not in WPB_FICTION_TAGS:
+                continue
             rows.append(r)
     return rows
 
@@ -899,10 +916,24 @@ def _load_cascade_rows(cascade_dir: Path) -> list[dict[str, Any]]:
         p = cascade_dir / fn
         if not p.exists():
             continue
-        for i, line in enumerate(p.read_text(encoding="utf-8").splitlines()):
+        for i, line in enumerate(p.read_text(encoding="utf-8").split("\n")):
             if not line.strip():
                 continue
             r = json.loads(line)
+            if r.get("split", "train") != "train":
+                continue
+            task = r.get("task") or {}
+            if isinstance(task, str):
+                task = json.loads(task)
+            payload = task.get("payload", {})
+            tags = {re.sub(r"[ _]", "-", tag.lower()) for tag in payload.get("tags", [])}
+            if tags & {"notes", "notes-sync", "notes-distillation", "notes-update", "research-notes",
+                       "critique", "developmental-critique", "editorial-critique", "brainstorm",
+                       "planning", "what-if", "fact-check", "continuity-question", "continuity-check",
+                       "worldbuilding", "chat-only"}:
+                continue
+            if payload.get("pen_scope", {}).get("mode") == "read_only" and default_kind != "roleplay":
+                continue
             kind = r.get("kind") or default_kind
             if fn == "cascade_roleplay.jsonl":
                 kind = "roleplay"
@@ -1160,7 +1191,7 @@ def _build_continue_scene_pool(
     by_pov: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_excerpt_hashes: set[str] = set()
 
-    # Source 1: data-v3 train_pairs chosen prose (cap at ~55% of target so LitBench train openings also contribute)
+    # Source 1: data-v3-deconfounded train_pairs chosen prose (cap at ~55% of target so LitBench train openings also contribute)
     tp_cap = max(1, int(target * 0.55))
     tp_added = 0
     tp_copy = list(train_pairs)
@@ -1180,7 +1211,7 @@ def _build_continue_scene_pool(
             {
                 "excerpt": excerpt,
                 "pov": pov,
-                "source": "data_v3_train",
+                "source": "data_v3_deconfounded_train",
                 "source_id": str(r.get("pair_id") or ""),
             }
         )
@@ -1291,9 +1322,12 @@ def _build_cowrite_turn_pool(
     rows: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
+    seen_ids: set[str] = set()
     for idx, item in enumerate(ordered):
         if len(rows) >= target:
             break
+        if item["source_id"] in seen_ids:
+            continue
         cleaned = clean_cascade_prompt(item["prompt"])
         if not _is_clean_text(cleaned, heldout_index):
             continue
@@ -1312,6 +1346,7 @@ def _build_cowrite_turn_pool(
             continue
         seen_hashes.add(h)
 
+        seen_ids.add(item["source_id"])
         is_rp = item["kind"] == "roleplay"
         row: dict[str, Any] = {
             "task_type": "cowrite_turn",
@@ -1324,7 +1359,7 @@ def _build_cowrite_turn_pool(
             "source_id": item["source_id"],
             "prompt": prompt,
             "has_workspace_files": has_files,
-            "requires_workspace": refs_files,
+            "requires_workspace": has_files,
             "metadata": {"cascade_kind": item["kind"], "world": item["world"], "source_file": item["source_file"]},
         }
         if has_files:
@@ -1501,8 +1536,7 @@ def build_rl_mix(
     heldout_prose: Path = DEFAULT_HELDOUT_PROSE,
     heldout_cowriter: Path = DEFAULT_HELDOUT_COWRITER,
     heldout_longform: Path = DEFAULT_HELDOUT_LONGFORM,
-    heldout_val_pairs: Path = DEFAULT_HELDOUT_VAL_PAIRS,
-    heldout_calib_pairs: Path = DEFAULT_HELDOUT_CALIB_PAIRS,
+    heldout_pairs: tuple[Path, ...] = DEFAULT_HELDOUT_PAIRS,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rng = random.Random(seed)
     quotas = _target_counts(target_total, TASK_RATIOS)
@@ -1511,15 +1545,18 @@ def build_rl_mix(
         prose_path=heldout_prose,
         cowriter_path=heldout_cowriter,
         longform_path=heldout_longform,
-        val_pairs_path=heldout_val_pairs,
-        calib_pairs_path=heldout_calib_pairs,
+        pair_paths=heldout_pairs,
     )
     heldout_index = HeldoutIndex.from_texts(heldout_texts, n=8)
 
     lamp_train = _load_lamp_train(cache_dir)
-    wpb_rows = _load_wpb_fiction(cache_dir)
-    litbench_prompts, litbench_stories = _load_litbench_train(cache_dir)
-    train_pairs = _load_train_pairs_prose(train_pairs_path)
+    contexts = {_context_key(text) for label, text in heldout_texts if label.endswith(":context")}
+    wpb_rows = [r for r in _load_wpb_fiction(cache_dir) if _context_key(r["prompt"]) not in contexts]
+    litbench_prompts, litbench_stories = _load_litbench_train(cache_dir, contexts)
+    train_pairs = [
+        r for r in _load_train_pairs_prose(train_pairs_path)
+        if _context_key(r.get("context") or "") not in contexts
+    ]
     cascade_rows = _load_cascade_rows(cascade_dir)
 
     edit_rows, used_lamp_ids = _build_edit_draft_pool(lamp_train, quotas["edit_draft"], heldout_index, rng)
@@ -1541,6 +1578,13 @@ def build_rl_mix(
             seen_hashes.add(h)
             deduped.append(r)
 
+    actual = Counter(r["task_type"] for r in deduped)
+    for task_type, quota in quotas.items():
+        if actual[task_type] != quota:
+            raise GateViolationError(
+                f"{task_type}: {actual[task_type]} distinct eligible prompts for quota {quota}; "
+                "add training inputs or lower --target-total"
+            )
     rng.shuffle(deduped)
     for i, r in enumerate(deduped, 1):
         r["prompt_id"] = f"rlm_v1_{i:04d}"
