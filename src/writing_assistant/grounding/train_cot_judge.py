@@ -68,7 +68,7 @@ def load(path, tokenizer, limit, *, drop_overlong=False):
 
 def train(args, tokenizer, train_data, val_data, options):
     import torch
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, get_peft_model
     from transformers import (
         AutoModelForCausalLM,
         BitsAndBytesConfig,
@@ -104,14 +104,53 @@ def train(args, tokenizer, train_data, val_data, options):
         )
     model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(
-        model, gradient_checkpointing_kwargs={"use_reentrant": False}
+    model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
     )
+    model.enable_input_require_grads()
     model = get_peft_model(
         model,
         LoraConfig(task_type="CAUSAL_LM", r=16, lora_alpha=32, target_modules=TARGETS),
     )
-    trainer = Trainer(
+    class CompletionLossTrainer(Trainer):
+        """Compute lm_head logits only on supervised completion positions (20x less VRAM)."""
+
+        def compute_loss(
+            self, model, inputs, return_outputs=False, num_items_in_batch=None
+        ):
+            labels = inputs["labels"]
+            shift_labels = labels[:, 1:]
+            supervised = (shift_labels != -100).any(dim=0).nonzero(as_tuple=False)
+            first_pos = int(supervised[0].item()) if supervised.numel() else labels.shape[1] - 1
+            keep = labels.shape[1] - first_pos
+            outputs = model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                logits_to_keep=keep,
+                use_cache=False,
+            )
+            logits = outputs.logits[:, :-1, :].float()
+            target = labels[:, first_pos + 1 :]
+            if num_items_in_batch is not None:
+                loss = (
+                    torch.nn.functional.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        target.reshape(-1),
+                        ignore_index=-100,
+                        reduction="sum",
+                    )
+                    / num_items_in_batch
+                )
+            else:
+                loss = torch.nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    target.reshape(-1),
+                    ignore_index=-100,
+                    reduction="mean",
+                )
+            return (loss, outputs) if return_outputs else loss
+
+    trainer = CompletionLossTrainer(
         model=model,
         args=TrainingArguments(output_dir=str(args.out), **options),
         train_dataset=train_data,
