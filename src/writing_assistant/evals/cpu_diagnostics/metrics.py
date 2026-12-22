@@ -44,6 +44,7 @@ import spacy
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
+from wordfreq import zipf_frequency
 
 from writing_assistant.evals.cpu_diagnostics.io import LoadedCorpus, StoryRecord, pair_corpora
 
@@ -219,19 +220,25 @@ def tokenize_words(text: str) -> list[str]:
 
 @lru_cache(maxsize=1)
 def _get_pos_tagger() -> spacy.Language:
-    """Load CPU-only spaCy en_core_web_sm with only tok2vec + PTB tagger active."""
+    """Load CPU-only spaCy en_core_web_sm with PTB tagger + UD attribute_ruler active."""
+    # Keep attribute_ruler enabled so tok.pos_ (UD) is populated alongside tok.tag_ (PTB).
     return spacy.load(
         "en_core_web_sm",
-        disable=["parser", "ner", "lemmatizer", "attribute_ruler"],
+        disable=["parser", "ner", "lemmatizer"],
     )
 
 
 def tag_pos_documents(texts: list[str]) -> tuple[list[list[str]], list[list[str]]]:
     """Tag documents once with CPU spaCy PTB tagger, skipping pure whitespace tokens."""
     nlp = _get_pos_tagger()
+    docs = list(nlp.pipe(texts, batch_size=32))
+    return _extract_ptb_sequences(docs)
+
+
+def _extract_ptb_sequences(docs: list[Any]) -> tuple[list[list[str]], list[list[str]]]:
     doc_pos_seqs: list[list[str]] = []
     doc_tok_texts: list[list[str]] = []
-    for doc in nlp.pipe(texts, batch_size=32):
+    for doc in docs:
         doc_pos_seqs.append([tok.tag_ for tok in doc if not tok.is_space])
         doc_tok_texts.append([tok.text for tok in doc if not tok.is_space])
     return doc_pos_seqs, doc_tok_texts
@@ -1198,6 +1205,103 @@ def compute_moral_ending_rate(texts: list[str]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 9. Zero-TTS lexical alternation (held-out rhythm / cadence diagnostic)
+# ---------------------------------------------------------------------------
+
+LEXICAL_CONTENT_POS = frozenset({"NOUN", "VERB", "ADJ", "ADV", "PROPN", "NUM", "INTJ"})
+_CLAUSE_FINAL_PUNCT = frozenset({",", ";", ":", ".", "!", "?", "...", "\u2026"})
+_CLOSING_WRAPPER_PUNCT = frozenset({")", "]", "}", '"', "\u201d", "\u2019", "'"})
+
+
+def _lag1_autocorr(values: np.ndarray) -> float | None:
+    if values.size < 3:
+        return None
+    x = values[:-1]
+    y = values[1:]
+    if float(np.std(x)) <= 1e-12 or float(np.std(y)) <= 1e-12:
+        return None
+    r = float(np.corrcoef(x, y)[0, 1])
+    return None if math.isnan(r) else r
+
+
+def _optional_summary_stats(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"n_valid": 0, "mean": None, "median": None, "std": None, "min": None, "max": None}
+    return {"n_valid": len(values), **_summary_stats(values)}
+
+
+def _extract_doc_lexical_alternation(doc: Any) -> dict[str, float | None]:
+    is_content_seq: list[float] = []
+    wordlen_seq: list[float] = []
+    zipf_seq: list[float] = []
+    cf_zipfs: list[float] = []
+
+    tokens = list(doc)
+    n_tok = len(tokens)
+    for idx, tok in enumerate(tokens):
+        if tok.is_punct or tok.is_space or not any(ch.isalnum() for ch in tok.text):
+            continue
+        is_content_seq.append(1.0 if tok.pos_ in LEXICAL_CONTENT_POS else 0.0)
+        wordlen_seq.append(float(len(tok.text)))
+        zf = float(zipf_frequency(tok.text.lower(), "en"))
+        zipf_seq.append(zf)
+        nxt = idx + 1
+        while nxt < n_tok and tokens[nxt].text in _CLOSING_WRAPPER_PUNCT:
+            nxt += 1
+        if nxt < n_tok and tokens[nxt].text in _CLAUSE_FINAL_PUNCT:
+            cf_zipfs.append(zf)
+
+    if len(cf_zipfs) >= 3:
+        cf_arr = np.asarray(cf_zipfs, dtype=np.float64)
+        cf_cv: float | None = float(np.std(cf_arr) / (abs(float(np.mean(cf_arr))) + 1e-6))
+    else:
+        cf_cv = None
+
+    # lag1_autocorr(-x) == lag1_autocorr(x) and CV(-x) == CV(x); metric names keep
+    # the `negzipf_*` convention from the audiobook-prosody E1 audit for continuity.
+    return {
+        "content_lag1_autocorr": _lag1_autocorr(np.asarray(is_content_seq, dtype=np.float64)),
+        "wordlen_lag1_autocorr": _lag1_autocorr(np.asarray(wordlen_seq, dtype=np.float64)),
+        "negzipf_lag1_autocorr": _lag1_autocorr(np.asarray(zipf_seq, dtype=np.float64)),
+        "clause_final_negzipf_cv": cf_cv,
+    }
+
+
+def compute_lexical_alternation(
+    texts: list[str],
+    *,
+    docs: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Compute zero-TTS lexical alternation diagnostics across a corpus.
+
+    Measures per-document lag-1 autocorrelation of content-word class, word length,
+    and Zipf frequency plus clause-final Zipf frequency dispersion. Undefined passages
+    (<3 words, zero variance, or <3 clause-final words) are excluded from means rather
+    than imputed as 0.0.
+    """
+    if docs is None:
+        nlp = _get_pos_tagger()
+        docs = list(nlp.pipe(texts, batch_size=32))
+
+    buckets: dict[str, list[float]] = {
+        "content_lag1_autocorr": [],
+        "wordlen_lag1_autocorr": [],
+        "negzipf_lag1_autocorr": [],
+        "clause_final_negzipf_cv": [],
+    }
+    for doc in docs:
+        feats = _extract_doc_lexical_alternation(doc)
+        for key, val in feats.items():
+            if val is not None:
+                buckets[key].append(val)
+
+    return {
+        "n_stories": len(docs),
+        **{key: _optional_summary_stats(vals) for key, vals in buckets.items()},
+    }
+
+
+# ---------------------------------------------------------------------------
 # Corpus & paired comparison entry points
 # ---------------------------------------------------------------------------
 
@@ -1214,6 +1318,10 @@ def score_corpus(
     prompt_ids = [r.prompt_id for r in corpus.records]
     models = sorted({r.model for r in corpus.records if r.model})
 
+    # Tag once with spaCy and share across Shaib POS templates and lexical alternation.
+    spacy_docs = list(_get_pos_tagger().pipe(texts, batch_size=32)) if texts else []
+    pretagged = _extract_ptb_sequences(spacy_docs)
+
     return {
         "label": corpus.label,
         "source_path": corpus.source_path,
@@ -1227,6 +1335,7 @@ def score_corpus(
             prompt_ids=prompt_ids,
             pos_n=pos_n,
             min_template_count=min_template_count,
+            pretagged=pretagged,
         ),
         "elias": compute_elias_collapse(texts),
         "scr": compute_scr_and_spread(
@@ -1239,6 +1348,7 @@ def score_corpus(
         "aistoryhub_cliches": compute_aistoryhub_cliches(texts),
         "filter_and_emotion": compute_filter_and_emotion_rates(texts),
         "moral_endings": compute_moral_ending_rate(texts),
+        "lexical_alternation": compute_lexical_alternation(texts, docs=spacy_docs),
     }
 
 
@@ -1412,6 +1522,22 @@ def compare_corpora(
         "moral_endings_story_rate": _diff(
             left_res["moral_endings"]["story_hit_rate"],
             right_res["moral_endings"]["story_hit_rate"],
+        ),
+        "lexical_content_lag1_autocorr": _diff(
+            left_res["lexical_alternation"]["content_lag1_autocorr"]["mean"],
+            right_res["lexical_alternation"]["content_lag1_autocorr"]["mean"],
+        ),
+        "lexical_wordlen_lag1_autocorr": _diff(
+            left_res["lexical_alternation"]["wordlen_lag1_autocorr"]["mean"],
+            right_res["lexical_alternation"]["wordlen_lag1_autocorr"]["mean"],
+        ),
+        "lexical_negzipf_lag1_autocorr": _diff(
+            left_res["lexical_alternation"]["negzipf_lag1_autocorr"]["mean"],
+            right_res["lexical_alternation"]["negzipf_lag1_autocorr"]["mean"],
+        ),
+        "lexical_clause_final_negzipf_cv": _diff(
+            left_res["lexical_alternation"]["clause_final_negzipf_cv"]["mean"],
+            right_res["lexical_alternation"]["clause_final_negzipf_cv"]["mean"],
         ),
     }
 

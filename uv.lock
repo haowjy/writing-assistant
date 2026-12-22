@@ -3134,6 +3134,7 @@ evals = [
     { name = "pyarrow" },
     { name = "scikit-learn" },
     { name = "spacy" },
+    { name = "wordfreq" },
     { name = "xgboost-cpu" },
 ]
 train = [
@@ -3179,6 +3180,7 @@ requires-dist = [
     { name = "trl", marker = "extra == 'train'", specifier = ">=0.24" },
     { name = "unsloth", marker = "extra == 'train'", specifier = ">=2025.11" },
     { name = "wordfreq", marker = "extra == 'bench'", specifier = ">=3.1" },
+    { name = "wordfreq", marker = "extra == 'evals'", specifier = ">=3.1" },
     { name = "xgboost-cpu", marker = "extra == 'evals'", specifier = ">=3.0" },
 ]
 provides-extras = ["bench", "evals", "train"]
