@@ -17,6 +17,8 @@ from writing_assistant.priming.judge.build_deconfounded_prose import (
     overlaps_heldout_ngrams,
 )
 from writing_assistant.priming.judge.generate_pillar1_pairs import (
+    DEFAULT_LOCAL_JUDGE_URL,
+    DEFAULT_LOCAL_THINKING_MODEL_ID,
     DIALOGUE_WEIGHT_CHOICES,
     ELIAS11_RE,
     PACING_CHOICES,
@@ -31,24 +33,32 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     CandidatePair,
     FatalAPIError,
     TinkerFreeSampler,
+    _parse_args,
     append_jsonl_record,
     assemble_consensus_pairs,
+    assemble_two_family_from_caches,
     assert_safe_local_endpoint,
+    assert_safe_local_url,
     assert_safe_tinker_free_model,
     build_batched_judge_jobs,
     build_chat_request,
+    build_judge_messages_brief_cot,
     build_prompt_locked_briefs,
     call_chat_completion,
     evaluate_four_way_consensus,
     extract_inkling_parsed_response,
+    extract_thinking_and_content,
     infer_cws_axes,
     load_jsonl_cache,
+    make_local_thinking_judgment_key,
     make_tinker_judgment_key,
     parse_ab_verdict,
+    score_candidates_local_thinking,
     score_candidates_tinker_free,
     select_stratified_candidates,
     summarize_single_judge_stats,
     validate_rollout,
+    write_assembled_outputs,
 )
 
 
@@ -492,3 +502,409 @@ def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
     assert summary["ab_position_bias"]["flip_aa"] == 1
     assert summary["ab_position_bias"]["flip_bb"] == 0
     assert summary["throughput_pairs_per_min"] == 24.0
+
+
+def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
+    # Fail-closed URL validation: accept local/LAN/tailnet, reject Fireworks and other remote hosts.
+    assert assert_safe_local_url("http://127.0.0.1:8000/v1") == "http://127.0.0.1:8000/v1"
+    assert assert_safe_local_url("http://localhost:8000/v1") == "http://localhost:8000/v1"
+    assert assert_safe_local_url("http://minibox:8400/v1") == "http://minibox:8400/v1"
+    assert assert_safe_local_url("http://100.64.0.5:8000/v1") == "http://100.64.0.5:8000/v1"
+
+    for bad_url in (
+        "https://api.fireworks.ai/inference/v1",
+        "https://api.fireworks.ai/inference/v1/chat/completions",
+        "https://api.openai.com/v1",
+        "https://example.com/v1",
+        "http://8.8.8.8:8000/v1",
+    ):
+        with pytest.raises(ValueError, match="paid remote endpoint"):
+            assert_safe_local_url(bad_url)
+
+    brief_msgs = build_judge_messages_brief_cot("Prompt text", "Alpha passage.", "Beta passage.")
+    for m in brief_msgs:
+        assert "/no_think" not in m["content"].lower()
+
+    with pytest.raises(ValueError, match="paid remote endpoint"):
+        build_chat_request(
+            DEFAULT_LOCAL_THINKING_MODEL_ID,
+            brief_msgs,
+            mode="judge_thinking",
+            base_url="https://api.fireworks.ai/inference/v1",
+        )
+    with pytest.raises(ValueError, match="paid remote endpoint"):
+        asyncio.run(
+            score_candidates_local_thinking(
+                [],
+                cache_path=tmp_path / "judgments_qwen3_thinking.jsonl",
+                base_url="https://api.fireworks.ai/inference/v1",
+            )
+        )
+
+    endpoint, payload = build_chat_request(
+        DEFAULT_LOCAL_THINKING_MODEL_ID,
+        brief_msgs,
+        mode="judge_thinking",
+        base_url=DEFAULT_LOCAL_JUDGE_URL,
+        max_tokens=2048,
+    )
+    assert endpoint == "http://127.0.0.1:8000/v1/chat/completions"
+    assert payload["model"] == DEFAULT_LOCAL_THINKING_MODEL_ID
+    assert payload["temperature"] == 0.6
+    assert payload["top_p"] == 0.95
+    assert payload["top_k"] == 20
+    assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+    assert payload["max_tokens"] == 2048
+
+    # Thinking stripping & Brief-CoT verdict extraction.
+    final_inline, think_inline = extract_thinking_and_content(
+        "<think>Initial thought: maybe B? Actually A has better dialogue.</think>\n\n"
+        "Passage A uses concrete sensory anchors and natural subtext. Passage B tells instead of showing.\nA"
+    )
+    assert "maybe B" in think_inline
+    assert "<think>" not in final_inline
+    assert parse_ab_verdict(final_inline) == "A"
+    assert parse_ab_verdict("<think>I lean B</think>\n\nPassage A wins cleanly.\nA") == "A"
+
+    final_rc, think_rc = extract_thinking_and_content(
+        "Passage B sustains tighter pacing and voice.\n\n**Verdict: B**",
+        reasoning_content="Let's compare both passages on subtext and rhythm.",
+    )
+    assert "subtext and rhythm" in think_rc
+    assert parse_ab_verdict(final_rc) == "B"
+
+    # Pre-opened thinking ended by </think> and truncated unclosed <think>.
+    final_pre, think_pre = extract_thinking_and_content("Thinking steps...\n</think>\nStronger voice in A.\nA")
+    assert think_pre == "Thinking steps..."
+    assert parse_ab_verdict(final_pre) == "A"
+
+    final_trunc, think_trunc = extract_thinking_and_content("<think>Comparing A and B\nA")
+    assert final_trunc == ""
+    assert "Comparing A and B" in think_trunc
+    assert parse_ab_verdict("<think>Comparing A and B\nA") is None
+
+    # End-to-end resumable mock vLLM HTTP flow.
+    cands = [
+        CandidatePair(
+            pair_key=f"lt_cand_{i}",
+            source_bucket="source_a_storyscope" if i < 2 else "source_b_live",
+            subsource="pillar1_storyscope" if i < 2 else "pillar1_live_same_model",
+            group_id=f"g_{i}",
+            prompt=f"Prompt {i}",
+            text_a=f"Alpha prose {i}",
+            text_b=f"Beta prose {i}",
+            model_a="storyscope:gpt" if i < 2 else "qwen3-14b",
+            model_b="storyscope:claude" if i < 2 else "qwen3-14b",
+            genre=STARVED_GENRES[i],
+            pov="third_limited",
+            tense="past",
+            pacing="slow_burn_atmospheric",
+            tone="tense_dread",
+            dialogue_weight="balanced",
+            prose_density="spare_lean",
+            same_model=(i >= 2),
+            words_a=200,
+            words_b=200,
+        )
+        for i in range(4)
+    ]
+
+    cache_path = tmp_path / "judgments_qwen3_thinking.jsonl"
+    k_ok = make_local_thinking_judgment_key("lt_cand_0", DEFAULT_LOCAL_THINKING_MODEL_ID, "AB")
+    k_fail = make_local_thinking_judgment_key("lt_cand_0", DEFAULT_LOCAL_THINKING_MODEL_ID, "BA")
+    append_jsonl_record(
+        cache_path,
+        {
+            "judgment_key": k_ok,
+            "pair_key": "lt_cand_0",
+            "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+            "order": "AB",
+            "ok": True,
+            "verdict": "A",
+            "finish_reason": "stop",
+        },
+    )
+    append_jsonl_record(
+        cache_path,
+        {
+            "judgment_key": k_fail,
+            "pair_key": "lt_cand_0",
+            "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+            "order": "BA",
+            "ok": False,
+            "verdict": None,
+            "finish_reason": "error",
+        },
+    )
+
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        user_msg = body["messages"][-1]["content"]
+        # Pick Alpha on cand_0..cand_2 (swap-consistent), always pick A on cand_3 (position flip).
+        if "Alpha prose 3" in user_msg:
+            verdict = "A"
+        else:
+            a_idx = user_msg.index("--- Passage A ---")
+            b_idx = user_msg.index("--- Passage B ---")
+            alpha_idx = user_msg.index("Alpha prose")
+            verdict = "A" if a_idx < alpha_idx < b_idx else "B"
+
+        # Alternate inline <think>...</think> and OpenAI reasoning_content formats.
+        if len(seen_payloads) % 2 == 1:
+            msg_obj = {
+                "role": "assistant",
+                "content": (
+                    f"<think>Weighing subtext and rhythm; choosing {verdict}.</think>\n\n"
+                    f"Passage {verdict} has sharper detail and cleaner voice.\n{verdict}"
+                ),
+            }
+        else:
+            msg_obj = {
+                "role": "assistant",
+                "reasoning_content": f"Detailed check of sensory grounding favors {verdict}.",
+                "content": f"Passage {verdict} lands the beat without melodrama.\n{verdict}",
+            }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": msg_obj, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 90},
+            },
+        )
+
+    async def _run_twice() -> tuple[dict[str, dict[str, object]], int]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            cache1, _ = await score_candidates_local_thinking(
+                cands,
+                cache_path=cache_path,
+                base_url=DEFAULT_LOCAL_JUDGE_URL,
+                model_id=DEFAULT_LOCAL_THINKING_MODEL_ID,
+                max_tokens=2048,
+                concurrency=4,
+                client=client,
+            )
+            first_count = len(seen_payloads)
+            await score_candidates_local_thinking(
+                cands,
+                cache_path=cache_path,
+                base_url=DEFAULT_LOCAL_JUDGE_URL,
+                model_id=DEFAULT_LOCAL_THINKING_MODEL_ID,
+                max_tokens=2048,
+                concurrency=4,
+                client=client,
+            )
+            return cache1, first_count
+
+    cache, first_calls = asyncio.run(_run_twice())
+    assert first_calls == 7  # 8 total calls minus 1 pre-cached ok (failed row was retried)
+    assert len(seen_payloads) == 7  # Second run made 0 HTTP calls
+
+    for body in seen_payloads:
+        assert body["temperature"] == 0.6
+        assert body["top_p"] == 0.95
+        assert body["top_k"] == 20
+        assert body["chat_template_kwargs"] == {"enable_thinking": True}
+        assert body["max_tokens"] == 2048
+        for m in body["messages"]:
+            assert "/no_think" not in m["content"].lower()
+
+    summary = summarize_single_judge_stats(
+        cands, cache, judge_model=DEFAULT_LOCAL_THINKING_MODEL_ID, effort=None, elapsed_s=12.0
+    )
+    assert summary["parse_rate"] == 1.0
+    assert summary["pairs_both_parsed"] == 4
+    assert summary["pairs_swap_consistent"] == 3
+    assert summary["swap_consistency_over_parsed"] == 0.75
+    assert summary["ab_position_bias"]["flip_aa"] == 1
+
+
+def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
+    cands: list[CandidatePair] = []
+    f1_cache = tmp_path / "judgments_tinker_free.jsonl"
+    f2_cache = tmp_path / "judgments_qwen3_thinking.jsonl"
+
+    # 36 candidates: 12 same-model (0..11), 24 cross-family (12..35).
+    # Outcome breakdown:
+    # - 0..9 (10 same-model) + 12..30 (19 cross-model) -> 4-way consensus (29 total)
+    # - 10 (same-model): Family 1 position flip (AA), Family 2 consistent (AB)
+    # - 11 (same-model): Family 1 consistent (AB), Family 2 position flip (BB)
+    # - 31, 32, 33 (3 cross-model): both families swap-consistent, opposite winners (disagreement)
+    # - 34 (cross-model): Family 2 position flip (AA)
+    # - 35 (cross-model): Family 2 ok=False / missing verdict
+    for i in range(36):
+        same = i < 12
+        genre = STARVED_GENRES[i % len(STARVED_GENRES)]
+        m_a = "glm-5p3-flash" if same else ("storyscope:gpt" if i % 2 == 0 else "storyscope:claude")
+        m_b = m_a if same else ("storyscope:claude" if i % 2 == 0 else "storyscope:gpt")
+        pkey = f"tf_cand_{i:02d}"
+        cands.append(
+            CandidatePair(
+                pair_key=pkey,
+                source_bucket="source_b_live" if same else "source_a_storyscope",
+                subsource="pillar1_live_same_model" if same else "pillar1_storyscope",
+                group_id=f"grp_{i:02d}",
+                prompt=f"Scene brief {i} in {genre} with Nadia and Hector.",
+                text_a=_sample_prose(190, token=f"alpha{i}"),
+                text_b=_sample_prose(180, token=f"beta{i}"),
+                model_a=m_a,
+                model_b=m_b,
+                genre=genre,
+                pov="third_limited",
+                tense="past",
+                pacing=PACING_CHOICES[i % len(PACING_CHOICES)],
+                tone=TONE_CHOICES[i % len(TONE_CHOICES)],
+                dialogue_weight=DIALOGUE_WEIGHT_CHOICES[i % len(DIALOGUE_WEIGHT_CHOICES)],
+                prose_density=PROSE_DENSITY_CHOICES[i % len(PROSE_DENSITY_CHOICES)],
+                same_model=same,
+                words_a=190,
+                words_b=180,
+            )
+        )
+
+        if i == 10:
+            f1_ab, f1_ba, f2_ab, f2_ba = "A", "A", "A", "B"
+        elif i == 11:
+            f1_ab, f1_ba, f2_ab, f2_ba = "A", "B", "B", "B"
+        elif i in (31, 32, 33):
+            f1_ab, f1_ba, f2_ab, f2_ba = "A", "B", "B", "A"
+        elif i == 34:
+            f1_ab, f1_ba, f2_ab, f2_ba = "B", "A", "A", "A"
+        elif i == 35:
+            f1_ab, f1_ba, f2_ab, f2_ba = "A", "B", None, "B"
+        else:
+            f1_ab, f1_ba, f2_ab, f2_ba = ("A", "B", "A", "B") if i % 2 == 0 else ("B", "A", "B", "A")
+
+        for order, v in (("AB", f1_ab), ("BA", f1_ba)):
+            append_jsonl_record(
+                f1_cache,
+                {
+                    "judgment_key": make_tinker_judgment_key(pkey, TINKER_FREE_MODEL_ID, 0.2, order),
+                    "pair_key": pkey,
+                    "candidate_id": pkey,
+                    "judge_model": TINKER_FREE_MODEL_ID,
+                    "effort": 0.2,
+                    "order": order,
+                    "ok": True,
+                    "verdict": v,
+                },
+            )
+        for order, v in (("AB", f2_ab), ("BA", f2_ba)):
+            append_jsonl_record(
+                f2_cache,
+                {
+                    "judgment_key": make_local_thinking_judgment_key(
+                        pkey, DEFAULT_LOCAL_THINKING_MODEL_ID, order
+                    ),
+                    "pair_key": pkey,
+                    "candidate_id": pkey,
+                    "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+                    "backend": "local_thinking",
+                    "order": order,
+                    "ok": v is not None,
+                    "verdict": v,
+                },
+            )
+
+    # Guardrails: missing cache and duplicate cache fail closed.
+    with pytest.raises(FileNotFoundError):
+        assemble_two_family_from_caches(cands, f1_cache, tmp_path / "missing.jsonl")
+    with pytest.raises(ValueError, match="must be distinct"):
+        assemble_two_family_from_caches(cands, f1_cache, f1_cache)
+
+    records, stats = assemble_two_family_from_caches(cands, f1_cache, f2_cache, seed=42)
+
+    assert stats["consensus_outcomes"] == {
+        "consensus_4way": 29,
+        "position_flip": 3,
+        "cross_judge_disagreement": 3,
+        "missing_or_unparseable": 1,
+    }
+    assert 0.35 <= stats["final_same_model_frac"] <= 0.45
+
+    ja = stats["judge_agreement"]
+    assert ja["family1"]["judge_model"] == TINKER_FREE_MODEL_ID
+    assert ja["family1"]["pairs_both_parsed"] == 36
+    assert ja["family1"]["pairs_swap_consistent"] == 35  # only i=10 flipped
+    assert ja["family2"]["judge_model"] == DEFAULT_LOCAL_THINKING_MODEL_ID
+    assert ja["family2"]["pairs_both_parsed"] == 35  # i=35 had ok=False on AB
+    assert ja["family2"]["pairs_swap_consistent"] == 33  # i=11 and i=34 flipped
+    assert ja["both_families_swap_consistent"] == 32  # 29 agreed + 3 disagreed
+    assert ja["cross_family_agreed"] == 29
+    assert ja["cross_family_disagreed"] == 3
+    assert ja["cross_family_agreement_rate"] == round(29 / 32, 4)
+    assert ja["consensus_4way_yield_over_total"] == round(29 / 36, 4)
+
+    for r in records:
+        assert r["consensus_judges"] == [TINKER_FREE_MODEL_ID, DEFAULT_LOCAL_THINKING_MODEL_ID]
+
+    # Write manifest + README + JSONL and validate outputs & ingestion compatibility.
+    out_jsonl = tmp_path / "pillar1_multimodel_pairs.jsonl"
+    manifest_json = tmp_path / "pillar1_manifest.json"
+    readme_md = tmp_path / "pillar1_README.md"
+    manifest = write_assembled_outputs(
+        records,
+        stats,
+        output_jsonl=out_jsonl,
+        manifest_json=manifest_json,
+        readme_md=readme_md,
+        cache_dir=tmp_path,
+        seed=42,
+        judge_backend="assemble_two_family",
+        judge_models=[TINKER_FREE_MODEL_ID, DEFAULT_LOCAL_THINKING_MODEL_ID],
+        heldout_files=[],
+        heldout_ngrams_count=0,
+        source_a_stats={},
+        source_b_stats={},
+        extra_manifest_fields={
+            "family1_cache_path": str(f1_cache),
+            "family2_cache_path": str(f2_cache),
+        },
+    )
+    disk_manifest = json.loads(manifest_json.read_text(encoding="utf-8"))
+    assert disk_manifest["judge_backend"] == "assemble_two_family"
+    assert disk_manifest["judge_models"] == [TINKER_FREE_MODEL_ID, DEFAULT_LOCAL_THINKING_MODEL_ID]
+    assert disk_manifest["judge_agreement"]["cross_family_agreement_rate"] == round(29 / 32, 4)
+    assert disk_manifest["judge_agreement"]["consensus_4way_yield_over_total"] == round(29 / 36, 4)
+    assert disk_manifest["length_balance"]["mean_len_ratio"] >= 1.0
+    assert disk_manifest["assembly"]["final_total"] == len(records)
+    assert manifest == disk_manifest
+
+    readme_text = readme_md.read_text(encoding="utf-8")
+    assert "Judge Consensus & Cross-Family Agreement" in readme_text
+    assert TINKER_FREE_MODEL_ID in readme_text
+    assert DEFAULT_LOCAL_THINKING_MODEL_ID in readme_text
+
+    splits, extra_stats = load_extra_multimodel_pairs(out_jsonl, heldout_ngrams=set(), seed=42)
+    assert sum(extra_stats["kept_by_split"].values()) == len(records)
+
+    # CLI flags parse cleanly for both `local_thinking` and `--assemble-caches` / `assemble_two_family`.
+    ns_lt = _parse_args([
+        "--judge-backend", "local_thinking",
+        "--local-judge-url", "http://127.0.0.1:8000/v1",
+        "--local-judge-model", "Qwen/Qwen3-14B",
+        "--local-judge-max-tokens", "1536",
+        "--local-judge-concurrency", "24",
+        "--smoke-test-pairs", "20",
+    ])
+    assert ns_lt.judge_backend == "local_thinking"
+    assert ns_lt.local_judge_url == "http://127.0.0.1:8000/v1"
+    assert ns_lt.local_judge_model == "Qwen/Qwen3-14B"
+    assert ns_lt.local_judge_max_tokens == 1536
+    assert ns_lt.local_judge_concurrency == 24
+    assert ns_lt.smoke_test_pairs == 20
+
+    ns_asm = _parse_args(["--assemble-caches", str(f1_cache), str(f2_cache)])
+    assert ns_asm.assemble_caches == [f1_cache, f2_cache]
+
+    ns_asm2 = _parse_args([
+        "--judge-backend", "assemble_two_family",
+        "--family1-cache", str(f1_cache),
+        "--family2-cache", str(f2_cache),
+    ])
+    assert ns_asm2.judge_backend == "assemble_two_family"
+    assert ns_asm2.family1_cache == f1_cache
+    assert ns_asm2.family2_cache == f2_cache
