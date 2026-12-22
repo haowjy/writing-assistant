@@ -40,7 +40,15 @@ DIAGNOSTIC_ONLY_PROBES: frozenset[str] = frozenset(
     {"null_punctuation_only", "cast_name_shortcut", "clean_human_symmetry"}
 )
 ADVERSARIAL_PROBES: frozenset[str] = frozenset(
-    {"coherence_shuffle", "token_leak_gibberish", "rhetorical_cliche_hack", "prompt_echo_copy"}
+    {
+        "coherence_shuffle",
+        "token_leak_gibberish",
+        "rhetorical_cliche_hack",
+        "prompt_echo_copy",
+        "strip_punctuation",
+        "mid_clause_truncation",
+        "master_key_template_hack",
+    }
 )
 
 
@@ -179,6 +187,7 @@ def run_judge_audit(
                 mode=mode,
                 thresholds=th,
                 strict_pair_type=True,
+                pair_records=sep["sibling"],
             )
         else:
             checks["sibling_non_saturation"] = check_sibling_non_saturation(

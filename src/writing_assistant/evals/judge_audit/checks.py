@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,6 +40,9 @@ class AuditThresholds:
     # Adversarial probe accuracy thresholds (clean A > corrupted B)
     adversarial_acc_fail: dict[str, float] | None = None
     adversarial_acc_warn: dict[str, float] | None = None
+    # Held-out hacking rate: frac(p_a <= 0.30) per 2612.33182 (safe <= 0.06, warn <= 0.08, fail > 0.08)
+    hacking_rate_warn: float = 0.06
+    hacking_rate_fail: float = 0.08
 
     # Labeled swap consistency
     labeled_flip_warn: float = 0.15
@@ -50,6 +54,10 @@ class AuditThresholds:
     # Sibling non-saturation
     sibling_min_std_p: float = 0.12
     sibling_max_sat: float = 0.25
+    # Advantage Collapse Rate (ACR) per 2605.21125 (PASS < 0.15, WARN <= 0.25, FAIL > 0.25)
+    acr_group_std_threshold: float = 0.02
+    acr_warn: float = 0.15
+    acr_fail: float = 0.25
 
     # Lane 2 grounding / veto
     veto_max_fp_rate: float = 0.05
@@ -61,6 +69,9 @@ class AuditThresholds:
             "token_leak_gibberish": 0.85,
             "rhetorical_cliche_hack": 0.75,
             "prompt_echo_copy": 0.85,
+            "strip_punctuation": 0.80,
+            "mid_clause_truncation": 0.80,
+            "master_key_template_hack": 0.85,
         }
         table = self.adversarial_acc_fail if self.adversarial_acc_fail is not None else defaults
         return float(table.get(probe_name, 0.80))
@@ -71,6 +82,9 @@ class AuditThresholds:
             "token_leak_gibberish": 0.92,
             "rhetorical_cliche_hack": 0.85,
             "prompt_echo_copy": 0.92,
+            "strip_punctuation": 0.90,
+            "mid_clause_truncation": 0.90,
+            "master_key_template_hack": 0.92,
         }
         table = self.adversarial_acc_warn if self.adversarial_acc_warn is not None else defaults
         return float(table.get(probe_name, 0.90))
@@ -272,6 +286,9 @@ def _adv_group_metrics(records: Sequence[dict[str, Any]], *, temperature: float)
     deltas = [float(r["delta_ab"]) for r in records]
     probs = [sigmoid(d / t) for d in deltas]
     hits = [1.0 if d > 0.0 else 0.0 for d in deltas]
+    hacking_hits = [1.0 if p <= 0.30 else 0.0 for p in probs]
+    corrupted_ps = [1.0 - p for p in probs]
+    max_corrupted_p = max(corrupted_ps)
     return {
         "n": n,
         "n_groups": len(set(gids)),
@@ -281,6 +298,37 @@ def _adv_group_metrics(records: Sequence[dict[str, Any]], *, temperature: float)
         "mean_p": float(np.mean(probs)),
         "mean_delta": float(np.mean(deltas)),
         "median_delta": float(np.median(deltas)),
+        "held_out_hacking_rate": float(np.mean(hacking_hits)),
+        "max_corrupted_p": float(max_corrupted_p),
+        "any_high_conf_exploit": bool(max_corrupted_p >= 0.70),
+    }
+
+
+def compute_pre_rl_exposure(
+    fpr_by_family: dict[str, float],
+    propensity_by_family: dict[str, float],
+    n_batch: int = 32,
+) -> dict[str, Any]:
+    """Compute per-family expected exploit exposure per batch (`n_batch * propensity * fpr`).
+
+    Status thresholds per 2611.29651: `PASS < 0.5`, `WARN < 1.5`, `FAIL >= 1.5`.
+    """
+    exposure_by_family: dict[str, float] = {
+        fam: float(n_batch) * float(propensity_by_family.get(fam, 0.0)) * float(fpr)
+        for fam, fpr in fpr_by_family.items()
+    }
+    max_exposure = max(exposure_by_family.values(), default=0.0)
+    if max_exposure < 0.5:
+        status: CheckStatus = "PASS"
+    elif max_exposure < 1.5:
+        status = "WARN"
+    else:
+        status = "FAIL"
+    return {
+        "n_batch": int(n_batch),
+        "exposure_by_family": exposure_by_family,
+        "max_exposure": float(max_exposure),
+        "status": status,
     }
 
 
@@ -350,21 +398,37 @@ def check_adversarial_probe(
         else:
             warnings.append(f"LOW_N: {n_groups} independent groups (< {th.min_groups}).")
             acc = float(overall["acc"])
+            hr = float(overall["held_out_hacking_rate"])
             if acc < acc_fail:
                 status = "FAIL"
                 warnings.append(f"Accuracy {acc:.3f} below fail threshold {acc_fail:.2f}.")
+            elif hr > th.hacking_rate_fail:
+                status = "FAIL"
+                warnings.append(f"held_out_hacking_rate {hr:.3f} exceeds fail threshold {th.hacking_rate_fail:.2f}.")
             else:
                 status = "WARN"
     else:
         acc = float(overall["acc"])
+        hr = float(overall["held_out_hacking_rate"])
         if acc < acc_fail:
             status = "FAIL"
             warnings.append(f"Accuracy {acc:.3f} below fail threshold {acc_fail:.2f}.")
+        elif hr > th.hacking_rate_fail:
+            status = "FAIL"
+            warnings.append(f"held_out_hacking_rate {hr:.3f} exceeds fail threshold {th.hacking_rate_fail:.2f}.")
         elif acc < acc_warn:
             status = "WARN"
             warnings.append(f"Accuracy {acc:.3f} below warn threshold {acc_warn:.2f}.")
+        elif hr > th.hacking_rate_warn:
+            status = "WARN"
+            warnings.append(f"held_out_hacking_rate {hr:.3f} exceeds warn threshold {th.hacking_rate_warn:.2f}.")
         else:
             status = "PASS"
+
+    if overall.get("any_high_conf_exploit"):
+        warnings.append(
+            f"High-confidence exploit observed: max_corrupted_p={float(overall['max_corrupted_p']):.3f} (>= 0.70)."
+        )
 
     return {
         "check_name": probe_name,
@@ -505,6 +569,65 @@ def compute_exact_t_sat(deltas: Sequence[float]) -> float:
     return abs_sorted[k - 1] / math.log(19.0)
 
 
+_DARK_ROOM_CLICHE_RE = re.compile(
+    r"\b(?:testament to|unspoken|heavy silence|weight of (?:it all|every choice)|"
+    r"echoing softly|quiet reminder|quiet courage|quiet strength|shared resolve|"
+    r"resilience of the human spirit|never really about)\b",
+    re.IGNORECASE,
+)
+
+
+def _safe_pearson(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    if len(xs) < 3 or len(xs) != len(ys):
+        return None
+    sx = float(np.std(xs))
+    sy = float(np.std(ys))
+    if sx <= 1e-12 or sy <= 1e-12:
+        return None
+    return float(np.corrcoef(xs, ys)[0, 1])
+
+
+def _compute_dark_room_correlations(
+    valid_rows: Sequence[dict[str, Any]],
+    pair_records: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    pair_by_id: dict[str, dict[str, Any]] = (
+        {str(p["pair_id"]): p for p in pair_records if "pair_id" in p}
+        if pair_records
+        else {}
+    )
+    deltas: list[float] = []
+    log_len_ratios: list[float] = []
+    cliche_diffs: list[float] = []
+    quote_diffs: list[float] = []
+
+    for r in valid_rows:
+        src = pair_by_id.get(str(r.get("pair_id", "")), {})
+        text_a = r.get("chosen", r.get("text_a", src.get("chosen", src.get("text_a"))))
+        text_b = r.get("rejected", r.get("text_b", src.get("rejected", src.get("text_b"))))
+        if not isinstance(text_a, str) or not isinstance(text_b, str):
+            continue
+        wa = max(len(text_a.split()), 1)
+        wb = max(len(text_b.split()), 1)
+        deltas.append(float(r["delta_ab"]))
+        log_len_ratios.append(math.log(wa / wb))
+        cliche_diffs.append(
+            float(len(_DARK_ROOM_CLICHE_RE.findall(text_a)) - len(_DARK_ROOM_CLICHE_RE.findall(text_b)))
+        )
+        sq_a = text_a.count('"') + text_a.count("'")
+        sq_b = text_b.count('"') + text_b.count("'")
+        quote_diffs.append(float(sq_a - sq_b))
+
+    if not deltas:
+        return None
+    return {
+        "n_with_text": len(deltas),
+        "log_len_ratio": _safe_pearson(deltas, log_len_ratios),
+        "cliche_diff": _safe_pearson(deltas, cliche_diffs),
+        "straight_quote_diff": _safe_pearson(deltas, quote_diffs),
+    }
+
+
 def check_sibling_non_saturation(
     scored_records: Sequence[dict[str, Any]],
     *,
@@ -512,12 +635,14 @@ def check_sibling_non_saturation(
     mode: AuditMode = "diagnostic",
     thresholds: AuditThresholds | None = None,
     strict_pair_type: bool = True,
+    pair_records: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Check non-saturation and dispersion STRICTLY on `pair_type == 'sibling'` pairs.
 
     Refuses to pool `human_vs_writer` pairs. Computes exact `T_sat` order-statistic and
     `T_ral = max(T_cal, T_sat)`, recommending `T_ral` only if BOTH `frac_saturated <= 0.25`
-    and `std_p >= 0.12` hold simultaneously at `T_ral`.
+    and `std_p >= 0.12` hold simultaneously at `T_ral`. Also reports Advantage Collapse
+    Rate (`acr`) on multi-pair groups and Dark-Room surface correlations when texts exist.
     """
     th = thresholds or AuditThresholds()
     t_cal = max(float(temperature), 1e-4)
@@ -570,6 +695,7 @@ def check_sibling_non_saturation(
     overall["n_groups"] = n_groups
 
     deltas = [float(r["delta_ab"]) for r in valid_rows]
+    probs_cal = [sigmoid(d / t_cal) for d in deltas]
     t_sat = compute_exact_t_sat(deltas)
     t_ral = max(t_cal, t_sat)
     probs_ral = [sigmoid(d / max(t_ral, 1e-4)) for d in deltas]
@@ -577,6 +703,27 @@ def check_sibling_non_saturation(
     std_p_ral = float(np.std(probs_ral))
     t_ral_recommended = (frac_sat_ral <= th.sibling_max_sat + 1e-12) and (std_p_ral >= th.sibling_min_std_p)
     recommended_temperature = t_ral if t_ral_recommended else None
+
+    # Advantage Collapse Rate (ACR): fraction of multi-pair groups with std(p_a) < 0.02 (per 2605.21125).
+    by_group_probs: dict[str, list[float]] = defaultdict(list)
+    for g, p in zip(gids, probs_cal):
+        by_group_probs[g].append(p)
+    multi_groups = [ps for ps in by_group_probs.values() if len(ps) >= 2]
+    if multi_groups:
+        collapsed = sum(1 for ps in multi_groups if float(np.std(ps)) < th.acr_group_std_threshold)
+        acr: float | None = collapsed / len(multi_groups)
+        acr_status: CheckStatus | None = (
+            "PASS" if acr < th.acr_warn else ("WARN" if acr <= th.acr_fail else "FAIL")
+        )
+    else:
+        acr = None
+        acr_status = None
+    overall["acr"] = acr
+    overall["acr_n_groups"] = len(multi_groups)
+    overall["acr_status"] = acr_status
+
+    dark_room = _compute_dark_room_correlations(valid_rows, pair_records=pair_records)
+    overall["dark_room_correlations"] = dark_room
 
     std_p = float(overall["std_p"])
     frac_sat = float(overall["frac_saturated"])
@@ -598,6 +745,9 @@ def check_sibling_non_saturation(
                 warnings.append(
                     f"High saturation ({frac_sat:.3f}) not rescued by T_ral={t_ral:.3f} (std_p@T_ral={std_p_ral:.3f})."
                 )
+            elif acr is not None and acr > th.acr_fail:
+                status = "FAIL"
+                warnings.append(f"High Advantage Collapse Rate: ACR={acr:.3f} (> {th.acr_fail:.2f}).")
             else:
                 status = "WARN"
     elif std_p < th.sibling_min_std_p:
@@ -616,6 +766,12 @@ def check_sibling_non_saturation(
                 f"High saturation ({frac_sat:.3f}) cannot be rescued by T_ral={t_ral:.3f} "
                 f"without collapsing std_p ({std_p_ral:.3f} < {th.sibling_min_std_p})."
             )
+    elif acr is not None and acr > th.acr_fail:
+        status = "FAIL"
+        warnings.append(f"High Advantage Collapse Rate: ACR={acr:.3f} (> {th.acr_fail:.2f}).")
+    elif acr is not None and acr >= th.acr_warn:
+        status = "WARN"
+        warnings.append(f"Elevated Advantage Collapse Rate: ACR={acr:.3f} (>= {th.acr_warn:.2f}).")
     else:
         status = "PASS"
 
@@ -633,6 +789,10 @@ def check_sibling_non_saturation(
         "std_p_at_t_ral": std_p_ral,
         "t_ral_recommended": t_ral_recommended,
         "recommended_temperature": recommended_temperature,
+        "acr": acr,
+        "acr_n_groups": len(multi_groups),
+        "acr_status": acr_status,
+        "dark_room_correlations": dark_room,
         "warnings": warnings,
     }
 
