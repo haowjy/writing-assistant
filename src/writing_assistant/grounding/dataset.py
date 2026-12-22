@@ -476,6 +476,25 @@ def verify_zero_leakage(
 # ---------------------------------------------------------------------------
 
 
+_FLAWED_DASHES_RE = re.compile(r"\s*-{4,}\s*$")
+_QUOTE_TRANSLATION = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
+
+def normalize_grounding_text(text: str, *, strip_flawed_dashes: bool = False) -> str:
+    """Normalize curly quotes/apostrophes and optional FlawedFictions trailing dashes."""
+    out = (text or "").translate(_QUOTE_TRANSLATION)
+    if strip_flawed_dashes:
+        out = "\n".join(_FLAWED_DASHES_RE.sub("", line) for line in out.splitlines())
+    return out.strip()
+
+
 def make_pair_record(
     *,
     pair_id: str,
@@ -492,6 +511,10 @@ def make_pair_record(
     failure_explanation: str = "",
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    strip_dashes = bucket.startswith("flawed_fictions")
+    context = normalize_grounding_text(context, strip_flawed_dashes=strip_dashes)
+    chosen = normalize_grounding_text(chosen, strip_flawed_dashes=strip_dashes)
+    rejected = normalize_grounding_text(rejected, strip_flawed_dashes=strip_dashes)
     cw = max(1, word_count(chosen))
     rw = word_count(rejected)
     meta: dict[str, Any] = {
@@ -511,9 +534,9 @@ def make_pair_record(
         "bucket": bucket,
         "pillar": pillar,
         "source": source,
-        "context": context.strip(),
-        "chosen": chosen.strip(),
-        "rejected": rejected.strip(),
+        "context": context,
+        "chosen": chosen,
+        "rejected": rejected,
         "meta": meta,
     }
 
