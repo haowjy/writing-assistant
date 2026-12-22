@@ -448,6 +448,8 @@ def test_cascade_uses_task_tags_and_split_before_wrapping(tmp_path: Path) -> Non
     rows = [
         dict(task_id="notes", prompt=prompt, task=json.dumps({"payload": {"tags": ["notes"]}})),
         dict(task_id="heldout", split="val", prompt=prompt),
+        dict(task_id="craft", prompt="Build a sharper craft section in `research/story-opening-notes.md`."),
+        dict(task_id="distill", kind="repair_story", prompt=prompt, task={"payload": {"tags": ["distill"]}}),
         dict(task_id="draft", split="train", prompt="Continue the story from where the ferry docks."),
     ]
     for name in ("cascade_repair_story", "specialist_prose_v3_train"):

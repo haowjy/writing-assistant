@@ -255,7 +255,8 @@ _NON_PROSE_CASCADE_KINDS = frozenset(
 
 _NOTES_ONLY_PROMPT_RE = re.compile(
     r"(?:"
-    r"\bmake\s+it\s+a\s+new\s+note\b"
+    r"\b(?:research/|concepts/|people/|series-arc\.md|pitch\.md)"
+    r"|\bmake\s+it\s+a\s+new\s+note\b"
     r"|\bnew\s+note\s+next\s+to\b"
     r"|\blink\s+it\s+from\b"
     r"|\bupdate\s+(?:the\s+)?(?:kb/|wiki\b)"
@@ -927,14 +928,18 @@ def _load_cascade_rows(cascade_dir: Path) -> list[dict[str, Any]]:
                 task = json.loads(task)
             payload = task.get("payload", {})
             tags = {re.sub(r"[ _]", "-", tag.lower()) for tag in payload.get("tags", [])}
+            kind = r.get("kind") or default_kind
+            if kind == "repair_story" and tags and not tags & {
+                "revision", "surgical-edit", "line-edit", "scene-revision", "chapter-draft", "scene",
+            }:
+                continue
             if tags & {"notes", "notes-sync", "notes-distillation", "notes-update", "research-notes",
                        "critique", "developmental-critique", "editorial-critique", "brainstorm",
                        "planning", "what-if", "fact-check", "continuity-question", "continuity-check",
-                       "worldbuilding", "chat-only"}:
+                       "worldbuilding", "world-building", "story-notes", "chat-only"}:
                 continue
             if payload.get("pen_scope", {}).get("mode") == "read_only" and default_kind != "roleplay":
                 continue
-            kind = r.get("kind") or default_kind
             if fn == "cascade_roleplay.jsonl":
                 kind = "roleplay"
             out.append(
@@ -1341,7 +1346,7 @@ def _build_cowrite_turn_pool(
         prompt, template_id = _render_cowrite_turn(cleaned, item["kind"], idx)
         if not _is_clean_text(prompt, heldout_index):
             continue
-        h = prompt_hash(prompt)
+        h = prompt_hash(cleaned)
         if h in seen_hashes:
             continue
         seen_hashes.add(h)
