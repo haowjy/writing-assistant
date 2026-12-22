@@ -25,21 +25,29 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     QWEN_MODEL_ID,
     STARVED_GENRES,
     STOCK_NAMES_RE,
+    TINKER_FREE_MODEL_ID,
     TONE_CHOICES,
     WORD_LIMIT_RE,
     CandidatePair,
     FatalAPIError,
+    TinkerFreeSampler,
     append_jsonl_record,
     assemble_consensus_pairs,
     assert_safe_local_endpoint,
+    assert_safe_tinker_free_model,
     build_batched_judge_jobs,
     build_chat_request,
     build_prompt_locked_briefs,
     call_chat_completion,
     evaluate_four_way_consensus,
+    extract_inkling_parsed_response,
     infer_cws_axes,
     load_jsonl_cache,
+    make_tinker_judgment_key,
     parse_ab_verdict,
+    score_candidates_tinker_free,
+    select_stratified_candidates,
+    summarize_single_judge_stats,
     validate_rollout,
 )
 
@@ -313,3 +321,174 @@ def test_cache_resume_and_rollout_validation(tmp_path: Path):
     assert validate_rollout("Here is the scene:\n\n" + good, "stop") == (None, "meta_chatter")
     assert validate_rollout("Too short.", "stop") == (None, "word_bounds")
     assert validate_rollout(good[:-1] + " cutting off mid", "stop") == (None, "unterminated_ending")
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        "",
+        "thinkingmachines/Inkling-2-Mini",
+        "thinkingmachines/Inkling-2-Small",
+        "thinkingmachines/Inkling-2-Mini:peft:65536",
+        "Qwen/Qwen4-35B-A3B",
+        "https://tinker.thinkingmachines.ai/v1/chat/completions",
+        "https://api.fireworks.ai/inference/v1",
+    ],
+)
+def test_tinker_free_rejects_non_free_models_fail_closed(bad_model: str, tmp_path: Path):
+    with pytest.raises(ValueError):
+        assert_safe_tinker_free_model(bad_model)
+    with pytest.raises(ValueError):
+        TinkerFreeSampler(model_id=bad_model, effort=0.2)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            score_candidates_tinker_free(
+                [],
+                cache_path=tmp_path / "judgments_tinker_free.jsonl",
+                model_id=bad_model,
+            )
+        )
+
+    assert assert_safe_tinker_free_model(TINKER_FREE_MODEL_ID) == TINKER_FREE_MODEL_ID
+
+
+def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
+    # Verify thinking blocks are stripped and only Text content is extracted.
+    class Thinking:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class Text:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class ModelEndSampling:
+        pass
+
+    class _Msg:
+        def __init__(self, content: object) -> None:
+            self.content = content
+
+    class _Parsed:
+        def __init__(self, messages: list[object]) -> None:
+            self.messages = messages
+
+    parsed = _Parsed([
+        _Msg(Thinking("Passage A has stronger subtext; Passage B is flat.")),
+        _Msg(Text("**A**")),
+        _Msg(ModelEndSampling()),
+    ])
+    final_text, thinking_text = extract_inkling_parsed_response(parsed)
+    assert final_text == "**A**"
+    assert "stronger subtext" in thinking_text
+    assert parse_ab_verdict(final_text) == "A"
+
+    # Build 4 candidates across subsources and verify stratified selection + cache resume.
+    cands = [
+        CandidatePair(
+            pair_key=f"cand_{i}",
+            source_bucket="source_a_storyscope" if i < 2 else "source_b_live",
+            subsource="pillar1_storyscope" if i < 2 else ("pillar1_live_same_model" if i == 2 else "pillar1_live_cross_family"),
+            group_id=f"g_{i}",
+            prompt=f"Prompt {i}",
+            text_a=f"Alpha prose {i}",
+            text_b=f"Beta prose {i}",
+            model_a="storyscope:gpt" if i < 2 else "glm-5p3-flash",
+            model_b="storyscope:claude" if i < 2 else ("glm-5p3-flash" if i == 2 else "qwen3-14b"),
+            genre=STARVED_GENRES[i],
+            pov="third_limited",
+            tense="past",
+            pacing="slow_burn_atmospheric",
+            tone="tense_dread",
+            dialogue_weight="balanced",
+            prose_density="spare_lean",
+            same_model=(i == 2),
+            words_a=200,
+            words_b=200,
+        )
+        for i in range(4)
+    ]
+    strat = select_stratified_candidates(cands, 3, seed=42)
+    assert len(strat) == 3
+    assert len({c.subsource for c in strat}) == 3
+
+    cache_path = tmp_path / "judgments_tinker_free.jsonl"
+    # Pre-seed 1 ok record and 1 failed record (failed must be retried; ok must be skipped).
+    k_ok = make_tinker_judgment_key("cand_0", TINKER_FREE_MODEL_ID, 0.2, "AB")
+    k_fail = make_tinker_judgment_key("cand_0", TINKER_FREE_MODEL_ID, 0.2, "BA")
+    append_jsonl_record(cache_path, {"judgment_key": k_ok, "ok": True, "verdict": "A", "finish_reason": "stop"})
+    append_jsonl_record(cache_path, {"judgment_key": k_fail, "ok": False, "verdict": None, "finish_reason": "error"})
+
+    calls: list[str] = []
+
+    class _FakeSampler:
+        async def sample_judge(self, messages: list[dict[str, str]], *, max_tokens: int = 4096) -> dict[str, object]:
+            user_msg = messages[-1]["content"]
+            calls.append(user_msg)
+            # Pick whichever slot holds "Alpha prose" -> 100% swap-consistent on cand_0..cand_2,
+            # and always pick slot A on cand_3 (position flip).
+            if "Alpha prose 3" in user_msg:
+                verdict = "A"
+            else:
+                a_idx = user_msg.index("--- Passage A ---")
+                b_idx = user_msg.index("--- Passage B ---")
+                alpha_idx = user_msg.index("Alpha prose")
+                verdict = "A" if a_idx < alpha_idx < b_idx else "B"
+            return {
+                "ok": True,
+                "content": verdict,
+                "thinking_chars": 42,
+                "n_tokens": 25,
+                "finish_reason": "stop",
+                "parse_error": "",
+            }
+
+    cache, _ = asyncio.run(
+        score_candidates_tinker_free(
+            cands,
+            cache_path=cache_path,
+            model_id=TINKER_FREE_MODEL_ID,
+            effort=0.2,
+            max_tokens=4096,
+            concurrency=2,
+            sampler=_FakeSampler(),
+        )
+    )
+    # 4 candidates * 2 orders = 8 calls total, minus 1 pre-cached ok = 7 calls made.
+    assert len(calls) == 7
+
+    # Second run at same effort should make 0 calls.
+    calls.clear()
+    asyncio.run(
+        score_candidates_tinker_free(
+            cands,
+            cache_path=cache_path,
+            model_id=TINKER_FREE_MODEL_ID,
+            effort=0.2,
+            sampler=_FakeSampler(),
+        )
+    )
+    assert len(calls) == 0
+
+    # Different effort uses distinct cache keys -> runs all 8 calls.
+    asyncio.run(
+        score_candidates_tinker_free(
+            cands,
+            cache_path=cache_path,
+            model_id=TINKER_FREE_MODEL_ID,
+            effort=0.7,
+            sampler=_FakeSampler(),
+        )
+    )
+    assert len(calls) == 8
+
+    summary = summarize_single_judge_stats(
+        cands, cache, judge_model=TINKER_FREE_MODEL_ID, effort=0.2, elapsed_s=10.0
+    )
+    assert summary["parse_rate"] == 1.0
+    assert summary["pairs_both_parsed"] == 4
+    assert summary["pairs_swap_consistent"] == 3
+    assert summary["swap_consistency_over_parsed"] == 0.75
+    assert summary["ab_position_bias"]["flip_aa"] == 1
+    assert summary["ab_position_bias"]["flip_bb"] == 0
+    assert summary["throughput_pairs_per_min"] == 24.0

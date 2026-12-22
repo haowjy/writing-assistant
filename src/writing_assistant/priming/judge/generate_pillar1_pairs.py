@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import random
 import re
 import time
@@ -186,6 +187,11 @@ MINIBOX_BASE_URL = "http://minibox:8400/v1"
 QWEN_MODEL_ID = "qwen3-14b"
 QWEN32_MODEL_ID = "qwen3-32b"
 LOCAL_JUDGE_MODELS: tuple[str, str] = (QWEN_MODEL_ID, QWEN32_MODEL_ID)
+
+TINKER_FREE_MODEL_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+DEFAULT_TINKER_ENV_PATH = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
+DEFAULT_TINKER_JUDGE_CACHE_NAME = "judgments_tinker_free.jsonl"
+JUDGE_BACKENDS: tuple[str, ...] = ("local_minibox", "tinker_free")
 
 # Cached rollout model short names supported from `rollouts_cache.jsonl` (read-only for non-local models).
 CACHED_ROLLOUT_MODELS: tuple[str, ...] = ("glm-5p3-flash", "inkling-2-small", "qwen3-14b")
@@ -1577,7 +1583,10 @@ def build_source_b_candidates(
 # Step 3: 2-family bidirectional swap-invariant consensus judging ($0)
 # ---------------------------------------------------------------------------
 
-_AB_EXACT_RE = re.compile(r"^\s*(?:(?:passage|response|story|option|verdict|winner)\s*[:\-]?\s*)?([AB])\s*[.!]*\s*$", re.IGNORECASE)
+_AB_EXACT_RE = re.compile(
+    r"^\s*(?:(?:passage|response|story|option|verdict|winner)\s*[:\-]?\s*)?\*{0,2}([AB])\*{0,2}\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
 
 
 def parse_ab_verdict(text: str) -> str | None:
@@ -1737,6 +1746,461 @@ async def score_candidates_consensus(
             await asyncio.gather(*(_run_one(jk, c, jid, o) for jk, c, jid, o in jobs))
 
     return cache
+
+
+# ---------------------------------------------------------------------------
+# Tinker Free ($0) Judge Family 1 (Inkling-2-Mini:peft:65536:free via SDK)
+# ---------------------------------------------------------------------------
+
+
+def assert_safe_tinker_free_model(model_id: str) -> str:
+    """Fail-closed guard: allow ONLY ':free' Tinker SDK base_model IDs ($0).
+
+    Never allows paid Tinker model IDs, Tinker Serving URLs, or Fireworks endpoints.
+    """
+    cleaned = (model_id or "").strip()
+    lowered = cleaned.lower()
+    if not cleaned:
+        raise ValueError("Refusing empty Tinker model_id: tinker_free requires a ':free' model ID.")
+    if "://" in cleaned or "api.fireworks.ai" in lowered or "/v1" in lowered:
+        raise ValueError(
+            f"Refusing remote HTTP/serving endpoint {model_id!r}: tinker_free uses Tinker SDK sample() only."
+        )
+    if not cleaned.endswith(":free"):
+        raise ValueError(
+            f"Refusing non-free Tinker model {model_id!r}: tinker_free strictly requires a ':free' model ID."
+        )
+    return cleaned
+
+
+def resolve_tinker_api_key(env_path: Path | None = None) -> str:
+    """Resolve TINKER_API_KEY from environment, falling back to repo .env."""
+    existing = os.environ.get("TINKER_API_KEY", "").strip()
+    if existing:
+        return existing
+
+    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", DEFAULT_TINKER_ENV_PATH]
+    for path in candidates:
+        if path is None or not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or not line.startswith("TINKER_API_KEY="):
+                continue
+            val = line.split("=", 1)[1].strip().strip('"').strip("'")
+            if val:
+                os.environ["TINKER_API_KEY"] = val
+                return val
+
+    raise RuntimeError(
+        f"TINKER_API_KEY not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}."
+    )
+
+
+def make_tinker_judgment_key(pair_key: str, judge_model: str, effort: float, order: str) -> str:
+    """Deterministic cache key for (candidate_id, order, judge_model, effort)."""
+    return f"{pair_key}__{judge_model}__e{effort:.2f}__{order}"
+
+
+def extract_inkling_parsed_response(parsed_result: Any) -> tuple[str, str]:
+    """Extract (final_text, thinking_text) from a tml_renderers ParseResult."""
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    for msg in getattr(parsed_result, "messages", ()) or ():
+        content = getattr(msg, "content", None)
+        if content is None:
+            continue
+        cls_name = type(content).__name__
+        text_val = getattr(content, "text", None)
+        if not isinstance(text_val, str):
+            continue
+        if cls_name == "Text":
+            text_parts.append(text_val)
+        elif cls_name == "Thinking":
+            thinking_parts.append(text_val)
+    return "\n".join(text_parts).strip(), "\n".join(thinking_parts).strip()
+
+
+def select_stratified_candidates(
+    candidates: Sequence[CandidatePair],
+    n: int,
+    *,
+    seed: int = 42,
+) -> list[CandidatePair]:
+    """Deterministically select `n` candidates stratified across subsource and genre."""
+    if n <= 0 or n >= len(candidates):
+        return list(candidates)
+    rng = random.Random(seed)
+    by_sub_genre: dict[str, dict[str, list[CandidatePair]]] = defaultdict(lambda: defaultdict(list))
+    for c in candidates:
+        by_sub_genre[c.subsource][c.genre].append(c)
+    for sub_map in by_sub_genre.values():
+        for pool in sub_map.values():
+            rng.shuffle(pool)
+
+    subsources = sorted(by_sub_genre.keys())
+    genre_order = list(STARVED_GENRES)
+    genre_cursors = {sub: 0 for sub in subsources}
+    selected: list[CandidatePair] = []
+
+    while len(selected) < n:
+        progressed = False
+        for sub in subsources:
+            if len(selected) >= n:
+                break
+            sub_map = by_sub_genre[sub]
+            all_genres = [g for g in genre_order if g in sub_map] + [
+                g for g in sorted(sub_map.keys()) if g not in genre_order
+            ]
+            if not all_genres:
+                continue
+            start = genre_cursors[sub] % len(all_genres)
+            for offset in range(len(all_genres)):
+                g = all_genres[(start + offset) % len(all_genres)]
+                if sub_map[g]:
+                    selected.append(sub_map[g].pop())
+                    genre_cursors[sub] = (start + offset + 1) % len(all_genres)
+                    progressed = True
+                    break
+        if not progressed:
+            break
+    return selected
+
+
+class TinkerFreeSampler:
+    """Async wrapper around Tinker SDK SamplingClient + Inkling2 renderer ($0 ':free' only)."""
+
+    def __init__(self, *, model_id: str = TINKER_FREE_MODEL_ID, effort: float = 0.2) -> None:
+        self.model_id = assert_safe_tinker_free_model(model_id)
+        self.effort = float(effort)
+        self._service_client: Any = None
+        self._sampling_client: Any = None
+        self._renderer: Any = None
+        self._stop: Any = None
+
+    async def initialize(self) -> None:
+        """Lazily import tinker/tml_renderers and create a ':free' SamplingClient."""
+        model_id = assert_safe_tinker_free_model(self.model_id)
+        resolve_tinker_api_key()
+
+        import tinker
+        import tml_renderers.renderers as tr_renderers
+
+        self._renderer = tr_renderers.Inkling2(effort=self.effort)
+        self._stop = self._renderer.stop()
+        self._service_client = tinker.ServiceClient()
+        self._sampling_client = await self._service_client.create_sampling_client(
+            base_model=model_id
+        )
+
+    async def sample_judge(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 4096,
+        max_retries: int = 6,
+    ) -> dict[str, Any]:
+        """Run one Inkling-2-Mini sample call at T=1.0 with renderer.stop() and parse response."""
+        if self._sampling_client is None or self._renderer is None:
+            await self.initialize()
+
+        import tinker
+        import tml_renderers.chat as tr_chat
+        import tml_renderers.parse_errors as tr_parse_errors
+        import tml_renderers.tinker as tr_tinker
+
+        tml_msgs: list[Any] = []
+        for m in messages:
+            role = m["role"]
+            if role == "system":
+                author = tr_chat.Author(tr_chat.AuthorKind.System)
+            elif role == "user":
+                author = tr_chat.Author(tr_chat.AuthorKind.User)
+            else:
+                raise ValueError(f"Unsupported role for TinkerFreeSampler (no assistant prefill): {role!r}")
+            tml_msgs.append(tr_chat.Message(tr_chat.Text(m["content"]), author))
+
+        spans, parser = self._renderer.render_for_completion(tml_msgs)
+        model_input = tr_tinker.token_spans_to_tinker_model_input(spans)
+        params = tinker.types.SamplingParams(
+            max_tokens=max_tokens,
+            temperature=1.0,
+            stop=self._stop,
+        )
+
+        fatal_types = tuple(
+            cls
+            for cls in (
+                getattr(tinker, "AuthenticationError", None),
+                getattr(tinker, "BillingError", None),
+                getattr(tinker, "PermissionDeniedError", None),
+            )
+            if cls is not None
+        )
+        rate_limit_cls = getattr(tinker, "RateLimitError", None)
+        api_status_cls = getattr(tinker, "APIStatusError", None)
+
+        last_err = ""
+        for attempt in range(max_retries):
+            try:
+                resp = await self._sampling_client.sample(
+                    prompt=model_input,
+                    num_samples=1,
+                    sampling_params=params,
+                )
+                seq = resp.sequences[0]
+                tokens = list(seq.tokens)
+                stop_reason = str(seq.stop_reason)
+                parse_error = ""
+                final_text = ""
+                thinking_text = ""
+                try:
+                    parsed = parser.parse_tokens(tokens)
+                    final_text, thinking_text = extract_inkling_parsed_response(parsed)
+                except tr_parse_errors.ParseError as exc:
+                    parse_error = str(exc)
+                return {
+                    "ok": True,
+                    "content": final_text,
+                    "thinking_chars": len(thinking_text),
+                    "n_tokens": len(tokens),
+                    "finish_reason": stop_reason,
+                    "parse_error": parse_error,
+                }
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if fatal_types and isinstance(exc, fatal_types):
+                    raise FatalAPIError(f"Fatal Tinker API error: {type(exc).__name__}: {exc}") from exc
+                if status_code in FATAL_HTTP_STATUS_CODES:
+                    raise FatalAPIError(f"Fatal Tinker HTTP {status_code}: {exc}") from exc
+                last_err = f"{type(exc).__name__}: {exc}"
+                is_rate_limit = (rate_limit_cls is not None and isinstance(exc, rate_limit_cls)) or status_code == 429
+                is_retryable_status = status_code in (408, 409, 429, 500, 502, 503, 504)
+                is_unknown_status = (api_status_cls is None or not isinstance(exc, api_status_cls))
+                if not (is_rate_limit or is_retryable_status or is_unknown_status):
+                    break
+                base_wait = (2.0 ** attempt) if is_rate_limit else (1.5 ** attempt)
+                backoff = min(30.0, base_wait + random.uniform(0.2, 1.0))
+                await asyncio.sleep(backoff)
+
+        return {
+            "ok": False,
+            "content": "",
+            "thinking_chars": 0,
+            "n_tokens": 0,
+            "finish_reason": "error",
+            "parse_error": "",
+            "error": last_err,
+        }
+
+
+async def score_candidates_tinker_free(
+    candidates: Sequence[CandidatePair],
+    *,
+    cache_path: Path,
+    model_id: str = TINKER_FREE_MODEL_ID,
+    effort: float = 0.2,
+    max_tokens: int = 4096,
+    concurrency: int = 16,
+    sampler: Any | None = None,
+) -> tuple[dict[str, dict[str, Any]], float]:
+    """Run (or resume from cache) Tinker Free Inkling-2-Mini AB/BA judging into JSONL cache."""
+    model_id = assert_safe_tinker_free_model(model_id)
+    cache = load_jsonl_cache(cache_path, "judgment_key")
+
+    jobs: list[tuple[str, CandidatePair, str]] = []
+    for cand in candidates:
+        for order in ("AB", "BA"):
+            jkey = make_tinker_judgment_key(cand.pair_key, model_id, effort, order)
+            if jkey not in cache or not cache[jkey].get("ok"):
+                jobs.append((jkey, cand, order))
+
+    print(
+        f"[tinker_free] model={model_id} effort={effort:.2f} max_tokens={max_tokens} "
+        f"candidates={len(candidates)} cached_total={len(cache)} pending_calls={len(jobs)}",
+        flush=True,
+    )
+    t0 = time.monotonic()
+    if not jobs:
+        return cache, 0.0
+
+    if sampler is None:
+        sampler = TinkerFreeSampler(model_id=model_id, effort=effort)
+        await sampler.initialize()
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+    write_lock = asyncio.Lock()
+    done_count = 0
+
+    async def _run_one(jkey: str, cand: CandidatePair, order: str) -> None:
+        nonlocal done_count
+        pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
+        messages = build_judge_messages(cand.prompt, pa, pb)
+        async with sem:
+            res = await sampler.sample_judge(messages, max_tokens=max_tokens)
+
+        final_text = str(res.get("content") or "")
+        verdict = parse_ab_verdict(final_text) if res.get("ok") else None
+        record = {
+            "judgment_key": jkey,
+            "pair_key": cand.pair_key,
+            "candidate_id": cand.pair_key,
+            "judge_model": model_id,
+            "effort": float(effort),
+            "max_tokens": int(max_tokens),
+            "order": order,
+            "ok": bool(res.get("ok")),
+            "finish_reason": str(res.get("finish_reason") or ""),
+            "n_tokens": int(res.get("n_tokens") or 0),
+            "thinking_chars": int(res.get("thinking_chars") or 0),
+            "raw_content": final_text[:128],
+            "parse_error": str(res.get("parse_error") or ""),
+            "verdict": verdict,
+            "error": str(res.get("error") or ""),
+        }
+        async with write_lock:
+            append_jsonl_record(cache_path, record)
+            cache[jkey] = record
+            done_count += 1
+            if done_count % 20 == 0 or done_count == len(jobs):
+                dt = max(1e-6, time.monotonic() - t0)
+                pairs_per_min = (done_count / 2.0) / (dt / 60.0)
+                print(
+                    f"[tinker_free] {done_count}/{len(jobs)} calls done "
+                    f"({dt:.1f}s, {pairs_per_min:.1f} pairs/min)",
+                    flush=True,
+                )
+
+    await asyncio.gather(*(_run_one(jk, c, o) for jk, c, o in jobs))
+    elapsed_s = time.monotonic() - t0
+    return cache, elapsed_s
+
+
+def summarize_single_judge_stats(
+    candidates: Sequence[CandidatePair],
+    judgment_cache: dict[str, dict[str, Any]],
+    *,
+    judge_model: str,
+    effort: float,
+    elapsed_s: float | None = None,
+) -> dict[str, Any]:
+    """Compute parse rate, swap-consistency, A/B bias, and preliminary model win rates for 1 judge."""
+    calls_total = len(candidates) * 2
+    calls_ok = 0
+    calls_parsed = 0
+    calls_truncated = 0
+    picked_a = 0
+    picked_b = 0
+    flip_aa = 0
+    flip_bb = 0
+    pairs_both_parsed = 0
+    pairs_swap_consistent = 0
+
+    sub_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    genre_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    consistent_cross_records: list[dict[str, Any]] = []
+    consistent_all_records: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        r_ab = judgment_cache.get(make_tinker_judgment_key(cand.pair_key, judge_model, effort, "AB"))
+        r_ba = judgment_cache.get(make_tinker_judgment_key(cand.pair_key, judge_model, effort, "BA"))
+        sub_counts[cand.subsource]["total"] += 1
+        genre_counts[cand.genre]["total"] += 1
+
+        for rec in (r_ab, r_ba):
+            if rec and rec.get("ok"):
+                calls_ok += 1
+                if rec.get("finish_reason") == "length":
+                    calls_truncated += 1
+                v = rec.get("verdict")
+                if v in ("A", "B"):
+                    calls_parsed += 1
+                    if v == "A":
+                        picked_a += 1
+                    else:
+                        picked_b += 1
+
+        v_ab = r_ab.get("verdict") if r_ab and r_ab.get("ok") else None
+        v_ba = r_ba.get("verdict") if r_ba and r_ba.get("ok") else None
+        if v_ab in ("A", "B") and v_ba in ("A", "B"):
+            pairs_both_parsed += 1
+            sub_counts[cand.subsource]["both_parsed"] += 1
+            genre_counts[cand.genre]["both_parsed"] += 1
+            if (v_ab == "A" and v_ba == "B") or (v_ab == "B" and v_ba == "A"):
+                pairs_swap_consistent += 1
+                sub_counts[cand.subsource]["swap_consistent"] += 1
+                genre_counts[cand.genre]["swap_consistent"] += 1
+                if v_ab == "A":
+                    cm, rm = cand.model_a, cand.model_b
+                else:
+                    cm, rm = cand.model_b, cand.model_a
+                rec_out = {"chosen_model": cm, "rejected_model": rm}
+                consistent_all_records.append(rec_out)
+                if cm != rm:
+                    consistent_cross_records.append(rec_out)
+            elif v_ab == "A" and v_ba == "A":
+                flip_aa += 1
+            elif v_ab == "B" and v_ba == "B":
+                flip_bb += 1
+
+    by_subsource: dict[str, dict[str, Any]] = {}
+    for sub, cnt in sorted(sub_counts.items()):
+        bp = cnt["both_parsed"]
+        sc = cnt["swap_consistent"]
+        by_subsource[sub] = {
+            "total": cnt["total"],
+            "both_parsed": bp,
+            "swap_consistent": sc,
+            "swap_consistency_over_parsed": round(sc / bp, 4) if bp else 0.0,
+            "swap_consistency_over_total": round(sc / cnt["total"], 4) if cnt["total"] else 0.0,
+        }
+
+    by_genre: dict[str, dict[str, Any]] = {}
+    for g, cnt in sorted(genre_counts.items()):
+        bp = cnt["both_parsed"]
+        sc = cnt["swap_consistent"]
+        by_genre[g] = {
+            "total": cnt["total"],
+            "both_parsed": bp,
+            "swap_consistent": sc,
+            "swap_consistency_over_parsed": round(sc / bp, 4) if bp else 0.0,
+        }
+
+    total_picked = picked_a + picked_b
+    summary: dict[str, Any] = {
+        "judge_model": judge_model,
+        "effort": float(effort),
+        "total_candidates": len(candidates),
+        "calls_total": calls_total,
+        "calls_ok": calls_ok,
+        "calls_parsed": calls_parsed,
+        "parse_rate": round(calls_parsed / calls_total, 4) if calls_total else 0.0,
+        "calls_truncated": calls_truncated,
+        "truncation_rate": round(calls_truncated / calls_ok, 4) if calls_ok else 0.0,
+        "pairs_both_parsed": pairs_both_parsed,
+        "pairs_swap_consistent": pairs_swap_consistent,
+        "swap_consistency_over_parsed": (
+            round(pairs_swap_consistent / pairs_both_parsed, 4) if pairs_both_parsed else 0.0
+        ),
+        "swap_consistency_over_total": (
+            round(pairs_swap_consistent / len(candidates), 4) if candidates else 0.0
+        ),
+        "ab_position_bias": {
+            "picked_a": picked_a,
+            "picked_b": picked_b,
+            "p_pick_slot_a": round(picked_a / total_picked, 4) if total_picked else 0.5,
+            "flip_aa": flip_aa,
+            "flip_bb": flip_bb,
+        },
+        "by_subsource": by_subsource,
+        "by_genre": by_genre,
+        "preliminary_model_win_rates_cross": _model_win_rates(consistent_cross_records),
+        "preliminary_model_win_rates_all": _model_win_rates(consistent_all_records),
+    }
+    if elapsed_s is not None and elapsed_s > 0:
+        summary["elapsed_s"] = round(elapsed_s, 2)
+        summary["throughput_pairs_per_min"] = round(len(candidates) / (elapsed_s / 60.0), 2)
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -2096,7 +2560,11 @@ def render_pillar1_readme(
 
 
 async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
-    assert_safe_local_endpoint(args.minibox_url)
+    if args.judge_backend == "tinker_free":
+        assert_safe_tinker_free_model(args.tinker_model)
+    else:
+        assert_safe_local_endpoint(args.minibox_url)
+
     heldout_ngrams, heldout_files = load_heldout_prompt_ngrams(
         DEFAULT_HELDOUT_PROMPT_PATHS, ngram_n=8
     )
@@ -2120,7 +2588,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"Generated brief {b.brief_id} overlaps held-out eval prompts!")
 
     rollouts_cache_path = args.cache_dir / "rollouts_cache.jsonl"
-    if args.skip_rollout_generation:
+    if args.skip_rollout_generation or args.judge_backend == "tinker_free":
         rollout_cache = load_jsonl_cache(rollouts_cache_path, "rollout_key")
         print(f"[rollouts] reused cache only (loaded={len(rollout_cache)})", flush=True)
     else:
@@ -2146,8 +2614,45 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     all_candidates = source_a_cands + source_b_cands
+    if args.smoke_test_pairs > 0:
+        all_candidates = select_stratified_candidates(
+            all_candidates, args.smoke_test_pairs, seed=args.seed
+        )
+        print(
+            f"[smoke_test] selected {len(all_candidates)} stratified candidates "
+            f"by_subsource={dict(Counter(c.subsource for c in all_candidates))} "
+            f"by_genre={dict(Counter(c.genre for c in all_candidates))}",
+            flush=True,
+        )
 
-    # 3. Step 3: 100% local $0 batched 2-model bidirectional swap-invariant judging on minibox:8400.
+    # 3a. Tinker Free Judge Family 1: cache-only, never overwrite pillar1_multimodel_pairs.jsonl.
+    if args.judge_backend == "tinker_free":
+        cache_name = (
+            DEFAULT_TINKER_JUDGE_CACHE_NAME
+            if args.judge_cache_name == "judgments_local_cache.jsonl"
+            else args.judge_cache_name
+        )
+        tinker_cache_path = args.cache_dir / cache_name
+        judgment_cache, elapsed_s = await score_candidates_tinker_free(
+            all_candidates,
+            cache_path=tinker_cache_path,
+            model_id=args.tinker_model,
+            effort=args.tinker_effort,
+            max_tokens=args.tinker_max_tokens,
+            concurrency=args.tinker_concurrency,
+        )
+        summary = summarize_single_judge_stats(
+            all_candidates,
+            judgment_cache,
+            judge_model=args.tinker_model,
+            effort=args.tinker_effort,
+            elapsed_s=elapsed_s,
+        )
+        summary["judge_cache_path"] = str(tinker_cache_path)
+        print("[tinker_free] summary:\n" + json.dumps(summary, indent=2), flush=True)
+        return summary
+
+    # 3b. Local minibox 2-model bidirectional swap-invariant judging on minibox:8400.
     judgments_cache_path = args.cache_dir / args.judge_cache_name
     judgment_cache = await score_candidates_consensus(
         all_candidates,
@@ -2241,6 +2746,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--qwen-samples", type=int, default=2)
     parser.add_argument("--minibox-concurrency", type=int, default=4)
     parser.add_argument("--max-output-pairs", type=int, default=1100)
+    parser.add_argument(
+        "--judge-backend",
+        choices=JUDGE_BACKENDS,
+        default="local_minibox",
+        help="Judge backend: 'local_minibox' (2-model Qwen3 on minibox) or 'tinker_free' ($0 Inkling-2-Mini via SDK)",
+    )
+    parser.add_argument(
+        "--smoke-test-pairs",
+        type=int,
+        default=0,
+        help="If > 0, judge only N stratified pairs (2N calls) as a swap-consistency smoke test",
+    )
+    parser.add_argument("--tinker-model", type=str, default=TINKER_FREE_MODEL_ID)
+    parser.add_argument("--tinker-effort", type=float, default=0.2)
+    parser.add_argument("--tinker-max-tokens", type=int, default=4096)
+    parser.add_argument("--tinker-concurrency", type=int, default=16)
     parser.add_argument(
         "--skip-rollout-generation",
         action="store_true",
