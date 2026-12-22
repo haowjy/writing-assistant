@@ -588,6 +588,12 @@ silently, at the line it guards. No file headers, no decision IDs.
 Do not write code for rare edge cases. Make every run recoverable instead (a killed or
 failed run restarts from saved state) and log what it does, so a failure can be traced.
 
+## Pull requests
+
+Always merge open PRs once they are ready and verified—do not leave them waiting on Jimmy.
+Consider a `/step-back-review` before merging, especially on large PRs or experiment/probe
+branches, to trim dead probe code and structural sprawl before it lands.
+
 ## Messages and prompts
 
 Start every message and prompt minimal: a command's output and errors, a judge or actor
