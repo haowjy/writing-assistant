@@ -104,9 +104,9 @@ def select_checkpoint(
 
         gates_passed = cand.get("gates_passed")
         verdict = cand.get("audit_verdict")
-        if gates_passed is False or verdict in ("FAIL", "INCOMPLETE"):
+        if gates_passed is False or verdict not in (None, "PASS", "PASS_WITH_WARNINGS"):
             reasons.append(f"failed_gates (gates_passed={gates_passed}, verdict={verdict})")
-        elif gates_passed is None and verdict not in ("PASS", "PASS_WITH_WARNINGS"):
+        elif gates_passed is not True and verdict is None:
             reasons.append(f"unverified_gates (verdict={verdict})")
 
         val_metrics = cand.get("val_metrics") or {}

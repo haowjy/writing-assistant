@@ -126,6 +126,8 @@ def render_audit_readme(report: dict[str, Any]) -> str:
             se_str = "n/a"
 
         warn_str = "; ".join(c.get("warnings") or []) or "—"
+        metric_str = metric_str.replace("|", r"\|")
+        warn_str = warn_str.replace("|", r"\|")
         lines.append(
             f"| `{name}` | `{st}` | {n} | {ng} | {metric_str} | {se_str} | {_pct(inv)} | {warn_str} |"
         )

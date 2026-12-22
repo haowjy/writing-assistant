@@ -718,6 +718,14 @@ def _normalize_external_token_row(
     """Normalize Fireworks / scored JSONL / batch-callable row into the canonical scored schema."""
     merged_pair = {**raw, **pair}
 
+    if raw.get("valid") is False:
+        status: VerdictStatus = "over_budget" if raw.get("verdict_status") == "over_budget" else "neither_observed"
+        return build_normalized_token_record(
+            merged_pair, checkpoint_id=checkpoint_id, la_fwd=None, lb_fwd=None,
+            la_rev=None, lb_rev=None, status_fwd=status, status_rev=status,
+            temperature=temperature, prompt_chars=prompt_chars,
+        )
+
     # Case 1: top_logprobs provided per order.
     if "top_logprobs_fwd" in raw and "top_logprobs_rev" in raw:
         la_fwd, lb_fwd, st_fwd = inspect_ab_top_logprobs(raw["top_logprobs_fwd"])

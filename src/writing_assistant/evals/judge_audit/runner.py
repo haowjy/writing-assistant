@@ -265,7 +265,10 @@ def run_judge_audit(
                         pname, pres.pairs, scored, is_null=False, top_k=top_k_failures
                     )
 
-    verdict = compute_overall_verdict(checks, mode=mode)
+    required = None
+    if mode == "readiness":
+        required = sorted((set(DEFAULT_PROBES) | set(checks)) - DIAGNOSTIC_ONLY_PROBES)
+    verdict = compute_overall_verdict(checks, mode=mode, required_checks=required)
     recommended_temp = (checks.get("sibling_non_saturation") or {}).get("recommended_temperature")
 
     report: dict[str, Any] = {

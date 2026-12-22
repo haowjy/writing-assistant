@@ -754,25 +754,12 @@ def check_sibling_non_saturation(
     if validity["invalid_rate"] > th.max_invalid_rate:
         status: CheckStatus = "FAIL"
         warnings.append(f"invalid_rate={validity['invalid_rate']:.3f} exceeds {th.max_invalid_rate}.")
-    elif n_groups < th.min_groups:
-        if mode == "readiness":
-            status = "INCOMPLETE"
-            warnings.append(f"INCOMPLETE: {n_groups} independent sibling groups (< required {th.min_groups}).")
-        else:
-            warnings.append(f"LOW_N: {n_groups} independent sibling groups (< {th.min_groups}).")
-            if std_p < th.sibling_min_std_p:
-                status = "FAIL"
-                warnings.append(f"Collapsed sibling dispersion: std_p={std_p:.3f} (< {th.sibling_min_std_p}).")
-            elif frac_sat > th.sibling_max_sat and not t_ral_recommended:
-                status = "FAIL"
-                warnings.append(
-                    f"High saturation ({frac_sat:.3f}) not rescued by T_ral={t_ral:.3f} (std_p@T_ral={std_p_ral:.3f})."
-                )
-            elif acr is not None and acr > th.acr_fail:
-                status = "FAIL"
-                warnings.append(f"High Advantage Collapse Rate: ACR={acr:.3f} (> {th.acr_fail:.2f}).")
-            else:
-                status = "WARN"
+    elif n_groups < th.min_groups and mode == "readiness":
+        status = "INCOMPLETE"
+        warnings.append(f"INCOMPLETE: {n_groups} independent sibling groups (< required {th.min_groups}).")
+    elif acr_status == "FAIL":
+        status = "FAIL"
+        warnings.append(f"High Advantage Collapse Rate: ACR={acr:.3f} (> {th.acr_fail:.2f}).")
     elif std_p < th.sibling_min_std_p:
         status = "FAIL"
         warnings.append(f"Collapsed sibling dispersion: std_p={std_p:.3f} (< {th.sibling_min_std_p}).")
@@ -789,14 +776,19 @@ def check_sibling_non_saturation(
                 f"High saturation ({frac_sat:.3f}) cannot be rescued by T_ral={t_ral:.3f} "
                 f"without collapsing std_p ({std_p_ral:.3f} < {th.sibling_min_std_p})."
             )
-    elif acr is not None and acr > th.acr_fail:
-        status = "FAIL"
-        warnings.append(f"High Advantage Collapse Rate: ACR={acr:.3f} (> {th.acr_fail:.2f}).")
-    elif acr is not None and acr >= th.acr_warn:
+    elif acr_status == "WARN":
         status = "WARN"
         warnings.append(f"Elevated Advantage Collapse Rate: ACR={acr:.3f} (>= {th.acr_warn:.2f}).")
     else:
         status = "PASS"
+
+    if mode == "diagnostic" and n_groups < th.min_groups:
+        warnings.append(f"LOW_N: {n_groups} independent sibling groups (< {th.min_groups}).")
+        if status == "PASS":
+            status = "WARN"
+    if status in ("FAIL", "INCOMPLETE"):
+        t_ral_recommended = False
+        recommended_temperature = None
 
     return {
         "check_name": "sibling_non_saturation",

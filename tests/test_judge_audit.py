@@ -891,3 +891,29 @@ def test_sibling_acr_and_dark_room_correlations(tmp_path: Path) -> None:
     assert "conditional_high_conf_exploit_rate" in readme
     assert "held_out_hacking_rate" in readme
     assert "provisional project defaults" in readme
+
+
+def test_readiness_cannot_skip_hard_probes(tmp_path: Path) -> None:
+    labeled = [dict(pair_id=f"c{i}", delta_ab=1, pos_bias=0) for i in range(40)]
+    siblings = [dict(pair_id=f"s{i}", pair_type="sibling", delta_ab=(-1)**i, pos_bias=0) for i in range(40)]
+    replay = OfflineReplayAdapter(checkpoint_id="test", records=labeled + siblings)
+    report = run_judge_audit(adapter=replay, output_dir=tmp_path, mode="readiness",
+                             calib_pairs=labeled, rollout_pairs=siblings, probe_names=())
+    assert report["verdict"]["verdict"] == "INCOMPLETE"
+    assert "strip_punctuation" in report["verdict"]["incomplete_checks"]
+
+
+def test_replay_and_selection_respect_negative_evidence() -> None:
+    rows = [dict(pair_id="a", delta_ab=1, valid=False)]
+    assert not OfflineReplayAdapter(checkpoint_id="test", records=rows).replay_all()[0]["valid"]
+    candidate = dict(checkpoint_id="test", gates_passed=True, audit_verdict="DIAGNOSTIC_ONLY", val_metrics={"auc": .9})
+    assert select_checkpoint([candidate])["selected"] is None
+
+
+def test_collapsed_siblings_fail_even_when_temperature_fixes_saturation() -> None:
+    rows = [dict(pair_id=str(i), pair_type="sibling", group_id=str(i//2), delta_ab=5 if i%4 < 2 else -5,
+                 pos_bias=0, margin_fwd=1, margin_rev=-1) for i in range(80)]
+    result = check_sibling_non_saturation(rows, mode="readiness")
+    assert result["acr"] == 1
+    assert result["status"] == "FAIL"
+    assert result["recommended_temperature"] is None
