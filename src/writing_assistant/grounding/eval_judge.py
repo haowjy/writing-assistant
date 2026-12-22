@@ -142,13 +142,13 @@ class Local:
                 ids.to(self.model.device),
                 max_new_tokens=limit,
                 return_dict_in_generate=True,
-                output_scores=scores,
+                output_logits=scores,
                 **sampling,
             )
         generated = output.sequences[0, ids.shape[1] :].tolist()
         content = []
         if scores:
-            for token, step_logits in zip(generated, output.scores):
+            for token, step_logits in zip(generated, output.logits):
                 vs, ix = step_logits[0].float().log_softmax(-1).topk(5)
                 content.append(
                     {

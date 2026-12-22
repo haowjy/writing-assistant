@@ -314,6 +314,8 @@ def extract_ab_logprobs(top_logprobs: list[dict] | dict[str, float]) -> tuple[fl
         items = [(d.get("token", ""), float(d.get("logprob", -20.0))) for d in top_logprobs]
 
     for tok, lp in items:
+        if not math.isfinite(lp):
+            continue
         all_lps.append(lp)
         t = tok.strip()
         if t == "A" and (lp_a is None or lp > lp_a):
