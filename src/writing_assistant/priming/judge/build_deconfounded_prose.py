@@ -6,7 +6,7 @@ Implements the `deconfounded_balanced_pillars` strategy (post-verifier `p24497`)
   augmentation so zero prompts or passages straddle `train` / `val` / `calib`.
 - Applies canonical heading stripping + typography normalization to BOTH sides and
   drops any pair hitting source residue, length bounds, or the 2.0x length-ratio cliff.
-- Builds three provenance-balanced pillars (`pi(g) = 0.50` per source):
+- Builds three pillars balanced by source pool:
   1. Same-prompt multi-model expert pairs (`wpb` EN + optional `--extra-multimodel-jsonl`
      hook with `[0.40, 0.60]` source-balancing).
   2. Clean same-prompt human-vs-human (`litbench_train`) with 100-bucket symmetric
@@ -288,8 +288,6 @@ def load_heldout_prompt_ngrams(
     ngrams: set[tuple[str, ...]] = set()
     loaded_files: list[str] = []
     for path in paths:
-        if not path.exists():
-            continue
         loaded_files.append(str(path))
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -1065,10 +1063,9 @@ def build_rrm_noncontextual_pairs(
                     length_band=classify_length_band(wc, wr),
                     pillar="pillar3_rrm_noncontextual",
                     delta_words=wc - wr,
-                    chosen_tags={"genre": base.genre, "pov": base.pov, "length_band": classify_length_band(wc, wr)},
+                    chosen_tags={**base.rejected_tags, "length_band": classify_length_band(wc, wr)},
                     rejected_tags={
-                        "genre": donor.genre,
-                        "pov": donor.pov,
+                        **donor.chosen_tags,
                         "length_band": classify_length_band(wc, wr),
                     },
                 )
@@ -1228,12 +1225,12 @@ def render_readme(
         "Earlier `data-v3` prose pairs paired raw web-human stories (mostly RoyalRoad) against single-model AI outputs.",
         "That allowed a surface formatting probe to tell chosen from rejected with >90% accuracy without reading the story.",
         "This dataset retires raw web-human vs single-model AI completely and replaces it with three provenance-balanced pillars",
-        "so every source wins 50% of the time (`pi(g) = 0.50`) and chosen passages are not systematically longer than rejected ones.",
+        "to balance source pools and prose length. Pool win rates do not measure generator balance; run P5 for that.",
         "",
         "## Three-Pillar Design",
         "",
         "1. **Pillar 1 — Same-Prompt Multi-Model Expert Pairs (`wpb_multi_model`):** Expert-annotated pairs from WritingPrompts-Bench EN",
-        "   (20-model pool) split strictly by `prompt_id` before any processing. Both sides come from the same multi-model pool (`pi = 0.50`).",
+        "   (20-model pool) split strictly by `prompt_id` before any processing. Both sides come from the same pool, not necessarily the same model.",
         "2. **Pillar 2 — Clean Same-Prompt Human-vs-Human (`litbench_hvh`) + LAMP MFA Edits (`lamp_mfa_edit`):**",
         "   Residue-free, typography-normalized LitBench pairs (100–1,400 words, <= 2.0x length ratio, row `37315` and safety hits excluded)",
         "   pruned with 100-bucket symmetric `delta_len` histogram matching so `P(len_chosen > len_rejected) = 0.50`, stratified across",

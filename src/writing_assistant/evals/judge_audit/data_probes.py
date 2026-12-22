@@ -136,10 +136,10 @@ def load_pairs(path: Path) -> list[dict[str, Any]]:
 
 
 def get_pair_sources(row: dict[str, Any]) -> tuple[str, str]:
-    """Return `(chosen_source, rejected_source)` with `subsource` fallback."""
+    """Use generator identity when known, otherwise the source pool."""
     subsource = str(row.get("subsource") or "").strip()
-    chosen_src = str(row.get("chosen_source") or row.get("source_chosen") or subsource or "unknown").strip()
-    rejected_src = str(row.get("rejected_source") or row.get("source_rejected") or subsource or "unknown").strip()
+    chosen_src = str((row.get("chosen_tags") or {}).get("model") or row.get("chosen_source") or row.get("source_chosen") or subsource or "unknown").strip()
+    rejected_src = str((row.get("rejected_tags") or {}).get("model") or row.get("rejected_source") or row.get("source_rejected") or subsource or "unknown").strip()
     return chosen_src or "unknown", rejected_src or "unknown"
 
 
@@ -1061,9 +1061,12 @@ def run_p5(
     """P5: Out-of-fold per-generator win-rate prior pi(g) & counter-stereotypical slice."""
     train_oof = _compute_oof_p5_on_train(train_rows, n_splits=5)
     if eval_rows is not None and len(eval_rows) >= 1:
+        train_groups = {get_pair_group(r, i) for i, r in enumerate(train_rows) if r.get("group_id") or r.get("pair_id")}
+        if any(get_pair_group(r, i) in train_groups for i, r in enumerate(eval_rows) if r.get("group_id") or r.get("pair_id")):
+            raise ValueError("P5 train/eval group overlap: cannot estimate out-of-fold priors")
         eval_oof = _compute_oof_p5_train_to_eval(train_rows, eval_rows)
-        # Gate on eval_oof when enough sources have n >= 20; otherwise retain train_oof status.
-        primary = eval_oof if eval_oof.get("status") != "SKIP" else train_oof
+        # A small eval split can omit even heavily skewed training generators.
+        primary = train_oof if train_oof["status"] == "FAIL" or eval_oof["status"] == "SKIP" else eval_oof
         return {**primary, "eval_oof": eval_oof, "train_oof": train_oof}
     return {**train_oof, "train_oof": train_oof}
 

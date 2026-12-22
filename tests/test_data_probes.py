@@ -249,3 +249,13 @@ def test_cli_writes_json_and_readme(tmp_path: Path):
     assert "overall" in data and "buckets" in data
     for k in ("P1", "P2", "P3", "P4", "P5"):
         assert k in data["overall"]
+
+
+def test_p5_detects_model_skew_hidden_by_a_balanced_pool():
+    rows = [dict(group_id=str(i), chosen_source="wpb", rejected_source="wpb",
+                 chosen_tags={"model": "one"}, rejected_tags={"model": "two"}) for i in range(60)]
+    evaluation = [dict(group_id=f"e{i}", chosen_source="other", rejected_source="other") for i in range(25)]
+    result = run_p5(rows, evaluation)
+    assert result["status"] == "FAIL"
+    assert result["eval_oof"]["status"] == "PASS"
+    assert {r["source"] for r in result["sources"]} == {"one", "two"}

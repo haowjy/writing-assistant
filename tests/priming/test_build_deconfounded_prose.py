@@ -167,6 +167,8 @@ def test_group_split_isolation_and_post_split_rrm_train_only(tmp_path: Path):
         assert p.bucket == "rrm_noncontextual"
         assert p.group_id in train_gids
         assert p.chosen_source == p.rejected_source == "wpb_multi_model"
+        assert p.chosen_tags["model"] == "modelB"
+        assert p.rejected_tags["model"] == "modelA"
 
     splits_dicts = {
         "train": [p.to_dict() for p in splits["train"] + rrm],
