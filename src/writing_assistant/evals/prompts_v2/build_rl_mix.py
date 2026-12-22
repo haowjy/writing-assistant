@@ -233,31 +233,122 @@ def truncate_excerpt(text: str, min_words: int = 160, max_words: int = 340) -> s
 
 
 # ---------------------------------------------------------------------------
+# Workspace & notes-only filtering helpers
+# ---------------------------------------------------------------------------
+
+_NON_PROSE_CASCADE_KINDS = frozenset(
+    {
+        "build_world",
+        "worldbuilding",
+        "kb_update",
+        "notes",
+        "outline",
+        "plan",
+        "critique",
+    }
+)
+
+_NOTES_ONLY_PROMPT_RE = re.compile(
+    r"(?:"
+    r"\bmake\s+it\s+a\s+new\s+note\b"
+    r"|\bnew\s+note\s+next\s+to\b"
+    r"|\blink\s+it\s+from\b"
+    r"|\bupdate\s+(?:the\s+)?(?:kb/|wiki\b)"
+    r"|\bwrite\s+a\s+(?:wiki|kb|worldbuilding|canon|timeline|character)\s+note\b"
+    r"|\b(?:create|add|save\s+(?:it|that|this)\s+as)\s+a\s+(?:new\s+)?note\b"
+    r"|\bwritten\s+down\s+as\s+rules,\s*not\s+atmosphere\b"
+    r"|\bsnag\s+in\s+the\s+notes\b"
+    r"|\bnotes\s+to\s+stop\s+contradicting\b"
+    r"|\bmy\s+notes\s+are\s+behind\s+it\b"
+    r"|\bin\s+the\s+old\s+outline\b"
+    r"|\broom\s+critique\b"
+    r"|\bput\s+on\s+your\s+showrunner\s+hat\b"
+    r"|\boutline\s*/\s*plan\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LOCAL_FILE_REF_RE = re.compile(
+    r"(?:"
+    r"`(?:manuscript|kb|chat|lorebook|research|\d+-?[a-z]+)/[^`]+`"
+    r"|`[^`\s]+\.md`"
+    r"|\b(?:manuscript|kb|lorebook|research)/[\w./-]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_notes_only_cowrite_prompt(prompt: str, kind: str) -> bool:
+    if kind.lower() in _NON_PROSE_CASCADE_KINDS:
+        return True
+    return bool(_NOTES_ONLY_PROMPT_RE.search(prompt))
+
+
+def _references_local_files(prompt: str) -> bool:
+    return bool(_LOCAL_FILE_REF_RE.search(prompt))
+
+
+def _parse_cascade_files(raw: Any) -> dict[str, str] | None:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()} if raw else None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict) and parsed:
+            return {str(k): str(v) for k, v in parsed.items()}
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Deterministic 4-axis (+ genre) heuristic taggers (zero LLM calls)
 # ---------------------------------------------------------------------------
+
+ALL_GENRES: tuple[str, ...] = (
+    "science_fiction",
+    "fantasy",
+    "horror",
+    "mystery",
+    "thriller",
+    "historical",
+    "romance",
+    "literary",
+)
 
 _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
     (
         "science_fiction",
         re.compile(
             r"\b(spaceship|starship|orbital|planet|alien|android|cyborg|ai\b|robot|colony|"
-            r"time\s+travel|timeline|quantum|cybernetic|mars|galaxy|ftl|wormhole|dystopi\w+|clone)\b",
+            r"time\s+travel\w*|timeline|quantum|cybernetic|mars|galaxy|ftl|wormhole|dystopi\w+|clone|"
+            r"sci-?fi|spacecraft|astronaut|terraforming|interstellar|cryosleep|nanobot\w*|simulation|uplift\w*|"
+            r"future|apocalyps\w*|post-?apocalypt\w*|bunker|asteroid|lunar|moon\s+base|nebula|warp|"
+            r"spacesuit|cockpit|mech|drone|server\s+farm|artificial\s+intelligence|sentient|neural|hologram|"
+            r"mutant|radiation|virus|plague|cryo|teleporter|teleportation|portal|multiverse)\b",
             re.I,
         ),
     ),
     (
         "fantasy",
         re.compile(
-            r"\b(magic\w*|wizard|witch|dragon|sword|kingdom|throne|spell|curse|elf|elves|dwarf|"
-            r"demon|angel|gods?\b|prophecy|alchemy|guild|realm|sorcer\w+|necromanc\w+|vampire|fae|jianghu|sect)\b",
+            r"\b(magic\w*|wizard|witch|dragon|sword|kingdom|throne|spell|curse|elf|elves|dwarf|dwarves|"
+            r"demon|angel|gods?\b|prophecy|alchemy|alchemist|guild|realm|sorcer\w+|necromanc\w+|vampire|fae|faerie|"
+            r"fairy|goblin|orc|troll|mage|archmage|mana|rune\w*|enchant\w*|grimoire|familiar|phoenix|griffin|"
+            r"jianghu|sect|cultivat\w+|immortal|supernatural|werewolf|shapeshifter|mystic\w*|ritual|"
+            r"reaper|grim\s+reaper|underworld|heaven|hell\b|devil|satan|archangel|pantheon|deity|shrine|"
+            r"chosen\s+one|quest|tavern|adventurer|dungeon|paladin|cleric|rogue|druid|warlock|bard)\b",
             re.I,
         ),
     ),
     (
         "horror",
         re.compile(
-            r"\b(haunt\w*|ghost|corpse|monster|creeping|blood\s+curdl\w*|nightmare|asylum|"
-            r"eldritch|possess\w*|stalker|graveyard|crypt|dread|unearthly|parasite|teeth)\b",
+            r"\b(haunt\w*|ghost|corpse|monster|creeping|blood\s+curdl\w*|nightmare|asylum|eldritch|"
+            r"possess\w*|stalker|graveyard|crypt|dread|unearthly|parasite|teeth|zombie\w*|undead|"
+            r"scream\w*|shriek|blood|bleeding|flesh|rot\w*|decay\w*|skull|skeleton|bone\w*|coffin|grave|"
+            r"cemetery|morgue|mortuary|horror|terrifying|terror|horrif\w*|macabre|sinister|grotesque|"
+            r"skinwalker|wendigo|mimic|cannibal|cult\b|sacrifice|exorcism|poltergeist|apparition|phantom|wraith|ghoul)\b",
             re.I,
         ),
     ),
@@ -265,7 +356,11 @@ _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
         "mystery",
         re.compile(
             r"\b(detective|murder|crime|clue|suspect|investigat\w*|alibi|forensic|constable|"
-            r"disappear\w*|missing\s+person|interrogat\w*|whodunit|case\s+file|witness)\b",
+            r"disappear\w*|missing\s+person|interrogat\w*|whodunit|case\s+file|witness|homicide|"
+            r"coroner|autopsy|inspector|sheriff|police|precinct|cold\s+case|solve|mystery|unsolved|"
+            r"evidence|fingerprint|motive|culprit|perpetrator|victim|crime\s+scene|body\s+found|"
+            r"disappearance|vanish\w*|riddle|cipher|secret\s+code|ledger|discrepanc\w*|missing\s+child|"
+            r"private\s+eye|sleuth|scotland\s+yard|bloodstain|testimony|verdict)\b",
             re.I,
         ),
     ),
@@ -273,7 +368,11 @@ _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
         "thriller",
         re.compile(
             r"\b(assassin|spy|espionage|hostage|ransom|cartel|smuggl\w*|blackmail|sniper|"
-            r"fugitive|conspiracy|bounty|heist|hitman|sabotage|undercover)\b",
+            r"fugitive|conspiracy|bounty|heist|hitman|sabotage|undercover|syndicate|mafia|mob\b|"
+            r"mercenary|operativ\w*|agent|cia|fbi|mi6|kgb|interpol|extraction|ambush|bomb|detonat\w*|"
+            r"terrorist|kidnap\w*|abduct\w*|chase|pursuit|double\s+cross|mole|traitor|whistleblower|"
+            r"safehouse|dead\s+drop|wiretap|surveillance|intercept|gunpoint|standoff|getaway|escape\s+route|"
+            r"on\s+the\s+run|wanted\s+man|contract\s+kill\w*|poison\w*|threaten\w*|extortion|fixer)\b",
             re.I,
         ),
     ),
@@ -281,7 +380,12 @@ _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
         "historical",
         re.compile(
             r"\b(1[0-9]{3}s?|19[0-5]\d|medieval|victorian|empire|roman|dynasty|war\s+front|"
-            r"trench|colonial|regency|samurai|knight|feudal|century|telegraph|siege)\b",
+            r"trench\w*|colonial|regency|samurai|knight|feudal|century|telegraph|siege|"
+            r"wwi|wwii|world\s+war|civil\s+war|revolution\w*|monarch\w*|emperor|empress|tsar|czar|pharaoh|"
+            r"viking|norse|ottoman|byzantine|renaissance|enlightenment|industrial|frontier|pioneer|cowboy|"
+            r"western|saloon|stagecoach|steam\s+train|locomotive|carriage|horse-?drawn|musket|cannon|"
+            r"bayonet|cavalry|legion|gladiator|senate|guildhall|parchment|quill|lantern|cobblestone|"
+            r"plantation|prohibition|speakeasy|depression-?era|dust\s+bowl|1920s|1930s|1940s|1800s|1700s)\b",
             re.I,
         ),
     ),
@@ -289,7 +393,23 @@ _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
         "romance",
         re.compile(
             r"\b(soulmate|wedding|marriage|divorce|lover|heartbreak|first\s+love|fianc\w+|"
-            r"romance|dating|kiss|crush|betroth\w+|courting)\b",
+            r"romance|dating|kiss\w*|crush|betroth\w*|courting|bride|groom|honeymoon|anniversary|"
+            r"boyfriend|girlfriend|husband|wife|ex-?boyfriend|ex-?girlfriend|ex-?husband|ex-?wife|"
+            r"proposal|propose\w*|engagement|ring|altar|vows|blush\w*|affection|longing|yearning|"
+            r"tender|intimate|infatuat\w*|suitor|matchmak\w*|blind\s+date|love\s+letter|love\s+story|"
+            r"confess\w*\s+(?:her|his|my|their)\s+love|fall\w*\s+in\s+love|unrequited|forbidden\s+love)\b",
+            re.I,
+        ),
+    ),
+    (
+        "literary",
+        re.compile(
+            r"\b(grief|mourning|estrang\w*|inheritance|family\s+dinner|hometown|nostalg\w*|memory|memories|"
+            r"childhood|adolescen\w*|aging|elderly|nursing\s+home|funeral|will\b|estate|orchard|"
+            r"apartment|suburb\w*|commut\w*|office|quiet|silence|kitchen\s+table|porch|rain|autumn|winter|"
+            r"sibling\w*|brother|sister|mother|father|daughter|son|grandfather|grandmother|widow\w*|"
+            r"regret|forgiv\w*|reconcil\w*|ordinary|mundane|solitude|loneliness|melancholy|bittersweet|"
+            r"letter|diary|journal|photograph|album|heirloom|moving\s+out|goodbye|farewell)\b",
             re.I,
         ),
     ),
@@ -297,21 +417,12 @@ _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def classify_genre(text: str, hint: str | None = None) -> str:
-    if hint and hint in {
-        "literary",
-        "fantasy",
-        "science_fiction",
-        "mystery",
-        "horror",
-        "romance",
-        "historical",
-        "thriller",
-    }:
+    if hint and hint in ALL_GENRES:
         return hint
     for genre, pat in _GENRE_KEYWORDS:
         if pat.search(text):
             return genre
-    return "literary"
+    return "general"
 
 
 _FIRST_PERSON_CUE_RE = re.compile(
@@ -802,6 +913,7 @@ def _load_cascade_rows(cascade_dir: Path) -> list[dict[str, Any]]:
                     "kind": kind,
                     "world": r.get("world", ""),
                     "prompt": r.get("prompt", ""),
+                    "files": _parse_cascade_files(r.get("files")),
                 }
             )
     return out
@@ -879,6 +991,8 @@ def _build_edit_draft_pool(
                 "source": "lamp_train",
                 "source_id": lamp_id,
                 "prompt": prompt,
+                "has_workspace_files": False,
+                "requires_workspace": False,
                 "metadata": {"edit_categories": top_cats, "lamp_type": item_type},
             }
         )
@@ -932,36 +1046,56 @@ def _build_fresh_draft_pool(
 
     lb_copy = list(litbench_prompts)
     rng.shuffle(lb_copy)
-    # Sample enough LitBench candidates to comfortably fill the remainder with balanced POV
-    needed_lb = max(target * 2, 1500)
-    lb_added = 0
+    # Bucket LitBench candidates by genre so smaller genres (thriller, historical,
+    # romance, mystery) get balanced representation before downsampling.
+    lb_by_genre: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    per_genre_cap = max(target // 4, 80)
     for sid, p in lb_copy:
-        if lb_added >= needed_lb:
+        g = classify_genre(p)
+        if len(lb_by_genre[g]) >= per_genre_cap:
+            continue
+        if not _is_clean_text(p, heldout_index):
+            continue
+        lb_by_genre[g].append(
+            {
+                "premise": p,
+                "source": "litbench_train",
+                "source_id": sid,
+                "genre_hint": g if g != "general" else None,
+                "is_rp": False,
+                "source_type": None,
+            }
+        )
+        if all(len(lb_by_genre[k]) >= per_genre_cap for k in (*ALL_GENRES, "general")):
             break
-        if _is_clean_text(p, heldout_index):
-            raw_items.append(
-                {
-                    "premise": p,
-                    "source": "litbench_train",
-                    "source_id": sid,
-                    "genre_hint": None,
-                    "is_rp": False,
-                    "source_type": None,
-                }
-            )
-            lb_added += 1
 
-    # Balance sources: keep all clean WPB (~80-100), up to ~20% LAMP train, rest LitBench train
+    # Balance sources: keep all clean WPB (~80-100), up to ~20% LAMP train, rest genre-balanced LitBench train
     wpb_pool = [x for x in raw_items if x["source"] == "wpb"]
     lamp_pool = [x for x in raw_items if x["source"] == "lamp_train"]
-    lb_pool = [x for x in raw_items if x["source"] == "litbench_train"]
     rng.shuffle(wpb_pool)
     rng.shuffle(lamp_pool)
-    rng.shuffle(lb_pool)
 
     lamp_cap = min(len(lamp_pool), max(1, int(target * 0.22)))
-    selected = wpb_pool + lamp_pool[:lamp_cap] + lb_pool
-    rng.shuffle(selected)
+    lb_needed = max(target * 2, 1500)
+    lb_pool: list[dict[str, Any]] = []
+    genre_order = (*ALL_GENRES, "general")
+    ptrs = {g: 0 for g in genre_order}
+    while len(lb_pool) < lb_needed:
+        progressed = False
+        for g in genre_order:
+            bucket = lb_by_genre.get(g, [])
+            if ptrs[g] < len(bucket) and len(lb_pool) < lb_needed:
+                lb_pool.append(bucket[ptrs[g]])
+                ptrs[g] += 1
+                progressed = True
+        if not progressed:
+            break
+
+    # Preserve round-robin genre balance at the front of `selected` by interleaving WPB/LAMP
+    # into the genre-balanced LitBench stream (instead of blindly reshuffling the whole pool).
+    non_lb = wpb_pool + lamp_pool[:lamp_cap]
+    rng.shuffle(non_lb)
+    selected = non_lb + lb_pool[: max(0, target * 2 - len(non_lb))]
 
     # Target POV balance across fresh_draft: 35% first_person, 30% third_limited, 15% third_omniscient, 20% unconstrained
     pov_cycle = (
@@ -1007,6 +1141,8 @@ def _build_fresh_draft_pool(
                 "source": item["source"],
                 "source_id": item["source_id"],
                 "prompt": prompt,
+                "has_workspace_files": False,
+                "requires_workspace": False,
                 "metadata": {},
             }
         )
@@ -1050,21 +1186,24 @@ def _build_continue_scene_pool(
         )
         tp_added += 1
 
-    # Source 2: LitBench train chosen_story openings
+    # Source 2: LitBench train chosen_story openings (genre-balanced per bucket)
     lb_copy = list(litbench_stories)
     rng.shuffle(lb_copy)
+    lb_by_genre: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    per_genre_cap = max(target // 3, 60)
     for sid, story in lb_copy:
-        if sum(len(v) for v in by_pov.values()) >= target * 3:
-            break
         excerpt = truncate_excerpt(story)
         if not excerpt or not _is_clean_text(excerpt, heldout_index):
+            continue
+        g = classify_genre(excerpt)
+        if len(lb_by_genre[g]) >= per_genre_cap:
             continue
         eh = prompt_hash(excerpt)
         if eh in seen_excerpt_hashes:
             continue
         seen_excerpt_hashes.add(eh)
         pov = classify_pov(excerpt, excerpt=excerpt)
-        by_pov[pov].append(
+        lb_by_genre[g].append(
             {
                 "excerpt": excerpt,
                 "pov": pov,
@@ -1072,6 +1211,22 @@ def _build_continue_scene_pool(
                 "source_id": sid,
             }
         )
+        if all(len(lb_by_genre[k]) >= per_genre_cap for k in (*ALL_GENRES, "general")):
+            break
+
+    genre_order = (*ALL_GENRES, "general")
+    gptrs = {g: 0 for g in genre_order}
+    while sum(len(v) for v in by_pov.values()) < target * 3:
+        progressed = False
+        for g in genre_order:
+            bucket = lb_by_genre.get(g, [])
+            if gptrs[g] < len(bucket):
+                item = bucket[gptrs[g]]
+                gptrs[g] += 1
+                by_pov[item["pov"]].append(item)
+                progressed = True
+        if not progressed:
+            break
 
     # Round-robin across first_person and third_limited so POV stays balanced
     selected: list[dict[str, Any]] = []
@@ -1111,6 +1266,8 @@ def _build_continue_scene_pool(
                 "source": item["source"],
                 "source_id": item["source_id"],
                 "prompt": prompt,
+                "has_workspace_files": False,
+                "requires_workspace": False,
                 "metadata": {},
             }
         )
@@ -1140,6 +1297,13 @@ def _build_cowrite_turn_pool(
         cleaned = clean_cascade_prompt(item["prompt"])
         if not _is_clean_text(cleaned, heldout_index):
             continue
+        if _is_notes_only_cowrite_prompt(cleaned, item["kind"]):
+            continue
+        files = item.get("files")
+        has_files = bool(files)
+        refs_files = _references_local_files(cleaned)
+        if refs_files and not has_files:
+            continue
         prompt, template_id = _render_cowrite_turn(cleaned, item["kind"], idx)
         if not _is_clean_text(prompt, heldout_index):
             continue
@@ -1149,20 +1313,23 @@ def _build_cowrite_turn_pool(
         seen_hashes.add(h)
 
         is_rp = item["kind"] == "roleplay"
-        rows.append(
-            {
-                "task_type": "cowrite_turn",
-                "genre": classify_genre(cleaned),
-                "pov": "first_person" if is_rp else classify_pov(cleaned),
-                "register": "persona_rp" if is_rp else classify_register(cleaned),
-                "length_band": classify_length_band(cleaned, "cowrite_turn"),
-                "template_id": template_id,
-                "source": "fireworks_cascade",
-                "source_id": item["source_id"],
-                "prompt": prompt,
-                "metadata": {"cascade_kind": item["kind"], "world": item["world"], "source_file": item["source_file"]},
-            }
-        )
+        row: dict[str, Any] = {
+            "task_type": "cowrite_turn",
+            "genre": classify_genre(cleaned),
+            "pov": "first_person" if is_rp else classify_pov(cleaned),
+            "register": "persona_rp" if is_rp else classify_register(cleaned),
+            "length_band": classify_length_band(cleaned, "cowrite_turn"),
+            "template_id": template_id,
+            "source": "fireworks_cascade",
+            "source_id": item["source_id"],
+            "prompt": prompt,
+            "has_workspace_files": has_files,
+            "requires_workspace": refs_files,
+            "metadata": {"cascade_kind": item["kind"], "world": item["world"], "source_file": item["source_file"]},
+        }
+        if has_files:
+            row["files"] = files
+        rows.append(row)
     return rows
 
 
@@ -1234,7 +1401,17 @@ def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed
         "task_ratios_target": TASK_RATIOS,
         "distributions": {
             axis: _distribution(rows, axis)
-            for axis in ("task_type", "genre", "pov", "register", "length_band", "template_id", "source")
+            for axis in (
+                "task_type",
+                "genre",
+                "pov",
+                "register",
+                "length_band",
+                "template_id",
+                "source",
+                "has_workspace_files",
+                "requires_workspace",
+            )
         },
         "templates_per_task": templates_per_task,
         "gates": gate_report,
@@ -1297,6 +1474,10 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
             + _table(manifest["distributions"]["length_band"])
             + "\n\n### Genre\n\n"
             + _table(manifest["distributions"]["genre"])
+            + "\n\n### Workspace Requirements\n\n"
+            + _table(manifest["distributions"]["requires_workspace"])
+            + "\n\n### Mounted Workspace Files\n\n"
+            + _table(manifest["distributions"]["has_workspace_files"])
             + "\n\n### Source\n\n"
             + _table(manifest["distributions"]["source"]),
             "## Concrete Examples (1 per `task_type`)\n\n" + "\n\n".join(examples),

@@ -14,12 +14,14 @@ import pytest
 from writing_assistant.evals.prompts_v2.build_rl_mix import (
     GateViolationError,
     HeldoutIndex,
+    _build_cowrite_turn_pool,
     build_rl_mix,
     check_no_duplicates,
     check_no_elias_11,
     check_no_heldout_leakage,
     check_no_taxonomy_tags,
     check_no_word_limits,
+    classify_genre,
     clean_cascade_prompt,
     run_all_gates,
     sample_stratified_batch,
@@ -356,3 +358,84 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
     # Gold postedit NEVER leaks into edit_draft prompts
     for r in rows1:
         assert "GOLD_POSTEDIT_SENTINEL" not in r["prompt"]
+        assert isinstance(r["has_workspace_files"], bool)
+        assert isinstance(r["requires_workspace"], bool)
+
+
+# ---------------------------------------------------------------------------
+# Workspace flags, files preservation, and notes-only filtering
+# ---------------------------------------------------------------------------
+
+
+def test_cowrite_turn_filters_notes_only_and_orphan_file_refs() -> None:
+    empty_idx = HeldoutIndex.from_texts([])
+    cascade_rows = [
+        {
+            "source_file": "cascade_advance_scene.jsonl",
+            "source_id": "notes_only_1",
+            "kind": "advance_scene",
+            "world": "w1",
+            "prompt": (
+                "I want the chain written down as rules, not atmosphere. Make it a new note "
+                "next to the relay map and link it from the station note and the map."
+            ),
+            "files": {"20-places/23-the-relay-map.md": "# Relay map"},
+        },
+        {
+            "source_file": "cascade_build_world.jsonl",
+            "source_id": "build_world_1",
+            "kind": "build_world",
+            "world": "w2",
+            "prompt": "Draft a short guide to how the harbor tollbooth operates on market days.",
+            "files": {"kb/harbor.md": "# Harbor"},
+        },
+        {
+            "source_file": "cascade_advance_scene.jsonl",
+            "source_id": "orphan_1",
+            "kind": "advance_scene",
+            "world": "w3",
+            "prompt": "Continue the scene in `manuscript/01-scene.md` using the stakes from `kb/brief.md`.",
+            "files": None,
+        },
+        {
+            "source_file": "cascade_advance_scene.jsonl",
+            "source_id": "mounted_1",
+            "kind": "advance_scene",
+            "world": "w4",
+            "prompt": "Continue the scene in `manuscript/01-scene.md` using the stakes from `kb/brief.md`.",
+            "files": {"manuscript/01-scene.md": "Rain hit the slate.", "kb/brief.md": "# Brief"},
+        },
+        {
+            "source_file": "cascade_roleplay.jsonl",
+            "source_id": "rp_1",
+            "kind": "roleplay",
+            "world": "w5",
+            "prompt": 'I lean against the iron rail and fold my ledger shut. "You are late."',
+            "files": None,
+        },
+    ]
+
+    out = _build_cowrite_turn_pool(cascade_rows, target=10, heldout_index=empty_idx, rng=random.Random(0))
+    by_id = {r["source_id"]: r for r in out}
+    assert set(by_id.keys()) == {"mounted_1", "rp_1"}
+
+    assert by_id["mounted_1"]["has_workspace_files"] is True
+    assert by_id["mounted_1"]["requires_workspace"] is True
+    assert by_id["mounted_1"]["files"] == {"manuscript/01-scene.md": "Rain hit the slate.", "kb/brief.md": "# Brief"}
+
+    assert by_id["rp_1"]["has_workspace_files"] is False
+    assert by_id["rp_1"]["requires_workspace"] is False
+    assert "files" not in by_id["rp_1"]
+
+
+# ---------------------------------------------------------------------------
+# Genre classifier defaults to general and recognizes expanded cues
+# ---------------------------------------------------------------------------
+
+
+def test_classify_genre_defaults_to_general_and_matches_expanded_cues() -> None:
+    assert classify_genre("A person sits on a bench eating a pear and watching traffic go by.") == "general"
+    assert classify_genre("Her ex-husband returns to the wedding venue with a new bride.") == "romance"
+    assert classify_genre("In the winter of 1924, a speakeasy pianist hides a revolver.") == "historical"
+    assert classify_genre("An undercover mole leaves a dead drop at the safehouse.") == "thriller"
+    assert classify_genre("Two estranged siblings meet after their mother's funeral to divide the orchard.") == "literary"
