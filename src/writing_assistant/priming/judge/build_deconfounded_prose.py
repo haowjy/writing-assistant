@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 from collections import Counter, defaultdict
@@ -89,47 +90,112 @@ _THIRD_PERSON_RE = re.compile(
     re.IGNORECASE,
 )
 
+GENRES: tuple[str, ...] = (
+    "mystery",
+    "historical",
+    "comedy",
+    "drama",
+    "romance",
+    "thriller",
+    "literary",
+    "horror",
+    "fantasy",
+    "scifi",
+)
+
 _GENRE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "fantasy": (
-        "magic", "mage", "wizard", "dragon", "sword", "kingdom", "spell", "elf", "elves",
-        "dwarf", "sorcerer", "enchant", "alchemy", "demon", "angel", "prophecy", "curse",
-        "knight", "throne", "castle", "potion", "witch", "fae", "goblin",
+        "magic", "magical", "mage", "mages", "wizard", "wizards", "dragon", "dragons",
+        "sword", "swords", "kingdom", "kingdoms", "spell", "spells", "elf", "elves",
+        "dwarf", "dwarves", "sorcerer", "sorceress", "enchant", "enchanted", "alchemy",
+        "alchemist", "demon", "demons", "prophecy", "curse", "cursed", "knight", "knights",
+        "throne", "castle", "potion", "potions", "witch", "witches", "fae", "goblin",
+        "goblins", "mana", "rune", "runes", "grimoire",
     ),
     "scifi": (
-        "spaceship", "starship", "galaxy", "planet", "orbit", "android", "cyborg", "robot",
-        "alien", "laser", "quantum", "hyperdrive", "colony", "mech", "ai", "neural", "mars",
-        "voidship", "warp", "simulation", "cybernetic", "spacecraft", "nebula",
+        "spaceship", "starship", "galaxy", "galaxies", "planet", "planets", "orbit",
+        "orbital", "android", "androids", "cyborg", "cyborgs", "robot", "robots", "alien",
+        "aliens", "laser", "lasers", "quantum", "hyperdrive", "colony", "colonist", "mech",
+        "ai", "neural", "mars", "voidship", "warp", "simulation", "cybernetic",
+        "spacecraft", "nebula", "terraform", "exoplanet", "airlock", "cryo", "hologram",
+        "plasma", "rover",
     ),
     "horror": (
-        "blood", "corpse", "ghost", "haunted", "monster", "scream", "nightmare", "vampire",
-        "zombie", "shadow", "crypt", "graveyard", "stalking", "flesh", "ritual", "possessed",
-        "dread", "terror", "abyss", "skeleton",
+        "corpse", "corpses", "ghost", "ghosts", "haunted", "monster", "monsters",
+        "nightmare", "nightmares", "vampire", "vampires", "zombie", "zombies", "crypt",
+        "graveyard", "stalking", "possessed", "dread", "terror", "skeleton", "eldritch",
+        "apparition", "poltergeist", "ghoul", "mausoleum", "occult", "macabre", "eerie",
+        "shriek", "flesh",
+    ),
+    "mystery": (
+        "detective", "clue", "clues", "alibi", "whodunit", "sleuth", "mystery", "mysterious",
+        "forensic", "forensics", "suspect", "suspects", "witness", "witnesses", "unsolved",
+        "coroner", "autopsy", "investigate", "investigation", "investigator", "noir",
+        "deduction", "murder", "crime",
     ),
     "thriller": (
-        "detective", "murder", "suspect", "police", "investigat", "crime", "assassin",
-        "clue", "alibi", "interrogat", "agent", "conspiracy", "heist", "sniper", "ransom",
-        "evidence", "forensic", "witness",
+        "assassin", "assassination", "conspiracy", "heist", "sniper", "ransom", "hostage",
+        "espionage", "ambush", "fugitive", "cartel", "syndicate", "interrogate",
+        "interrogation", "undercover", "safehouse", "detonator", "countdown", "spy",
+        "surveillance", "blackout", "operative",
     ),
     "romance": (
-        "kiss", "kissed", "lover", "heartbreak", "wedding", "soulmate", "crush", "beloved",
-        "embrace", "darling", "sweetheart", "affection", "romance", "date", "marry",
+        "kiss", "kissed", "kisses", "lover", "lovers", "heartbreak", "wedding", "soulmate",
+        "crush", "beloved", "embrace", "embraced", "darling", "sweetheart", "affection",
+        "romance", "romantic", "marry", "marriage", "fiance", "fiancee", "proposal",
+        "valentine", "yearning", "blush", "blushed", "infatuated",
     ),
     "historical": (
-        "emperor", "dynasty", "victorian", "medieval", "regiment", "musket", "cavalry",
-        "empire", "warlord", "samurai", "shogun", "jianghu", "martial", "plague", "tavern",
-        "carriage", "duchess", "baron", "frontier",
+        "emperor", "empress", "dynasty", "victorian", "medieval", "regiment", "musket",
+        "cavalry", "empire", "warlord", "samurai", "shogun", "jianghu", "plague", "tavern",
+        "carriage", "duchess", "duke", "baron", "frontier", "trench", "telegraph", "parish",
+        "cobblestone", "manor", "colonial", "monarchy", "senate", "legion", "parchment",
+        "blacksmith", "apothecary", "abbey", "guild",
     ),
     "comedy": (
-        "hilarious", "ridiculous", "absurd", "satire", "prank", "awkward", "sarcastic",
-        "parody", "banter", "goofy", "pun", "laughing",
+        "hilarious", "ridiculous", "absurd", "satire", "satirical", "prank", "pranks",
+        "awkward", "sarcastic", "sarcasm", "parody", "banter", "goofy", "pun", "puns",
+        "punchline", "deadpan", "sitcom", "slapstick", "gag", "shenanigans", "blunder",
+        "mishap", "farce", "comedic", "chuckle", "chuckling", "giggled",
     ),
+    "drama": (
+        "courtroom", "hospital", "divorce", "funeral", "custody", "promotion", "layoff",
+        "mortgage", "probation", "rehearsal", "audition", "clinic", "verdict", "testimony",
+        "sibling", "siblings", "roommate", "landlord", "tuition", "debt", "grief",
+        "estranged", "reunion", "coworker", "manager", "principal", "cafeteria",
+        "bleachers", "locker", "commute", "paycheck", "invoice", "grocery",
+    ),
+}
+
+_GENRE_PATTERNS: dict[str, re.Pattern[str]] = {
+    genre: re.compile(r"\b(?:" + "|".join(re.escape(kw) for kw in kws) + r")\b", re.IGNORECASE)
+    for genre, kws in _GENRE_KEYWORDS.items()
+}
+
+_RAW_GENRE_ALIASES: dict[str, str] = {
+    **{g: g for g in GENRES},
+    "sci-fi": "scifi",
+    "sci_fi": "scifi",
+    "science fiction": "scifi",
+    "science_fiction": "scifi",
+    "science-fiction": "scifi",
+    "lit": "literary",
+    "literary fiction": "literary",
+    "humour": "comedy",
+    "humor": "comedy",
+    "rom": "romance",
+    "hist": "historical",
+    "historical fiction": "historical",
+    "suspense": "thriller",
+    "crime": "mystery",
 }
 
 _WPB_TAG_TO_GENRE: tuple[tuple[tuple[str, ...], str], ...] = (
     (("玄幻", "奇幻", "魔幻", "童话", "寓言", "仙侠", "修真"), "fantasy"),
     (("科幻", "赛博", "星际", "末世"), "scifi"),
     (("武侠", "古装", "历史", "宫斗"), "historical"),
-    (("悬疑", "推理", "侦探", "犯罪", "谍战"), "thriller"),
+    (("悬疑", "推理", "侦探"), "mystery"),
+    (("犯罪", "谍战"), "thriller"),
     (("恐怖", "惊悚", "灵异"), "horror"),
     (("情感", "言情", "爱情", "恋爱"), "romance"),
     (("抽象", "幽默", "喜剧", "讽刺", "脱口秀", "段子"), "comedy"),
@@ -263,16 +329,18 @@ def classify_pov(text: str) -> str:
 
 
 def classify_genre(text: str, raw_tag: str = "") -> str:
-    """Deterministically tag genre from optional source tag + keyword counts."""
+    """Deterministically tag genre into one of the 10 genres in `GENRES`."""
     if raw_tag:
+        tag_norm = raw_tag.strip().lower()
+        if tag_norm in _RAW_GENRE_ALIASES:
+            return _RAW_GENRE_ALIASES[tag_norm]
         for tokens, genre in _WPB_TAG_TO_GENRE:
             if any(tok in raw_tag for tok in tokens):
                 return genre
-    lower = text.lower()
     best_genre = "literary"
     best_score = 0
-    for genre, keywords in _GENRE_KEYWORDS.items():
-        score = sum(lower.count(kw) for kw in keywords)
+    for genre, pattern in _GENRE_PATTERNS.items():
+        score = len(pattern.findall(text))
         if score > best_score:
             best_score = score
             best_genre = genre
@@ -535,9 +603,13 @@ def load_wpb_pairs(
         if dropped:
             drop_counts["generator_balance"] += dropped
 
+    wpb_same = sum(1 for sp in ("train", "val", "calib") for p in splits[sp] if _is_same_model_pair(p.to_dict()))
+    wpb_total = sum(len(rows) for rows in splits.values())
     stats = {
         "raw_rows": len(raw_rows),
         "kept_by_split": {sp: len(rows) for sp, rows in splits.items()},
+        "same_model_count": wpb_same,
+        "same_model_frac": round(wpb_same / wpb_total, 4) if wpb_total else 0.0,
         "drops": dict(drop_counts),
     }
     return splits, stats
@@ -634,6 +706,10 @@ def load_extra_multimodel_pairs(
 
             c_src = str(row.get("chosen_source") or row.get("subsource") or "extra_multi_model").strip()
             r_src = str(row.get("rejected_source") or row.get("subsource") or "extra_multi_model").strip()
+            c_tags_in = row.get("chosen_tags") if isinstance(row.get("chosen_tags"), dict) else {}
+            r_tags_in = row.get("rejected_tags") if isinstance(row.get("rejected_tags"), dict) else {}
+            c_model = str(row.get("chosen_model") or c_tags_in.get("model") or "").strip()
+            r_model = str(row.get("rejected_model") or r_tags_in.get("model") or "").strip()
 
             pair = _make_clean_pair(
                 pair_id=str(row.get("pair_id") or f"extra_mm_{sp}_{idx:05d}"),
@@ -652,6 +728,8 @@ def load_extra_multimodel_pairs(
                 max_len_ratio=2.0,
                 heldout_ngrams=heldout_ngrams,
                 raw_tag=str(row.get("tag") or row.get("genre") or ""),
+                chosen_model=c_model,
+                rejected_model=r_model,
                 drop_counts=drop_counts,
             )
             if pair is not None:
@@ -660,9 +738,13 @@ def load_extra_multimodel_pairs(
     for sp in ("train", "val", "calib"):
         splits[sp] = balance_sources_pi_band(splits[sp], min_pi=0.40, max_pi=0.60, seed=seed)
 
+    extra_same = sum(1 for sp in ("train", "val", "calib") for p in splits[sp] if _is_same_model_pair(p.to_dict()))
+    extra_total = sum(len(rows) for rows in splits.values())
     stats = {
         "raw_rows": raw_count,
         "kept_by_split": {sp: len(rows) for sp, rows in splits.items()},
+        "same_model_count": extra_same,
+        "same_model_frac": round(extra_same / extra_total, 4) if extra_total else 0.0,
         "drops": dict(drop_counts),
     }
     return splits, stats
@@ -828,6 +910,79 @@ def load_lamp_mfa_pairs(
         "drops": dict(drop_counts),
     }
     return splits, stats
+
+
+# ---------------------------------------------------------------------------
+# Per-genre share capping (prefer dropping excess litbench_hvh first)
+# ---------------------------------------------------------------------------
+
+
+def cap_genre_share(
+    pairs: Sequence[DeconfoundedPair],
+    *,
+    max_genre_frac: float = 0.22,
+    seed: int = 42,
+    min_pool_size: int = 10,
+) -> tuple[list[DeconfoundedPair], int]:
+    """Cap over-represented genres so no single genre exceeds `max_genre_frac` of the pool.
+
+    Uses exact water-filling so the cap holds *after* downsampling (not against the
+    pre-drop total). When fewer than `ceil(1 / max_genre_frac)` distinct genres exist in
+    the pool, relaxes the ceiling to `1 / num_genres` so the pool is not emptied.
+    Within each capped genre, preserves `pillar1_multimodel` pairs first and drops
+    excess `pillar2_litbench_hvh` pairs first.
+    """
+    if not pairs or max_genre_frac >= 1.0 or len(pairs) < min_pool_size:
+        return list(pairs), 0
+
+    by_genre: dict[str, list[DeconfoundedPair]] = defaultdict(list)
+    for p in pairs:
+        by_genre[p.genre].append(p)
+
+    num_genres = len(by_genre)
+    if num_genres <= 1:
+        return list(pairs), 0
+
+    effective_frac = max(max_genre_frac, 1.0 / float(num_genres))
+    sorted_counts = sorted(len(items) for items in by_genre.values())
+    total = sum(sorted_counts)
+    if sorted_counts[-1] <= effective_frac * total:
+        return list(pairs), 0
+
+    # Exact water-filling ceiling `cap` such that min(n_g, cap) <= effective_frac * sum(min(n_g, cap)).
+    cap = sorted_counts[-1]
+    uncapped_sum = total
+    for k in range(1, num_genres + 1):
+        uncapped_sum -= sorted_counts[num_genres - k]
+        denom = 1.0 - k * effective_frac
+        if denom <= 0.0:
+            continue
+        candidate = int(math.floor((effective_frac * uncapped_sum) / denom))
+        candidate = max(1, candidate)
+        if k == num_genres or sorted_counts[num_genres - k - 1] <= candidate:
+            cap = candidate
+            break
+
+    rng = random.Random(seed)
+    kept: list[DeconfoundedPair] = []
+    dropped = 0
+    for genre in sorted(by_genre.keys()):
+        items = by_genre[genre]
+        if len(items) <= cap:
+            kept.extend(items)
+            continue
+        p1 = [p for p in items if p.pillar == "pillar1_multimodel"]
+        other = [p for p in items if p.pillar not in ("pillar1_multimodel", "pillar2_litbench_hvh")]
+        lb = [p for p in items if p.pillar == "pillar2_litbench_hvh"]
+        rng.shuffle(p1)
+        rng.shuffle(other)
+        rng.shuffle(lb)
+        ordered = p1 + other + lb
+        kept.extend(ordered[:cap])
+        dropped += len(items) - cap
+
+    rng.shuffle(kept)
+    return kept, dropped
 
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1397,47 @@ def _count_by(rows: Sequence[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(Counter(str(r.get(key) or "unknown") for r in rows).most_common())
 
 
+def _is_same_model_pair(row: dict[str, Any]) -> bool:
+    c_tags = row.get("chosen_tags") or {}
+    r_tags = row.get("rejected_tags") or {}
+    c_model = str(c_tags.get("model") or "").strip()
+    r_model = str(r_tags.get("model") or "").strip()
+    if c_model and r_model:
+        return c_model == r_model
+    c_src = str(row.get("chosen_source") or "").strip()
+    r_src = str(row.get("rejected_source") or "").strip()
+    return bool(c_src and r_src and c_src == r_src)
+
+
+def _same_model_stats(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    total = len(rows)
+    same = sum(1 for r in rows if _is_same_model_pair(r))
+    return {
+        "n": total,
+        "same_model_count": same,
+        "same_model_frac": round(same / total, 4) if total else 0.0,
+    }
+
+
+def _genre_distribution(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    total = len(rows)
+    counts = Counter(str(r.get("genre") or "literary") for r in rows)
+    out: dict[str, dict[str, Any]] = {}
+    for g in GENRES:
+        c = counts.get(g, 0)
+        out[g] = {
+            "count": c,
+            "share": round(c / total, 4) if total else 0.0,
+        }
+    for g, c in sorted(counts.items()):
+        if g not in out:
+            out[g] = {
+                "count": c,
+                "share": round(c / total, 4) if total else 0.0,
+            }
+    return out
+
+
 def _source_win_rates(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     wins: Counter[str] = Counter()
     totals: Counter[str] = Counter()
@@ -1279,11 +1475,11 @@ def render_readme(
         "",
         "## Three-Pillar Design",
         "",
-        "1. **Pillar 1 — Same-Prompt Multi-Model Expert Pairs (`wpb_multi_model`):** Fiction-only pairs from WritingPrompts-Bench EN",
-        "   (filtered by `WPB_FICTION_TAGS`, 20-model pool) split strictly by `prompt_id` before any processing and pruned so no",
+        "1. **Pillar 1 — Same-Prompt Multi-Model Expert Pairs (`wpb_multi_model` + optional `--extra-multimodel-jsonl`):**",
+        "   Fiction-only pairs from WritingPrompts-Bench EN (filtered by `WPB_FICTION_TAGS`, 20-model pool) plus optional",
+        "   extra multi-model / same-model sibling pairs split strictly by `prompt_id` before any processing and pruned so no",
         "   actual generator ID (`chosen_tags.model` / `rejected_tags.model`) with `n >= 20` has win rate outside `[0.40, 0.60]`.",
-        "   WPB provides cross-model fiction pairs only; `30–50%` same-model pairs (`West-of-N` / same-family edit-vs-degrade)",
-        "   will be added via `--extra-multimodel-jsonl` in the next generation pass.",
+        "   Same-model sibling pairs (`chosen_model == rejected_model`, exact `pi = 0.50`) are tracked via `same_model_frac`.",
         "2. **Pillar 2 — Clean Same-Prompt Human-vs-Human (`litbench_hvh`) + LAMP MFA Edits (`lamp_mfa_edit`):**",
         "   Residue-free, typography-normalized LitBench pairs (100–1,400 words, <= 2.0x length ratio, row `37315` and safety hits excluded)",
         "   pruned with 100-bucket symmetric `delta_len` histogram matching so `P(len_chosen > len_rejected) = 0.50`, stratified across",
@@ -1330,6 +1526,39 @@ def render_readme(
                 f"| `{sp}/{slice_name}` | {st['n']} | {st['p_chosen_longer']:.4f} "
                 f"| {st['n_longer']} | {st['n_shorter']} | {st['n_equal']} | {st['mean_delta_words']:+.2f} |"
             )
+
+    lines.extend(
+        [
+            "",
+            "## Pillar 1 Same-Model Share",
+            "",
+            "| Split | Pillar 1 N | `same_model_count` | `same_model_frac` |",
+            "|---|---:|---:|---:|",
+        ]
+    )
+    for sp in ("train", "val", "calib"):
+        sm = manifest["splits"][sp]["pillar1_same_model"]
+        lines.append(f"| `{sp}` | {sm['n']} | {sm['same_model_count']} | {sm['same_model_frac']:.4f} |")
+    sm_all = manifest["pillar1_same_model"]
+    lines.append(f"| **total** | {sm_all['n']} | {sm_all['same_model_count']} | {sm_all['same_model_frac']:.4f} |")
+
+    lines.extend(
+        [
+            "",
+            f"## Genre Distribution (`train`, `--max-genre-frac {manifest['max_genre_frac']:.2f}`)",
+            "",
+            "| Genre | `prose_all` (n / share) | `prose_narration` (n / share) | `prose_dialogue` (n / share) |",
+            "|---|---:|---:|---:|",
+        ]
+    )
+    tr_gd = manifest["splits"]["train"]["genre_distribution"]
+    for g in GENRES:
+        a = tr_gd["prose_all"][g]
+        n = tr_gd["prose_narration"][g]
+        d = tr_gd["prose_dialogue"][g]
+        lines.append(
+            f"| `{g}` | {a['count']} ({a['share']:.4f}) | {n['count']} ({n['share']:.4f}) | {d['count']} ({d['share']:.4f}) |"
+        )
 
     lines.extend(
         [
@@ -1402,6 +1631,7 @@ def build_deconfounded_dataset(
     litbench_val_per_bucket: int = 200,
     litbench_calib_per_bucket: int = 220,
     rrm_train_frac: float = 0.08,
+    max_genre_frac: float = 0.22,
     balance_wpb_length: bool = True,
     extra_multimodel_jsonl: Path | None = None,
     include_nonprose_from: Path | None = None,
@@ -1464,6 +1694,7 @@ def build_deconfounded_dataset(
     }
 
     final_pairs: dict[str, list[DeconfoundedPair]] = {"train": [], "val": [], "calib": []}
+    genre_cap_dropped: dict[str, dict[str, int]] = {"train": {}, "val": {}, "calib": {}}
     for sp in ("train", "val", "calib"):
         sp_rows = deduped[sp]
         lb_rows = [p for p in sp_rows if p.pillar == "pillar2_litbench_hvh"]
@@ -1472,8 +1703,24 @@ def build_deconfounded_dataset(
         lamp_rows = [p for p in sp_rows if p.pillar == "pillar2_lamp_mfa"]
 
         wpb_kept: list[DeconfoundedPair] = []
+        extra_kept: list[DeconfoundedPair] = []
         for bkt in ("prose_narration", "prose_dialogue"):
             lb_bkt = [p for p in lb_rows if p.bucket == bkt]
+            wpb_bkt = [p for p in wpb_rows if p.bucket == bkt]
+            extra_bkt = [p for p in extra_rows if p.bucket == bkt]
+
+            # Cap over-represented genres BEFORE symmetric delta_len pruning, dropping excess litbench_hvh first.
+            bkt_pool, capped_n = cap_genre_share(
+                wpb_bkt + extra_bkt + lb_bkt,
+                max_genre_frac=max_genre_frac,
+                seed=seed + (20 if bkt == "prose_narration" else 21),
+            )
+            genre_cap_dropped[sp][bkt] = capped_n
+
+            lb_bkt = [p for p in bkt_pool if p.pillar == "pillar2_litbench_hvh"]
+            wpb_bkt = [p for p in bkt_pool if p.pillar == "pillar1_multimodel" and p.subsource == "wpb_multi_model"]
+            extra_bkt = [p for p in bkt_pool if p.pillar == "pillar1_multimodel" and p.subsource != "wpb_multi_model"]
+
             lb_pruned = symmetric_delta_len_prune(
                 lb_bkt,
                 n_bins=100,
@@ -1482,7 +1729,6 @@ def build_deconfounded_dataset(
             )
             final_pairs[sp].extend(lb_pruned)
 
-            wpb_bkt = [p for p in wpb_rows if p.bucket == bkt]
             if balance_wpb_length:
                 wpb_bkt = symmetric_delta_len_prune(
                     wpb_bkt,
@@ -1490,12 +1736,13 @@ def build_deconfounded_dataset(
                     seed=seed + (10 if bkt == "prose_narration" else 11),
                 )
             wpb_kept.extend(wpb_bkt)
+            extra_kept.extend(extra_bkt)
 
         # Re-check actual WPB generator balance after length pruning so no model with n>=20 drifts outside [0.40, 0.60].
         wpb_kept = balance_sources_pi_band(wpb_kept, min_pi=0.40, max_pi=0.60, seed=seed)
         final_pairs[sp].extend(wpb_kept)
 
-        final_pairs[sp].extend(extra_rows)
+        final_pairs[sp].extend(extra_kept)
         final_pairs[sp].extend(lamp_rows)
 
     # Pillar 3: Balanced RRM non-contextual augmentation strictly within `train` only.
@@ -1555,32 +1802,52 @@ def build_deconfounded_dataset(
 
     # Assemble manifest.
     split_summaries: dict[str, Any] = {}
+    all_p1_rows: list[dict[str, Any]] = []
     for sp in ("train", "val", "calib"):
         rows = splits_dicts[sp]
         prose_all = [r for r in rows if r["bucket"] in ("prose_narration", "prose_dialogue")]
+        prose_narr = [r for r in rows if r["bucket"] == "prose_narration"]
+        prose_dial = [r for r in rows if r["bucket"] == "prose_dialogue"]
+        p1_rows = [r for r in rows if r.get("pillar") == "pillar1_multimodel"]
+        all_p1_rows.extend(p1_rows)
+        p1_sm = _same_model_stats(p1_rows)
         split_summaries[sp] = {
             "total": len(rows),
             "by_bucket": _count_by(rows, "bucket"),
             "by_pillar": _count_by(rows, "pillar"),
             "by_subsource": _count_by(rows, "subsource"),
             "by_genre": _count_by(prose_all, "genre"),
+            "genre_distribution": {
+                "prose_all": _genre_distribution(prose_all),
+                "prose_narration": _genre_distribution(prose_narr),
+                "prose_dialogue": _genre_distribution(prose_dial),
+            },
             "by_pov": _count_by(prose_all, "pov"),
             "by_length_band": _count_by(prose_all, "length_band"),
+            "same_model_count": p1_sm["same_model_count"],
+            "same_model_frac": p1_sm["same_model_frac"],
+            "pillar1_same_model": p1_sm,
             "source_win_rates": _source_win_rates(rows),
             "length_balance": {
                 "all": _length_balance_stats(rows),
                 "prose_all": _length_balance_stats(prose_all),
-                "prose_narration": _length_balance_stats([r for r in rows if r["bucket"] == "prose_narration"]),
-                "prose_dialogue": _length_balance_stats([r for r in rows if r["bucket"] == "prose_dialogue"]),
+                "prose_narration": _length_balance_stats(prose_narr),
+                "prose_dialogue": _length_balance_stats(prose_dial),
                 "craft_quality": _length_balance_stats([r for r in rows if r["bucket"] == "craft_quality"]),
                 "rrm_noncontextual": _length_balance_stats([r for r in rows if r["bucket"] == "rrm_noncontextual"]),
             },
         }
 
+    p1_sm_total = _same_model_stats(all_p1_rows)
     manifest: dict[str, Any] = {
         "strategy": "deconfounded_balanced_pillars",
         "seed": seed,
         "balance_wpb_length": balance_wpb_length,
+        "max_genre_frac": max_genre_frac,
+        "genre_cap_dropped": genre_cap_dropped,
+        "same_model_count": p1_sm_total["same_model_count"],
+        "same_model_frac": p1_sm_total["same_model_frac"],
+        "pillar1_same_model": p1_sm_total,
         "rrm_train_frac": rrm_train_frac,
         "heldout_prompt_files": heldout_files,
         "heldout_prompt_ngrams_count": len(heldout_ngrams),
@@ -1630,6 +1897,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--litbench-calib-per-bucket", type=int, default=220)
     parser.add_argument("--rrm-train-frac", type=float, default=0.08)
     parser.add_argument(
+        "--max-genre-frac",
+        type=float,
+        default=0.22,
+        help="Maximum share of any single genre in prose_narration / prose_dialogue (drops excess litbench_hvh first)",
+    )
+    parser.add_argument(
         "--no-balance-wpb-length",
         action="store_true",
         help="Disable symmetric delta_len pruning on WPB pairs",
@@ -1659,6 +1932,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         litbench_val_per_bucket=args.litbench_val_per_bucket,
         litbench_calib_per_bucket=args.litbench_calib_per_bucket,
         rrm_train_frac=args.rrm_train_frac,
+        max_genre_frac=args.max_genre_frac,
         balance_wpb_length=not args.no_balance_wpb_length,
         extra_multimodel_jsonl=args.extra_multimodel_jsonl,
         include_nonprose_from=args.include_nonprose_from,

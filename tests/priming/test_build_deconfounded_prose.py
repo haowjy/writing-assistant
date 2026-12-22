@@ -10,11 +10,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from writing_assistant.priming.judge.build_deconfounded_prose import (
+    GENRES,
     DeconfoundedPair,
+    _genre_distribution,
+    _same_model_stats,
     assign_group_split,
     balance_sources_pi_band,
     build_rrm_noncontextual_pairs,
     canonicalize_text,
+    cap_genre_share,
+    classify_genre,
     has_source_residue,
     hits_safety_filter,
     load_extra_multimodel_pairs,
@@ -346,3 +351,134 @@ def test_wpb_nonfiction_tag_filter_and_model_id_balancing(tmp_path: Path):
         )
         if tot >= 20:
             assert 0.40 <= wins / tot <= 0.60
+
+
+def test_classify_genre_ten_distinct_genres():
+    expected = {
+        "mystery",
+        "historical",
+        "comedy",
+        "drama",
+        "romance",
+        "thriller",
+        "literary",
+        "horror",
+        "fantasy",
+        "scifi",
+    }
+    assert set(GENRES) == expected
+
+    samples = {
+        "mystery": "The detective checked the forensic clue and questioned the witness about her alibi.",
+        "historical": "The Victorian regiment marched past the cobblestone parish toward the duchess manor.",
+        "comedy": "The awkward sitcom prank ended in a hilarious blunder and deadpan banter.",
+        "drama": "After the hospital clinic visit, the estranged sibling argued over the mortgage and grief.",
+        "romance": "Their wedding embrace and passionate kiss sealed the beloved soulmate promise.",
+        "thriller": "The undercover operative avoided the sniper ambush during the hostage ransom heist.",
+        "literary": "Rain settled softly over the quiet orchard while she folded her wool coat by the window.",
+        "horror": "A pale ghost haunted the damp crypt beside the decaying corpse and eldritch skull.",
+        "fantasy": "The wizard cast a glowing spell while the dragon circled the enchanted castle throne.",
+        "scifi": "The starship exited warp near the orbital colony where an android repaired the airlock.",
+    }
+    for genre, text in samples.items():
+        assert classify_genre(text) == genre
+
+    # Short substrings inside everyday words ("ai" in "said"/"rain", "elf" in "myself") must not hijack genre.
+    everyday = "She said the rain fell again as I reminded myself to wait beside the train shelf."
+    assert classify_genre(everyday) == "literary"
+
+    # WPB Chinese tags and English aliases map cleanly to all 10 genres.
+    assert classify_genre("plain text", raw_tag="悬疑-推理故事") == "mystery"
+    assert classify_genre("plain text", raw_tag="犯罪") == "thriller"
+    assert classify_genre("plain text", raw_tag="sci-fi") == "scifi"
+    assert classify_genre("plain text", raw_tag="drama") == "drama"
+
+
+def test_cap_genre_share_caps_scifi_and_preserves_length_symmetry():
+    rng = random.Random(123)
+    pairs: list[DeconfoundedPair] = []
+    # Build an 80%-scifi synthetic pool (160 scifi + 40 across 4 other genres = 200 total).
+    other_genres = ("mystery", "historical", "comedy", "drama")
+    for i in range(200):
+        is_scifi = i < 160
+        genre = "scifi" if is_scifi else other_genres[i % len(other_genres)]
+        base = rng.randint(200, 400)
+        delta = rng.randint(10, 120)
+        # Alternate sign so we have mirror pairs across delta_len.
+        wc, wr = (base + delta, base) if i % 2 == 0 else (base, base + delta)
+        p = _make_pair(
+            f"gp_{i:03d}",
+            f"gg_{i:03d}",
+            wc,
+            wr,
+            genre=genre,
+            seed_word=f"gs{i}",
+        )
+        # Mark 4 scifi pairs as Pillar 1 so we verify LitBench is dropped first.
+        if is_scifi and i < 4:
+            p.pillar = "pillar1_multimodel"
+            p.subsource = "wpb_multi_model"
+            p.chosen_source = "wpb_multi_model"
+            p.rejected_source = "wpb_multi_model"
+        pairs.append(p)
+
+    capped, dropped = cap_genre_share(pairs, max_genre_frac=0.22, seed=42)
+    assert dropped > 0
+    # All 4 Pillar 1 scifi pairs must be preserved ahead of LitBench scifi pairs.
+    kept_p1_scifi = [p for p in capped if p.genre == "scifi" and p.pillar == "pillar1_multimodel"]
+    assert len(kept_p1_scifi) == 4
+
+    # Check scifi share after cap and after symmetric delta_len pruning.
+    scifi_share_capped = sum(1 for p in capped if p.genre == "scifi") / len(capped)
+    assert scifi_share_capped <= 0.25
+
+    pruned = symmetric_delta_len_prune(capped, n_bins=100, seed=42)
+    assert len(pruned) > 0
+    n_longer = sum(1 for p in pruned if p.chosen_words > p.rejected_words)
+    n_shorter = sum(1 for p in pruned if p.chosen_words < p.rejected_words)
+    assert n_longer == n_shorter
+    assert abs((n_longer / len(pruned)) - 0.5) < 1e-9
+
+    # Genre distribution reports all 10 genres with counts and shares.
+    gd = _genre_distribution([p.to_dict() for p in capped])
+    assert set(gd.keys()) == set(GENRES)
+    assert gd["scifi"]["share"] <= 0.25
+
+
+def test_extra_multimodel_ingests_same_model_siblings_and_reports_frac(tmp_path: Path):
+    jsonl_path = tmp_path / "extra_same_and_cross.jsonl"
+    lines = []
+    # 12 cross-model pairs + 8 same-model sibling pairs = 20 total (same_model_frac == 0.40).
+    for i in range(20):
+        if i < 12:
+            c_model, r_model = ("model_a", "model_b") if i % 2 == 0 else ("model_b", "model_a")
+        else:
+            c_model, r_model = "model_a", "model_a"
+        lines.append(
+            json.dumps(
+                {
+                    "prompt": f"Unique sibling prompt {i} in a quiet courtroom.",
+                    "prompt_id": f"sib_{i:03d}",
+                    "chosen": _make_prose(150, seed_word=f"sibc{i}"),
+                    "rejected": _make_prose(145, seed_word=f"sibr{i}"),
+                    "chosen_source": "extra_multi_model",
+                    "rejected_source": "extra_multi_model",
+                    "chosen_model": c_model,
+                    "rejected_model": r_model,
+                    "genre": "drama",
+                }
+            )
+        )
+    jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    splits, stats = load_extra_multimodel_pairs(
+        jsonl_path, heldout_ngrams=set(), seed=42, train_prob=1.0, val_prob=0.0
+    )
+    tr = splits["train"]
+    assert len(tr) == 20
+    assert stats["same_model_count"] == 8
+    assert abs(stats["same_model_frac"] - 0.40) < 1e-6
+
+    sm = _same_model_stats([p.to_dict() for p in tr])
+    assert sm["same_model_count"] == 8
+    assert abs(sm["same_model_frac"] - 0.40) < 1e-6
