@@ -79,6 +79,7 @@ def render_comparison_markdown(
     l_ai, r_ai = left["aistoryhub_cliches"], right["aistoryhub_cliches"]
     l_fe, r_fe = left["filter_and_emotion"], right["filter_and_emotion"]
     l_mo, r_mo = left["moral_endings"], right["moral_endings"]
+    l_la, r_la = left["lexical_alternation"], right["lexical_alternation"]
 
     lines.extend(
         [
@@ -203,6 +204,18 @@ def render_comparison_markdown(
             f"{_fmt_pct(l_mo['story_hit_rate'])} ({l_mo['stories_with_hit']}/{l_mo['n_stories']}) | "
             f"{_fmt_pct(r_mo['story_hit_rate'])} ({r_mo['stories_with_hit']}/{r_mo['n_stories']}) | "
             f"{_fmt_delta(deltas['moral_endings_story_rate'], 1, pct=True)} | Regex-only; unreliable on mid-scene excerpts |",
+            f"| Lexical alternation: `content_lag1_autocorr` (mean) | "
+            f"{_fmt_float(l_la['content_lag1_autocorr']['mean'], 4)} | "
+            f"{_fmt_float(r_la['content_lag1_autocorr']['mean'], 4)} | "
+            f"{_fmt_delta(deltas['lexical_content_lag1_autocorr'], 4)} | More negative = more mechanical function/content alternation |",
+            f"| Lexical alternation: `negzipf_lag1_autocorr` (mean) | "
+            f"{_fmt_float(l_la['negzipf_lag1_autocorr']['mean'], 4)} | "
+            f"{_fmt_float(r_la['negzipf_lag1_autocorr']['mean'], 4)} | "
+            f"{_fmt_delta(deltas['lexical_negzipf_lag1_autocorr'], 4)} | More negative = more mechanical rare/common alternation |",
+            f"| Lexical alternation: `wordlen_lag1_autocorr` / `clause_final_negzipf_cv` | "
+            f"{_fmt_float(l_la['wordlen_lag1_autocorr']['mean'], 4)} / {_fmt_float(l_la['clause_final_negzipf_cv']['mean'], 4)} | "
+            f"{_fmt_float(r_la['wordlen_lag1_autocorr']['mean'], 4)} / {_fmt_float(r_la['clause_final_negzipf_cv']['mean'], 4)} | "
+            f"{_fmt_delta(deltas['lexical_wordlen_lag1_autocorr'], 4)} / {_fmt_delta(deltas['lexical_clause_final_negzipf_cv'], 4)} | Secondary zero-TTS cadence controls |",
             "",
         ]
     )
@@ -316,6 +329,15 @@ def render_comparison_markdown(
             "`wasn't about X, it was Y`, `It takes...` / `To X is to Y`, and abstract-noun gnomic "
             "claims (`Grief is...`, `Silence leaves...`). Misses implicit, ironic, or image-based morals, "
             "fires on literal phrases (`kept his eyes on the road ahead`), and is unreliable on mid-scene excerpts.",
+            "",
+            "9. **Zero-TTS lexical alternation (`content_lag1_autocorr`, `negzipf_lag1_autocorr`, "
+            "`wordlen_lag1_autocorr`, `clause_final_negzipf_cv`)** — Per-document lag-1 autocorrelation "
+            "of content-word class (UD POS in `{NOUN, VERB, ADJ, ADV, PROPN, NUM, INTJ}`), word length, "
+            "and Zipf frequency (`wordfreq`), plus coefficient of variation of Zipf frequency on "
+            "clause-final words. In the audiobook-prosody probe (`calib_pairs.jsonl`), AI fiction alternated "
+            "content/function and rare/common words more mechanically (more negative lag-1 autocorrelation) "
+            "than matched human fiction (`content_lag1` `d=+0.615`, `negzipf_lag1` `d=+0.502`, replicated "
+            "across 8/8 AI families). Held-out diagnostic only — never a training reward or target rate.",
             "",
         ]
     )

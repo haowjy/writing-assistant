@@ -15,6 +15,7 @@ from writing_assistant.evals.cpu_diagnostics.metrics import (
     compute_aistoryhub_cliches,
     compute_elias_collapse,
     compute_filter_and_emotion_rates,
+    compute_lexical_alternation,
     compute_moral_ending_rate,
     compute_scr_and_spread,
     compute_shaib_metrics,
@@ -185,7 +186,10 @@ def test_surface_craft_and_paired_cli_for_pilot_and_dev41(tmp_path: Path) -> Non
     assert rep["right"]["surface_craft"]["markdown_heading_count"] == 1
     assert rep["left"]["surface_craft"]["not_but_strict_count"] == 1
     assert rep["right"]["elias"]["stories_with_hit"] == 1
+    assert rep["left"]["lexical_alternation"]["content_lag1_autocorr"]["n_valid"] == 2
+    assert "lexical_content_lag1_autocorr" in rep["deltas_right_minus_left"]
     assert "What each metric measures (plain English)" in readme
+    assert "content_lag1_autocorr" in readme
 
     # 2. dev41 JSONL format (`prose_excerpt` + `prose_words`, plus `prose_text` preference)
     d_left = tmp_path / "dev41_left.jsonl"
@@ -318,3 +322,38 @@ def test_aistoryhub_cliches_filter_emotions_and_moral_endings() -> None:
     assert mo["story_hit_rate"] == pytest.approx(0.5)
     assert mo["pattern_counts"]["opening_gnomic"] == 1
     assert mo["pattern_counts"]["lesson_or_reminder"] == 1
+
+
+def test_lexical_alternation_separates_alternating_vs_clustered_and_handles_degenerate() -> None:
+    alternating = [
+        "The dog in the yard by a tree on the hill with a bell.",
+    ]
+    clustered = [
+        "Cold iron gates groaned loudly while three silver hounds barked fiercely; "
+        "she and he were in it for the sake of them, yet she would not go.",
+    ]
+    res_alt = compute_lexical_alternation(alternating)
+    res_clu = compute_lexical_alternation(clustered)
+
+    # Alternating function/content tokens -> negative lag-1 autocorr; clustered runs -> higher/positive.
+    assert res_alt["content_lag1_autocorr"]["mean"] < -0.5
+    assert res_clu["content_lag1_autocorr"]["mean"] > res_alt["content_lag1_autocorr"]["mean"]
+
+    for key in ("content_lag1_autocorr", "wordlen_lag1_autocorr", "negzipf_lag1_autocorr"):
+        assert -1.0 <= res_clu[key]["mean"] <= 1.0
+    assert res_alt["clause_final_negzipf_cv"]["n_valid"] == 0
+    assert res_clu["clause_final_negzipf_cv"]["n_valid"] == 1
+
+    rich_clauses = [
+        "Rain hammered the roof, cold and relentless. Wait\u2026 (a dark room). "
+        '"Go!" she cried, gripping the brass latch tightly.',
+    ]
+    res_rich = compute_lexical_alternation(rich_clauses)
+    assert res_rich["clause_final_negzipf_cv"]["n_valid"] == 1
+    assert res_rich["clause_final_negzipf_cv"]["mean"] >= 0.0
+
+    # Empty, too-short, and all-OOV passages must not crash or emit NaN, and stay excluded from means.
+    degenerate = compute_lexical_alternation(["", "Hi.", "Xylar, Vorak, Zenth."])
+    assert degenerate["n_stories"] == 3
+    assert degenerate["negzipf_lag1_autocorr"]["n_valid"] == 0
+    assert degenerate["negzipf_lag1_autocorr"]["mean"] is None
