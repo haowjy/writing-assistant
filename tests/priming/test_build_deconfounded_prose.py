@@ -10,16 +10,22 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from writing_assistant.priming.judge.build_deconfounded_prose import (
+    CWS_AXES,
     GENRES,
     DeconfoundedPair,
     _genre_distribution,
     _same_model_stats,
     assign_group_split,
     balance_sources_pi_band,
+    build_deconfounded_dataset,
     build_rrm_noncontextual_pairs,
     canonicalize_text,
     cap_genre_share,
+    classify_dialogue_weight,
     classify_genre,
+    classify_pacing,
+    classify_prose_density,
+    classify_tone,
     has_source_residue,
     hits_safety_filter,
     load_extra_multimodel_pairs,
@@ -482,3 +488,90 @@ def test_extra_multimodel_ingests_same_model_siblings_and_reports_frac(tmp_path:
     sm = _same_model_stats([p.to_dict() for p in tr])
     assert sm["same_model_count"] == 8
     assert abs(sm["same_model_frac"] - 0.40) < 1e-6
+
+
+def test_cws_styling_axes_explicit_preserve_fallbacks_and_manifest(tmp_path: Path):
+    # Deterministic dialogue_weight thresholds
+    assert classify_dialogue_weight(0.05, 0.10) == "narration_heavy"
+    assert classify_dialogue_weight(0.15, 0.45) == "balanced"
+    assert classify_dialogue_weight(0.50, 0.60) == "dialogue_heavy"
+
+    # Deterministic prose_density heuristic
+    spare = "He sat down. She opened the door. They walked outside. The bus arrived late. It stopped."
+    textured = (
+        "A damp metallic scent of copper and burnt cinnamon drifted heavily across the shadowy timber room, "
+        "while flickering amber light gleamed softly along rough velvet curtains and endlessly creaking floorboards."
+    )
+    assert classify_prose_density(spare) == "spare_lean"
+    assert classify_prose_density(textured) == "textured_sensory"
+
+    # Deterministic pacing/tone heuristics + unspecified fallback
+    assert classify_pacing("She sprinted down the stairs and slammed the door in urgent escape.") == "brisk_propulsive"
+    assert classify_tone("Dread gathered in the cold darkness as footsteps crept closer.") == "tense_dread"
+    assert classify_pacing("A table stood near a wall.") == "unspecified"
+    assert classify_tone("A table stood near a wall.") == "unspecified"
+
+    # Explicit CWS axes from extra_multimodel_jsonl preserved in cws_axes, chosen_tags, rejected_tags
+    extra_path = tmp_path / "extra_cws.jsonl"
+    extra_row = {
+        "prompt": "Write an understated harbor exchange at dusk.",
+        "prompt_id": "cws_ex_01",
+        "chosen": _make_prose(140, seed_word="harborc"),
+        "rejected": _make_prose(135, seed_word="harborr"),
+        "chosen_source": "extra_multi_model",
+        "rejected_source": "extra_multi_model",
+        "chosen_model": "m1",
+        "rejected_model": "m2",
+        "pacing": "slow_burn_atmospheric",
+        "tone": "melancholic_restrained",
+        "dialogue_weight": "balanced",
+        "prose_density": "textured_sensory",
+    }
+    extra_path.write_text(json.dumps(extra_row) + "\n", encoding="utf-8")
+    ex_splits, _ = load_extra_multimodel_pairs(
+        extra_path, heldout_ngrams=set(), seed=42, train_prob=1.0, val_prob=0.0
+    )
+    assert len(ex_splits["train"]) == 1
+    p = ex_splits["train"][0]
+    expected_axes = {
+        "pacing": "slow_burn_atmospheric",
+        "tone": "melancholic_restrained",
+        "dialogue_weight": "balanced",
+        "prose_density": "textured_sensory",
+    }
+    assert p.cws_axes == expected_axes
+    for axis, val in expected_axes.items():
+        assert p.chosen_tags[axis] == val
+        assert p.rejected_tags[axis] == val
+
+    # Full manifest & README logging of cws_styling_axes
+    cache_dir = tmp_path / "cache"
+    (cache_dir / "wpb").mkdir(parents=True)
+    (cache_dir / "litbench_train" / "data").mkdir(parents=True)
+    (cache_dir / "wpb" / "WP_bench_english-1.json").write_text("[]", encoding="utf-8")
+    (cache_dir / "wpb" / "WP_bench_english-2.json").write_text("[]", encoding="utf-8")
+    (cache_dir / "LAMP-train-val-test.json").write_text("[]", encoding="utf-8")
+    pq.write_table(
+        pa.table(
+            {
+                "prompt": [f"[WP] Harbor scene {i}." for i in range(6)],
+                "chosen_story": [_make_prose(140, seed_word=_alpha_tag(i * 2), dialogue=(i % 2 == 0)) for i in range(6)],
+                "rejected_story": [_make_prose(135, seed_word=_alpha_tag(i * 2 + 1), dialogue=(i % 2 == 0)) for i in range(6)],
+            }
+        ),
+        cache_dir / "litbench_train" / "data" / "train-00000-of-00001.parquet",
+    )
+    out_dir = tmp_path / "out_cws"
+    manifest = build_deconfounded_dataset(
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        extra_multimodel_jsonl=extra_path,
+        heldout_prompt_paths=(),
+        seed=42,
+        enforce_gates=False,
+    )
+    assert "cws_styling_axes" in manifest
+    for axis in CWS_AXES:
+        assert axis in manifest["cws_styling_axes"]["total"]
+        assert sum(v["count"] for v in manifest["cws_styling_axes"]["total"][axis].values()) >= 1
+    assert "## CWS Styling Axes" in (out_dir / "README.md").read_text(encoding="utf-8")

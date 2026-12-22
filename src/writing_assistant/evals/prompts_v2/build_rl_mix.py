@@ -322,6 +322,133 @@ ALL_GENRES: tuple[str, ...] = (
     "literary",
 )
 
+# Copied locally to preserve the `priming` / `evals` layering boundary (`tests/test_layering.py`).
+CWS_PACING_VALUES: tuple[str, ...] = (
+    "slow_burn_atmospheric",
+    "brisk_propulsive",
+    "realtime_micro_beat",
+    "slice_of_life_quiet",
+    "summary_montage",
+)
+CWS_TONE_VALUES: tuple[str, ...] = (
+    "warm_domestic",
+    "deadpan_comedic",
+    "tense_dread",
+    "melancholic_restrained",
+    "wry_satirical",
+)
+CWS_DIALOGUE_WEIGHT_VALUES: tuple[str, ...] = (
+    "narration_heavy",
+    "balanced",
+    "dialogue_heavy",
+)
+CWS_PROSE_DENSITY_VALUES: tuple[str, ...] = (
+    "spare_lean",
+    "textured_sensory",
+)
+CWS_AXES: tuple[str, ...] = (
+    "pacing",
+    "tone",
+    "dialogue_weight",
+    "prose_density",
+)
+CWS_AXIS_VOCAB: dict[str, tuple[str, ...]] = {
+    "pacing": CWS_PACING_VALUES,
+    "tone": CWS_TONE_VALUES,
+    "dialogue_weight": CWS_DIALOGUE_WEIGHT_VALUES,
+    "prose_density": CWS_PROSE_DENSITY_VALUES,
+}
+
+# Natural phrasing cues drawn from CWS craft resources (zero word limits, zero craft jargon).
+_CWS_PACING_CUES: dict[str, str] = {
+    "slow_burn_atmospheric": "Let anticipation build through small shifts, near misses, and what goes unsaid.",
+    "brisk_propulsive": "Keep events moving briskly so each turn causes or complicates the next.",
+    "realtime_micro_beat": "Stay close to the immediate moment and follow each small shift as it happens.",
+    "slice_of_life_quiet": "Let ordinary texture, good company, and particular everyday details carry the scene.",
+    "summary_montage": "Move smoothly across passing stretches of time, settling in only for the turning moments.",
+}
+_CWS_TONE_CUES: dict[str, str] = {
+    "warm_domestic": "Keep the mood warm, unhurried, and grounded in everyday comfort.",
+    "deadpan_comedic": "Play the awkward or absurd facts completely straight without winking at the joke.",
+    "tense_dread": "Let quiet pressure gather beneath the surface through concrete detail and silence.",
+    "melancholic_restrained": "Keep the feeling plain and understated rather than spelling out the loss.",
+    "wry_satirical": "Carry a dry, observant edge through close attention to small contradictions.",
+}
+_CWS_DIALOGUE_WEIGHT_CUES: dict[str, str] = {
+    "narration_heavy": "Let close narration, action, and silence carry most of the scene.",
+    "balanced": "Weave spoken lines naturally alongside narration and physical tasks.",
+    "dialogue_heavy": "Let conversation, interruptions, and shifting silences drive the scene.",
+}
+_CWS_PROSE_DENSITY_CUES: dict[str, str] = {
+    "spare_lean": "Use lean, plain sentences with only the details that earn their place.",
+    "textured_sensory": "Ground the room in rich, particular sensory detail and varied sentence rhythm.",
+}
+
+_CWS_PACING_PATTERNS: dict[str, re.Pattern[str]] = {
+    "slow_burn_atmospheric": re.compile(
+        r"\b(lingered|lingering|slowly|stillness|hushed|atmosphere|shadow|shadows|fog|mist|"
+        r"twilight|dusk|silence|anticipation|simmer|unhurried|echo|echoed)\b",
+        re.I,
+    ),
+    "brisk_propulsive": re.compile(
+        r"\b(sprinted|bolted|scrambled|raced|crashed|burst|slammed|lunged|dashed|chased|"
+        r"urgent|immediately|suddenly|shattered|exploded|snapped|hurried|countdown|escape|ran)\b",
+        re.I,
+    ),
+    "realtime_micro_beat": re.compile(
+        r"\b(blinked|flinched|swallowed|exhaled|inhaled|shifted|paused|froze|tapped|glanced|"
+        r"nodded|hesitated|second|heartbeat|breath|knuckles|jaw|moment|pulse|wrist)\b",
+        re.I,
+    ),
+    "slice_of_life_quiet": re.compile(
+        r"\b(kettle|coffee|tea|porch|kitchen|laundry|garden|grocery|morning|afternoon|"
+        r"ordinary|routine|errand|dishes|toast|bench|neighbor|window|soup|bread|market)\b",
+        re.I,
+    ),
+    "summary_montage": re.compile(
+        r"\b(weeks|months|years|seasons|eventually|over time|by autumn|by winter|by spring|"
+        r"by summer|gradually|throughout|every morning|every week|decade|meanwhile|montage)\b",
+        re.I,
+    ),
+}
+_CWS_TONE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "warm_domestic": re.compile(
+        r"\b(warm|warmth|cozy|hearth|soup|blanket|laughed|smiling|smile|comfort|comforting|"
+        r"home|kitchen|supper|dinner|gentle|kind|familiar|porch|sunlight|tea|hug)\b",
+        re.I,
+    ),
+    "deadpan_comedic": re.compile(
+        r"\b(deadpan|matter-of-fact|apparently|unfortunately|bureaucratic|clipboard|policy|"
+        r"committee|mildly|inconvenient|awkward|ridiculous|absurd|prank|blunder|mishap|sitcom)\b",
+        re.I,
+    ),
+    "tense_dread": re.compile(
+        r"\b(dread|uneasy|cold|threat|stalked|watching|trapped|heartbeat|blood|shadow|scream|"
+        r"terror|fear|panic|gun|knife|locked|footsteps|darkness|warning|danger|creeping|sinister)\b",
+        re.I,
+    ),
+    "melancholic_restrained": re.compile(
+        r"\b(grief|empty|quiet|quietly|absence|missed|memory|memories|faded|dust|funeral|rain|"
+        r"grey|gray|mourning|loss|lonely|silence|forgotten|ache|sorrow|regret|autumn|bittersweet)\b",
+        re.I,
+    ),
+    "wry_satirical": re.compile(
+        r"\b(ironic|irony|satire|satirical|pretentious|pompous|hypocrisy|cynical|sarcasm|"
+        r"sarcastic|smirk|dry|dryly|mock|parody|branding|consultant|slogan)\b",
+        re.I,
+    ),
+}
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
+_SENSORY_WORD_RE = re.compile(
+    r"\b(scent|smell|smelled|odor|aroma|smoke|ash|salt|copper|rust|iron|damp|wet|crisp|cold|"
+    r"warm|hot|chill|sticky|rough|smooth|velvet|silk|coarse|grit|dust|glow|gleam|glint|"
+    r"shimmer|amber|crimson|silver|pale|shadow|dim|bright|flicker|hum|buzz|creak|clatter|"
+    r"whir|murmur|whisper|rustle|thunder|echo|clang|scrape|bitter|sweet|sour|metallic|acrid)\b",
+    re.I,
+)
+_MODIFIER_SUFFIX_RE = re.compile(r"\b[a-z]{4,}(?:ly|ous|ful|ive|less)\b", re.I)
+_WORD_LOWER_RE = re.compile(r"[a-z']+")
+
 _GENRE_KEYWORDS: list[tuple[str, re.Pattern[str]]] = [
     (
         "science_fiction",
@@ -510,6 +637,68 @@ def classify_length_band(text: str, task_type: str) -> str:
     if task_type == "cowrite_turn":
         return "beat" if "roleplay" in low or len(text.split()) < 75 else "scene"
     return "scene"
+
+
+def classify_dialogue_weight(text: str, *, excerpt: str | None = None, register: str | None = None) -> str:
+    body = excerpt if excerpt else text
+    quoted_chars = sum(len(m.group(0)) for m in re.finditer(r'"[^"]+"|\u201c[^\u201d]+\u201d', body))
+    ratio = (quoted_chars / max(len(body), 1)) if body else 0.0
+    if ratio > 0.45:
+        return "dialogue_heavy"
+    if ratio >= 0.15:
+        return "balanced"
+    if register == "dialogue_heavy":
+        return "dialogue_heavy"
+    return "narration_heavy"
+
+
+def classify_prose_density(text: str) -> str:
+    words = _WORD_LOWER_RE.findall(text.lower())
+    n_words = len(words)
+    if n_words == 0:
+        return "spare_lean"
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    mean_sent_len = n_words / float(max(len(sentences), 1))
+    sensory_density = len(_SENSORY_WORD_RE.findall(text)) / float(n_words)
+    modifier_density = len(_MODIFIER_SUFFIX_RE.findall(text)) / float(n_words)
+    score = (
+        (1 if mean_sent_len >= 17.0 else 0)
+        + (1 if modifier_density >= 0.085 else 0)
+        + (1 if sensory_density >= 0.015 else 0)
+    )
+    return "textured_sensory" if score >= 2 else "spare_lean"
+
+
+def classify_pacing(text: str) -> str:
+    best = "unspecified"
+    best_score = 0
+    for label, pat in _CWS_PACING_PATTERNS.items():
+        score = len(pat.findall(text))
+        if score > best_score:
+            best_score = score
+            best = label
+    return best if best_score >= 2 else "unspecified"
+
+
+def classify_tone(text: str) -> str:
+    best = "unspecified"
+    best_score = 0
+    for label, pat in _CWS_TONE_PATTERNS.items():
+        score = len(pat.findall(text))
+        if score > best_score:
+            best_score = score
+            best = label
+    return best if best_score >= 2 else "unspecified"
+
+
+def _sample_cws_axes(idx: int, *, force_dialogue_weight: str | None = None) -> dict[str, str]:
+    """Deterministically cycle across all 4 CWS styling axes with coprime strides."""
+    return {
+        "pacing": CWS_PACING_VALUES[idx % len(CWS_PACING_VALUES)],
+        "tone": CWS_TONE_VALUES[(idx * 2 + 1) % len(CWS_TONE_VALUES)],
+        "dialogue_weight": force_dialogue_weight or CWS_DIALOGUE_WEIGHT_VALUES[idx % len(CWS_DIALOGUE_WEIGHT_VALUES)],
+        "prose_density": CWS_PROSE_DENSITY_VALUES[idx % len(CWS_PROSE_DENSITY_VALUES)],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -724,39 +913,69 @@ _FRESH_AUTHOR_NOTES: list[str] = [
 ]
 
 
-def _render_fresh_draft(premise: str, template_idx: int, target_pov: str, rng: random.Random) -> tuple[str, str, str]:
+def _render_fresh_draft(
+    premise: str,
+    template_idx: int,
+    target_pov: str,
+    rng: random.Random,
+    cws_axes: dict[str, str] | None = None,
+) -> tuple[str, str, str]:
     """Return (prompt, template_id, length_band_hint)."""
     t = template_idx % 4
     pov_cue = _FRESH_POV_CUES[target_pov]
+    cws = cws_axes or _sample_cws_axes(template_idx)
+    pacing_cue = _CWS_PACING_CUES[cws["pacing"]]
+    tone_cue = _CWS_TONE_CUES[cws["tone"]]
+    dw_cue = _CWS_DIALOGUE_WEIGHT_CUES[cws["dialogue_weight"]]
+    density_cue = _CWS_PROSE_DENSITY_CUES[cws["prose_density"]]
     if t == 0:
         prompt = premise if not pov_cue else f"{premise}\n\n{pov_cue}"
         return prompt, "fresh_bare", "scene"
     if t == 1:
         shape_band, shape_cue = _FRESH_SHAPE_CUES[rng.randrange(len(_FRESH_SHAPE_CUES))]
-        extra = f"{pov_cue} {shape_cue}".strip()
+        extra = f"{pov_cue} {shape_cue} {pacing_cue} {tone_cue}".strip()
         return f"Premise: {premise}\n\n{extra}", "fresh_scene_brief", shape_band
     if t == 2:
         note = _FRESH_AUTHOR_NOTES[rng.randrange(len(_FRESH_AUTHOR_NOTES))]
-        extra = f"{pov_cue} {note}".strip()
+        extra = f"{pov_cue} {note} {dw_cue} {density_cue}".strip()
         return f"{premise}\n\nAuthor's note: {extra}", "fresh_author_note", "scene"
-    # t == 3: direct narrative framing
+    # t == 3: direct narrative framing with light CWS variation
+    style_line = f"{pacing_cue} {tone_cue} {density_cue}"
     if target_pov == "unconstrained":
-        return f"Write a grounded piece of fiction built on this premise:\n\n{premise}", "fresh_direct_frame", "short_story"
+        return (
+            f"Write a grounded piece of fiction built on this premise:\n\n{premise}\n\n{style_line}",
+            "fresh_direct_frame",
+            "short_story",
+        )
     pov_inline = {
         "first_person": "in first person",
         "third_limited": "in close third person",
         "third_omniscient": "with an omniscient narrator",
     }[target_pov]
-    return f"Write a grounded piece of fiction {pov_inline} built on this premise:\n\n{premise}", "fresh_direct_frame", "short_story"
+    return (
+        f"Write a grounded piece of fiction {pov_inline} built on this premise:\n\n{premise}\n\n{style_line}",
+        "fresh_direct_frame",
+        "short_story",
+    )
 
 
-def _render_continue_scene(excerpt: str, pov: str, template_idx: int) -> tuple[str, str, str]:
+def _render_continue_scene(
+    excerpt: str,
+    pov: str,
+    template_idx: int,
+    cws_axes: dict[str, str] | None = None,
+) -> tuple[str, str, str]:
     pov_phrase = {
         "first_person": "first-person",
         "third_limited": "close third-person",
         "third_omniscient": "omniscient",
         "unconstrained": "established",
     }[pov]
+    cws = cws_axes or _sample_cws_axes(template_idx)
+    pacing_cue = _CWS_PACING_CUES[cws["pacing"]]
+    tone_cue = _CWS_TONE_CUES[cws["tone"]]
+    dw_cue = _CWS_DIALOGUE_WEIGHT_CUES[cws["dialogue_weight"]]
+    density_cue = _CWS_PROSE_DENSITY_CUES[cws["prose_density"]]
     t = template_idx % 4
     if t == 0:
         return (
@@ -766,18 +985,18 @@ def _render_continue_scene(excerpt: str, pov: str, template_idx: int) -> tuple[s
         )
     if t == 1:
         return (
-            f"Pick up directly after this excerpt. Hold the same {pov_phrase} voice and let the next turn emerge from what is already on the page.\n\n{excerpt}",
+            f"Pick up directly after this excerpt. Hold the same {pov_phrase} voice and let the next turn emerge from what is already on the page. {pacing_cue} {tone_cue}\n\n{excerpt}",
             "continue_pov_tone",
             "scene",
         )
     if t == 2:
         return (
-            f"Here is the story so far:\n\n{excerpt}\n\nAuthor's note: Don't rush to resolve the tension. Stay in the scene and follow the immediate consequence of that last moment.",
+            f"Here is the story so far:\n\n{excerpt}\n\nAuthor's note: Don't rush past the last moment. {tone_cue} {density_cue}",
             "continue_author_note",
             "chapter_opening",
         )
     return (
-        f"Continue this scene into the next exchange. Let dialogue and small physical beats carry the shift.\n\n{excerpt}",
+        f"Continue this scene into the next exchange. {dw_cue} {pacing_cue}\n\n{excerpt}",
         "continue_dialogue_turn",
         "beat",
     )
@@ -1023,6 +1242,10 @@ def _build_edit_draft_pool(
                 "pov": pov,
                 "register": register,
                 "length_band": classify_length_band(draft, "edit_draft"),
+                "pacing": classify_pacing(draft),
+                "tone": classify_tone(draft),
+                "dialogue_weight": classify_dialogue_weight(prompt, excerpt=draft, register=register),
+                "prose_density": classify_prose_density(draft),
                 "template_id": template_id,
                 "source": "lamp_train",
                 "source_id": lamp_id,
@@ -1151,7 +1374,8 @@ def _build_fresh_draft_pool(
         target_pov = inherent_pov if inherent_pov != "unconstrained" else pov_cycle[idx % len(pov_cycle)]
         # Don't add a conflicting POV cue if the premise already states POV
         cue_pov = "unconstrained" if inherent_pov != "unconstrained" else target_pov
-        prompt, template_id, band_hint = _render_fresh_draft(premise, idx, cue_pov, rng)
+        cws_axes = _sample_cws_axes(idx)
+        prompt, template_id, band_hint = _render_fresh_draft(premise, idx, cue_pov, rng, cws_axes=cws_axes)
         if not _is_clean_text(prompt, heldout_index):
             continue
         h = prompt_hash(prompt)
@@ -1173,6 +1397,10 @@ def _build_fresh_draft_pool(
                 "pov": final_pov,
                 "register": register,
                 "length_band": length_band,
+                "pacing": cws_axes["pacing"],
+                "tone": cws_axes["tone"],
+                "dialogue_weight": cws_axes["dialogue_weight"],
+                "prose_density": cws_axes["prose_density"],
                 "template_id": template_id,
                 "source": item["source"],
                 "source_id": item["source_id"],
@@ -1284,7 +1512,9 @@ def _build_continue_scene_pool(
     rows: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
     for idx, item in enumerate(selected):
-        prompt, template_id, band_hint = _render_continue_scene(item["excerpt"], item["pov"], idx)
+        force_dw = "dialogue_heavy" if (idx % 4 == 3) else None
+        cws_axes = _sample_cws_axes(idx, force_dialogue_weight=force_dw)
+        prompt, template_id, band_hint = _render_continue_scene(item["excerpt"], item["pov"], idx, cws_axes=cws_axes)
         if not _is_clean_text(prompt, heldout_index):
             continue
         h = prompt_hash(prompt)
@@ -1298,6 +1528,10 @@ def _build_continue_scene_pool(
                 "pov": item["pov"],
                 "register": classify_register(prompt, excerpt=item["excerpt"]),
                 "length_band": band_hint,
+                "pacing": cws_axes["pacing"],
+                "tone": cws_axes["tone"],
+                "dialogue_weight": cws_axes["dialogue_weight"],
+                "prose_density": cws_axes["prose_density"],
                 "template_id": template_id,
                 "source": item["source"],
                 "source_id": item["source_id"],
@@ -1353,12 +1587,17 @@ def _build_cowrite_turn_pool(
 
         seen_ids.add(item["source_id"])
         is_rp = item["kind"] == "roleplay"
+        register = "persona_rp" if is_rp else classify_register(cleaned)
         row: dict[str, Any] = {
             "task_type": "cowrite_turn",
             "genre": classify_genre(cleaned),
             "pov": "first_person" if is_rp else classify_pov(cleaned),
-            "register": "persona_rp" if is_rp else classify_register(cleaned),
+            "register": register,
             "length_band": classify_length_band(cleaned, "cowrite_turn"),
+            "pacing": classify_pacing(cleaned),
+            "tone": classify_tone(cleaned),
+            "dialogue_weight": classify_dialogue_weight(cleaned, register=register),
+            "prose_density": classify_prose_density(cleaned),
             "template_id": template_id,
             "source": "fireworks_cascade",
             "source_id": item["source_id"],
@@ -1428,6 +1667,34 @@ def _distribution(rows: list[dict[str, Any]], key: str) -> dict[str, dict[str, A
     }
 
 
+def _cws_axis_distribution(rows: list[dict[str, Any]], axis: str) -> dict[str, dict[str, Any]]:
+    total = len(rows)
+    counts = Counter(str(r.get(axis) or "unspecified") for r in rows)
+    out: dict[str, dict[str, Any]] = {}
+    for val in CWS_AXIS_VOCAB[axis]:
+        c = counts.get(val, 0)
+        out[val] = {
+            "count": c,
+            "share": round(c / total, 4) if total else 0.0,
+            "pct": round(100.0 * c / total, 2) if total else 0.0,
+        }
+    if "unspecified" in counts:
+        c = counts["unspecified"]
+        out["unspecified"] = {
+            "count": c,
+            "share": round(c / total, 4) if total else 0.0,
+            "pct": round(100.0 * c / total, 2) if total else 0.0,
+        }
+    for val, c in sorted(counts.items()):
+        if val not in out:
+            out[val] = {
+                "count": c,
+                "share": round(c / total, 4) if total else 0.0,
+                "pct": round(100.0 * c / total, 2) if total else 0.0,
+            }
+    return out
+
+
 def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed: int, target_total: int) -> dict[str, Any]:
     templates_per_task = {
         t: sorted({r["template_id"] for r in rows if r["task_type"] == t})
@@ -1439,6 +1706,7 @@ def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed
         "target_total": target_total,
         "actual_total": len(rows),
         "task_ratios_target": TASK_RATIOS,
+        "cws_styling_axes": {axis: _cws_axis_distribution(rows, axis) for axis in CWS_AXES},
         "distributions": {
             axis: _distribution(rows, axis)
             for axis in (
@@ -1447,6 +1715,10 @@ def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed
                 "pov",
                 "register",
                 "length_band",
+                "pacing",
+                "tone",
+                "dialogue_weight",
+                "prose_density",
                 "template_id",
                 "source",
                 "has_workspace_files",
@@ -1519,7 +1791,15 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
             + "\n\n### Mounted Workspace Files\n\n"
             + _table(manifest["distributions"]["has_workspace_files"])
             + "\n\n### Source\n\n"
-            + _table(manifest["distributions"]["source"]),
+            + _table(manifest["distributions"]["source"])
+            + "\n\n## CWS Styling Axes\n\n### Pacing\n\n"
+            + _table(manifest["cws_styling_axes"]["pacing"])
+            + "\n\n### Tone\n\n"
+            + _table(manifest["cws_styling_axes"]["tone"])
+            + "\n\n### Dialogue Weight\n\n"
+            + _table(manifest["cws_styling_axes"]["dialogue_weight"])
+            + "\n\n### Prose Density\n\n"
+            + _table(manifest["cws_styling_axes"]["prose_density"]),
             "## Concrete Examples (1 per `task_type`)\n\n" + "\n\n".join(examples),
         ]
     ) + "\n"

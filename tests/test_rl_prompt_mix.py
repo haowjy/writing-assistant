@@ -357,10 +357,19 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         assert len(templates) >= 3, (task_type, templates)
 
     # Gold postedit NEVER leaks into edit_draft prompts
+    cws_axes = ("pacing", "tone", "dialogue_weight", "prose_density")
     for r in rows1:
         assert "GOLD_POSTEDIT_SENTINEL" not in r["prompt"]
         assert isinstance(r["has_workspace_files"], bool)
         assert isinstance(r["requires_workspace"], bool)
+        for axis in cws_axes:
+            assert r.get(axis), (r["prompt_id"], axis)
+
+    # CWS styling axes are logged in manifest.json and README.md
+    assert set(manifest1["cws_styling_axes"].keys()) == set(cws_axes)
+    for axis in cws_axes:
+        assert sum(v["count"] for v in manifest1["cws_styling_axes"][axis].values()) == len(rows1)
+    assert "## CWS Styling Axes" in (out1 / "README.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

@@ -234,6 +234,117 @@ WPB_FICTION_TAGS: frozenset[str] = frozenset(
 
 NONPROSE_BUCKETS: tuple[str, ...] = ("continuity", "plot_concept", "surface_hack")
 
+CWS_PACING_VALUES: tuple[str, ...] = (
+    "slow_burn_atmospheric",
+    "brisk_propulsive",
+    "realtime_micro_beat",
+    "slice_of_life_quiet",
+    "summary_montage",
+)
+CWS_TONE_VALUES: tuple[str, ...] = (
+    "warm_domestic",
+    "deadpan_comedic",
+    "tense_dread",
+    "melancholic_restrained",
+    "wry_satirical",
+)
+CWS_DIALOGUE_WEIGHT_VALUES: tuple[str, ...] = (
+    "narration_heavy",
+    "balanced",
+    "dialogue_heavy",
+)
+CWS_PROSE_DENSITY_VALUES: tuple[str, ...] = (
+    "spare_lean",
+    "textured_sensory",
+)
+CWS_AXES: tuple[str, ...] = (
+    "pacing",
+    "tone",
+    "dialogue_weight",
+    "prose_density",
+)
+CWS_AXIS_VOCAB: dict[str, tuple[str, ...]] = {
+    "pacing": CWS_PACING_VALUES,
+    "tone": CWS_TONE_VALUES,
+    "dialogue_weight": CWS_DIALOGUE_WEIGHT_VALUES,
+    "prose_density": CWS_PROSE_DENSITY_VALUES,
+}
+
+_CWS_PACING_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "slow_burn_atmospheric": (
+        "lingered", "lingering", "slowly", "gradually", "stillness", "hushed", "drifted",
+        "atmosphere", "shadow", "shadows", "fog", "mist", "twilight", "dusk", "silence",
+        "anticipation", "simmer", "simmering", "unhurried", "weight", "echo", "echoed",
+    ),
+    "brisk_propulsive": (
+        "sprinted", "bolted", "scrambled", "raced", "crashed", "burst", "slammed", "lunged",
+        "dashed", "chased", "urgent", "urgently", "immediately", "suddenly", "shattered",
+        "exploded", "snapped", "hurried", "countdown", "escape", "ran",
+    ),
+    "realtime_micro_beat": (
+        "blinked", "flinched", "swallowed", "exhaled", "inhaled", "shifted", "paused", "froze",
+        "tapped", "glanced", "fidgeted", "nodded", "hesitated", "second", "heartbeat", "breath",
+        "knuckles", "jaw", "eyebrows", "moment", "pulse", "wrist",
+    ),
+    "slice_of_life_quiet": (
+        "kettle", "coffee", "tea", "porch", "kitchen", "laundry", "garden", "bakery", "grocery",
+        "morning", "afternoon", "ordinary", "routine", "errand", "dishes", "toast", "bench",
+        "neighbor", "window", "cat", "soup", "bread", "market",
+    ),
+    "summary_montage": (
+        "weeks", "months", "years", "seasons", "eventually", "over time", "by autumn",
+        "by winter", "by spring", "by summer", "gradually", "throughout", "every morning",
+        "every week", "decade", "decades", "meanwhile", "days passed", "years later", "montage",
+    ),
+}
+_CWS_TONE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "warm_domestic": (
+        "warm", "warmth", "cozy", "hearth", "soup", "blanket", "laughed", "smiling", "smile",
+        "comfort", "comforting", "home", "kitchen", "supper", "dinner", "gentle", "kind",
+        "welcoming", "familiar", "porch", "sunlight", "tea", "hug", "shared",
+    ),
+    "deadpan_comedic": (
+        "deadpan", "matter-of-fact", "apparently", "unfortunately", "bureaucratic", "clipboard",
+        "policy", "form", "forms", "committee", "mildly", "inconvenient", "awkward", "ridiculous",
+        "absurd", "blinked", "sighed", "prank", "blunder", "mishap", "goofy", "sitcom",
+    ),
+    "tense_dread": (
+        "dread", "uneasy", "cold", "threat", "stalked", "watching", "trapped", "heartbeat",
+        "blood", "shadow", "scream", "terror", "fear", "panic", "gun", "knife", "locked",
+        "footsteps", "darkness", "warning", "danger", "breathless", "creeping", "sinister",
+    ),
+    "melancholic_restrained": (
+        "grief", "empty", "quiet", "quietly", "absence", "missed", "memory", "memories",
+        "faded", "dust", "funeral", "rain", "grey", "gray", "mourning", "loss", "lonely",
+        "silence", "forgotten", "ache", "sorrow", "regret", "autumn", "bittersweet",
+    ),
+    "wry_satirical": (
+        "ironic", "irony", "satire", "satirical", "pretentious", "pompous", "hypocrisy",
+        "cynical", "sarcasm", "sarcastic", "smirk", "dry", "dryly", "mock", "parody",
+        "committee", "branding", "consultant", "influencer", "slogan", "eloquent", "noble",
+    ),
+}
+_CWS_PACING_PATTERNS: dict[str, re.Pattern[str]] = {
+    k: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
+    for k, words in _CWS_PACING_KEYWORDS.items()
+}
+_CWS_TONE_PATTERNS: dict[str, re.Pattern[str]] = {
+    k: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
+    for k, words in _CWS_TONE_KEYWORDS.items()
+}
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
+_SENSORY_WORD_RE = re.compile(
+    r"\b(?:"
+    r"scent|smell|smelled|odor|aroma|fragrance|perfume|smoke|ash|salt|copper|rust|iron|"
+    r"damp|wet|crisp|cold|warm|hot|chill|sticky|rough|smooth|velvet|silk|coarse|grit|dust|"
+    r"glow|gleam|glint|shimmer|amber|crimson|ochre|silver|pale|shadow|dim|bright|flicker|"
+    r"hum|buzz|creak|clatter|whir|murmur|whisper|rustle|thunder|drummed|echo|clang|scrape|"
+    r"bitter|sweet|sour|metallic|acrid|smoky|earthy|sharp|burnt|honey|cinnamon|pine"
+    r")\b",
+    re.IGNORECASE,
+)
+_MODIFIER_SUFFIX_RE = re.compile(r"\b[a-z]{4,}(?:ly|ous|ful|ive|less)\b", re.IGNORECASE)
+
 
 @dataclass
 class DeconfoundedPair:
@@ -260,6 +371,7 @@ class DeconfoundedPair:
     delta_words: int
     chosen_tags: dict[str, str] = field(default_factory=dict)
     rejected_tags: dict[str, str] = field(default_factory=dict)
+    cws_axes: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -345,6 +457,103 @@ def classify_genre(text: str, raw_tag: str = "") -> str:
             best_score = score
             best_genre = genre
     return best_genre if best_score >= 2 else "literary"
+
+
+def _normalize_cws_value(raw: Any, allowed: tuple[str, ...]) -> str:
+    """Normalize an explicit CWS axis value if it matches `allowed`, else return empty string."""
+    if not isinstance(raw, str):
+        return ""
+    norm = re.sub(r"[\s-]+", "_", raw.strip().lower())
+    return norm if norm in allowed else ""
+
+
+def classify_dialogue_weight(chosen_dr: float, rejected_dr: float) -> str:
+    """Bucket mean dialogue quote ratio into `narration_heavy` (<0.15), `balanced` (0.15-0.45), or `dialogue_heavy` (>0.45)."""
+    avg = 0.5 * (chosen_dr + rejected_dr)
+    if avg < 0.15:
+        return "narration_heavy"
+    if avg <= 0.45:
+        return "balanced"
+    return "dialogue_heavy"
+
+
+def classify_prose_density(text: str) -> str:
+    """Deterministically bucket prose density into `spare_lean` or `textured_sensory`."""
+    words = _WORD_RE.findall(text.lower())
+    n_words = len(words)
+    if n_words == 0:
+        return "spare_lean"
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    mean_sent_len = n_words / float(max(len(sentences), 1))
+    sensory_density = len(_SENSORY_WORD_RE.findall(text)) / float(n_words)
+    modifier_density = len(_MODIFIER_SUFFIX_RE.findall(text)) / float(n_words)
+    score = (
+        (1 if mean_sent_len >= 17.0 else 0)
+        + (1 if modifier_density >= 0.085 else 0)
+        + (1 if sensory_density >= 0.015 else 0)
+    )
+    return "textured_sensory" if score >= 2 else "spare_lean"
+
+
+def classify_pacing(text: str) -> str:
+    """Heuristically classify pacing into one of `CWS_PACING_VALUES`, or `'unspecified'`."""
+    best = "unspecified"
+    best_score = 0
+    for label, pattern in _CWS_PACING_PATTERNS.items():
+        score = len(pattern.findall(text))
+        if score > best_score:
+            best_score = score
+            best = label
+    return best if best_score >= 2 else "unspecified"
+
+
+def classify_tone(text: str) -> str:
+    """Heuristically classify tone into one of `CWS_TONE_VALUES`, or `'unspecified'`."""
+    best = "unspecified"
+    best_score = 0
+    for label, pattern in _CWS_TONE_PATTERNS.items():
+        score = len(pattern.findall(text))
+        if score > best_score:
+            best_score = score
+            best = label
+    return best if best_score >= 2 else "unspecified"
+
+
+def _resolve_cws_axes(
+    *,
+    ctx: str,
+    chosen: str,
+    rejected: str,
+    drc: float,
+    drr: float,
+    explicit_top: dict[str, Any] | None = None,
+    explicit_chosen: dict[str, Any] | None = None,
+    explicit_rejected: dict[str, Any] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Resolve all 4 CWS axes, preserving explicit metadata and using deterministic fallbacks."""
+    top_in = explicit_top or {}
+    c_in = explicit_chosen or {}
+    r_in = explicit_rejected or {}
+    combined_sample = f"{ctx}\n{chosen[:1500]}\n{rejected[:1500]}"
+    heuristics: dict[str, str] = {
+        "pacing": classify_pacing(combined_sample),
+        "tone": classify_tone(combined_sample),
+        "dialogue_weight": classify_dialogue_weight(drc, drr),
+        "prose_density": classify_prose_density(f"{chosen}\n{rejected}"),
+    }
+    pair_axes: dict[str, str] = {}
+    chosen_axes: dict[str, str] = {}
+    rejected_axes: dict[str, str] = {}
+    for axis in CWS_AXES:
+        allowed = CWS_AXIS_VOCAB[axis]
+        top_val = _normalize_cws_value(top_in.get(axis), allowed)
+        c_val = _normalize_cws_value(c_in.get(axis), allowed) or top_val or heuristics[axis]
+        r_val = _normalize_cws_value(r_in.get(axis), allowed) or top_val or heuristics[axis]
+        pair_val = top_val or _normalize_cws_value(c_in.get(axis), allowed) or _normalize_cws_value(r_in.get(axis), allowed) or heuristics[axis]
+        pair_axes[axis] = pair_val
+        chosen_axes[axis] = c_val
+        rejected_axes[axis] = r_val
+    return pair_axes, chosen_axes, rejected_axes
 
 
 def assign_group_split(
@@ -441,6 +650,9 @@ def _make_clean_pair(
     raw_tag: str = "",
     chosen_model: str = "",
     rejected_model: str = "",
+    explicit_cws_axes: dict[str, Any] | None = None,
+    explicit_chosen_cws: dict[str, Any] | None = None,
+    explicit_rejected_cws: dict[str, Any] | None = None,
     drop_counts: Counter[str],
 ) -> DeconfoundedPair | None:
     """Canonicalize both sides and enforce safety, residue, length, and held-out gates."""
@@ -481,8 +693,19 @@ def _make_clean_pair(
     pov = classify_pov(f"{chosen}\n{rejected}")
     length_band = classify_length_band(wc, wr)
 
-    c_tags = {"genre": genre, "pov": pov, "length_band": length_band}
-    r_tags = {"genre": genre, "pov": pov, "length_band": length_band}
+    pair_cws, chosen_cws, rejected_cws = _resolve_cws_axes(
+        ctx=ctx,
+        chosen=chosen,
+        rejected=rejected,
+        drc=drc,
+        drr=drr,
+        explicit_top=explicit_cws_axes,
+        explicit_chosen=explicit_chosen_cws,
+        explicit_rejected=explicit_rejected_cws,
+    )
+
+    c_tags = {"genre": genre, "pov": pov, "length_band": length_band, **chosen_cws}
+    r_tags = {"genre": genre, "pov": pov, "length_band": length_band, **rejected_cws}
     if chosen_model:
         c_tags["model"] = chosen_model
     if rejected_model:
@@ -513,6 +736,7 @@ def _make_clean_pair(
         delta_words=wc - wr,
         chosen_tags=c_tags,
         rejected_tags=r_tags,
+        cws_axes=pair_cws,
     )
 
 
@@ -710,6 +934,11 @@ def load_extra_multimodel_pairs(
             r_tags_in = row.get("rejected_tags") if isinstance(row.get("rejected_tags"), dict) else {}
             c_model = str(row.get("chosen_model") or c_tags_in.get("model") or "").strip()
             r_model = str(row.get("rejected_model") or r_tags_in.get("model") or "").strip()
+            top_cws_in = row.get("cws_axes") if isinstance(row.get("cws_axes"), dict) else {}
+            explicit_cws_axes = {
+                axis: row.get(axis) if row.get(axis) is not None else top_cws_in.get(axis)
+                for axis in CWS_AXES
+            }
 
             pair = _make_clean_pair(
                 pair_id=str(row.get("pair_id") or f"extra_mm_{sp}_{idx:05d}"),
@@ -730,6 +959,9 @@ def load_extra_multimodel_pairs(
                 raw_tag=str(row.get("tag") or row.get("genre") or ""),
                 chosen_model=c_model,
                 rejected_model=r_model,
+                explicit_cws_axes=explicit_cws_axes,
+                explicit_chosen_cws=c_tags_in,
+                explicit_rejected_cws=r_tags_in,
                 drop_counts=drop_counts,
             )
             if pair is not None:
@@ -1247,6 +1479,21 @@ def build_rrm_noncontextual_pairs(
             drc = base.rejected_dialogue_ratio
             drr = donor.chosen_dialogue_ratio
 
+            rrm_pair_cws, rrm_c_cws, rrm_r_cws = _resolve_cws_axes(
+                ctx=base.context,
+                chosen=chosen_txt,
+                rejected=rejected_txt,
+                drc=drc,
+                drr=drr,
+                explicit_top=base.cws_axes,
+                explicit_chosen=base.rejected_tags,
+                explicit_rejected=donor.chosen_tags,
+            )
+            rrm_dw = classify_dialogue_weight(drc, drr)
+            rrm_pair_cws["dialogue_weight"] = rrm_dw
+            rrm_c_cws["dialogue_weight"] = rrm_dw
+            rrm_r_cws["dialogue_weight"] = rrm_dw
+            rrm_lb = classify_length_band(wc, wr)
             candidates.append(
                 DeconfoundedPair(
                     pair_id=f"rrm_{src}_{len(candidates):04d}",
@@ -1265,14 +1512,12 @@ def build_rrm_noncontextual_pairs(
                     rejected_source=src,
                     genre=base.genre,
                     pov=base.pov,
-                    length_band=classify_length_band(wc, wr),
+                    length_band=rrm_lb,
                     pillar="pillar3_rrm_noncontextual",
                     delta_words=wc - wr,
-                    chosen_tags={**base.rejected_tags, "length_band": classify_length_band(wc, wr)},
-                    rejected_tags={
-                        **donor.chosen_tags,
-                        "length_band": classify_length_band(wc, wr),
-                    },
+                    chosen_tags={**base.rejected_tags, "length_band": rrm_lb, **rrm_c_cws},
+                    rejected_tags={**donor.chosen_tags, "length_band": rrm_lb, **rrm_r_cws},
+                    cws_axes=rrm_pair_cws,
                 )
             )
             if len(candidates) >= per_source_target * 3:
@@ -1313,6 +1558,7 @@ def _inject_messy_formatting(text: str) -> str:
     if out == text:
         out = out.replace(". ", ".  ", 2)
     return out
+
 
 
 def build_eval_challenge_pairs(
@@ -1368,6 +1614,7 @@ def load_nonprose_buckets(data_dir: Path) -> dict[str, list[dict[str, Any]]]:
                         row["chosen_source"] = row.get("subsource") or "nonprose"
                     out[sp].append(row)
     return out
+
 
 
 # ---------------------------------------------------------------------------
@@ -1438,6 +1685,7 @@ def _genre_distribution(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, A
     return out
 
 
+
 def _source_win_rates(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     wins: Counter[str] = Counter()
     totals: Counter[str] = Counter()
@@ -1456,6 +1704,40 @@ def _source_win_rates(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any
             "pi": round(wins[src] / tot, 4) if tot else 0.5,
         }
     return out
+
+
+def _cws_axis_distribution(rows: Sequence[dict[str, Any]], axis: str) -> dict[str, dict[str, Any]]:
+    total = len(rows)
+    counts: Counter[str] = Counter()
+    for r in rows:
+        cws = r.get("cws_axes") or {}
+        c_tags = r.get("chosen_tags") or {}
+        val = str(cws.get(axis) or c_tags.get(axis) or "unspecified")
+        counts[val] += 1
+    out: dict[str, dict[str, Any]] = {}
+    for val in CWS_AXIS_VOCAB[axis]:
+        c = counts.get(val, 0)
+        out[val] = {
+            "count": c,
+            "share": round(c / total, 4) if total else 0.0,
+        }
+    if "unspecified" in counts or axis in ("pacing", "tone"):
+        c = counts.get("unspecified", 0)
+        out["unspecified"] = {
+            "count": c,
+            "share": round(c / total, 4) if total else 0.0,
+        }
+    for val, c in sorted(counts.items()):
+        if val not in out:
+            out[val] = {
+                "count": c,
+                "share": round(c / total, 4) if total else 0.0,
+            }
+    return out
+
+
+def _cws_axes_summary(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+    return {axis: _cws_axis_distribution(rows, axis) for axis in CWS_AXES}
 
 
 def render_readme(
@@ -1559,6 +1841,26 @@ def render_readme(
         lines.append(
             f"| `{g}` | {a['count']} ({a['share']:.4f}) | {n['count']} ({n['share']:.4f}) | {d['count']} ({d['share']:.4f}) |"
         )
+
+    lines.extend(["", "## CWS Styling Axes (`prose_all`)", ""])
+    cws_root = manifest.get("cws_styling_axes") or {}
+    for axis in CWS_AXES:
+        lines.extend(
+            [
+                f"### `{axis}`",
+                "",
+                "| Value | `train` (n / share) | `val` (n / share) | `calib` (n / share) | `total` (n / share) |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        all_vals = list(cws_root.get("total", {}).get(axis, {}).keys())
+        for val in all_vals:
+            cells = []
+            for sp_key in ("train", "val", "calib", "total"):
+                st = cws_root.get(sp_key, {}).get(axis, {}).get(val, {"count": 0, "share": 0.0})
+                cells.append(f"{st['count']} ({st['share']:.4f})")
+            lines.append(f"| `{val}` | " + " | ".join(cells) + " |")
+        lines.append("")
 
     lines.extend(
         [
@@ -1803,14 +2105,19 @@ def build_deconfounded_dataset(
     # Assemble manifest.
     split_summaries: dict[str, Any] = {}
     all_p1_rows: list[dict[str, Any]] = []
+    all_prose_rows: list[dict[str, Any]] = []
+    cws_by_split: dict[str, Any] = {}
     for sp in ("train", "val", "calib"):
         rows = splits_dicts[sp]
         prose_all = [r for r in rows if r["bucket"] in ("prose_narration", "prose_dialogue")]
+        all_prose_rows.extend(prose_all)
         prose_narr = [r for r in rows if r["bucket"] == "prose_narration"]
         prose_dial = [r for r in rows if r["bucket"] == "prose_dialogue"]
         p1_rows = [r for r in rows if r.get("pillar") == "pillar1_multimodel"]
         all_p1_rows.extend(p1_rows)
         p1_sm = _same_model_stats(p1_rows)
+        sp_cws = _cws_axes_summary(prose_all)
+        cws_by_split[sp] = sp_cws
         split_summaries[sp] = {
             "total": len(rows),
             "by_bucket": _count_by(rows, "bucket"),
@@ -1822,6 +2129,7 @@ def build_deconfounded_dataset(
                 "prose_narration": _genre_distribution(prose_narr),
                 "prose_dialogue": _genre_distribution(prose_dial),
             },
+            "cws_styling_axes": sp_cws,
             "by_pov": _count_by(prose_all, "pov"),
             "by_length_band": _count_by(prose_all, "length_band"),
             "same_model_count": p1_sm["same_model_count"],
@@ -1839,6 +2147,7 @@ def build_deconfounded_dataset(
         }
 
     p1_sm_total = _same_model_stats(all_p1_rows)
+    cws_by_split["total"] = _cws_axes_summary(all_prose_rows)
     manifest: dict[str, Any] = {
         "strategy": "deconfounded_balanced_pillars",
         "seed": seed,
@@ -1848,6 +2157,7 @@ def build_deconfounded_dataset(
         "same_model_count": p1_sm_total["same_model_count"],
         "same_model_frac": p1_sm_total["same_model_frac"],
         "pillar1_same_model": p1_sm_total,
+        "cws_styling_axes": cws_by_split,
         "rrm_train_frac": rrm_train_frac,
         "heldout_prompt_files": heldout_files,
         "heldout_prompt_ngrams_count": len(heldout_ngrams),
