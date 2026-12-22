@@ -84,30 +84,30 @@ def beats(beat_sheet: list[dict]) -> str:
 
 
 def target_words(ep: Episode) -> int:
-    """The length asked for: the true passage's, rounded, so candidates and y* compare."""
+    """Reference length of the true passage, rounded, used by the scorer."""
     return max(100, round(len(ep.state["scene"]["y_star"]["text"].split()), -1))
 
 
 def scene_message(ep: Episode) -> str:
     s = ep.state["scene"]
-    words, sheet = target_words(ep), beats(s["beat_sheet"])
+    sheet = beats(s["beat_sheet"])
     texts = [x["text"] for x in s["exemplars"]]
     if s["mode"] == "continuation":
         excerpts = "\n\n* * *\n\n".join(texts)
         head = (f"Below are excerpts from a manuscript.\n\n<<<\n{excerpts}\n>>>\n\n" if texts
                 else "")
         return (f"{head}Notes for the next scene of the manuscript (the notes are not part of the text):\n"
-                f"{sheet}\n\nWrite that scene, about {words} words"
+                f"{sheet}\n\nWrite that scene"
                 + (", continuing the manuscript in the same voice" if texts else "")
                 + ". Reply with the scene's text only: no title, notes or commentary.")
     if not texts:
-        return (f"Write a scene of about {words} words that covers these beats, in order:\n{sheet}\n\n"
+        return (f"Write a scene that covers these beats, in order:\n{sheet}\n\n"
                 "Reply with the scene's text only: no title, notes or commentary.")
     samples = "\n\n".join(f"Passage {i}:\n<<<\n{t}\n>>>" for i, t in enumerate(texts, 1))
     return (f"Below {'is one passage' if len(texts) == 1 else f'are {len(texts)} passages'} by one author. "
             "Study the voice: sentence length and rhythm, diction, punctuation, how dialogue is handled, "
             f"what gets described and how.\n\n{samples}\n\n"
-            f"Write a new scene of about {words} words in this author's voice. It covers these beats, in order:\n"
+            f"Write a new scene in this author's voice. It covers these beats, in order:\n"
             f"{sheet}\n\nReply with the scene's text only: no title, notes or commentary.")
 
 
@@ -154,7 +154,7 @@ ABOUT = {
         title="Scene in an author's style",
         tests="Can the model write a scene in the voice of an author it only sees samples of?",
         given="k passages by one author, never named, and a beat sheet: a paraphrased outline of a real scene that "
-              "author wrote, with the length of that scene. In instruction mode the passages are samples of the voice "
+              "author wrote. In instruction mode the passages are samples of the voice "
               "to match; in continuation mode they are excerpts of a manuscript to continue.",
         kept="The author's real scene for those beats, the verifier's further passages by the author, and a passage "
              "by another author (the impostor).",
