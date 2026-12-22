@@ -19,7 +19,7 @@ ALLOWED = {
     "priming": {"episode", "llm", "makers", "judges"},
     "cli": {"episode", "llm", "search", "judges", "corpus", "suites", "harness", "run", "makers", "priming"},
     "label_ui": set(),
-    "evals": set(),
+    "evals": {"judges"},
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads
 # runs through the run loader and `report`'s aggregation (one reading of a run, not two),
