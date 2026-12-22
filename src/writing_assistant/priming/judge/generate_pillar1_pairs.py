@@ -1,0 +1,2259 @@
+"""Resumable $0 Pillar 1 multi-model & same-model fiction prose pair generator.
+
+Generates consensus-verified fiction prose preference pairs across the 8 starved genres
+(`mystery`, `historical`, `comedy`, `drama`, `romance`, `thriller`, `literary`, `horror`)
+combining 8 model families:
+- Source A (cached, $0): 5-family `storyscope_train` cross-family pairs (`gpt`, `deepseek`,
+  `kimi`, `gemini`, `claude`) filtered to starved genres, 120-1,400 words, ratio <= 1.6.
+- Source B (cached + local $0): 160 deterministic prompt-locked briefs stratified across
+  4 Creative Writing Craft (CWS) styling axes (`pacing`, `tone`, `dialogue_weight`,
+  `prose_density`), zero word limits, zero Elias-11 or stock names. Reuses cached
+  multi-family rollouts (`glm-5p3-flash`, `inkling-2-small`, `qwen3-14b`) from
+  `rollouts_cache.jsonl` and generates any missing local `qwen3-14b` rollouts on
+  `minibox:8400`. Paid remote endpoints (including `api.fireworks.ai`) are rejected
+  fail-closed.
+- Labeling (100% local $0 on `minibox:8400`): batched 2-model bidirectional
+  swap-invariant consensus (`qwen3-14b` Batch 1, then `qwen3-32b` Batch 2 so
+  llama-swap switches models once). Keeps ONLY pairs with 100% 4-way agreement
+  across both judges and both `(A, B)` / `(B, A)` orders.
+
+Outputs JSONL directly compatible with `build_deconfounded_prose.py --extra-multimodel-jsonl`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import random
+import re
+import time
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+import pyarrow.parquet as pq
+
+from writing_assistant.priming.judge.build_deconfounded_prose import (
+    DEFAULT_HELDOUT_PROMPT_PATHS,
+    canonicalize_text,
+    classify_genre,
+    classify_pov,
+    has_source_residue,
+    hits_safety_filter,
+    load_heldout_prompt_ngrams,
+    overlaps_heldout_ngrams,
+)
+from writing_assistant.priming.judge.sources import (
+    DEFAULT_CP_ROOT,
+    dialogue_stats,
+    normalize_prompt,
+    sha256_short,
+    word_count,
+)
+
+STARVED_GENRES: tuple[str, ...] = (
+    "mystery",
+    "historical",
+    "comedy",
+    "drama",
+    "romance",
+    "thriller",
+    "literary",
+    "horror",
+)
+
+POV_CHOICES: tuple[str, ...] = ("first_person", "third_limited", "third_omniscient")
+TENSE_CHOICES: tuple[str, ...] = ("past", "present")
+PACING_CHOICES: tuple[str, ...] = (
+    "slow_burn_atmospheric",
+    "brisk_propulsive",
+    "realtime_micro_beat",
+    "slice_of_life_quiet",
+    "summary_montage",
+)
+TONE_CHOICES: tuple[str, ...] = (
+    "warm_domestic",
+    "deadpan_comedic",
+    "tense_dread",
+    "melancholic_restrained",
+    "wry_satirical",
+)
+DIALOGUE_WEIGHT_CHOICES: tuple[str, ...] = (
+    "narration_heavy",
+    "balanced",
+    "dialogue_heavy",
+)
+PROSE_DENSITY_CHOICES: tuple[str, ...] = (
+    "spare_lean",
+    "textured_sensory",
+)
+
+_PACING_INSTRUCTIONS: dict[str, str] = {
+    "slow_burn_atmospheric": (
+        "Let the scene unfold unhurriedly, building anticipation through small shifts in habit, "
+        "near-admissions, and the mood of the room rather than rushing to a payoff."
+    ),
+    "brisk_propulsive": (
+        "Keep the scene moving forward briskly, where each action or revelation immediately "
+        "complicates the next and raises what is at stake."
+    ),
+    "realtime_micro_beat": (
+        "Stay tightly inside the present minute, tracking small physical gestures, glances, "
+        "pauses, and second-by-second turns in the room."
+    ),
+    "slice_of_life_quiet": (
+        "Let the scene linger on ordinary company, small routines, and the lived-in texture of "
+        "the place without forcing an artificial crisis or dramatic twist."
+    ),
+    "summary_montage": (
+        "Move fluidly across several linked moments or days, compressing stretches of time into "
+        "sharp snapshots that echo and build on one another."
+    ),
+}
+
+_TONE_INSTRUCTIONS: dict[str, str] = {
+    "warm_domestic": (
+        "Keep the mood warm, grounded, and affectionate, letting small comforts and familiar "
+        "habits anchor the characters."
+    ),
+    "deadpan_comedic": (
+        "Play the awkward or absurd details completely straight with understated, dry restraint—"
+        "never wink at the joke or over-explain it."
+    ),
+    "tense_dread": (
+        "Hold an undercurrent of unease and mounting dread, letting small wrong details and "
+        "silences carry the threat."
+    ),
+    "melancholic_restrained": (
+        "Keep the emotional register quiet and restrained, letting what is lost or left unsaid "
+        "carry the ache without melodrama."
+    ),
+    "wry_satirical": (
+        "Bring a sharp, observant, wry eye to the characters' pretensions and small ironies "
+        "without collapsing into cheap snark."
+    ),
+}
+
+_DIALOGUE_WEIGHT_INSTRUCTIONS: dict[str, str] = {
+    "narration_heavy": (
+        "Keep spoken lines sparse—just a line or two where they shift the room—and let "
+        "narration, action, and observation do almost all the work."
+    ),
+    "balanced": (
+        "Weave spoken exchange and surrounding action in natural balance, letting gestures and "
+        "quiet stretches frame what is said."
+    ),
+    "dialogue_heavy": (
+        "Carry most of the scene through back-and-forth conversation, letting interruptions, "
+        "dodges, and shifting turns of talk drive the tension."
+    ),
+}
+
+_PROSE_DENSITY_INSTRUCTIONS: dict[str, str] = {
+    "spare_lean": (
+        "Write in lean, stripped-down sentences with plain verbs and clean open space—say only "
+        "what earns its place on the page."
+    ),
+    "textured_sensory": (
+        "Write with rich, layered sensory texture—specific materials, light, sound, and tactile "
+        "detail woven organically into the voice."
+    ),
+}
+
+STORYSCOPE_MODEL_COLS: tuple[tuple[str, str], ...] = (
+    ("story_gpt", "storyscope:gpt"),
+    ("story_deepseek", "storyscope:deepseek"),
+    ("story_kimi", "storyscope:kimi"),
+    ("story_gemini", "storyscope:gemini"),
+    ("story_claude", "storyscope:claude"),
+)
+
+DEFAULT_STORYSCOPE_PARQUET = (
+    DEFAULT_CP_ROOT / "judge" / "cache" / "storyscope" / "stories_train.parquet"
+)
+DEFAULT_OUTPUT_JSONL = DEFAULT_CP_ROOT / "judge" / "pillar1_multimodel_pairs.jsonl"
+DEFAULT_MANIFEST_JSON = DEFAULT_CP_ROOT / "judge" / "pillar1_manifest.json"
+DEFAULT_README_MD = DEFAULT_CP_ROOT / "judge" / "pillar1_README.md"
+DEFAULT_GEN_CACHE_DIR = DEFAULT_CP_ROOT / "judge" / "cache" / "pillar1_gen"
+
+MINIBOX_BASE_URL = "http://minibox:8400/v1"
+
+QWEN_MODEL_ID = "qwen3-14b"
+QWEN32_MODEL_ID = "qwen3-32b"
+LOCAL_JUDGE_MODELS: tuple[str, str] = (QWEN_MODEL_ID, QWEN32_MODEL_ID)
+
+# Cached rollout model short names supported from `rollouts_cache.jsonl` (read-only for non-local models).
+CACHED_ROLLOUT_MODELS: tuple[str, ...] = ("glm-5p3-flash", "inkling-2-small", "qwen3-14b")
+
+MODEL_SHORT_NAME: dict[str, str] = {
+    QWEN_MODEL_ID: "qwen3-14b",
+    QWEN32_MODEL_ID: "qwen3-32b",
+}
+
+FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({401, 402, 403, 412})
+FORBIDDEN_REMOTE_HOSTS: frozenset[str] = frozenset({"api.fireworks.ai"})
+
+
+class FatalAPIError(RuntimeError):
+    """Raised immediately on auth/billing/account HTTP errors (401/402/403/412) to stop further calls."""
+
+# Forbidden tokens/names in generated briefs.
+ELIAS11_RE = re.compile(
+    r"\b(?:lighthouse|mara|elias|elara|keeper|baker|mayor|clockmaker|fisherman|librarian|conductor)\b",
+    re.IGNORECASE,
+)
+STOCK_NAMES_RE = re.compile(
+    r"\b(?:lio|ash|mira|tam|corin|ysolde|kael|elena|marcus|eleanor|vance)\b",
+    re.IGNORECASE,
+)
+WORD_LIMIT_RE = re.compile(
+    r"\b(?:\d+\s*(?:-\s*\d+\s*)?words?|word\s*(?:count|limit|range)|under\s+\d+|at\s+least\s+\d+\s+words|"
+    r"around\s+\d+\s+words|approximately\s+\d+\s+words|between\s+\d+\s+and\s+\d+\s+words)\b",
+    re.IGNORECASE,
+)
+
+# Meta-chatter / refusal filter for live rollouts.
+META_CHATTER_RE = re.compile(
+    r"^\s*(?:sure[,!.]|certainly[,!.]|here(?:'s| is)\s+(?:the|a|your)\s+(?:scene|story|passage)|"
+    r"as an ai\b|i cannot\b|i'm sorry,?\s+but\s+i\s+can(?:not|'t))",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# 160 deterministic prompt-locked scenarios (20 per starved genre x 8 genres)
+# Tuple: (protagonist, counterpart, setting, conflict, sensory_anchor)
+# ---------------------------------------------------------------------------
+
+_SCENARIO_BANK: dict[str, tuple[tuple[str, str, str, str, str], ...]] = {
+    "mystery": (
+        ("Nadia Kovacs", "Hector Ruiz", "a rain-slicked municipal archive basement in Antwerp",
+         "a missing 1974 shipping ledger reappears with two pages razor-cut and fresh pencil tally marks in the margin",
+         "the smell of damp linen paper and humming fluorescent ballast"),
+        ("Devon Brooks", "Tessa Lindholm", "a shuttered ferry ticket booth on Puget Sound at dawn",
+         "the night clerk's brass key ring is found locked inside the cash drawer from the outside",
+         "salt spray fogging the scratched plexiglass window"),
+        ("Sandeep Patel", "Maren Solberg", "the auction preview room of a small Zurich estate house",
+         "an unsigned watercolor bears a customs stamp dated three weeks after its listed painter died",
+         "wool coats steaming near the brass radiator"),
+        ("Celine Moreau", "Rory Gallagher", "a quiet veterinary clinic in Galway after closing",
+         "an anonymous parcel containing a collar tag from a hound reported drowned six months ago arrives by courier",
+         "disinfectant sharp against wet tweed"),
+        ("Kenji Takahashi", "Priya Nair", "a third-floor watch-repair loft in Osaka",
+         "the dead jeweler's bench holds a pocket barometer wound to the exact minute the power grid tripped",
+         "tiny brass gears glinting under a green lamp shade"),
+        ("Amina Diallo", "Gideon Novak", "the back office of a suburban bowling alley in Cleveland",
+         "two league trophy plaques were swapped overnight to conceal a torn bank deposit slip",
+         "waxed pine oil and distant pinsetter clatter"),
+        ("Tomasz Zielinski", "Bettina Vogel", "a fogbound botanical conservatory in Krakow",
+         "a rare orchid bulb vanishes while the glasshouse humidity log shows the inner door opened twice without an alarm",
+         "warm soil mist beading on iron ribs"),
+        ("Darius Okafor", "Imogen Fletcher", "a narrow print shop in Bristol during a power brownout",
+         "a galley proof of the local council minutes carries a footnote nobody at the meeting remembers speaking",
+         "linseed ink cooling on steel rollers"),
+        ("Rafael Mendoza", "Anika Lindqvist", "a lakeside boathouse in northern Minnesota",
+         "the missing surveyor's transit tripod stands dry inside while his boots sit soaked on the dock",
+         "cedar planks creaking over dark water"),
+        ("Sora Watanabe", "Callum Reid", "the lost-property vault of a regional bus depot in Glasgow",
+         "a locked leather satchel matches the serial tag of a passenger who never boarded the coastal coach",
+         "diesel exhaust drifting under a corrugated awning"),
+        ("Farah Haddad", "Piotr Kowalski", "a dusty piano restoration workshop in Vienna",
+         "a folded telegraph receipt wedged beneath the felt hammers names a witness who swore she never left Prague",
+         "rosin dust catching late afternoon light"),
+        ("owen Mercer", "Yuki Mori", "a coastal weather station above Mendocino",
+         "the barograph paper shows a fifteen-minute gap right when the supply truck vanished on the switchbacks",
+         "wind rattling the aluminum anemometer mast"),
+        ("Miriam Alverez", "Declan Byrne", "a second-hand map store off Charing Cross",
+         "someone has penciled tide depths into an 1898 river chart that match last week's dredging haul",
+         "dry vellum crackling as pages turn"),
+        ("Tariq Mansour", "Freya Holm", "the freight elevator lobby of a midtown diamond district building",
+         "the security log lists a tenant signing out twice in ten minutes wearing two different coats",
+         "scuffed terrazzo echoing with footsteps"),
+        ("Hannah Osei", "Mateo Silva", "a sunlit ceramics studio in Oaxaca",
+         "a cracked kiln shelf reveals a bronze signet pressed into clay from a family vault sealed for decades",
+         "wood smoke and cool red clay"),
+        ("Viktor Petrov", "claire Beaumont", "a provincial courthouse evidence room in Lyon",
+         "an envelope of crime-scene negatives contains one frame shot from inside the locked study",
+         "vinegar odor rising from old acetate"),
+        ("Leila Karimi", "Nolan Greer", "a mountain rail siding in Colorado after sleet",
+         "a sealed ore crate weighs forty pounds less than the weighbridge ticket signed two stations back",
+         "grit crunching on frozen ballast"),
+        ("Ewan MacLeod", "Sofia Rossi", "a marble-floored pharmacy in Bologna",
+         "two prescription stubs share the same doctor's flourish but different ink acidity",
+         "camphor and dried chamomile behind glass"),
+        ("Mei-Ling Zhou", "garrett Shaw", "an abandoned cannery pier in Astoria",
+         "a waterproof canister tied to a mooring cleat holds keys to three apartments in the same block",
+         "gulls crying over rusted corrugated tin"),
+        ("Samira Haddad", "Arthur Pendelton", "the reading alcove of a private geological society in Edinburgh",
+         "a core-sample notebook has been re-indexed to bury an assay report from a flooded tin mine",
+         "coal smoke drifting past tall sash windows"),
+    ),
+    "historical": (
+        ("Lukas Brenner", "Agnes Hofstetter", "a candlelit printing cellar in 1542 Nuremberg",
+         "imperial inspectors pound on the street shutter while a banned pamphlet sits wet on the drying racks",
+         "damp rag paper and tallow smoke"),
+        ("Chiyo Nakamura", "Saburo Sato", "a toll barrier on the Tokaido road in 1711",
+         "a merchant's travel pass carries a seal from a domain lord rumored to have died two winters ago",
+         "wet straw sandals and cedar rain"),
+        ("Beatrice Langford", "samuel Whitaker", "a brick counting-house near London's Thames wharves in 1789",
+         "news of a sugar-fleet mutiny forces two partners to decide before the afternoon exchange bell",
+         "quill scratch and sea-coal soot"),
+        ("Matej Horvat", "Katarina Novak", "a stone customs house in 1814 Trieste",
+         "a French deserter disguised as a cooper begs passage aboard a grain brig before harbor patrols board",
+         "tarred hemp and sour Adriatic wind"),
+        ("Zainab Al-Rashid", "Yusuf Mansoor", "an astrolabe workshop in 1085 Cordoba",
+         "a patron demands a faulty brass plate be signed off before the court astronomer inspects the meridian",
+         "filed brass shavings and orange blossom"),
+        ("Cornelius Vance-free", "Martha Hendricks", "a sod telegraph outpost on the Kansas prairie in 1868",
+         "a storm-snapped wire leaves two clerks arguing whether to ride out with an unconfirmed cavalry dispatch",
+         "alkali dust and buzzing copper relays"),
+        ("Giovanna Conti", "Lorenzo Bellini", "a silk-dyeing courtyard in 1496 Florence",
+         "a guild inspector threatens to seize an entire crimson bolt unless the missing alum invoice is produced",
+         "steaming vats of madder root and lye"),
+        ("Kwesi Boateng", "Ama Mensah", "a gold-weighing veranda in 1765 Kumasi",
+         "a coastal envoy presents counterfeit brass weights during a tense trade negotiation",
+         "red clay dust and hammered bronze"),
+        ("Eamonn Doyle", "Brigid Farrell", "a limewashed famine-relief depot in 1847 Cork",
+         "the depot clerk discovers the grain sacks shipped from Liverpool are half-filled with moldy chaff",
+         "peat smoke and rain drumming on slate"),
+        ("Roxane Delacroix", "Henri Marchand", "a damp cellar bakery-adjacent wine vault in 1793 Paris",
+         "a neighbor warns that section committeemen are searching every cellar on the street for hidden silver",
+         "chalky cellar air and sour wine lees"),
+        ("Harald Sigurdsson", "Astrid Lind", "a turf-roofed trading booth in 1024 Hedeby",
+         "two fur traders dispute ownership of an amber necklace pulled from a wrecked Knarr",
+         "wood tar and smoked herring"),
+        ("Prabha Deshmukh", "Raghav Kulkarni", "a monsoon-soaked railway survey tent in 1874 Maharashtra",
+         "the chief surveyor insists on bridging a ravine whose elders warn floods every seventh monsoon",
+         "wet canvas and red mud"),
+        ("Diego Castaneda", "Ines Salazar", "a silver-assay room in 1630 Potosi",
+         "an apprentice catches the royal assayer shaving silver ingots before the treasure mule train departs",
+         "quicksilver fumes and thin mountain air"),
+        ("Oksana Kovalenko", "Taras Melnyk", "a frost-rimmed steppe post-station in 1855",
+         "an imperial courier with a lame horse demands their last plow-mare at pistol point",
+         "wet wool and steaming horsehide"),
+        ("Wei-Chen Lin", "Bao-Yu Zhang", "a canal barge dock in 1612 Suzhou",
+         "salt-monopoly inspectors board at dusk searching for untaxed porcelain tucked beneath rice straw",
+         "lantern oil and lapping canal water"),
+        ("Clara Lindner", "Friedrich Weber", "a cramped telegraph room in 1919 Berlin",
+         "two operators intercept conflicting strike orders while streetcars sit stalled outside",
+         "ozone sparks and stale chicory coffee"),
+        ("Salome Georgiadis", "Nikos Papadopoulos", "an olive-press courtyard on Crete in 1898",
+         "a wounded rebel asks to hide beneath the press stones while Ottoman patrols check the lane",
+         "crushed green olives and limestone dust"),
+        ("Hector Alvarez", "Paloma Ruiz", "a shipyard timber loft in 1587 Seville",
+         "the master shipwright discovers green oak planks substituted for seasoned ribs on a galleon hull",
+         "pine pitch and adze shavings"),
+        ("Niamh Gallagher", "Seamus Byrne", "a granite quarry office in 1906 Wales",
+         "the paymaster hides a safety report showing the upper slate ledge is cracked after winter frost",
+         "wet slate dust and cold tea"),
+        ("Mirza Farooq", "Zoya Begum", "a miniature-painting atelier in 1658 Lahore",
+         "a court messenger demands a finished portrait be altered overnight after a prince falls from favor",
+         "ground lapis lazuli and gum arabic"),
+    ),
+    "comedy": (
+        ("Toby Wilkins", "Sonia Alvarez", "a cramped community theater greenroom ten minutes before curtain",
+         "the rented mechanical seagull will only squawk the national anthem and the lead actor is stuck in a Velcro doublet",
+         "hairspray mist and buzzing fluorescent bulbs"),
+        ("Gina Moretti", "Pramod Rao", "the break room of a regional mattress warehouse",
+         "the boss accidentally replies-all with his secret ranking of everyone's potluck casseroles",
+         "burnt microwave popcorn and squeaking swivel chairs"),
+        ("Kieran Walsh", "Nadia Benali", "a suburban homeowner association meeting in a sweaty rec center",
+         "a furious forty-minute debate erupts over whether a neighbor's fiberglass flamingo counts as 'livestock'",
+         "folding chairs scraping linoleum"),
+        ("Yuna Kim", "Trevor Holt", "the front desk of a boutique pet hotel in Portland",
+         "two identical corgis with opposite dietary charts get swapped right before an influencer livestream",
+         "peanut-butter biscuits and frantic squeaky toys"),
+        ("Bram Vermeer", "Chloe Dupont", "a tiny artisanal cheese stall at an outdoor Brussels market",
+         "a Michelin food critic mistakes a display wax wheel for an aged farmhouse gouda and refuses to be corrected",
+         "sharp rind and drizzle tapping canvas"),
+        ("Derrick Boone", "Maya Subramanian", "a rented minivan stuck in a drive-thru wedding chapel queue in Reno",
+         "the ring bearer has traded the heirloom band to a magician for a plastic thumb tip",
+         "air-freshener pine and idling exhaust"),
+        ("Fiona McAllister", "Oskar Lind", "a pretentious gallery opening in Stockholm",
+         "guests begin praising a janitor's forgotten stepladder and paint bucket as a bold critique of late capitalism",
+         "warm prosecco and echoing heels"),
+        ("Hector Delgado", "Becca Zimmerman", "a chaotic cooking-class kitchen in Austin",
+         "two fiercely competitive siblings sabotage each other's souffle while pretending to share nutmeg",
+         "scorched butter and frantic whisking"),
+        ("Rohan Kulkarni", "Tessa O'Connor", "the luggage claim carousel of a tiny regional airport",
+         "a wedding DJ realizes he grabbed a retired taxidermist's hard-shell case instead of his mixer",
+         "rubber belt squeal and stale coffee"),
+        ("Lottie Bradshaw", "Jules Fontaine", "a neighborhood dog-obedience graduation in a muddy park",
+         "the prize-winning poodle decides to herd the judges into a gazebo while refusing every command in French",
+         "wet grass and brass whistle blasts"),
+        ("Samir Darwish", "greta Lindqvist", "an escape-room control booth during a corporate team-building event",
+         "the executives ignore every clue and start negotiating a hostile takeover of the pirate ship prop",
+         "walkie-talkie static and warm soda"),
+        ("Wanda Kowalczyk", "Benny Morales", "a local cable-access cooking show set five seconds before going live",
+         "the live lobster escapes into the studio wiring right as the sponsor arrives to watch",
+         "hot studio lamps and frantic duct-tape rips"),
+        ("Nikhil Verma", "Piper Callahan", "a bridal boutique fitting room on a Saturday afternoon",
+         "the mother of the groom insists on testing the veil's aerodynamics with a borrowed leaf blower",
+         "tulle rustling and nervous giggles"),
+        ("Milo Novak", "Camille Laurent", "a silent meditation retreat dining hall",
+         "two guests wage an escalating passive-aggressive war over the last spoonful of tahini without speaking a word",
+         "clinking ceramic bowls and aggressive throat-clearing"),
+        ("daphne Cho", "Gavin Reid", "a used-bookshop charity trivia night in Toronto",
+         "the quizmaster's stubborn uncle challenges the spelling of 'archipelago' using a 1953 encyclopedia he brought from home",
+         "stale pretzels and creaking bleachers"),
+        ("Zackariah Flynn", "Aisha Mensah", "the back seat of a driving-instructor's dual-brake sedan",
+         "an overly polite examiner tries to fail a student who keeps stopping to yield to pigeons",
+         "vinyl seats and rhythmic turn-signal clicks"),
+        ("Renata Costa", "Owen Gallagher", "a high-rise condo mailroom during December",
+         "two neighbors accidentally open each other's identical mystery-box subscriptions and refuse to admit it",
+         "packing peanuts static-clinging to wool"),
+        ("Joon-Ho Park", "Mabel Thornton", "a small-town parade staging area at 8 a.m.",
+         "the marching band's tuba section gets trapped behind a runaway inflatable rutabaga float",
+         "brass warmups and hissing air compressors"),
+        ("Sienna Morales", "Colm Doherty", "a trendy rooftop yoga class in Chicago",
+         "a flock of bold seagulls steals the instructor's Bluetooth speaker while it is still chanting affirmations",
+         "lake breeze and muffled synth chimes"),
+        ("Tariq Haddad", "Lina Bergstrom", "the customer-service counter of a flat-pack furniture warehouse",
+         "a couple tries to return a half-assembled wardrobe they accidentally built around their own radiator",
+         "cardboard dust and echoing PA announcements"),
+    ),
+    "drama": (
+        ("Rachel Goldstein", "David Morales", "a hospital cafeteria at 2 a.m. after a long surgery",
+         "two estranged siblings must decide whether to honor their father's outdated medical directive",
+         "paper coffee cups and buzzing vending machines"),
+        ("Malcolm Reid", "Simone Baptiste", "a cramped family-court hallway outside Room 4B",
+         "an ex-couple negotiates summer custody while trying to keep their voices low for the mediator",
+         "scuffed linoleum and ticking wall clocks"),
+        ("Keiko Tanaka", "Daniel Cho", "a half-packed suburban kitchen the night before foreclosure",
+         "a daughter discovers her father hid three years of unpaid tax notices behind the spice rack",
+         "cardboard tape screeching and cold rain on glass"),
+        ("Nora Lindholm", "Gabriel Santos", "the empty bleachers of a high-school track after dusk",
+         "a veteran coach tells his star runner that the scholarship scout pulled out after seeing her knee brace",
+         "wet rubber track and distant highway hum"),
+        ("Ibrahim Diop", "Claire Novak", "a small restaurant office after the dinner rush",
+         "the head chef confronts his business partner over skimming tips to cover the overdue produce invoice",
+         "grease hood hum and clinking register coins"),
+        ("Valerie Brooks", "Tomasz Nowak", "a gray municipal probate office",
+         "a widow learns her late husband left the family workshop to an apprentice she has never met",
+         "stamp ink and damp wool coats"),
+        ("Sonia Kapoor", "Evan Gallagher", "a narrow rehearsal studio above a laundromat",
+         "two longtime string-quartet partners argue after one secretly auditions for a rival symphony",
+         "rosin dust and dryer thumps through the floor"),
+        ("Carlos Herrera", "Hannah Lind", "the waiting area of a county parole office",
+         "a brother tries to convince his newly released sister not to return to her old neighborhood tonight",
+         "fluorescent glare and rattling plastic chairs"),
+        ("Miriam Osei", "Patrick Byrne", "an empty elementary school principal's office after dismissal",
+         "a teacher refuses to sign a watered-down incident report protecting a donor's son",
+         "chalk dust and a radiator knocking"),
+        ("Yael Levi", "jonah Mercer", "a quiet coastal diner off Route 1",
+         "a grown son tells his mother he is turning down the family legal practice to move abroad",
+         "bacon grease and clattering mugs"),
+        ("Amara Nwosu", "lucas Weber", "a glass-walled HR conference room on a Friday afternoon",
+         "a manager must lay off the mentor who trained her six years earlier",
+         "humming projector fan and untouched water pitchers"),
+        ("Beatriz Almeida", "Sean O'Donnell", "a damp funeral-home foyer before the viewing",
+         "two aunts argue over whether to read the deceased's unedited farewell letter aloud",
+         "lilies heavy in stale air"),
+        ("Farid Al-Mansoor", "Tessa Reid", "a cramped apartment balcony overlooking a rain-slicked avenue",
+         "a husband admits he took a second mortgage without telling his wife to save his brother's garage",
+         "wet concrete and passing bus brakes"),
+        ("Linnea Berg", "Dante Rossi", "a community clinic exam room after hours",
+         "a nurse confronts a doctor about fudging chart timestamps to hide a staffing shortage",
+         "crinkling exam-table paper and antiseptic"),
+        ("Owen Callahan", "Mei-Hua Lin", "the back booth of a union hall tavern",
+         "two factory stewards clash over whether to accept a management buyout that saves half the floor",
+         "stale beer and rain streaking neon"),
+        ("Priya Menon", "Nathaniel Shaw", "a sunlit university tenure-committee anteroom",
+         "a junior professor learns her department chair quietly removed her strongest co-authored paper from the file",
+         "polished oak and muffled footsteps"),
+        ("Aleksei Morozov", "Ines Delgado", "a quiet dialysis ward during an afternoon shift",
+         "an adult daughter confronts her father about the twenty years he spent pretending his second family did not exist",
+         "steady pump clicks and pale winter sun"),
+        ("Camila Rojas", "gregory Vance-free", "a cluttered auto-body shop office",
+         "a mechanic tells his teenage nephew he cannot cover bail a third time",
+         "motor oil and a crackling shop radio"),
+        ("Hana Petrovic", "Samuel Okafor", "an empty municipal council chamber after a zoning vote",
+         "two longtime neighbors realize their friendship cannot survive the demolition permit one of them backed",
+         "echoing footsteps and warm oak benches"),
+        ("Rory Fitzgerald", "Leila Haddad", "a chilly airport departure gate during a snow delay",
+         "a couple on the brink of divorce shares one last quiet conversation before boarding separate flights",
+         "de-icing spray misting the tall glass"),
+    ),
+    "romance": (
+        ("Tessa Gallagher", "Mateo Alvarez", "a rain-drenched greenhouse flower market at 6 a.m.",
+         "two rival florists forced to share one delivery van after a storm discover neither wants the drive to end",
+         "crushed eucalyptus and warm cab vents"),
+        ("Nadia Benali", "Callum Fraser", "a tiny wood-paneled vinyl shop in Edinburgh during a hailstorm",
+         "she finally returns the rare jazz pressing he lent her three summers ago, with a penciled note inside the sleeve",
+         "crackling needle hiss and wet wool"),
+        ("Sora Kim", "Daniel Lindqvist", "the quiet upper deck of a twilight ferry crossing to Bainbridge",
+         "two architects who spent a year arguing over blueprints admit why they kept scheduling late-night site visits",
+         "salt wind and warm paper coffee cups"),
+        ("Amira Hassan", "Leo Moretti", "a narrow ceramicist's courtyard in Lisbon after sunset",
+         "while repairing a cracked tile mosaic together, he confesses he turned down a Milan transfer to stay",
+         "terracotta warmth and distant tram bells"),
+        ("Claire O'Connor", "Rohan Patel", "a snowed-in mountain train dining car between Zurich and Milan",
+         "two strangers who traded witty notes on train napkins realize they are headed to the same wedding",
+         "clinking silverware and frost creeping up glass"),
+        ("Maya Herrera", "Henrik Solberg", "a quiet coastal bookshop closing up before a hurricane",
+         "taping the front windows together brings out the admission neither of them made before she moved away",
+         "masking tape tearing and distant surf"),
+        ("Yuki Takahashi", "Gabriel Novak", "the lantern-lit kitchen of a closed ramen shop in Kyoto",
+         "teaching him to fold gyoza turns into an unspoken truce after a month of stubborn silence",
+         "sesame oil and steam fogging his glasses"),
+        ("Elena-free Lucia", "Devon Reid", "a rooftop community garden in Brooklyn at dusk",
+         "harvesting late tomatoes side by side, she notices he kept the cracked mug she left on his fire escape",
+         "warm tomato vines and twilight sirens"),
+        ("Freya Holm", "Tariq Mansour", "a quiet museum restoration alcove after public hours",
+         "leaning close over a gilded frame, they stop pretending their weekly lunches are strictly professional",
+         "turpentine faint against cedar polish"),
+        ("Ines Costa", "Owen Brooks", "a sun-warmed stone wall above a vineyard in Mendoza",
+         "before his flight home, she hands him the spare key she has been carrying in her coat pocket all week",
+         "dry sage and cicadas humming"),
+        ("Priya Nair", "Julian Mercer", "a candlelit power-outage stairwell in a Montreal walk-up",
+         "two neighbors who only ever traded sarcastic hallway notes share hot tea on the third-floor landing",
+         "cardamom steam and dripping candle wax"),
+        ("Hannah Zielinski", "Rafael Silva", "an empty dance-studio floor after a community tango class",
+         "he asks her to stay for one more track without the instructor counting steps",
+         "scuffed maple boards and low vinyl bass"),
+        ("Simone Diallo", "Piotr Nowak", "a breezy botanical conservatory bench in Kew",
+         "she finally asks why he always sketches the same camellia tree every Thursday when she eats lunch",
+         "humid fern scent and graphite scratching"),
+        ("Anika Bergstrom", "Diego Mendoza", "a tiny coastal bakery-free espresso bar in Valparaiso",
+         "reunited after five years of postcards, they realize neither of them ever threw away a single stamp",
+         "dark roast steam and ocean breeze"),
+        ("Bettina Vogel", "Kwame Osei", "the back row of a rainy outdoor summer concert",
+         "sharing a soaked umbrella forces them shoulder-to-shoulder until she reaches for his cold fingers",
+         "wet canvas and distant cello notes"),
+        ("Miriam Haddad", "Declan Byrne", "a quiet ferry-terminal waiting room at dawn",
+         "he shows up with two warm croissants and a ticket he bought on impulse just to ride the crossing with her",
+         "sea fog and crackling paper bags"),
+        ("Celine Laurent", "Kenji Sato", "a sunlit botanical illustration desk in Lyon",
+         "comparing their field journals, she finds her own profile drawn in the margin of his autumn pages",
+         "watercolor wash and open window breeze"),
+        ("Sofia Rossi", "Garrett Shaw", "a small stone bridge in Verona during an evening drizzle",
+         "after a bitter misunderstanding over a missed train, he arrives breathless with her forgotten scarf",
+         "wet cobblestones and church bells"),
+        ("Amina Okafor", "Tomasz Kowalski", "a quiet laundromat at midnight in Chicago",
+         "folding warm sheets together, two grad students finally admit they have been matching their wash nights for months",
+         "lavender detergent and rhythmic drum thumps"),
+        ("Leila Karimi", "Nolan Greer", "a breezy wooden pier in Monterey at sunset",
+         "walking back from a failed blind date she rescued him from, she realizes she does not want to let go of his arm",
+         "kelp brine and pelicans gliding low"),
+    ),
+    "thriller": (
+        ("Sasha Volkov", "Nadia Haddad", "a crowded underground metro platform in Warsaw at rush hour",
+         "an operative spots the dead-drop courier signaling a trap thirty seconds before the express train arrives",
+         "hot brake dust and screeching steel rails"),
+        ("Devon Mercer", "Yuki Tanaka", "the server cage of a Zurich private bank at 3 a.m.",
+         "the badge-clone timer shows four minutes left while footsteps echo down the outer corridor",
+         "chilled air vents and blinking amber LEDs"),
+        ("Rami Al-Khatib", "Claire Beaumont", "a fog-choked container terminal in Rotterdam",
+         "a customs whistleblower realizes the manifest she photographed has already been flagged to her own supervisor",
+         "diesel rumble and clanging crane cables"),
+        ("Katerina Novak", "Hector Silva", "a rain-streaked safehouse kitchen in Prague",
+         "finding a fresh cigarette burn on the windowsill proves the watcher outside already walked through the flat",
+         "cold coffee and a ticking gas radiator"),
+        ("Gideon Brooks", "Priya Deshmukh", "the rear cabin of a chartered seaplane over Puget Sound",
+         "the courier opens the diplomatic pouch mid-flight and discovers the cipher ledger has been replaced with lead weights",
+         "propeller drone and aviation fuel"),
+        ("Tessa Lindholm", "Omar Farooq", "a sunlit border-checkpoint parking lot near Tijuana",
+         "the license-plate scanner pings red on their rental sedan two cars ahead of the barrier arm",
+         "baked asphalt and crackling radio static"),
+        ("Mateo Rojas", "Anika Vogel", "a deserted municipal water-treatment catwalk in Vienna",
+         "an intelligence analyst meets a defector who reveals the mole is listening on the analyst's own encrypted phone",
+         "rushing sluice water and chlorine mist"),
+        ("Darius Mensah", "Imogen Reid", "a crowded ferry car-deck five minutes before disembarking in Calais",
+         "two fugitives realize border police are sealing the exit ramp and checking trunks one by one",
+         "exhaust fumes and vibrating steel plates"),
+        ("Mei-Ling Chen", "Callum Gallagher", "a high-rise hotel stairwell in Singapore during a fire drill",
+         "the whistleblower must hand off a micro-SD card before the tail two flights up rounds the landing",
+         "blaring strobe alarm and echoing sneakers"),
+        ("Viktor Kowalski", "Sonia Alvarez", "an empty nocturnal parking garage in Frankfurt",
+         "her car's dashboard GPS displays a destination she never entered just as the exit gate lowers",
+         "dripping pipes and buzzing sodium lamps"),
+        ("Farah Mansour", "Declan O'Connor", "the back booth of a noisy Belgrade train-station cafe",
+         "a journalist recognizes the man pretending to read a newspaper as the witness reported dead in Sofia",
+         "thick coffee grounds and clattering spoons"),
+        ("Kenji Watanabe", "Hannah Osei", "a private airstrip hangar outside Tucson at dusk",
+         "the pilot refuses to fuel the twin-engine plane after spotting an unmarked SUV idling by the perimeter fence",
+         "desert heat and ticking cooling engines"),
+        ("Lucia Moretti", "Piotr Zielinski", "a cramped courier van stalled in Marseille tunnel traffic",
+         "the tracking beacon inside the locked medical cooler suddenly switches from passive to active ping",
+         "honking horns and stale tunnel exhaust"),
+        ("Nolan Shaw", "Amina Diallo", "an empty courthouse stairwell after a grand-jury recess",
+         "a federal marshal discovers the key witness's protective-detail replacement does not match her roster photo",
+         "polished stone and muffled elevator chimes"),
+        ("Rory Byrne", "Yael Levi", "a rain-lashed fishing-free cargo pier in Antwerp",
+         "the smuggler realizes the buyer brought three extra men tucked inside the refrigerated truck",
+         "wet iron and slapping harbor swells"),
+        ("Celine Moreau", "Tariq Haddad", "a sleek airport lounge in Doha during a midnight layover",
+         "her boarding pass reprints with an SSSS flag ten seconds after she downloads the leaked satellite dossier",
+         "chilled marble and soft chime announcements"),
+        ("Sandeep Nair", "Greta Holm", "a dimly lit pharmacy storage corridor in Budapest",
+         "an undercover auditor finds two crates of counterfeit oncology vials stamped with her agency's clearance seal",
+         "cardboard dust and humming cold-storage compressors"),
+        ("Rafael Costa", "Bettina Lind", "a narrow cobblestone alley in Naples during a blackout",
+         "the extortionist's burner phone rings from inside the coat pocket of the ally walking beside him",
+         "wet stone and distant scooter engines"),
+        ("Miriam Novak", "Owen Fitzgerald", "a glass-walled trading floor in Canary Wharf at 5 a.m.",
+         "a compliance officer locks herself in the audit room while security badges are remotely revoked floor by floor",
+         "chilled air and whirring server racks"),
+        ("Joon-Ho Kim", "Samira Patel", "a snowbound highway rest stop in Hokkaido",
+         "two witnesses hiding from a syndicate spot a snowplow blocking the only exit ramp with its headlights off",
+         "blowing powder and humming vending lights"),
+    ),
+    "literary": (
+        ("Maren Lindqvist", "Arthur Gallagher", "an overgrown apple orchard behind a sold farmhouse in Vermont",
+         "returning one last autumn to gather windfalls, an aging sister and brother circle the unspoken reason neither stayed",
+         "fermenting cider apples and cold dry grass"),
+        ("Haruto Sato", "Keiko Mori", "a sunlit tatami room overlooking a dry canal in Kanazawa",
+         "folding his late grandfather's linen summer coats reveals a bus ticket to a town the family never mentioned",
+         "camphor wood and cicada hum"),
+        ("Ines Morales", "Tomasz Nowak", "a salt-bleached boardwalk in winter off the Baltic coast",
+         "two retired translators walk beside the frozen surf, arguing gently over whether a poem loses its soul in another tongue",
+         "dry reeds rattling and pale winter glare"),
+        ("Nadia Osei", "David Mensah", "a quiet Sunday kitchen in Accra during the first rains",
+         "shelling groundnuts with her aunt, a young woman realizes her mother's silence was grief, not disapproval",
+         "rain drumming on iron roofs and roasted peanuts"),
+        ("Celine Beaumont", "Henri Delacroix", "a half-empty municipal swimming pool in Lyon at 7 a.m.",
+         "an elderly widower watches a teenager practice flip-turns and remembers the summer he almost left France",
+         "chlorine warmth and echoing tile splash"),
+        ("Rohan Deshmukh", "Meera Nair", "a dusty veranda in Pune as evening dust settles",
+         "sorting seventy years of family letters into two piles—keep and burn—exposes how differently they remember their father",
+         "dry jasmine and ceiling fan clicks"),
+        ("Claire Reid", "Ewan Fraser", "a stone seawall in Orkney under shifting Atlantic clouds",
+         "a painter who lost the use of her right hand teaches her nephew how to read tide lines without speaking of her canvases",
+         "wet lichen and gull cries"),
+        ("Diego Salazar", "Paloma Herrera", "a quiet courtyard well in Oaxaca at noon",
+         "two old friends sit in the shade after a neighbor's burial, noticing how the street sounds smaller without his radio",
+         "warm adobe and swept dust"),
+        ("Bettina Weber", "Lukas Hofstetter", "a narrow wooden footbridge over a swollen alpine stream",
+         "a retired cellist stops midway across, realizing he no longer hears the phrasing of his favorite suite in his head",
+         "cold meltwater spray and pine needles"),
+        ("Yuki Watanabe", "Sora Takahashi", "a quiet neighborhood dry-cleaner's shop at dusk in Kobe",
+         "an unclaimed wedding kimono hanging for ten years prompts the proprietor to tell her apprentice who left it behind",
+         "steam press hiss and warm starch"),
+        ("Amina Haddad", "Yusuf Karimi", "a rooftop pigeon coop in Amman just before sundown",
+         "an old man releases his birds one final time before his son moves him into a ground-floor apartment",
+         "beating wings and cool evening breeze"),
+        ("Hannah Byrne", "Declan Walsh", "a rain-streaked regional train crossing the Irish midlands",
+         "watching wet hedgerows blur past, a woman rehearses the exact tone she will use when she meets her birth mother",
+         "damp wool and rhythmic rail joints"),
+        ("Gideon Novak", "Miriam Levi", "a sunlit municipal rose garden in Prague",
+         "two former classmates meet by accident on a bench and discover each remembers a different ending to their youth",
+         "crushed gravel and warm rose petals"),
+        ("Sofia Conti", "Lorenzo Rossi", "a dim stone cellar in Umbria during olive harvest",
+         "tasting the bitter first pressing with his daughter, an aging grower recognizes she has outgrown the valley",
+         "green peppery oil and cold stone"),
+        ("Darius Okafor", "Simone Baptiste", "a quiet porch in New Orleans after a summer squall",
+         "sweeping standing water off the painted boards, a jazz trumpeter listens to a neighbor's child practice scales",
+         "wet magnolia leaves and steam rising off asphalt"),
+        ("Freya Solberg", "Oskar Berg", "a timber boathouse loft in Bergen during white nights",
+         "scraping old varnish off a skiff hull, a father and son find their old height marks penciled on the beam",
+         "linseed oil and pale midnight light"),
+        ("Priya Kapoor", "Nikhil Verma", "a quiet railway platform in Shimla at dawn",
+         "waiting for the mountain toy train, a retiring schoolteacher hands her annotated grammar notebook to a former pupil",
+         "coal smoke and crisp cedar air"),
+        ("Rafael Almeida", "Beatriz Costa", "a narrow balcony in Porto overlooking terracotta roofs",
+         "hanging laundry in the Atlantic wind, two sisters talk around the house sale neither of them can bear to sign",
+         "salt breeze and flapping damp cotton"),
+        ("Tessa Fletcher", "Owen Mercer", "a dim second-hand framing shop in Bristol",
+         "an old photograph brought in for reframing shows the shopkeeper's own street before the war erased half of it",
+         "sawdust and dry glue"),
+        ("Mei-Hua Zhou", "Wei-Chen Lin", "a quiet public park pavilion in Taipei after rain",
+         "watching elders practice calligraphy with water brushes on stone, a weary architect sees her own ambitions evaporate on the pavement",
+         "wet granite and camphor leaves"),
+    ),
+    "horror": (
+        ("Nora Gallagher", "Callum Reid", "a flooded peat-bog drainage cottage in rural Scotland",
+         "every morning the muddy footprints on the kitchen flagstones stop at the pantry door, facing inward, even after they bolt the windows",
+         "wet peat rot and dripping rafters"),
+        ("Hector Alvarez", "Lucia Mendoza", "the basement cold-storage corridor of a decommissioned county hospital",
+         "the wall thermometer drops twelve degrees whenever the intercom crackles with a patient's name from 1963",
+         "stagnant bleach and humming rusted vents"),
+        ("Maren Holm", "Soren Lindqvist", "an isolated timber forestry cabin in northern Sweden during polar night",
+         "something knocks in the exact rhythm of their dog's collar bell, though the dog is trembling under the stove",
+         "cracking frost and pine resin"),
+        ("Priya Patel", "Devon Brooks", "a narrow nineteenth-century rowhouse attic in Philadelphia",
+         "peeling back yellowed wallpaper exposes a chalked floor plan of the house that includes a room nobody can reach",
+         "dry plaster dust and mice scratching"),
+        ("Kenji Mori", "Yuki Sato", "a fogbound mountain tunnel closed since a 1988 landslide",
+         "their flashlights reveal fresh handprints pressed into the wet concrete ceiling fifteen feet above the roadbed",
+         "cold mineral drip and echoing footsteps"),
+        ("Amina Mensah", "Darius Okafor", "a shuttered roadside motel in West Texas during a dust storm",
+         "the ice machine hums all night, spitting out teeth-marked river stones instead of ice cubes",
+         "alkali grit scraping the door seam"),
+        ("Tomasz Zielinski", "Bettina Novak", "an old salt-mine tourist gallery after the last lift ascends",
+         "their headlamps catch a statue carved from rock salt that has turned its head toward the exit shaft since noon",
+         "briny cold air and distant timber groans"),
+        ("Celine Moreau", "Rory Byrne", "a damp cellar beneath a rented stone farmhouse in Brittany",
+         "clearing stacked cider casks uncovers a bricked-up well from which a dry voice repeats their own last sentence",
+         "sour apple mold and cold mortar"),
+        ("Sandeep Nair", "Tessa O'Connor", "a silent overnight sleeper car stalled on a misted trestle bridge",
+         "each time the cabin lights flicker back on, the reflection in the dark window stands one seat closer",
+         "cold steel and condensation on glass"),
+        ("Farah Haddad", "Gideon Shaw", "a deserted coastal radar bunker in Norfolk at low tide",
+         "the unplugged tape reel on the concrete desk begins turning backward, playing their own conversation from ten minutes ago",
+         "rusted salt air and magnetic hiss"),
+        ("Sofia Rossi", "Mateo Silva", "an ancestral stone olive mill in rural Calabria",
+         "black oil seeps upward between the flagstones whenever anyone speaks the previous owner's surname",
+         "rancid press cake and cold damp"),
+        ("Ewan MacLeod", "Hannah Lind", "a snowed-in rural veterinary barn in Montana",
+         "the sheep stand motionless facing the north wall in dead silence while something drags fingernails slowly across the corrugated roof",
+         "wet wool and freezing iron"),
+        ("Mei-Ling Zhou", "Arthur Pendelton", "an empty university anatomy specimen annex during a power outage",
+         "the brass specimen tags on the sealed jars have all been rewritten in wet ink with tonight's date",
+         "formalin sharp in stale dark"),
+        ("Rafael Costa", "Ines Delgado", "an abandoned eucalyptus-grove chapel outside Coimbra",
+         "the confession lattice whispers back details of a childhood accident only the protagonist survived",
+         "crushed eucalyptus bark and cold stone"),
+        ("Claire Beaumont", "Viktor Petrov", "a cramped elevator stalled between the twelfth and thirteenth floors of a renovated mill",
+         "the brass floor indicator keeps climbing past the roof while wet hair threads slowly through the ceiling vent",
+         "burnt motor grease and stale air"),
+        ("Tariq Mansour", "Freya Bergstrom", "a dark municipal reservoir pump-house during a thunderstorm",
+         "the water-level gauge drops to zero even as black water swells steadily up through the floor grates",
+         "ozone and roaring concrete pipes"),
+        ("Anika Lindqvist", "Owen Callahan", "a quiet taxidermy workshop inherited from a great-uncle in Maine",
+         "every glass eye in the display cabinet tracks the lantern beam as she searches for the ledger",
+         "sawdust, borax, and cold drafts"),
+        ("Samira Karimi", "Nolan Greer", "a mist-choked cedar orchard in Oregon at twilight",
+         "the scarecrows wired to the irrigation posts have moved twenty yards closer to the porch since dusk",
+         "wet bark and buzzing power lines"),
+        ("Piotr Kowalski", "Miriam Alverez", "the sub-basement boiler room of a 1920s Chicago apartment block",
+         "tapping a wrench on the cold iron pipe brings back three deliberate knocks from inside the sealed coal chute",
+         "soot and hissing steam valves"),
+        ("Leila Diallo", "Garrett Shaw", "a remote desert observatory dome during a lunar eclipse",
+         "the roof shutter grinds open on its own while the telescope tracks something walking across the dry lakebed",
+         "cold hydraulic oil and desert wind"),
+    ),
+}
+
+# Clean up any accidental hyphenated placeholder names from above at module load.
+_NAME_CLEANUP = {
+    "Cornelius Vance-free": "Cornelius Halvorsen",
+    "gregory Vance-free": "Gregory Halvorsen",
+    "Elena-free Lucia": "Lucia Ferretti",
+    "owen Mercer": "Owen Mercer",
+    "claire Beaumont": "Claire Beaumont",
+    "garrett Shaw": "Garrett Shaw",
+    "samuel Whitaker": "Samuel Whitaker",
+    "greta Lindqvist": "Greta Lindqvist",
+    "daphne Cho": "Daphne Cho",
+    "jonah Mercer": "Jonah Mercer",
+    "lucas Weber": "Lucas Weber",
+}
+
+
+def _clean_name(name: str) -> str:
+    return _NAME_CLEANUP.get(name, name)
+
+
+@dataclass(frozen=True)
+class BriefSpec:
+    brief_id: str
+    genre: str
+    pov: str
+    tense: str
+    pacing: str
+    tone: str
+    dialogue_weight: str
+    prose_density: str
+    protagonist: str
+    counterpart: str
+    setting: str
+    conflict: str
+    prompt: str
+
+
+@dataclass
+class CandidatePair:
+    pair_key: str
+    source_bucket: str  # "source_a_storyscope" | "source_b_live"
+    subsource: str
+    group_id: str
+    prompt: str
+    text_a: str
+    text_b: str
+    model_a: str
+    model_b: str
+    genre: str
+    pov: str
+    tense: str
+    pacing: str
+    tone: str
+    dialogue_weight: str
+    prose_density: str
+    same_model: bool
+    words_a: int
+    words_b: int
+
+
+_MONTAGE_RE = re.compile(
+    r"\b(?:weeks later|months later|years later|months passed|years passed|every summer|"
+    r"every winter|by autumn|over the next|that spring|season after season|the following year)\b",
+    re.IGNORECASE,
+)
+_REALTIME_RE = re.compile(
+    r"\b(?:blinked|inhaled|exhaled|paused|glanced|froze|stepped back|reached for|tapped|"
+    r"leaned in|hesitated|cleared (?:his|her|their) throat)\b",
+    re.IGNORECASE,
+)
+_QUIET_RE = re.compile(
+    r"\b(?:kettle|porch|tea|coffee|morning light|garden|quietly|ordinary|afternoon|sunlight|"
+    r"swept|laundry|soup|bread|rain on)\b",
+    re.IGNORECASE,
+)
+_DREAD_RE = re.compile(
+    r"\b(?:dread|blood|corpse|shadow|scream|gun|blade|trap|stalked|fear|panic|terror|trembl|"
+    r"dead|murder|threat|ambush|locked)\b",
+    re.IGNORECASE,
+)
+_COMIC_RE = re.compile(
+    r"\b(?:absurd|ridiculous|awkward|deadpan|giggle|chuckle|snort|blunder|nonsense|bizarre|"
+    r"ironic|sarcastic|hilarious|prank)\b",
+    re.IGNORECASE,
+)
+_SATIRE_RE = re.compile(
+    r"\b(?:committee|bureaucracy|policy|prestigious|manifesto|donor|executive|boardroom|"
+    r"pretentious|ceremony|consultant|critique|honorary)\b",
+    re.IGNORECASE,
+)
+_WARM_RE = re.compile(
+    r"\b(?:warmth|laughed|smiled|gentle|fond|comfort|home|kitchen|embrace|kiss|tender|"
+    r"hearth|neighbor|shared)\b",
+    re.IGNORECASE,
+)
+_SENT_SPLIT_HEUR_RE = re.compile(r"[.!?]+(?:\s+|$)")
+
+
+def infer_cws_axes(text_a: str, text_b: str, *, genre: str) -> tuple[str, str, str, str]:
+    """Cheap deterministic heuristic tags for (pacing, tone, dialogue_weight, prose_density)."""
+    dr_a, _ = dialogue_stats(text_a)
+    dr_b, _ = dialogue_stats(text_b)
+    avg_dr = 0.5 * (dr_a + dr_b)
+    if avg_dr < 0.15:
+        dialogue_weight = "narration_heavy"
+    elif avg_dr <= 0.45:
+        dialogue_weight = "balanced"
+    else:
+        dialogue_weight = "dialogue_heavy"
+
+    combined = f"{text_a}\n{text_b}"
+    words = combined.split()
+    n_words = max(1, len(words))
+    sents = [s for s in _SENT_SPLIT_HEUR_RE.split(combined) if s.strip()]
+    avg_sent_len = n_words / max(1, len(sents))
+    comma_rate = (combined.count(",") + combined.count(";") + combined.count("\u2014")) * 100.0 / n_words
+    avg_word_len = sum(len(w) for w in words) / n_words
+    prose_density = (
+        "textured_sensory"
+        if (avg_sent_len >= 16.5 or (comma_rate >= 7.5 and avg_word_len >= 4.5))
+        else "spare_lean"
+    )
+
+    if len(_MONTAGE_RE.findall(combined)) >= 2:
+        pacing = "summary_montage"
+    elif avg_sent_len <= 12.5 and genre in ("thriller", "mystery", "horror"):
+        pacing = "brisk_propulsive"
+    elif len(_REALTIME_RE.findall(combined)) >= 4:
+        pacing = "realtime_micro_beat"
+    elif len(_QUIET_RE.findall(combined)) >= 4 and genre in ("literary", "romance", "drama", "comedy"):
+        pacing = "slice_of_life_quiet"
+    else:
+        pacing = "slow_burn_atmospheric"
+
+    dread_n = len(_DREAD_RE.findall(combined))
+    comic_n = len(_COMIC_RE.findall(combined))
+    satire_n = len(_SATIRE_RE.findall(combined))
+    warm_n = len(_WARM_RE.findall(combined))
+    if genre == "comedy" or comic_n >= 3:
+        tone = "wry_satirical" if satire_n >= 2 else "deadpan_comedic"
+    elif satire_n >= 3:
+        tone = "wry_satirical"
+    elif genre in ("horror", "thriller") or dread_n >= 5:
+        tone = "tense_dread"
+    elif genre == "romance" or warm_n >= 4:
+        tone = "warm_domestic"
+    else:
+        tone = "melancholic_restrained"
+
+    return pacing, tone, dialogue_weight, prose_density
+
+
+def build_prompt_locked_briefs() -> list[BriefSpec]:
+    """Build 160 deterministic prompt-locked starved-genre briefs (20 per genre x 8 genres).
+
+    Stratified evenly across POV, tense, and the 4 CWS craft styling axes (`pacing`, `tone`,
+    `dialogue_weight`, `prose_density`), with zero explicit word limits, zero craft jargon,
+    zero Elias-11 tokens, and zero stock character names.
+    """
+    briefs: list[BriefSpec] = []
+    for g_idx, genre in enumerate(STARVED_GENRES):
+        scenarios = _SCENARIO_BANK[genre]
+        assert len(scenarios) == 20, f"Expected 20 scenarios for {genre}, got {len(scenarios)}"
+        for s_idx, (raw_p, raw_c, setting, conflict, anchor) in enumerate(scenarios):
+            protag = _clean_name(raw_p)
+            counterpart = _clean_name(raw_c)
+            flat_idx = g_idx * 20 + s_idx
+            pov = POV_CHOICES[flat_idx % len(POV_CHOICES)]
+            tense = TENSE_CHOICES[s_idx % len(TENSE_CHOICES)]
+            pacing = PACING_CHOICES[s_idx % len(PACING_CHOICES)]
+            tone = TONE_CHOICES[(s_idx // 4 + g_idx) % len(TONE_CHOICES)]
+            dialogue_weight = DIALOGUE_WEIGHT_CHOICES[flat_idx % len(DIALOGUE_WEIGHT_CHOICES)]
+            prose_density = PROSE_DENSITY_CHOICES[(s_idx + g_idx) % len(PROSE_DENSITY_CHOICES)]
+
+            if pov == "first_person":
+                pov_instr = f"first-person perspective from {protag}'s point of view"
+            elif pov == "third_limited":
+                pov_instr = f"close third-person limited perspective anchored on {protag}"
+            else:
+                pov_instr = f"third-person omniscient perspective moving between {protag} and {counterpart}"
+
+            tense_instr = "past tense" if tense == "past" else "present tense"
+            prompt = (
+                f"Write a {genre} fiction scene in {pov_instr}, in {tense_instr}, "
+                f"featuring {protag} and {counterpart} in {setting}. "
+                f"The central situation: {conflict}. "
+                f"Ground the room in concrete sensory detail such as {anchor}. "
+                f"{_PACING_INSTRUCTIONS[pacing]} "
+                f"{_TONE_INSTRUCTIONS[tone]} "
+                f"{_DIALOGUE_WEIGHT_INSTRUCTIONS[dialogue_weight]} "
+                f"{_PROSE_DENSITY_INSTRUCTIONS[prose_density]} "
+                f"Begin directly in the scene with no title, preamble, or commentary."
+            )
+
+            # Enforce prompt-hygiene invariants immediately.
+            assert not ELIAS11_RE.search(prompt), f"Elias-11 token in brief {genre}_{s_idx}: {prompt}"
+            assert not STOCK_NAMES_RE.search(prompt), f"Stock name in brief {genre}_{s_idx}: {prompt}"
+            assert not WORD_LIMIT_RE.search(prompt), f"Word limit in brief {genre}_{s_idx}: {prompt}"
+
+            briefs.append(
+                BriefSpec(
+                    brief_id=f"p1b_{genre}_{s_idx:02d}",
+                    genre=genre,
+                    pov=pov,
+                    tense=tense,
+                    pacing=pacing,
+                    tone=tone,
+                    dialogue_weight=dialogue_weight,
+                    prose_density=prose_density,
+                    protagonist=protag,
+                    counterpart=counterpart,
+                    setting=setting,
+                    conflict=conflict,
+                    prompt=prompt,
+                )
+            )
+    return briefs
+
+
+# ---------------------------------------------------------------------------
+# Source A: Cached 5-family StoryScope train starved-genre candidates
+# ---------------------------------------------------------------------------
+
+
+def load_storyscope_candidates(
+    parquet_path: Path,
+    *,
+    max_candidates: int = 620,
+    min_words: int = 120,
+    max_words: int = 1400,
+    max_len_ratio: float = 1.6,
+    max_pairs_per_prompt: int = 3,
+    heldout_ngrams: set[tuple[str, ...]] = frozenset(),
+    seed: int = 42,
+) -> tuple[list[CandidatePair], dict[str, Any]]:
+    """Sample balanced starved-genre cross-family pairs from cached `stories_train.parquet`."""
+    tbl = pq.read_table(parquet_path)
+    n_rows = tbl.num_rows
+    prompts_col = tbl["prompt"].to_pylist()
+    pid_col = tbl["prompt_id"].to_pylist()
+    model_cols = {short: tbl[col].to_pylist() for col, short in STORYSCOPE_MODEL_COLS}
+
+    rng = random.Random(seed)
+    starved_set = set(STARVED_GENRES)
+    drop_counts: Counter[str] = Counter()
+
+    # Collect valid candidate pairs grouped by genre so we can prioritize rarer starved genres.
+    by_genre: dict[str, list[CandidatePair]] = defaultdict(list)
+
+    row_order = list(range(n_rows))
+    rng.shuffle(row_order)
+
+    for idx in row_order:
+        prompt = (prompts_col[idx] or "").strip()
+        if not prompt:
+            drop_counts["empty_prompt"] += 1
+            continue
+        if hits_safety_filter(prompt):
+            drop_counts["safety_filter"] += 1
+            continue
+        if heldout_ngrams and overlaps_heldout_ngrams((prompt,), heldout_ngrams):
+            drop_counts["heldout_overlap"] += 1
+            continue
+
+        # Fast pre-check on raw word counts before heavy canonicalization.
+        valid_stories: list[tuple[str, str, int]] = []
+        for _, m_label in STORYSCOPE_MODEL_COLS:
+            raw_s = model_cols[m_label][idx] or ""
+            raw_wc = len(raw_s.split())
+            if raw_wc < int(min_words * 0.85) or raw_wc > int(max_words * 1.15):
+                continue
+            if hits_safety_filter(raw_s):
+                continue
+            clean_s = canonicalize_text(raw_s)
+            if not clean_s:
+                continue
+            wc = word_count(clean_s)
+            if not (min_words <= wc <= max_words):
+                continue
+            if has_source_residue(clean_s):
+                continue
+            if heldout_ngrams and overlaps_heldout_ngrams((clean_s,), heldout_ngrams):
+                continue
+            valid_stories.append((m_label, clean_s, wc))
+
+        if len(valid_stories) < 2:
+            drop_counts["fewer_than_2_valid_stories"] += 1
+            continue
+
+        # Classify genre using prompt + first two valid stories.
+        sample_blob = f"{prompt}\n{valid_stories[0][1][:1200]}\n{valid_stories[1][1][:1200]}"
+        genre = classify_genre(sample_blob)
+        if genre not in starved_set:
+            drop_counts[f"excluded_genre:{genre}"] += 1
+            continue
+
+        # Enumerate valid cross-family pairs within length ratio <= 1.6.
+        row_pairs: list[tuple[tuple[str, str, int], tuple[str, str, int]]] = []
+        for i in range(len(valid_stories)):
+            for j in range(i + 1, len(valid_stories)):
+                s1, s2 = valid_stories[i], valid_stories[j]
+                if s1[1] == s2[1]:
+                    continue
+                if max(s1[2], s2[2]) / min(s1[2], s2[2]) <= max_len_ratio:
+                    row_pairs.append((s1, s2))
+
+        if not row_pairs:
+            drop_counts["length_ratio"] += 1
+            continue
+
+        rng.shuffle(row_pairs)
+        gid = f"storyscope:{pid_col[idx]}"
+        clean_prompt = canonicalize_text(prompt)
+        for s1, s2 in row_pairs[:max_pairs_per_prompt]:
+            m1, t1, w1 = s1
+            m2, t2, w2 = s2
+            # Deterministic A/B orientation will be balanced across models below.
+            pov = classify_pov(f"{t1}\n{t2}")
+            pacing, tone, dialogue_weight, prose_density = infer_cws_axes(t1, t2, genre=genre)
+            pkey = f"ss_{pid_col[idx]}_{m1.split(':')[1]}_{m2.split(':')[1]}"
+            by_genre[genre].append(
+                CandidatePair(
+                    pair_key=pkey,
+                    source_bucket="source_a_storyscope",
+                    subsource="pillar1_storyscope",
+                    group_id=gid,
+                    prompt=clean_prompt,
+                    text_a=t1,
+                    text_b=t2,
+                    model_a=m1,
+                    model_b=m2,
+                    genre=genre,
+                    pov=pov,
+                    tense="unknown",
+                    pacing=pacing,
+                    tone=tone,
+                    dialogue_weight=dialogue_weight,
+                    prose_density=prose_density,
+                    same_model=False,
+                    words_a=w1,
+                    words_b=w2,
+                )
+            )
+
+    # Sample up to max_candidates: take rarer starved genres first, then fill with literary,
+    # while balancing model pair combinations and A/B slot symmetry across all 5 models.
+    non_literary_genres = [g for g in STARVED_GENRES if g != "literary"]
+    selected: list[CandidatePair] = []
+    model_slot_a: Counter[str] = Counter()
+    model_slot_b: Counter[str] = Counter()
+    model_total: Counter[str] = Counter()
+
+    def _orient_and_add(cand: CandidatePair) -> None:
+        # Place the model with fewer A-slot appearances into slot A for exact A/B symmetry.
+        if model_slot_a[cand.model_a] > model_slot_a[cand.model_b]:
+            cand = CandidatePair(
+                pair_key=cand.pair_key,
+                source_bucket=cand.source_bucket,
+                subsource=cand.subsource,
+                group_id=cand.group_id,
+                prompt=cand.prompt,
+                text_a=cand.text_b,
+                text_b=cand.text_a,
+                model_a=cand.model_b,
+                model_b=cand.model_a,
+                genre=cand.genre,
+                pov=cand.pov,
+                tense=cand.tense,
+                pacing=cand.pacing,
+                tone=cand.tone,
+                dialogue_weight=cand.dialogue_weight,
+                prose_density=cand.prose_density,
+                same_model=False,
+                words_a=cand.words_b,
+                words_b=cand.words_a,
+            )
+        model_slot_a[cand.model_a] += 1
+        model_slot_b[cand.model_b] += 1
+        model_total[cand.model_a] += 1
+        model_total[cand.model_b] += 1
+        selected.append(cand)
+
+    # Round-robin across non-literary starved genres first (cap each at 140 so no single genre dominates).
+    for g in non_literary_genres:
+        rng.shuffle(by_genre[g])
+    per_genre_cap = 140
+    added_per_genre: Counter[str] = Counter()
+    active = True
+    while active and len(selected) < max_candidates:
+        active = False
+        for g in non_literary_genres:
+            if len(selected) >= max_candidates:
+                break
+            if added_per_genre[g] >= per_genre_cap or not by_genre[g]:
+                continue
+            # Pick candidate with lowest combined model_total to keep 5 families balanced.
+            pool = by_genre[g]
+            best_i = min(
+                range(min(12, len(pool))),
+                key=lambda k: model_total[pool[k].model_a] + model_total[pool[k].model_b],
+            )
+            _orient_and_add(pool.pop(best_i))
+            added_per_genre[g] += 1
+            active = True
+
+    # Fill remainder with literary, balancing across the 5 StoryScope families.
+    lit_pool = by_genre["literary"]
+    rng.shuffle(lit_pool)
+    while lit_pool and len(selected) < max_candidates:
+        window = min(20, len(lit_pool))
+        best_i = min(
+            range(window),
+            key=lambda k: model_total[lit_pool[k].model_a] + model_total[lit_pool[k].model_b],
+        )
+        _orient_and_add(lit_pool.pop(best_i))
+
+    stats = {
+        "parquet_rows": n_rows,
+        "selected_candidates": len(selected),
+        "by_genre": dict(Counter(c.genre for c in selected)),
+        "model_slot_a": dict(model_slot_a),
+        "model_slot_b": dict(model_slot_b),
+        "drops": dict(drop_counts),
+    }
+    return selected, stats
+
+
+# ---------------------------------------------------------------------------
+# Resumable JSONL cache helpers
+# ---------------------------------------------------------------------------
+
+
+def load_jsonl_cache(path: Path, key_field: str) -> dict[str, dict[str, Any]]:
+    """Load an append-only JSONL cache keyed by `key_field` (later rows win)."""
+    cache: dict[str, dict[str, Any]] = {}
+    if not path.exists():
+        return cache
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            k = row.get(key_field)
+            if isinstance(k, str) and k:
+                cache[k] = row
+    return cache
+
+
+def append_jsonl_record(path: Path, record: dict[str, Any]) -> None:
+    """Append one JSONL record and flush immediately for crash-safe resumability."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+# ---------------------------------------------------------------------------
+# Local-only ($0) endpoint guard, official Qwen3 request builder & async client
+# ---------------------------------------------------------------------------
+
+
+def assert_safe_local_endpoint(url: str) -> str:
+    """Fail-closed guard rejecting paid remote endpoints (e.g. api.fireworks.ai)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in FORBIDDEN_REMOTE_HOSTS or "api.fireworks.ai" in url.lower():
+        raise ValueError(
+            f"Refusing paid remote endpoint {url!r}: Pillar 1 generation/judging is strictly $0 local-only."
+        )
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError(f"Invalid endpoint URL: {url!r}")
+    return url
+
+
+def build_chat_request(
+    model_id: str,
+    messages: list[dict[str, str]],
+    *,
+    mode: str,  # "generate" | "judge"
+    base_url: str = MINIBOX_BASE_URL,
+) -> tuple[str, dict[str, Any]]:
+    """Build (endpoint_url, payload) adhering strictly to official Qwen3 non-thinking guidance."""
+    endpoint = assert_safe_local_endpoint(f"{base_url.rstrip('/')}/chat/completions")
+    if model_id in (QWEN_MODEL_ID, QWEN32_MODEL_ID):
+        # Official Qwen3 non-thinking rec (model-sampling-guidance.md):
+        # T=0.7, top_p=0.8, top_k=20, enable_thinking=False (greedy is forbidden/not recommended).
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "max_tokens": 2048 if mode == "generate" else 16,
+        }
+        return endpoint, payload
+
+    raise ValueError(f"Unsupported local $0 model_id: {model_id!r}")
+
+
+async def call_chat_completion(
+    client: httpx.AsyncClient,
+    *,
+    model_id: str,
+    messages: list[dict[str, str]],
+    mode: str,
+    semaphore: asyncio.Semaphore,
+    base_url: str = MINIBOX_BASE_URL,
+    max_retries: int = 5,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Call local OpenAI-compatible chat endpoint with fail-fast on HTTP 401/402/403/412."""
+    url, payload = build_chat_request(model_id, messages, mode=mode, base_url=base_url)
+    headers = {"Content-Type": "application/json"}
+
+    last_err = ""
+    for attempt in range(max_retries):
+        async with semaphore:
+            try:
+                resp = await client.post(url, json=payload, headers=headers, timeout=timeout_s)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    choice = data["choices"][0]
+                    msg = choice.get("message") or {}
+                    content = msg.get("content")
+                    if content is None:
+                        content = ""
+                    finish_reason = str(choice.get("finish_reason") or "")
+                    return {
+                        "ok": True,
+                        "content": str(content),
+                        "finish_reason": finish_reason,
+                        "usage": data.get("usage") or {},
+                    }
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+                if resp.status_code in FATAL_HTTP_STATUS_CODES:
+                    raise FatalAPIError(f"Fatal {last_err}")
+                if resp.status_code not in (408, 409, 429, 500, 502, 503, 504):
+                    break
+            except FatalAPIError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, KeyError, ValueError) as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+
+        backoff = min(20.0, (1.5 ** attempt) + random.uniform(0.1, 0.7))
+        await asyncio.sleep(backoff)
+
+    return {"ok": False, "content": "", "finish_reason": "error", "error": last_err}
+
+
+# ---------------------------------------------------------------------------
+# Rollout validation & live Source B generation
+# ---------------------------------------------------------------------------
+
+
+def validate_rollout(
+    raw_text: str,
+    finish_reason: str,
+    *,
+    min_words: int = 120,
+    max_words: int = 1400,
+    heldout_ngrams: set[tuple[str, ...]] = frozenset(),
+) -> tuple[str | None, str]:
+    """Canonicalize and validate a generated rollout; returns (clean_text, reason)."""
+    if finish_reason == "length":
+        return None, "truncated_finish_length"
+    if not raw_text or not raw_text.strip():
+        return None, "empty"
+    if META_CHATTER_RE.search(raw_text):
+        return None, "meta_chatter"
+    if hits_safety_filter(raw_text):
+        return None, "safety_filter"
+    cleaned = canonicalize_text(raw_text)
+    if not cleaned:
+        return None, "empty_after_canon"
+    wc = word_count(cleaned)
+    if wc < min_words or wc > max_words:
+        return None, "word_bounds"
+    if has_source_residue(cleaned):
+        return None, "source_residue"
+    if heldout_ngrams and overlaps_heldout_ngrams((cleaned,), heldout_ngrams):
+        return None, "heldout_overlap"
+    # Reject obvious mid-sentence cutoff (no terminal punctuation at end).
+    if cleaned[-1] not in '.!?"*\'':
+        return None, "unterminated_ending"
+    return cleaned, "ok"
+
+
+async def generate_local_qwen_rollouts(
+    briefs: Sequence[BriefSpec],
+    *,
+    cache_path: Path,
+    base_url: str = MINIBOX_BASE_URL,
+    qwen_brief_per_genre: int = 10,
+    qwen_samples: int = 2,
+    minibox_concurrency: int = 4,
+) -> dict[str, dict[str, Any]]:
+    """Generate (or resume from cache) local `qwen3-14b` rollouts on `minibox:8400` ($0).
+
+    Preserves all already-cached rollouts (including cached `glm-5p3-flash` and
+    `inkling-2-small` entries) without ever making remote API calls.
+    """
+    assert_safe_local_endpoint(base_url)
+    cache = load_jsonl_cache(cache_path, "rollout_key")
+
+    qwen_brief_ids: set[str] = set()
+    by_genre_seen: Counter[str] = Counter()
+    for b in briefs:
+        if by_genre_seen[b.genre] < qwen_brief_per_genre:
+            qwen_brief_ids.add(b.brief_id)
+            by_genre_seen[b.genre] += 1
+
+    jobs: list[tuple[str, BriefSpec, str, int]] = []
+    for b in briefs:
+        if b.brief_id in qwen_brief_ids:
+            for s_idx in range(qwen_samples):
+                rkey = f"{b.brief_id}__{MODEL_SHORT_NAME[QWEN_MODEL_ID]}__s{s_idx}"
+                if rkey not in cache or not cache[rkey].get("ok"):
+                    jobs.append((rkey, b, QWEN_MODEL_ID, s_idx))
+
+    print(
+        f"[rollouts] cached={len(cache)} pending_local_qwen={len(jobs)} "
+        f"(qwen_briefs={len(qwen_brief_ids)}x{qwen_samples})",
+        flush=True,
+    )
+    if not jobs:
+        return cache
+
+    mb_sem = asyncio.Semaphore(minibox_concurrency)
+    write_lock = asyncio.Lock()
+    done_count = 0
+    t0 = time.monotonic()
+
+    async with httpx.AsyncClient() as client:
+        async def _run_one(rkey: str, brief: BriefSpec, m_id: str, s_idx: int) -> None:
+            nonlocal done_count
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a literary fiction writer. Write vivid, character-driven prose "
+                        "that follows the scene brief faithfully. Output only the scene prose "
+                        "with no title, heading, or author commentary."
+                    ),
+                },
+                {"role": "user", "content": brief.prompt},
+            ]
+            res = await call_chat_completion(
+                client,
+                model_id=m_id,
+                messages=messages,
+                mode="generate",
+                semaphore=mb_sem,
+                base_url=base_url,
+            )
+            record = {
+                "rollout_key": rkey,
+                "brief_id": brief.brief_id,
+                "genre": brief.genre,
+                "pov": brief.pov,
+                "tense": brief.tense,
+                "pacing": brief.pacing,
+                "tone": brief.tone,
+                "dialogue_weight": brief.dialogue_weight,
+                "prose_density": brief.prose_density,
+                "model_id": m_id,
+                "model_short": MODEL_SHORT_NAME[m_id],
+                "sample_idx": s_idx,
+                "ok": bool(res.get("ok")),
+                "finish_reason": res.get("finish_reason", ""),
+                "content": res.get("content", ""),
+                "error": res.get("error", ""),
+            }
+            async with write_lock:
+                append_jsonl_record(cache_path, record)
+                cache[rkey] = record
+                done_count += 1
+                if done_count % 40 == 0 or done_count == len(jobs):
+                    dt = time.monotonic() - t0
+                    print(f"[rollouts] {done_count}/{len(jobs)} done ({dt:.1f}s)", flush=True)
+
+        await asyncio.gather(*(_run_one(rk, b, m, s) for rk, b, m, s in jobs))
+
+    return cache
+
+
+def build_source_b_candidates(
+    briefs: Sequence[BriefSpec],
+    rollout_cache: dict[str, dict[str, Any]],
+    *,
+    max_samples_per_model: int = 3,
+    max_len_ratio: float = 1.6,
+    heldout_ngrams: set[tuple[str, ...]] = frozenset(),
+) -> tuple[list[CandidatePair], dict[str, Any]]:
+    """Build same-model sibling pairs and cross-family pairs from validated cached Source B rollouts."""
+    valid_by_brief: dict[str, dict[str, list[tuple[int, str, int, bool]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    rollout_drops: Counter[str] = Counter()
+
+    for b in briefs:
+        for m_short in CACHED_ROLLOUT_MODELS:
+            for s_idx in range(max_samples_per_model):
+                rkey = f"{b.brief_id}__{m_short}__s{s_idx}"
+                rec = rollout_cache.get(rkey)
+                if rec is None:
+                    continue
+                if not rec.get("ok"):
+                    rollout_drops["api_error"] += 1
+                    continue
+                clean_txt, reason = validate_rollout(
+                    str(rec.get("content") or ""),
+                    str(rec.get("finish_reason") or ""),
+                    heldout_ngrams=heldout_ngrams,
+                )
+                if clean_txt is None:
+                    rollout_drops[reason] += 1
+                    continue
+                has_cws_prompt = bool(rec.get("pacing"))
+                valid_by_brief[b.brief_id][m_short].append(
+                    (s_idx, clean_txt, word_count(clean_txt), has_cws_prompt)
+                )
+
+    candidates: list[CandidatePair] = []
+    pair_drops: Counter[str] = Counter()
+    cross_slot_a: Counter[str] = Counter()
+
+    def _add_pair(
+        brief: BriefSpec,
+        pkey: str,
+        subsource: str,
+        m_a: str,
+        t_a: str,
+        w_a: int,
+        m_b: str,
+        t_b: str,
+        w_b: int,
+        use_brief_cws: bool,
+    ) -> None:
+        if t_a == t_b:
+            pair_drops["identical"] += 1
+            return
+        if max(w_a, w_b) / min(w_a, w_b) > max_len_ratio:
+            pair_drops["length_ratio"] += 1
+            return
+        same = m_a == m_b
+        if not same and cross_slot_a[m_a] > cross_slot_a[m_b]:
+            m_a, m_b = m_b, m_a
+            t_a, t_b = t_b, t_a
+            w_a, w_b = w_b, w_a
+        if not same:
+            cross_slot_a[m_a] += 1
+        if use_brief_cws:
+            pacing, tone, dialogue_weight, prose_density = (
+                brief.pacing,
+                brief.tone,
+                brief.dialogue_weight,
+                brief.prose_density,
+            )
+        else:
+            pacing, tone, dialogue_weight, prose_density = infer_cws_axes(t_a, t_b, genre=brief.genre)
+        candidates.append(
+            CandidatePair(
+                pair_key=pkey,
+                source_bucket="source_b_live",
+                subsource=subsource,
+                group_id=f"p1live:{brief.brief_id}",
+                prompt=brief.prompt,
+                text_a=t_a,
+                text_b=t_b,
+                model_a=m_a,
+                model_b=m_b,
+                genre=brief.genre,
+                pov=brief.pov,
+                tense=brief.tense,
+                pacing=pacing,
+                tone=tone,
+                dialogue_weight=dialogue_weight,
+                prose_density=prose_density,
+                same_model=same,
+                words_a=w_a,
+                words_b=w_b,
+            )
+        )
+
+    for b in briefs:
+        m_map = valid_by_brief.get(b.brief_id, {})
+        # 1. Same-model sibling pairs (all pairs among samples of the same model on this brief).
+        for m_short in CACHED_ROLLOUT_MODELS:
+            samps = m_map.get(m_short, [])
+            for i in range(len(samps)):
+                for j in range(i + 1, len(samps)):
+                    si, ti, wi, cws_i = samps[i]
+                    sj, tj, wj, cws_j = samps[j]
+                    _add_pair(
+                        b,
+                        f"{b.brief_id}__same__{m_short}__s{si}_s{sj}",
+                        "pillar1_live_same_model",
+                        m_short,
+                        ti,
+                        wi,
+                        m_short,
+                        tj,
+                        wj,
+                        use_brief_cws=(cws_i and cws_j),
+                    )
+
+        # 2. Cross-family pairs (using s0 from each available model; fall back to first valid sample).
+        first_valid = {m: samps[0] for m, samps in m_map.items() if samps}
+        for m1, m2 in (
+            ("glm-5p3-flash", "inkling-2-small"),
+            ("glm-5p3-flash", "qwen3-14b"),
+            ("inkling-2-small", "qwen3-14b"),
+        ):
+            if m1 in first_valid and m2 in first_valid:
+                s1, t1, w1, cws_1 = first_valid[m1]
+                s2, t2, w2, cws_2 = first_valid[m2]
+                _add_pair(
+                    b,
+                    f"{b.brief_id}__cross__{m1}_s{s1}__{m2}_s{s2}",
+                    "pillar1_live_cross_family",
+                    m1,
+                    t1,
+                    w1,
+                    m2,
+                    t2,
+                    w2,
+                    use_brief_cws=(cws_1 and cws_2),
+                )
+
+    stats = {
+        "total_candidates": len(candidates),
+        "same_model_candidates": sum(1 for c in candidates if c.same_model),
+        "cross_family_candidates": sum(1 for c in candidates if not c.same_model),
+        "rollout_drops": dict(rollout_drops),
+        "pair_drops": dict(pair_drops),
+        "by_genre": dict(Counter(c.genre for c in candidates)),
+    }
+    return candidates, stats
+
+
+# ---------------------------------------------------------------------------
+# Step 3: 2-family bidirectional swap-invariant consensus judging ($0)
+# ---------------------------------------------------------------------------
+
+_AB_EXACT_RE = re.compile(r"^\s*(?:(?:passage|response|story|option|verdict|winner)\s*[:\-]?\s*)?([AB])\s*[.!]*\s*$", re.IGNORECASE)
+
+
+def parse_ab_verdict(text: str) -> str | None:
+    """Strictly parse a judge verdict into 'A' or 'B', returning None if ambiguous."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    m = _AB_EXACT_RE.match(cleaned)
+    if m:
+        return m.group(1).upper()
+    # Check first non-empty line if single-token A/B.
+    first_line = cleaned.splitlines()[0].strip()
+    m2 = _AB_EXACT_RE.match(first_line)
+    if m2:
+        return m2.group(1).upper()
+    return None
+
+
+def evaluate_four_way_consensus(
+    j1_ab: str | None,
+    j1_ba: str | None,
+    j2_ab: str | None,
+    j2_ba: str | None,
+) -> str | None:
+    """Return 'A' or 'B' iff both judges agree on the same winner in BOTH (A,B) and (B,A) orders.
+
+    In (A, B) order: 'A' picks item A, 'B' picks item B.
+    In (B, A) order: 'A' picks item B, 'B' picks item A.
+    """
+    if j1_ab == "A" and j1_ba == "B" and j2_ab == "A" and j2_ba == "B":
+        return "A"
+    if j1_ab == "B" and j1_ba == "A" and j2_ab == "B" and j2_ba == "A":
+        return "B"
+    return None
+
+
+def build_judge_messages(prompt: str, passage_a: str, passage_b: str) -> list[dict[str, str]]:
+    """Neutral literary-craft pairwise comparison prompt asking for 'A' or 'B' only."""
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert fiction editor comparing two passages written for the same prompt. "
+                "Judge strictly on literary craft: vivid concrete detail, character voice and subtext, "
+                "natural dialogue, pacing, emotional truth, and faithfulness to the prompt. "
+                "Ignore length, formatting polish, or melodramatic cliches. "
+                "Reply with ONLY a single letter: A or B."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Prompt:\n{prompt}\n\n"
+                f"--- Passage A ---\n{passage_a}\n\n"
+                f"--- Passage B ---\n{passage_b}\n\n"
+                f"Which passage is stronger fiction? Reply with only A or B."
+            ),
+        },
+    ]
+
+
+def build_batched_judge_jobs(
+    candidates: Sequence[CandidatePair],
+    cache: dict[str, dict[str, Any]],
+    *,
+    judge_models: tuple[str, str] = LOCAL_JUDGE_MODELS,
+) -> list[tuple[str, list[tuple[str, CandidatePair, str, str]]]]:
+    """Group pending judge calls strictly by model so llama-swap switches models ONCE total.
+
+    Batch 1: ALL `qwen3-14b` calls (both AB and BA orders).
+    Batch 2: ALL `qwen3-32b` calls (both AB and BA orders).
+    """
+    batches: list[tuple[str, list[tuple[str, CandidatePair, str, str]]]] = []
+    for judge_id in judge_models:
+        j_short = MODEL_SHORT_NAME[judge_id]
+        model_jobs: list[tuple[str, CandidatePair, str, str]] = []
+        for cand in candidates:
+            for order in ("AB", "BA"):
+                jkey = f"{cand.pair_key}__{j_short}__{order}"
+                if jkey not in cache or not cache[jkey].get("ok"):
+                    model_jobs.append((jkey, cand, judge_id, order))
+        batches.append((judge_id, model_jobs))
+    return batches
+
+
+async def score_candidates_consensus(
+    candidates: Sequence[CandidatePair],
+    *,
+    cache_path: Path,
+    base_url: str = MINIBOX_BASE_URL,
+    minibox_concurrency: int = 4,
+    judge_models: tuple[str, str] = LOCAL_JUDGE_MODELS,
+) -> dict[str, dict[str, Any]]:
+    """Run (or resume from cache) local 2-model bidirectional swap-invariant judging in sequential model batches."""
+    assert_safe_local_endpoint(base_url)
+    cache = load_jsonl_cache(cache_path, "judgment_key")
+    batches = build_batched_judge_jobs(candidates, cache, judge_models=judge_models)
+    total_pending = sum(len(jobs) for _, jobs in batches)
+    print(
+        f"[judges] local minibox ({' -> '.join(judge_models)}) cached={len(cache)} pending={total_pending}",
+        flush=True,
+    )
+    if total_pending == 0:
+        return cache
+
+    mb_sem = asyncio.Semaphore(minibox_concurrency)
+    write_lock = asyncio.Lock()
+
+    async with httpx.AsyncClient() as client:
+        for batch_idx, (judge_id, jobs) in enumerate(batches, start=1):
+            if not jobs:
+                print(f"[judges] batch {batch_idx} ({judge_id}): 0 pending (all cached)", flush=True)
+                continue
+            print(
+                f"[judges] batch {batch_idx} ({judge_id}): starting {len(jobs)} calls (concurrency={minibox_concurrency})",
+                flush=True,
+            )
+            done_count = 0
+            t0 = time.monotonic()
+
+            async def _run_one(jkey: str, cand: CandidatePair, jid: str, order: str) -> None:
+                nonlocal done_count
+                pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
+                messages = build_judge_messages(cand.prompt, pa, pb)
+                res = await call_chat_completion(
+                    client,
+                    model_id=jid,
+                    messages=messages,
+                    mode="judge",
+                    semaphore=mb_sem,
+                    base_url=base_url,
+                )
+                verdict = parse_ab_verdict(str(res.get("content") or "")) if res.get("ok") else None
+                record = {
+                    "judgment_key": jkey,
+                    "pair_key": cand.pair_key,
+                    "judge_id": jid,
+                    "judge_short": MODEL_SHORT_NAME[jid],
+                    "order": order,
+                    "ok": bool(res.get("ok")),
+                    "finish_reason": res.get("finish_reason", ""),
+                    "raw_content": str(res.get("content") or "")[:64],
+                    "verdict": verdict,
+                    "error": res.get("error", ""),
+                }
+                async with write_lock:
+                    append_jsonl_record(cache_path, record)
+                    cache[jkey] = record
+                    done_count += 1
+                    if done_count % 100 == 0 or done_count == len(jobs):
+                        dt = time.monotonic() - t0
+                        print(
+                            f"[judges] batch {batch_idx} ({jid}): {done_count}/{len(jobs)} done ({dt:.1f}s)",
+                            flush=True,
+                        )
+
+            await asyncio.gather(*(_run_one(jk, c, jid, o) for jk, c, jid, o in jobs))
+
+    return cache
+
+
+# ---------------------------------------------------------------------------
+# Consensus filtering, generator win-rate balancing, and same-model ratio
+# ---------------------------------------------------------------------------
+
+
+def _balance_cross_model_win_rates(
+    records: list[dict[str, Any]],
+    *,
+    min_pi: float = 0.40,
+    max_pi: float = 0.60,
+    min_n: int = 20,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Drop minimal cross-model records so every model with n >= min_n has win rate in [min_pi, max_pi]."""
+    if not records:
+        return []
+    rng = random.Random(seed)
+    pool = list(records)
+    rng.shuffle(pool)
+
+    while pool:
+        wins: Counter[str] = Counter()
+        totals: Counter[str] = Counter()
+        genre_counts: Counter[str] = Counter()
+        for r in pool:
+            cm, rm = r["chosen_model"], r["rejected_model"]
+            wins[cm] += 1
+            totals[cm] += 1
+            totals[rm] += 1
+            genre_counts[r["genre"]] += 1
+
+        violators: list[tuple[float, str, str]] = []
+        for m, tot in totals.items():
+            if tot < min_n:
+                continue
+            pi = wins[m] / tot
+            if pi > max_pi:
+                violators.append((pi - max_pi, m, "high"))
+            elif pi < min_pi:
+                violators.append((min_pi - pi, m, "low"))
+        if not violators:
+            break
+
+        violators.sort(reverse=True)
+        _, bad_m, direction = violators[0]
+        # Prefer dropping from the most abundant genre so rarer starved genres stay intact.
+        drop_idx: int | None = None
+        best_genre_cnt = -1
+        for idx, r in enumerate(pool):
+            cm, rm = r["chosen_model"], r["rejected_model"]
+            if cm == rm:
+                continue
+            matches = (direction == "high" and cm == bad_m) or (direction == "low" and rm == bad_m)
+            if matches and genre_counts[r["genre"]] > best_genre_cnt:
+                best_genre_cnt = genre_counts[r["genre"]]
+                drop_idx = idx
+        if drop_idx is None:
+            break
+        pool.pop(drop_idx)
+    return pool
+
+
+def _stratified_subsample(
+    records: list[dict[str, Any]],
+    target: int,
+    *,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Round-robin subsample across genres to keep all 8 starved genres balanced."""
+    if len(records) <= target:
+        return list(records)
+    rng = random.Random(seed)
+    by_genre: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in records:
+        by_genre[r["genre"]].append(r)
+    for g in by_genre:
+        rng.shuffle(by_genre[g])
+    genres = sorted(by_genre.keys())
+    out: list[dict[str, Any]] = []
+    while len(out) < target:
+        progressed = False
+        for g in genres:
+            if len(out) >= target:
+                break
+            if by_genre[g]:
+                out.append(by_genre[g].pop())
+                progressed = True
+        if not progressed:
+            break
+    return out
+
+
+def assemble_consensus_pairs(
+    candidates: Sequence[CandidatePair],
+    judgment_cache: dict[str, dict[str, Any]],
+    *,
+    judge_models: tuple[str, str] = LOCAL_JUDGE_MODELS,
+    target_same_model_min: float = 0.35,
+    target_same_model_max: float = 0.45,
+    target_max_pairs: int = 1100,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter candidates to 100% 4-way consensus, balance generator win rates and same-model ratio."""
+    outcome_counts: Counter[str] = Counter()
+    same_verified: list[dict[str, Any]] = []
+    cross_verified: list[dict[str, Any]] = []
+
+    j1_s, j2_s = MODEL_SHORT_NAME[judge_models[0]], MODEL_SHORT_NAME[judge_models[1]]
+    for idx, cand in enumerate(candidates):
+
+        r1_ab = judgment_cache.get(f"{cand.pair_key}__{j1_s}__AB")
+        r1_ba = judgment_cache.get(f"{cand.pair_key}__{j1_s}__BA")
+        r2_ab = judgment_cache.get(f"{cand.pair_key}__{j2_s}__AB")
+        r2_ba = judgment_cache.get(f"{cand.pair_key}__{j2_s}__BA")
+
+        v1_ab = r1_ab.get("verdict") if r1_ab else None
+        v1_ba = r1_ba.get("verdict") if r1_ba else None
+        v2_ab = r2_ab.get("verdict") if r2_ab else None
+        v2_ba = r2_ba.get("verdict") if r2_ba else None
+
+        if None in (v1_ab, v1_ba, v2_ab, v2_ba):
+            outcome_counts["missing_or_unparseable"] += 1
+            continue
+
+        winner = evaluate_four_way_consensus(v1_ab, v1_ba, v2_ab, v2_ba)
+        if winner is None:
+            j1_ok = (v1_ab == "A" and v1_ba == "B") or (v1_ab == "B" and v1_ba == "A")
+            j2_ok = (v2_ab == "A" and v2_ba == "B") or (v2_ab == "B" and v2_ba == "A")
+            if not j1_ok or not j2_ok:
+                outcome_counts["position_flip"] += 1
+            else:
+                outcome_counts["cross_judge_disagreement"] += 1
+            continue
+
+        outcome_counts["consensus_4way"] += 1
+        if winner == "A":
+            chosen, rejected = cand.text_a, cand.text_b
+            c_model, r_model = cand.model_a, cand.model_b
+            c_words, r_words = cand.words_a, cand.words_b
+        else:
+            chosen, rejected = cand.text_b, cand.text_a
+            c_model, r_model = cand.model_b, cand.model_a
+            c_words, r_words = cand.words_b, cand.words_a
+
+        rec = {
+            "pair_id": f"p1mm_{idx:05d}_{sha256_short(cand.pair_key, 8)}",
+            "group_id": cand.group_id,
+            "prompt": cand.prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+            "chosen_model": c_model,
+            "rejected_model": r_model,
+            "chosen_source": "pillar1_multimodel",
+            "rejected_source": "pillar1_multimodel",
+            "subsource": cand.subsource,
+            "source_bucket": cand.source_bucket,
+            "genre": cand.genre,
+            "pov": cand.pov,
+            "tense": cand.tense,
+            "pacing": cand.pacing,
+            "tone": cand.tone,
+            "dialogue_weight": cand.dialogue_weight,
+            "prose_density": cand.prose_density,
+            "same_model": c_model == r_model,
+            "consensus_judges": [j1_s, j2_s],
+            "chosen_words": c_words,
+            "rejected_words": r_words,
+            "delta_words": c_words - r_words,
+        }
+        if rec["same_model"]:
+            same_verified.append(rec)
+        else:
+            cross_verified.append(rec)
+
+    # Balance cross-model win rates into [0.40, 0.60].
+    cross_balanced = _balance_cross_model_win_rates(
+        cross_verified, min_pi=0.40, max_pi=0.60, min_n=20, seed=seed
+    )
+
+    # Enforce same_model_frac inside [target_same_model_min, target_same_model_max] (aim ~0.40)
+    # and cap total at target_max_pairs.
+    target_frac = 0.5 * (target_same_model_min + target_same_model_max)
+    n_same = len(same_verified)
+    n_cross = len(cross_balanced)
+
+    if n_same > 0 and n_cross > 0:
+        cur_frac = n_same / (n_same + n_cross)
+        if cur_frac < target_same_model_min:
+            # Too many cross-model pairs relative to same-model; subsample cross-model.
+            max_cross = int(round(n_same * (1.0 - target_frac) / target_frac))
+            cross_selected = _stratified_subsample(cross_balanced, max_cross, seed=seed)
+            # Re-verify cross-model win rates after subsampling.
+            cross_selected = _balance_cross_model_win_rates(
+                cross_selected, min_pi=0.40, max_pi=0.60, min_n=20, seed=seed + 1
+            )
+            same_selected = list(same_verified)
+        elif cur_frac > target_same_model_max:
+            # Too many same-model pairs; subsample same-model.
+            max_same = int(round(n_cross * target_frac / (1.0 - target_frac)))
+            same_selected = _stratified_subsample(same_verified, max_same, seed=seed)
+            cross_selected = list(cross_balanced)
+        else:
+            same_selected = list(same_verified)
+            cross_selected = list(cross_balanced)
+    else:
+        same_selected = list(same_verified)
+        cross_selected = list(cross_balanced)
+
+    if len(same_selected) + len(cross_selected) > target_max_pairs:
+        want_same = min(len(same_selected), int(round(target_max_pairs * target_frac)))
+        want_cross = target_max_pairs - want_same
+        same_selected = _stratified_subsample(same_selected, want_same, seed=seed + 2)
+        cross_selected = _stratified_subsample(cross_selected, want_cross, seed=seed + 3)
+        cross_selected = _balance_cross_model_win_rates(
+            cross_selected, min_pi=0.40, max_pi=0.60, min_n=20, seed=seed + 4
+        )
+
+    final_records = same_selected + cross_selected
+    random.Random(seed).shuffle(final_records)
+
+    stats = {
+        "total_candidates": len(candidates),
+        "consensus_outcomes": dict(outcome_counts),
+        "same_model_verified": len(same_verified),
+        "cross_model_verified": len(cross_verified),
+        "cross_model_after_pi_balance": len(cross_balanced),
+        "final_total": len(final_records),
+        "final_same_model": len(same_selected),
+        "final_cross_model": len(cross_selected),
+        "final_same_model_frac": (
+            round(len(same_selected) / len(final_records), 4) if final_records else 0.0
+        ),
+    }
+    return final_records, stats
+
+
+# ---------------------------------------------------------------------------
+# Manifest & plain-English README rendering
+# ---------------------------------------------------------------------------
+
+
+def _model_win_rates(records: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    wins: Counter[str] = Counter()
+    totals: Counter[str] = Counter()
+    for r in records:
+        cm, rm = r["chosen_model"], r["rejected_model"]
+        wins[cm] += 1
+        totals[cm] += 1
+        totals[rm] += 1
+    out: dict[str, dict[str, Any]] = {}
+    for m, tot in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0])):
+        out[m] = {
+            "wins": wins[m],
+            "losses": tot - wins[m],
+            "total": tot,
+            "pi": round(wins[m] / tot, 4) if tot else 0.5,
+        }
+    return out
+
+
+def render_pillar1_readme(
+    manifest: dict[str, Any],
+    records: Sequence[dict[str, Any]],
+) -> str:
+    """Render a plain-English README summarizing Pillar 1 pair generation and verification."""
+    lines = [
+        "# Pillar 1 Multi-Model & Same-Model Fiction Prose Pairs (`pillar1_multimodel_pairs.jsonl`)",
+        "",
+        "## Overview",
+        "",
+        "Generated strictly at **$0** across the **8 starved genres** (`mystery`, `historical`, `comedy`, `drama`,",
+        "`romance`, `thriller`, `literary`, `horror`) combining **8 model families** (`storyscope:gpt`,",
+        "`storyscope:deepseek`, `storyscope:kimi`, `storyscope:gemini`, `storyscope:claude`, `glm-5p3-flash`,",
+        "`inkling-2-small`, `qwen3-14b`). Every pair passed **100% 4-way bidirectional swap-invariant consensus**",
+        "across two distinct judge families in both `(A, B)` and `(B, A)` orders.",
+        "",
+        "Compatible directly with `build_deconfounded_prose.py --extra-multimodel-jsonl`.",
+        "",
+        "## Headline Metrics",
+        "",
+        f"- **Total consensus-verified pairs:** `{manifest['assembly']['final_total']}`",
+        f"- **Same-model sibling pairs:** `{manifest['assembly']['final_same_model']}` "
+        f"(`{manifest['assembly']['final_same_model_frac']:.1%}`)",
+        f"- **Cross-family pairs:** `{manifest['assembly']['final_cross_model']}`",
+        f"- **Distinct model families:** `{len(manifest['model_win_rates'])}`",
+        f"- **Length balance `P(chosen > rejected)`:** `{manifest['length_balance']['p_chosen_longer']:.4f}` "
+        f"(mean `delta_words={manifest['length_balance']['mean_delta_words']:+.2f}`)",
+        f"- **Held-out eval prompt 8-gram overlap:** `0` (checked `{manifest['heldout_prompt_ngrams_count']}` 8-grams)",
+        "",
+        "## Genre Distribution (All 8 Starved Genres)",
+        "",
+        "| Genre | Total | Same-Model | Cross-Family |",
+        "|---|---:|---:|---:|",
+    ]
+    for g in STARVED_GENRES:
+        g_rows = [r for r in records if r["genre"] == g]
+        n_same = sum(1 for r in g_rows if r["same_model"])
+        lines.append(f"| `{g}` | {len(g_rows)} | {n_same} | {len(g_rows) - n_same} |")
+
+    lines.extend(
+        [
+            "",
+            "## Model Win-Rate Balance",
+            "",
+            "| Model | Wins | Losses | Total | `pi(g)` |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
+    for m, st in manifest["model_win_rates"].items():
+        lines.append(f"| `{m}` | {st['wins']} | {st['losses']} | {st['total']} | {st['pi']:.4f} |")
+
+    lines.extend(["", "## Creative Writing Craft (CWS) Styling Axes", ""])
+    for axis_name in ("pacing", "tone", "dialogue_weight", "prose_density"):
+        dist = manifest.get("cws_axes", {}).get(axis_name, {})
+        summary = ", ".join(f"`{k}`: {v}" for k, v in dist.items())
+        lines.append(f"- **{axis_name}:** {summary}")
+
+    lines.extend(
+        [
+            "",
+            "## Subsource Breakdown",
+            "",
+            "| Subsource | Pairs |",
+            "|---|---:|",
+        ]
+    )
+    for sub, cnt in manifest["by_subsource"].items():
+        lines.append(f"| `{sub}` | {cnt} |")
+
+    lines.extend(["", "## Sample Pairs", ""])
+    shown = 0
+    for sub in ("pillar1_storyscope", "pillar1_live_same_model", "pillar1_live_cross_family"):
+        ex = next((r for r in records if r["subsource"] == sub), None)
+        if ex is None:
+            continue
+        shown += 1
+        lines.extend(
+            [
+                f"### Example {shown}: `{sub}` (`{ex['genre']}` / `{ex['pov']}`)",
+                f"- **models:** chosen `{ex['chosen_model']}` ({ex['chosen_words']}w) vs rejected `{ex['rejected_model']}` ({ex['rejected_words']}w)",
+                f"- **consensus judges:** `{', '.join(ex['consensus_judges'])}`",
+                f"- **prompt:** {ex['prompt'][:240].replace(chr(10), ' ')}",
+                f"- **chosen excerpt:** {ex['chosen'][:260].replace(chr(10), ' ')}...",
+                f"- **rejected excerpt:** {ex['rejected'][:260].replace(chr(10), ' ')}...",
+                "",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Main async runner & CLI
+# ---------------------------------------------------------------------------
+
+
+async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
+    assert_safe_local_endpoint(args.minibox_url)
+    heldout_ngrams, heldout_files = load_heldout_prompt_ngrams(
+        DEFAULT_HELDOUT_PROMPT_PATHS, ngram_n=8
+    )
+
+    # 1. Source A: Cached StoryScope train starved-genre candidates.
+    source_a_cands, source_a_stats = load_storyscope_candidates(
+        args.storyscope_parquet,
+        max_candidates=args.storyscope_candidates,
+        heldout_ngrams=heldout_ngrams,
+        seed=args.seed,
+    )
+    print(
+        f"[source_a] StoryScope candidates={len(source_a_cands)} by_genre={source_a_stats['by_genre']}",
+        flush=True,
+    )
+
+    # 2. Source B: 160 deterministic prompt-locked briefs + cached / local $0 rollouts.
+    briefs = build_prompt_locked_briefs()
+    for b in briefs:
+        if overlaps_heldout_ngrams((b.prompt,), heldout_ngrams):
+            raise RuntimeError(f"Generated brief {b.brief_id} overlaps held-out eval prompts!")
+
+    rollouts_cache_path = args.cache_dir / "rollouts_cache.jsonl"
+    if args.skip_rollout_generation:
+        rollout_cache = load_jsonl_cache(rollouts_cache_path, "rollout_key")
+        print(f"[rollouts] reused cache only (loaded={len(rollout_cache)})", flush=True)
+    else:
+        rollout_cache = await generate_local_qwen_rollouts(
+            briefs,
+            cache_path=rollouts_cache_path,
+            base_url=args.minibox_url,
+            qwen_brief_per_genre=args.qwen_brief_per_genre,
+            qwen_samples=args.qwen_samples,
+            minibox_concurrency=args.minibox_concurrency,
+        )
+
+    source_b_cands, source_b_stats = build_source_b_candidates(
+        briefs,
+        rollout_cache,
+        heldout_ngrams=heldout_ngrams,
+    )
+    print(
+        f"[source_b] candidates={len(source_b_cands)} "
+        f"(same={source_b_stats['same_model_candidates']}, cross={source_b_stats['cross_family_candidates']}) "
+        f"rollout_drops={source_b_stats['rollout_drops']}",
+        flush=True,
+    )
+
+    all_candidates = source_a_cands + source_b_cands
+
+    # 3. Step 3: 100% local $0 batched 2-model bidirectional swap-invariant judging on minibox:8400.
+    judgments_cache_path = args.cache_dir / args.judge_cache_name
+    judgment_cache = await score_candidates_consensus(
+        all_candidates,
+        cache_path=judgments_cache_path,
+        base_url=args.minibox_url,
+        minibox_concurrency=args.minibox_concurrency,
+        judge_models=LOCAL_JUDGE_MODELS,
+    )
+
+    # 4. Consensus filter + generator balance + same-model ratio enforcement.
+    final_records, assembly_stats = assemble_consensus_pairs(
+        all_candidates,
+        judgment_cache,
+        judge_models=LOCAL_JUDGE_MODELS,
+        target_same_model_min=0.35,
+        target_same_model_max=0.45,
+        target_max_pairs=args.max_output_pairs,
+        seed=args.seed,
+    )
+
+    n_longer = sum(1 for r in final_records if r["chosen_words"] > r["rejected_words"])
+    n_shorter = sum(1 for r in final_records if r["chosen_words"] < r["rejected_words"])
+    n_equal = len(final_records) - n_longer - n_shorter
+    p_longer = (n_longer + 0.5 * n_equal) / len(final_records) if final_records else 0.5
+    mean_delta = (
+        sum(r["delta_words"] for r in final_records) / len(final_records) if final_records else 0.0
+    )
+
+    manifest: dict[str, Any] = {
+        "seed": args.seed,
+        "judge_models": list(LOCAL_JUDGE_MODELS),
+        "minibox_url": args.minibox_url,
+        "output_jsonl": str(args.output_jsonl),
+        "cache_dir": str(args.cache_dir),
+        "judge_cache_path": str(judgments_cache_path),
+        "heldout_prompt_files": heldout_files,
+        "heldout_prompt_ngrams_count": len(heldout_ngrams),
+        "source_a_storyscope": source_a_stats,
+        "source_b_live": source_b_stats,
+        "assembly": assembly_stats,
+        "by_genre": dict(Counter(r["genre"] for r in final_records).most_common()),
+        "by_pov": dict(Counter(r["pov"] for r in final_records).most_common()),
+        "by_subsource": dict(Counter(r["subsource"] for r in final_records).most_common()),
+        "cws_axes": {
+            "pacing": dict(Counter(r["pacing"] for r in final_records).most_common()),
+            "tone": dict(Counter(r["tone"] for r in final_records).most_common()),
+            "dialogue_weight": dict(Counter(r["dialogue_weight"] for r in final_records).most_common()),
+            "prose_density": dict(Counter(r["prose_density"] for r in final_records).most_common()),
+        },
+        "model_win_rates": _model_win_rates(final_records),
+        "length_balance": {
+            "n": len(final_records),
+            "p_chosen_longer": round(p_longer, 4),
+            "n_longer": n_longer,
+            "n_shorter": n_shorter,
+            "n_equal": n_equal,
+            "mean_delta_words": round(mean_delta, 2),
+        },
+    }
+
+    args.output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    with args.output_jsonl.open("w", encoding="utf-8") as fh:
+        for rec in final_records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    args.manifest_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    args.readme_md.write_text(render_pillar1_readme(manifest, final_records), encoding="utf-8")
+
+    print(
+        f"[done] wrote {len(final_records)} pairs to {args.output_jsonl} "
+        f"(same_model={assembly_stats['final_same_model']} / {assembly_stats['final_same_model_frac']:.1%})",
+        flush=True,
+    )
+    return manifest
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate 100% local $0 consensus-verified Pillar 1 multi-model & same-model fiction prose pairs."
+    )
+    parser.add_argument("--storyscope-parquet", type=Path, default=DEFAULT_STORYSCOPE_PARQUET)
+    parser.add_argument("--output-jsonl", type=Path, default=DEFAULT_OUTPUT_JSONL)
+    parser.add_argument("--manifest-json", type=Path, default=DEFAULT_MANIFEST_JSON)
+    parser.add_argument("--readme-md", type=Path, default=DEFAULT_README_MD)
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_GEN_CACHE_DIR)
+    parser.add_argument("--judge-cache-name", type=str, default="judgments_local_cache.jsonl")
+    parser.add_argument("--minibox-url", type=str, default=MINIBOX_BASE_URL)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--storyscope-candidates", type=int, default=620)
+    parser.add_argument("--qwen-brief-per-genre", type=int, default=10)
+    parser.add_argument("--qwen-samples", type=int, default=2)
+    parser.add_argument("--minibox-concurrency", type=int, default=4)
+    parser.add_argument("--max-output-pairs", type=int, default=1100)
+    parser.add_argument(
+        "--skip-rollout-generation",
+        action="store_true",
+        help="Reuse existing rollouts_cache.jsonl without calling local rollout endpoints",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    asyncio.run(run_pipeline(args))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
