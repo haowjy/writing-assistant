@@ -16,3 +16,10 @@ Two suites, kept in separate files so that a prose score never includes a notes 
 
 Scores on the co-writer suite are not comparable with scores on `eval_dev41`: 8 tasks are gone, and
 7 have reworded follow-ups.
+
+- **Balanced OOD-Transfer RL prompt mix**: built by `build_rl_mix.py` and stored outside the repo at
+  `/data/jimyao/research/writing-assistant/prompts-v2/rl_mix_v1/` (`rl_mix_v1.jsonl`, `manifest.json`, `README.md`).
+  2,400 train-only prompts stratified 40/25/20/15 across `fresh_draft`, `continue_scene`, `edit_draft`, and
+  `cowrite_turn` with balanced POV, register, length band, >=3 templates per task type, zero explicit writer word
+  limits, zero Elias-11 tokens, and zero 8-gram overlap with `prose.jsonl`, `cowriter.jsonl`, `prompts_3k_5k.jsonl`,
+  or `data-v3` `val`/`calib` splits.
