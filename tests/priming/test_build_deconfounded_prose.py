@@ -140,13 +140,14 @@ def test_group_split_isolation_and_post_split_rrm_train_only(tmp_path: Path):
     for g in range(30):
         pid = f"prompt_{g:03d}"
         for k in range(2):
+            c_model, r_model = ("modelA", "modelB") if (g + k) % 2 == 0 else ("modelB", "modelA")
             wpb_rows.append(
                 {
                     "prompt": f"Write a harbor mystery story number {g} with unique clue {g * 17}.",
                     "prompt_id": pid,
-                    "tag": "悬疑推理",
-                    "chosen": {"response": _make_prose(160 + k * 10, seed_word=_alpha_tag(g * 4 + k * 2)), "model": "modelA"},
-                    "rejected": {"response": _make_prose(150 + k * 10, seed_word=_alpha_tag(g * 4 + k * 2 + 1)), "model": "modelB"},
+                    "tag": "悬疑-推理故事",
+                    "chosen": {"response": _make_prose(160 + k * 10, seed_word=_alpha_tag(g * 4 + k * 2)), "model": c_model},
+                    "rejected": {"response": _make_prose(150 + k * 10, seed_word=_alpha_tag(g * 4 + k * 2 + 1)), "model": r_model},
                 }
             )
     wpb_path = tmp_path / "wpb.json"
@@ -167,8 +168,8 @@ def test_group_split_isolation_and_post_split_rrm_train_only(tmp_path: Path):
         assert p.bucket == "rrm_noncontextual"
         assert p.group_id in train_gids
         assert p.chosen_source == p.rejected_source == "wpb_multi_model"
-        assert p.chosen_tags["model"] == "modelB"
-        assert p.rejected_tags["model"] == "modelA"
+        assert p.chosen_tags["model"] in ("modelA", "modelB")
+        assert p.rejected_tags["model"] in ("modelA", "modelB")
 
     splits_dicts = {
         "train": [p.to_dict() for p in splits["train"] + rrm],
@@ -295,3 +296,53 @@ def test_extra_multimodel_source_balancing_and_cross_split_dedup(tmp_path: Path)
     assert len(deduped["train"]) == 0
     assert assign_group_split("g_c", seed=42) in ("train", "val", "calib")
     assert balance_sources_pi_band([]) == []
+
+
+def test_wpb_nonfiction_tag_filter_and_model_id_balancing(tmp_path: Path):
+    wpb_rows = []
+    # 2 nonfiction rows that must be dropped.
+    for i, bad_tag in enumerate(("会议纪要", "书评-影评-乐评")):
+        wpb_rows.append(
+            {
+                "prompt": f"Nonfiction prompt {i} that should be filtered out.",
+                "prompt_id": f"nf_{i}",
+                "tag": bad_tag,
+                "chosen": {"response": _make_prose(150, seed_word=_alpha_tag(500 + i * 2)), "model": "model_x"},
+                "rejected": {"response": _make_prose(145, seed_word=_alpha_tag(501 + i * 2)), "model": "model_y"},
+            }
+        )
+    # 50 fiction rows heavily skewed: model_a wins 35/50 vs model_b (pi=0.70 before balancing).
+    for i in range(50):
+        c_model, r_model = ("model_a", "model_b") if i < 35 else ("model_b", "model_a")
+        wpb_rows.append(
+            {
+                "prompt": f"Fiction harbor prompt {i} with unique clue {i * 19}.",
+                "prompt_id": f"fic_{i:03d}",
+                "tag": "科幻故事",
+                "chosen": {"response": _make_prose(150, seed_word=_alpha_tag(i * 2)), "model": c_model},
+                "rejected": {"response": _make_prose(145, seed_word=_alpha_tag(i * 2 + 1)), "model": r_model},
+            }
+        )
+    wpb_path = tmp_path / "wpb_filter_balance.json"
+    wpb_path.write_text(json.dumps(wpb_rows), encoding="utf-8")
+
+    splits, stats = load_wpb_pairs(
+        [wpb_path],
+        heldout_ngrams=set(),
+        seed=42,
+        train_prob=1.0,
+        val_prob=0.0,
+    )
+    assert stats["drops"]["nonfiction_wpb_tag"] == 2
+    assert stats["drops"]["generator_balance"] > 0
+    tr = splits["train"]
+    assert len(tr) >= 20
+    for model in ("model_a", "model_b"):
+        wins = sum(1 for p in tr if p.chosen_tags.get("model") == model)
+        tot = sum(
+            1
+            for p in tr
+            if p.chosen_tags.get("model") == model or p.rejected_tags.get("model") == model
+        )
+        if tot >= 20:
+            assert 0.40 <= wins / tot <= 0.60

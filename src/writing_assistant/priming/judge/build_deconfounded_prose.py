@@ -137,6 +137,35 @@ _WPB_TAG_TO_GENRE: tuple[tuple[tuple[str, ...], str], ...] = (
     (("剧本", "角色扮演", "体育", "都市", "校园", "职场"), "drama"),
 )
 
+# Copied verbatim from `writing_assistant.evals.prompts_v2.build_rl_mix.WPB_FICTION_TAGS`
+# to preserve the `priming` -> `evals` layering boundary (`tests/test_layering.py`).
+WPB_FICTION_TAGS: frozenset[str] = frozenset(
+    {
+        "古装小说",
+        "日常故事",
+        "游戏小说",
+        "散文",
+        "仙侠小说",
+        "情感故事",
+        "剧本-脚本",
+        "奇幻-魔幻故事",
+        "角色扮演",
+        "悬疑-推理故事",
+        "小说-故事",
+        "童话-寓言",
+        "体育小说",
+        "军事小说",
+        "科幻故事",
+        "武侠小说",
+        "玄幻小说",
+        "历史故事",
+        "旅行游记",
+        "抽象文学-亚文化",
+        "反主流消费文化抽象",
+        "二次元抽象文学-同人创作",
+    }
+)
+
 NONPROSE_BUCKETS: tuple[str, ...] = ("continuity", "plot_concept", "surface_hack")
 
 
@@ -452,6 +481,10 @@ def load_wpb_pairs(
     random.Random(seed).shuffle(order)
     for idx in order:
         row = raw_rows[idx]
+        raw_tag = str(row.get("tag") or "").strip()
+        if raw_tag not in WPB_FICTION_TAGS:
+            drop_counts["nonfiction_wpb_tag"] += 1
+            continue
         prompt = str(row.get("prompt") or "").strip()
         pid_raw = str(row.get("prompt_id") or "").strip()
         gid = f"wpb:{pid_raw}" if pid_raw else f"wpb:{sha256_short(normalize_prompt(prompt))}"
@@ -476,7 +509,7 @@ def load_wpb_pairs(
             max_words=1600,
             max_len_ratio=2.0,
             heldout_ngrams=heldout_ngrams,
-            raw_tag=str(row.get("tag") or ""),
+            raw_tag=raw_tag,
             chosen_model=model_c,
             rejected_model=model_r,
             drop_counts=drop_counts,
@@ -495,6 +528,13 @@ def load_wpb_pairs(
         seen_story_hashes.add(rh)
         splits[sp].append(pair)
 
+    for sp in ("train", "val", "calib"):
+        before = len(splits[sp])
+        splits[sp] = balance_sources_pi_band(splits[sp], min_pi=0.40, max_pi=0.60, seed=seed)
+        dropped = before - len(splits[sp])
+        if dropped:
+            drop_counts["generator_balance"] += dropped
+
     stats = {
         "raw_rows": len(raw_rows),
         "kept_by_split": {sp: len(rows) for sp, rows in splits.items()},
@@ -503,28 +543,38 @@ def load_wpb_pairs(
     return splits, stats
 
 
+def _pair_generator_ids(pair: DeconfoundedPair) -> tuple[str, str]:
+    """Return actual model IDs when recorded, falling back to source pool labels."""
+    return (
+        str(pair.chosen_tags.get("model") or pair.chosen_source),
+        str(pair.rejected_tags.get("model") or pair.rejected_source),
+    )
+
+
 def balance_sources_pi_band(
     pairs: list[DeconfoundedPair],
     *,
     min_pi: float = 0.40,
     max_pi: float = 0.60,
     seed: int = 42,
+    fixed_pairs: Sequence[DeconfoundedPair] = (),
 ) -> list[DeconfoundedPair]:
-    """Subsample pairs so every source with >= 20 appearances satisfies `min_pi <= pi(g) <= max_pi`."""
+    """Subsample `pairs` so every generator/source with >= 20 appearances in `fixed_pairs + pairs` satisfies `min_pi <= pi(g) <= max_pi`."""
     if not pairs:
         return []
     rng = random.Random(seed)
     pool = list(pairs)
     rng.shuffle(pool)
 
-    # Iteratively drop pairs contributing to the worst out-of-band source until balanced.
+    # Iteratively drop pairs contributing to the worst out-of-band generator/source until balanced.
     while pool:
         wins: Counter[str] = Counter()
         totals: Counter[str] = Counter()
-        for p in pool:
-            wins[p.chosen_source] += 1
-            totals[p.chosen_source] += 1
-            totals[p.rejected_source] += 1
+        for p in (*fixed_pairs, *pool):
+            c_id, r_id = _pair_generator_ids(p)
+            wins[c_id] += 1
+            totals[c_id] += 1
+            totals[r_id] += 1
 
         violators: list[tuple[float, str, str]] = []
         for src, tot in totals.items():
@@ -542,13 +592,13 @@ def balance_sources_pi_band(
         _, bad_src, direction = violators[0]
         drop_idx = None
         for idx in range(len(pool) - 1, -1, -1):
-            p = pool[idx]
-            if p.chosen_source == p.rejected_source:
+            c_id, r_id = _pair_generator_ids(pool[idx])
+            if c_id == r_id:
                 continue
-            if direction == "high" and p.chosen_source == bad_src:
+            if direction == "high" and c_id == bad_src:
                 drop_idx = idx
                 break
-            if direction == "low" and p.rejected_source == bad_src:
+            if direction == "low" and r_id == bad_src:
                 drop_idx = idx
                 break
         if drop_idx is None:
@@ -1229,8 +1279,11 @@ def render_readme(
         "",
         "## Three-Pillar Design",
         "",
-        "1. **Pillar 1 — Same-Prompt Multi-Model Expert Pairs (`wpb_multi_model`):** Expert-annotated pairs from WritingPrompts-Bench EN",
-        "   (20-model pool) split strictly by `prompt_id` before any processing. Both sides come from the same pool, not necessarily the same model.",
+        "1. **Pillar 1 — Same-Prompt Multi-Model Expert Pairs (`wpb_multi_model`):** Fiction-only pairs from WritingPrompts-Bench EN",
+        "   (filtered by `WPB_FICTION_TAGS`, 20-model pool) split strictly by `prompt_id` before any processing and pruned so no",
+        "   actual generator ID (`chosen_tags.model` / `rejected_tags.model`) with `n >= 20` has win rate outside `[0.40, 0.60]`.",
+        "   WPB provides cross-model fiction pairs only; `30–50%` same-model pairs (`West-of-N` / same-family edit-vs-degrade)",
+        "   will be added via `--extra-multimodel-jsonl` in the next generation pass.",
         "2. **Pillar 2 — Clean Same-Prompt Human-vs-Human (`litbench_hvh`) + LAMP MFA Edits (`lamp_mfa_edit`):**",
         "   Residue-free, typography-normalized LitBench pairs (100–1,400 words, <= 2.0x length ratio, row `37315` and safety hits excluded)",
         "   pruned with 100-bucket symmetric `delta_len` histogram matching so `P(len_chosen > len_rejected) = 0.50`, stratified across",
@@ -1418,6 +1471,7 @@ def build_deconfounded_dataset(
         extra_rows = [p for p in sp_rows if p.pillar == "pillar1_multimodel" and p.subsource != "wpb_multi_model"]
         lamp_rows = [p for p in sp_rows if p.pillar == "pillar2_lamp_mfa"]
 
+        wpb_kept: list[DeconfoundedPair] = []
         for bkt in ("prose_narration", "prose_dialogue"):
             lb_bkt = [p for p in lb_rows if p.bucket == bkt]
             lb_pruned = symmetric_delta_len_prune(
@@ -1435,7 +1489,11 @@ def build_deconfounded_dataset(
                     n_bins=40,
                     seed=seed + (10 if bkt == "prose_narration" else 11),
                 )
-            final_pairs[sp].extend(wpb_bkt)
+            wpb_kept.extend(wpb_bkt)
+
+        # Re-check actual WPB generator balance after length pruning so no model with n>=20 drifts outside [0.40, 0.60].
+        wpb_kept = balance_sources_pi_band(wpb_kept, min_pi=0.40, max_pi=0.60, seed=seed)
+        final_pairs[sp].extend(wpb_kept)
 
         final_pairs[sp].extend(extra_rows)
         final_pairs[sp].extend(lamp_rows)
@@ -1446,6 +1504,20 @@ def build_deconfounded_dataset(
         target_frac=rrm_train_frac,
         seed=seed,
     )
+    # Rebalance RRM WPB pairs against fixed WPB prose so combined OOF P5 clears [0.40, 0.60]
+    # without disturbing `prose_all`'s exact 0.5000 length symmetry.
+    wpb_train_prose = [p for p in final_pairs["train"] if p.chosen_source == "wpb_multi_model"]
+    rrm_wpb = [p for p in rrm_train if p.chosen_source == "wpb_multi_model"]
+    if rrm_wpb:
+        rrm_non_wpb = [p for p in rrm_train if p.chosen_source != "wpb_multi_model"]
+        rrm_wpb_bal = balance_sources_pi_band(
+            rrm_wpb,
+            min_pi=0.42,
+            max_pi=0.58,
+            seed=seed,
+            fixed_pairs=wpb_train_prose,
+        )
+        rrm_train = rrm_non_wpb + rrm_wpb_bal
     final_pairs["train"].extend(rrm_train)
 
     # Separate eval-only challenges derived strictly from `calib`.

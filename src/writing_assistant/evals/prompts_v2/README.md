@@ -19,7 +19,6 @@ Scores on the co-writer suite are not comparable with scores on `eval_dev41`: 8 
 
 - **Balanced OOD-Transfer RL prompt mix**: built by `build_rl_mix.py` and stored outside the repo at
   `/data/jimyao/research/writing-assistant/prompts-v2/rl_mix_v1/` (`rl_mix_v1.jsonl`, `manifest.json`, `README.md`).
-  Targets 2,400 train-only prompts (use `--target-total 1400` with the current cascade pool), stratified 40/25/20/15 across `fresh_draft`, `continue_scene`, `edit_draft`, and
-  `cowrite_turn` with balanced POV, register, length band, >=3 templates per task type, zero explicit writer word
+  1,400 train-only prompts (`560` `fresh_draft`, `350` `continue_scene`, `280` `edit_draft`, `210` `cowrite_turn`), stratified 40/25/20/15 with balanced POV, register, length band, >=3 templates per task type, zero explicit writer word
   limits, zero Elias-11 tokens, and no ≥25% 8-gram overlap with `prose.jsonl`, `cowriter.jsonl`, `prompts_3k_5k.jsonl`,
   or `data-v3` / `data-v3-deconfounded` `val`/`calib` splits.

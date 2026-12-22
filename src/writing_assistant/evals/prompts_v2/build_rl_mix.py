@@ -1532,7 +1532,7 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
 
 def build_rl_mix(
     *,
-    target_total: int = 2400,
+    target_total: int = 1400,
     seed: int = 42,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     cache_dir: Path = DEFAULT_CACHE_DIR,
@@ -1609,7 +1609,7 @@ def build_rl_mix(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build the Balanced OOD-Transfer RL Prompt Mix (rl_mix_v1).")
-    p.add_argument("--target-total", type=int, default=2400)
+    p.add_argument("--target-total", type=int, default=1400)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
