@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import statistics
 import time
 from collections.abc import Sequence
@@ -28,8 +29,9 @@ from writing_assistant.priming.ral.rollout import (
     atomic_write_json,
     atomic_write_text,
     free_cuda,
+    normalize_markdown_formatting,
     resolve_model_path,
-    strip_thinking,
+    split_thinking_tokens,
     surface_diagnostics,
 )
 from writing_assistant.priming.ral.writer_rl import (
@@ -42,6 +44,31 @@ from writing_assistant.priming.ral.writer_rl import (
 )
 
 DEFAULT_OOD_PROSE_PATH = Path(__file__).resolve().parents[2] / "evals" / "prompts_v2" / "prose.jsonl"
+
+
+def _one_sample_t_ci_and_p(values: Sequence[float], *, popmean: float = 0.5) -> tuple[float | None, float | None, float | None]:
+    """Return `(ci95_low, ci95_high, two_sided_p)` for a one-sample t-test of `values` vs `popmean`."""
+    n = len(values)
+    if n < 2:
+        return None, None, None
+    arr = np.asarray(values, dtype=np.float64)
+    mean = float(np.mean(arr))
+    sd = float(np.std(arr, ddof=1))
+    se = sd / math.sqrt(n)
+    if se == 0.0:
+        p = 0.0 if mean != popmean else 1.0
+        return mean, mean, p
+    try:
+        from scipy import stats
+
+        t_crit = float(stats.t.ppf(0.975, df=n - 1))
+        t_stat = (mean - popmean) / se
+        p_val = float(2.0 * stats.t.sf(abs(t_stat), df=n - 1))
+    except ImportError:
+        t_crit = 1.959963984540054
+        z = abs(mean - popmean) / se
+        p_val = float(math.erfc(z / math.sqrt(2.0)))
+    return mean - t_crit * se, mean + t_crit * se, p_val
 
 
 def distinct_n(texts: Sequence[str], n: int = 2) -> float:
@@ -112,6 +139,8 @@ def generate_arm_rollouts(
     FastLanguageModel.for_inference(model)
     eos_id = tok.eos_token_id
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else eos_id
+    close_ids = tok.encode("</think>", add_special_tokens=False) if enable_thinking else []
+    close_think_id = int(close_ids[-1]) if close_ids else None
     max_prompt_len = max_seq_len - max_new_tokens
 
     rows: list[dict[str, Any]] = []
@@ -162,7 +191,10 @@ def generate_arm_rollouts(
                         comp_ids.pop()
 
                 raw_text = tok.decode(comp_ids, skip_special_tokens=True)
-                prose, unclosed = strip_thinking(raw_text) if enable_thinking else (raw_text.strip(), False)
+                if enable_thinking:
+                    prose, unclosed, think_toks, prose_toks = split_thinking_tokens(comp_ids, raw_text, close_think_id)
+                else:
+                    prose, unclosed, think_toks, prose_toks = raw_text.strip(), False, 0, len(comp_ids)
                 veto = (
                     {"passed": False, "reasons": ["unclosed_think_tag"]}
                     if unclosed
@@ -181,6 +213,9 @@ def generate_arm_rollouts(
                         "prose": prose,
                         "hit_eos": hit_eos,
                         "comp_tokens": len(comp_ids),
+                        "think_tokens": think_toks,
+                        "prose_tokens": prose_toks,
+                        "unclosed_think": unclosed,
                         "word_count": int(diag["word_count"]),
                         "dialogue_ratio": round(float(diag["dialogue_ratio"]), 4),
                         "layer0_passed": bool(veto["passed"]),
@@ -209,6 +244,7 @@ def score_head_to_head(
     judge_temperature: float = DEFAULT_JUDGE_TEMPERATURE,
     cache_path: Path | None = None,
     tie_band: float = 0.05,
+    normalize_formatting: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Score candidate (A) vs base (B) head-to-head with swap debiasing and Layer-0 stats."""
     base_by_id = {str(r["prompt_id"]): r for r in base_rows}
@@ -219,11 +255,14 @@ def score_head_to_head(
         raise ValueError("Expected matching, unique, nonempty prompt sets")
     shared_ids = list(base_by_id)
 
+    def _prep(text: str) -> str:
+        return normalize_markdown_formatting(text) if normalize_formatting else text
+
     pairs = [
         {
             "pair_id": pid,
-            "chosen": cand_by_id[pid]["prose"],
-            "rejected": base_by_id[pid]["prose"],
+            "chosen": _prep(cand_by_id[pid]["prose"]),
+            "rejected": _prep(base_by_id[pid]["prose"]),
             "context": base_by_id[pid]["prompt"],
             "kind": "prose",
         }
@@ -296,16 +335,23 @@ def score_head_to_head(
 
     base_words = [base_by_id[pid]["word_count"] for pid in shared_ids]
     cand_words = [cand_by_id[pid]["word_count"] for pid in shared_ids]
+    base_think = [int(base_by_id[pid].get("think_tokens", 0)) for pid in shared_ids]
+    cand_think = [int(cand_by_id[pid].get("think_tokens", 0)) for pid in shared_ids]
     sat_count = sum(1 for p in p_vals if p <= 0.05 or p >= 0.95)
     strict_wins = sum(1 for p in p_vals if p > 0.5)
+    ci_lo, ci_hi, p_val_50 = _one_sample_t_ci_and_p(p_vals, popmean=0.5)
 
     summary = {
         "n_pairs": len(shared_ids),
         "judge_model": judge_model,
         "judge_temperature": judge_temperature,
+        "normalize_formatting": normalize_formatting,
         "valid_pairs": len(p_vals),
         "invalid_pairs": invalid,
         "mean_p_cand_wins": round(float(np.mean(p_vals)), 4) if p_vals else None,
+        "ci95_low": round(ci_lo, 4) if ci_lo is not None else None,
+        "ci95_high": round(ci_hi, 4) if ci_hi is not None else None,
+        "p_value_vs_50": round(p_val_50, 5) if p_val_50 is not None else None,
         "std_p": round(float(np.std(p_vals)), 4) if len(p_vals) >= 2 else None,
         "sat_rate": round(sat_count / len(p_vals), 4) if p_vals else None,
         "mean_abs_pos_bias": round(float(np.mean(pos_biases)), 4) if pos_biases else None,
@@ -314,6 +360,9 @@ def score_head_to_head(
         "base": {
             "median_words": round(float(statistics.median(base_words)), 1) if base_words else 0.0,
             "mean_words": round(float(np.mean(base_words)), 1) if base_words else 0.0,
+            "median_think_tokens": round(float(statistics.median(base_think)), 1) if base_think else 0.0,
+            "p90_think_tokens": round(float(np.percentile(base_think, 90)), 1) if base_think else 0.0,
+            "unclosed_think_rate": round(sum(1 for pid in shared_ids if base_by_id[pid].get("unclosed_think")) / max(1, len(shared_ids)), 4),
             "trunc_rate": round(sum(1 for pid in shared_ids if not base_by_id[pid]["hit_eos"]) / max(1, len(shared_ids)), 4),
             "layer0_veto_rate": round(sum(1 for pid in shared_ids if not base_by_id[pid]["layer0_passed"]) / max(1, len(shared_ids)), 4),
             "mean_dialogue_ratio": round(float(np.mean([base_by_id[pid]["dialogue_ratio"] for pid in shared_ids])), 4),
@@ -322,6 +371,9 @@ def score_head_to_head(
         "cand": {
             "median_words": round(float(statistics.median(cand_words)), 1) if cand_words else 0.0,
             "mean_words": round(float(np.mean(cand_words)), 1) if cand_words else 0.0,
+            "median_think_tokens": round(float(statistics.median(cand_think)), 1) if cand_think else 0.0,
+            "p90_think_tokens": round(float(np.percentile(cand_think, 90)), 1) if cand_think else 0.0,
+            "unclosed_think_rate": round(sum(1 for pid in shared_ids if cand_by_id[pid].get("unclosed_think")) / max(1, len(shared_ids)), 4),
             "trunc_rate": round(sum(1 for pid in shared_ids if not cand_by_id[pid]["hit_eos"]) / max(1, len(shared_ids)), 4),
             "layer0_veto_rate": round(sum(1 for pid in shared_ids if not cand_by_id[pid]["layer0_passed"]) / max(1, len(shared_ids)), 4),
             "mean_dialogue_ratio": round(float(np.mean([cand_by_id[pid]["dialogue_ratio"] for pid in shared_ids])), 4),
@@ -425,52 +477,65 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--lora-dir", type=Path, default=None, help="Candidate LoRA checkpoint directory")
     parser.add_argument("--cand-label", type=str, default="rl_ckpt")
     parser.add_argument("--base-rollouts", type=Path, default=None, help="Optional pre-generated base rollouts JSONL")
+    parser.add_argument("--cand-rollouts", type=Path, default=None, help="Optional pre-generated candidate rollouts JSONL")
     parser.add_argument("--judge-base-url", type=str, default=DEFAULT_JUDGE_BASE_URL)
     parser.add_argument("--judge-model", type=str, default=DEFAULT_JUDGE_MODEL)
     parser.add_argument("--judge-temperature", type=float, default=DEFAULT_JUDGE_TEMPERATURE)
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=1536)
+    parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--also-fmtnorm", action="store_true", help="Also score markdown/asterisk-normalized prose")
     args = parser.parse_args(argv)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prompts = _read_jsonl(args.prompts_path)
     temp, top_p = (0.6, 0.95) if args.enable_thinking else (0.7, 0.8)
+    max_seq_len = args.max_seq_len if args.max_seq_len is not None else max(4096, args.max_new_tokens + 1024)
 
-    base_path = args.base_rollouts if args.base_rollouts is not None else (args.out_dir / "base_rollouts.jsonl")
-    base_rows = generate_arm_rollouts(
-        prompts,
-        out_path=base_path,
-        writer_model=args.writer_model,
-        lora_dir=None,
-        enable_thinking=args.enable_thinking,
-        temperature=temp,
-        top_p=top_p,
-        top_k=20,
-        max_new_tokens=args.max_new_tokens,
-        batch_size=args.batch_size,
-        seed=args.seed,
-    )
+    if args.base_rollouts is not None and args.cand_rollouts is not None:
+        base_rows = _read_jsonl(args.base_rollouts)
+        cand_rows = _read_jsonl(args.cand_rollouts)
+    else:
+        base_path = args.base_rollouts if args.base_rollouts is not None else (args.out_dir / "base_rollouts.jsonl")
+        base_rows = generate_arm_rollouts(
+            prompts,
+            out_path=base_path,
+            writer_model=args.writer_model,
+            lora_dir=None,
+            enable_thinking=args.enable_thinking,
+            temperature=temp,
+            top_p=top_p,
+            top_k=20,
+            max_seq_len=max_seq_len,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+            seed=args.seed,
+        )
 
-    if args.lora_dir is None:
-        print(f"[EvalOOD] Generated base rollouts only at {base_path}", flush=True)
-        return
+        if args.lora_dir is None and args.cand_rollouts is None:
+            print(f"[EvalOOD] Generated base rollouts only at {base_path}", flush=True)
+            return
 
-    cand_path = args.out_dir / f"{args.cand_label}_rollouts.jsonl"
-    cand_rows = generate_arm_rollouts(
-        prompts,
-        out_path=cand_path,
-        writer_model=args.writer_model,
-        lora_dir=args.lora_dir,
-        enable_thinking=args.enable_thinking,
-        temperature=temp,
-        top_p=top_p,
-        top_k=20,
-        max_new_tokens=args.max_new_tokens,
-        batch_size=args.batch_size,
-        seed=args.seed,
-    )
+        if args.cand_rollouts is not None:
+            cand_rows = _read_jsonl(args.cand_rollouts)
+        else:
+            cand_path = args.out_dir / f"{args.cand_label}_rollouts.jsonl"
+            cand_rows = generate_arm_rollouts(
+                prompts,
+                out_path=cand_path,
+                writer_model=args.writer_model,
+                lora_dir=args.lora_dir,
+                enable_thinking=args.enable_thinking,
+                temperature=temp,
+                top_p=top_p,
+                top_k=20,
+                max_seq_len=max_seq_len,
+                max_new_tokens=args.max_new_tokens,
+                batch_size=args.batch_size,
+                seed=args.seed,
+            )
 
     summary, merged = score_head_to_head(
         base_rows,
@@ -485,6 +550,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     readme = render_side_by_side_readme(summary, merged, cand_label=args.cand_label)
     atomic_write_text(args.out_dir / f"{args.cand_label}_README.md", readme)
     print(json.dumps(summary, indent=2), flush=True)
+
+    if args.also_fmtnorm:
+        fn_summary, fn_merged = score_head_to_head(
+            base_rows,
+            cand_rows,
+            judge_base_url=args.judge_base_url,
+            judge_model=args.judge_model,
+            judge_temperature=args.judge_temperature,
+            cache_path=args.out_dir / "judge_cache_fmtnorm.jsonl",
+            normalize_formatting=True,
+        )
+        atomic_write_json(args.out_dir / f"{args.cand_label}_fmtnorm_summary.json", fn_summary)
+        _write_jsonl(args.out_dir / f"{args.cand_label}_fmtnorm_pairs.jsonl", fn_merged)
+        print("[EvalOOD] Formatting-normalized:", json.dumps(fn_summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":

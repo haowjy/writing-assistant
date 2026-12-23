@@ -224,3 +224,68 @@ def test_prompt_budget_does_not_drop_chat_suffix():
     assert _encode_prompt(tok, "prompt", False, 3) == [1, 2, 3]
     with pytest.raises(ValueError, match="only 2"):
         _encode_prompt(tok, "prompt", False, 2)
+
+
+def test_layer0_refrain_vs_runaway_loop() -> None:
+    from writing_assistant.judges.layer0_gate import check_layer0_veto
+
+    filler1 = (
+        "The station clock ticked above the departure board while commuters filed past the iron turnstiles. "
+        "Rain tapped against the arched glass roof, pooling along the brass threshold near the ticket window. "
+        "Every clerk kept their eyes on the ledger and stamped the narrow cardboard slips without looking up. "
+        "A damp coat brushed the counter, leaving a dark ring beside the inkpot and a brass coin."
+    )
+    filler2 = (
+        "Outside on the platform, a porter wheeled a crate of salted mackerel toward the baggage van. "
+        "Steam curled under the iron canopy and vanished into the low gray mist over the harbor pilings. "
+        "Two engineers argued quietly over a grease-stained timetable while the signal arm clattered green. "
+        "Somewhere down the line, a whistle answered with a short flat note that died against the seawall."
+    )
+    refrain_story = f"{filler1}\n\nThey don't ask questions. They don't ask questions. They don't ask questions.\n\n{filler2}"
+    res = check_layer0_veto(refrain_story)
+    assert res["passed"] is True
+    assert len(res["details"]["short_refrains"]) >= 1
+
+    # 4 consecutive repeats is a runaway loop even for a short sentence
+    runaway = f"{filler1}\n\n" + "They don't ask questions. " * 4 + f"\n\n{filler2}"
+    res_loop = check_layer0_veto(runaway)
+    assert res_loop["passed"] is False
+    assert any("repetition_sentence_loop" in r for r in res_loop["reasons"])
+
+
+def test_split_thinking_tokens_and_markdown_normalization() -> None:
+    from writing_assistant.priming.ral.rollout import normalize_markdown_formatting, split_thinking_tokens
+
+    # Closed thinking block
+    prose, unclosed, t_toks, p_toks = split_thinking_tokens([10, 11, 99, 20, 21, 22], "<think>plan</think>\n\nHello.", 99)
+    assert prose == "Hello." and not unclosed and t_toks == 3 and p_toks == 3
+
+    # Unclosed thinking block
+    prose, unclosed, t_toks, p_toks = split_thinking_tokens([10, 11, 12], "<think>still thinking...", 99)
+    assert prose == "" and unclosed and t_toks == 3 and p_toks == 0
+
+    # Empty post-think prose
+    prose, unclosed, t_toks, p_toks = split_thinking_tokens([10, 99], "<think>plan</think>\n\n", 99)
+    assert prose == "" and not unclosed and t_toks == 2 and p_toks == 0
+
+    # Formatting normalization
+    raw = "## Chapter One\n\nShe *hated* the **raffle** and `code`.\n\n***\n\nHe _nodded_."
+    norm = normalize_markdown_formatting(raw)
+    assert "*" not in norm and "#" not in norm and "`" not in norm
+    assert "Chapter One" in norm and "She hated the raffle and code." in norm and "He nodded." in norm
+
+
+def test_stop_rules_jsat_and_trunc_streaks(tmp_path: Path) -> None:
+    cfg = WriterRLConfig(out_dir=tmp_path, max_jsat_stop=0.55, max_trunc_stop=0.20)
+    st = WriterRLState()
+
+    stop, _ = check_stop_rules(cfg, st, kl=0.01, median_words=400.0, veto_rate=0.0, judge_sat_rate=0.60, trunc_rate=0.05)
+    assert not stop
+    stop, reason = check_stop_rules(cfg, st, kl=0.01, median_words=400.0, veto_rate=0.0, judge_sat_rate=0.60, trunc_rate=0.05)
+    assert stop and "judge_sat_sustained" in reason
+
+    st2 = WriterRLState()
+    stop, _ = check_stop_rules(cfg, st2, kl=0.01, median_words=400.0, veto_rate=0.0, judge_sat_rate=0.10, trunc_rate=0.25)
+    assert not stop
+    stop, reason = check_stop_rules(cfg, st2, kl=0.01, median_words=400.0, veto_rate=0.0, judge_sat_rate=0.10, trunc_rate=0.25)
+    assert stop and "trunc_sustained" in reason

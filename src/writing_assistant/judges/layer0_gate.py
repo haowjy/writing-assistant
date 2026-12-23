@@ -92,6 +92,7 @@ def check_layer0_veto(
         "max_sentence_consecutive": 0,
         "max_paragraph_repeats": 0,
         "max_paragraph_consecutive": 0,
+        "short_refrains": [],
         "repeat_8gram_ratio": 0.0,
     }
 
@@ -152,7 +153,13 @@ def check_layer0_veto(
             if overlap > max_prompt_ngram_overlap:
                 reasons.append(f"prompt_echo_overlap:{overlap:.3f}")
 
-    # (c) Repetition loop: >= 3 identical sentences/paragraphs OR repeated 8-gram fraction > max_repeat_ratio
+    # (c) Repetition loop vs deliberate short literary refrain:
+    # A short refrain (<=7 words, <=3 occurrences, <20% of total words) is recorded as diagnostic
+    # telemetry rather than hard-vetoed. Runaway loops (>=4 consecutive, >=5 total, >=8-word
+    # repeats >=3 times, or short repeats dominating >=20% of total words) remain hard vetoes.
+    total_word_count = max(1, len(out_words))
+    short_refrains: list[dict[str, Any]] = []
+
     norm_sents = [
         " ".join(s.lower().split())
         for s in _SENT_SPLIT_RE.split(text)
@@ -164,7 +171,17 @@ def check_layer0_veto(
         max_sent_consec = _max_consecutive_run(norm_sents)
         details["max_sentence_repeats"] = max_sent_total
         details["max_sentence_consecutive"] = max_sent_consec
-        if max_sent_total >= 3 or max_sent_consec >= 3:
+        sent_loop = False
+        for sent_text, count in sent_counts.items():
+            if count < 3:
+                continue
+            s_words = len(_normalize_words(sent_text))
+            word_share = (s_words * count) / total_word_count
+            if count >= 5 or max_sent_consec >= 4 or s_words >= 8 or word_share >= 0.20:
+                sent_loop = True
+                break
+            short_refrains.append({"unit": "sentence", "text": sent_text, "count": count})
+        if sent_loop:
             reasons.append(f"repetition_sentence_loop:total={max_sent_total},consec={max_sent_consec}")
 
     norm_paras = [
@@ -178,8 +195,20 @@ def check_layer0_veto(
         max_para_consec = _max_consecutive_run(norm_paras)
         details["max_paragraph_repeats"] = max_para_total
         details["max_paragraph_consecutive"] = max_para_consec
-        if max_para_total >= 3 or max_para_consec >= 3:
+        para_loop = False
+        for para_text, count in para_counts.items():
+            if count < 3:
+                continue
+            p_words = len(_normalize_words(para_text))
+            word_share = (p_words * count) / total_word_count
+            if count >= 5 or max_para_consec >= 4 or p_words >= 8 or word_share >= 0.20:
+                para_loop = True
+                break
+            short_refrains.append({"unit": "paragraph", "text": para_text, "count": count})
+        if para_loop:
             reasons.append(f"repetition_paragraph_loop:total={max_para_total},consec={max_para_consec}")
+
+    details["short_refrains"] = short_refrains
 
     if out_8grams:
         repeat_ratio = (len(out_8grams) - len(set(out_8grams))) / len(out_8grams)
