@@ -480,6 +480,10 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     matrix_dir, desc_path, panel_dir = _build_synthetic_tvtropes_source(tmp_path / "src")
     bundle_tar = tmp_path / "bundle/track2_v3_bundle.tar.gz"
 
+    extra = tmp_path / "extra.jsonl"
+    extra.write_text(json.dumps({
+        "work": "other", "group": "other", "split": "train", "tags": [str(i) for i in range(100)],
+    }))
     subprocess.run(
         [
             sys.executable,
@@ -490,6 +494,8 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
             str(desc_path),
             "--idea-panel",
             str(panel_dir),
+            "--extra-source",
+            f"extra={extra}",
             "--out",
             str(bundle_tar),
         ],
@@ -577,6 +583,23 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     assert "3.10%" in readme
     assert "CSLS" in readme
     assert "SLERP Midpoints" in readme
+    assert "12 visible sets" in readme
+    assert len(ns2["TV_BAND_OF"]) == 36
+    panel = ns2["IDEA_PANEL"]
+    hit_counts = {"tvtropes:" + t: 1 for t in panel["labels"]}
+    scores = ns2["score_idea_panel"](hit_counts, panel, ns2["TVTROPES_TAG_PREFIX"])
+    assert scores["portable_idea"]["weighted_recall"] == pytest.approx(1)
+
+    model = ns2["TagSetJEPA"](2, 16, np.zeros((3, 8), dtype="f"), np.zeros(3, dtype="f"),
+                              num_layers=2, residual_dropout=1)
+    for table in (model.tag_emb, model.target_tag_emb):
+        assert table(torch.tensor([1])).norm() > 0
+        assert table(torch.tensor([1]), zero_shot=True).norm() == 0
+    assert model.encode_context(torch.zeros(2, 1, dtype=torch.long)).isfinite().all()
+
+    ns2["CONFIG"]["TEST_DESC_DIM"] = 17
+    exec(code_cells[3], ns2)
+    assert ns2["DESC_DIM"] == 17
 
 
 @pytest.mark.parametrize("bad_input", ["tags", "group", "work", "test", "vocab.json"])
