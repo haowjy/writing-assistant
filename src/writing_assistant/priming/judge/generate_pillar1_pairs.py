@@ -173,8 +173,6 @@ DEFAULT_MANIFEST_JSON = DEFAULT_CP_ROOT / "judge" / "pillar1_manifest.json"
 DEFAULT_README_MD = DEFAULT_CP_ROOT / "judge" / "pillar1_README.md"
 DEFAULT_GEN_CACHE_DIR = DEFAULT_CP_ROOT / "judge" / "cache" / "pillar1_gen"
 
-QWEN_MODEL_ID = "qwen3-14b"
-
 TINKER_FREE_MODEL_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 DEFAULT_TINKER_ENV_PATH = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
 DEFAULT_TINKER_JUDGE_CACHE_NAME = "judgments_tinker_free.jsonl"
@@ -1147,32 +1145,28 @@ def build_chat_request(
     model_id: str,
     messages: list[dict[str, str]],
     *,
-    mode: str = "judge_thinking",
     base_url: str = DEFAULT_LOCAL_JUDGE_URL,
     max_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build (endpoint_url, payload) adhering strictly to official Qwen3 thinking-mode guidance."""
     endpoint = assert_safe_local_url(f"{base_url.rstrip('/')}/chat/completions")
-    if mode == "judge_thinking":
-        cleaned_model = (model_id or "").strip()
-        if not cleaned_model:
-            raise ValueError("local_thinking requires a non-empty --local-judge-model.")
-        if "accounts/fireworks/" in cleaned_model.lower() or "://" in cleaned_model:
-            raise ValueError(f"Refusing non-local model_id for local_thinking: {model_id!r}")
-        # Official Qwen3 thinking-mode rec (model-sampling-guidance.md):
-        # T=0.6, top_p=0.95, top_k=20, enable_thinking=True (greedy is forbidden; no /no_think).
-        payload: dict[str, Any] = {
-            "model": cleaned_model,
-            "messages": messages,
-            "temperature": 0.6,
-            "top_p": 0.95,
-            "top_k": 20,
-            "chat_template_kwargs": {"enable_thinking": True},
-            "max_tokens": int(max_tokens) if max_tokens is not None else 2048,
-        }
-        return endpoint, payload
-
-    raise ValueError(f"Unsupported mode: {mode!r} (expected 'judge_thinking')")
+    cleaned_model = (model_id or "").strip()
+    if not cleaned_model:
+        raise ValueError("local_thinking requires a non-empty --local-judge-model.")
+    if "accounts/fireworks/" in cleaned_model.lower() or "://" in cleaned_model:
+        raise ValueError(f"Refusing non-local model_id for local_thinking: {model_id!r}")
+    # Official Qwen3 thinking-mode rec (model-sampling-guidance.md):
+    # T=0.6, top_p=0.95, top_k=20, enable_thinking=True (greedy is forbidden; no /no_think).
+    payload: dict[str, Any] = {
+        "model": cleaned_model,
+        "messages": messages,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "max_tokens": int(max_tokens) if max_tokens is not None else 2048,
+    }
+    return endpoint, payload
 
 
 async def call_chat_completion(
@@ -1180,7 +1174,6 @@ async def call_chat_completion(
     *,
     model_id: str,
     messages: list[dict[str, str]],
-    mode: str = "judge_thinking",
     semaphore: asyncio.Semaphore,
     base_url: str = DEFAULT_LOCAL_JUDGE_URL,
     max_tokens: int | None = None,
@@ -1191,7 +1184,6 @@ async def call_chat_completion(
     url, payload = build_chat_request(
         model_id,
         messages,
-        mode=mode,
         base_url=base_url,
         max_tokens=max_tokens,
     )
@@ -2127,7 +2119,6 @@ async def score_candidates_local_thinking(
     build_chat_request(
         model_id,
         [{"role": "user", "content": "ping"}],
-        mode="judge_thinking",
         base_url=base_url,
         max_tokens=max_tokens,
     )
@@ -2140,7 +2131,6 @@ async def score_candidates_local_thinking(
                 active_client,
                 model_id=model_id,
                 messages=req.messages,
-                mode="judge_thinking",
                 semaphore=sem,
                 base_url=base_url,
                 max_tokens=max_tokens,
@@ -3055,7 +3045,6 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         build_chat_request(
             args.local_judge_model,
             [{"role": "user", "content": "ping"}],
-            mode="judge_thinking",
             base_url=args.local_judge_url,
             max_tokens=args.local_judge_max_tokens,
         )

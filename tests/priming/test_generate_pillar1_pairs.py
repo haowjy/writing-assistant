@@ -174,7 +174,6 @@ def test_fail_closed_fireworks_rejection_and_retired_cli_flags():
         build_chat_request(
             DEFAULT_LOCAL_THINKING_MODEL_ID,
             msgs,
-            mode="judge_thinking",
             base_url="https://api.fireworks.ai/inference/v1",
         )
 
@@ -182,15 +181,6 @@ def test_fail_closed_fireworks_rejection_and_retired_cli_flags():
         build_chat_request(
             "accounts/fireworks/models/glm-5p3-flash",
             msgs,
-            mode="judge_thinking",
-            base_url=DEFAULT_LOCAL_JUDGE_URL,
-        )
-
-    with pytest.raises(ValueError, match="Unsupported mode"):
-        build_chat_request(
-            DEFAULT_LOCAL_THINKING_MODEL_ID,
-            msgs,
-            mode="generate",
             base_url=DEFAULT_LOCAL_JUDGE_URL,
         )
 
@@ -211,7 +201,6 @@ def test_fail_fast_on_fatal_http_status(status_code: int):
                 client,
                 model_id=DEFAULT_LOCAL_THINKING_MODEL_ID,
                 messages=[{"role": "user", "content": "Compare Passage A and Passage B."}],
-                mode="judge_thinking",
                 semaphore=asyncio.Semaphore(2),
                 base_url=DEFAULT_LOCAL_JUDGE_URL,
                 max_retries=5,
@@ -499,7 +488,6 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
         build_chat_request(
             DEFAULT_LOCAL_THINKING_MODEL_ID,
             brief_msgs,
-            mode="judge_thinking",
             base_url="https://api.fireworks.ai/inference/v1",
         )
     with pytest.raises(ValueError, match="paid remote endpoint"):
@@ -514,7 +502,6 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
     endpoint, payload = build_chat_request(
         DEFAULT_LOCAL_THINKING_MODEL_ID,
         brief_msgs,
-        mode="judge_thinking",
         base_url=DEFAULT_LOCAL_JUDGE_URL,
         max_tokens=2048,
     )
