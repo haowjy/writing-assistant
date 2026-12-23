@@ -24,13 +24,35 @@ bench = [
     "tenacity>=9.2.1",
     "wordfreq>=3.1",
 ]
+evals = [
+    "en-core-web-sm",
+    "httpx>=0.27",
+    "numpy>=2.0",
+    "spacy>=3.8,<3.9",
+    "pyarrow>=18.0",
+    "scikit-learn>=1.5",
+    "wordfreq>=3.1",
+    "xgboost-cpu>=3.0",
+]
+
+# Creative-priming GPU work (priming/harness/scorers.py, priming/train/): torch, the Hub
+# models and Unsloth + TRL. One lock with `bench`, so a GPU box or Colab runs
+# `uv sync --extra train` (or `pip install -e '.[train]'`) and gets the same pins.
+train = [
+    "datasets>=3.0",
+    "peft>=0.15.2",
+    "torch>=2.8",
+    "transformers>=4.57",
+    "trl>=0.24",
+    "unsloth>=2025.11",
+]
 
 [project.scripts]
 wa-bench = "writing_assistant.cli:main"
 
 [dependency-groups]
 dev = [
-    "writing-assistant[bench]",
+    "writing-assistant[bench,evals]",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
 ]

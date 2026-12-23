@@ -109,7 +109,10 @@ pins `openai<2` and `mcp<2`) installs the package without conflicts. Everything 
 (PydanticAI, FastMCP, spaCy, httpx, numpy, ...) is the `bench` extra, which the `dev` group
 includes. Importing `episode`, `episode.store`, `suites.converse` or `suites.situations`
 must not load a `bench` dependency; import those lazily or from modules the core never
-reaches. `wa-bench` needs `bench`.
+reaches. `wa-bench` needs `bench`. The `train` extra (torch, Unsloth, TRL) is for the
+creative-priming GPU code in `priming/harness/scorers.py` and `priming/train/`; plain `uv run`
+uninstalls it, so while a GPU job runs from a venv, use `uv run --no-sync` there
+(`priming/harness/.context/CONTEXT.md`).
 
 Run tests with
 `CUDA_VISIBLE_DEVICES= uv run pytest` (no test may touch the network or a GPU); the fakes in
@@ -584,6 +587,12 @@ silently, at the line it guards. No file headers, no decision IDs.
 
 Do not write code for rare edge cases. Make every run recoverable instead (a killed or
 failed run restarts from saved state) and log what it does, so a failure can be traced.
+
+## Pull requests
+
+Always merge open PRs once they are ready and verified—do not leave them waiting on Jimmy.
+Consider a `/step-back-review` before merging, especially on large PRs or experiment/probe
+branches, to trim dead probe code and structural sprawl before it lands.
 
 ## Messages and prompts
 
