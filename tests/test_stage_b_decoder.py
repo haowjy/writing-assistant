@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import gzip
 import json
 from pathlib import Path
@@ -670,7 +671,9 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
         _run_notebook(max_epochs=3)
 
 
+@pytest.mark.parametrize("budget_stop", [False, True])
 def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
+    budget_stop: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -716,7 +719,9 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
     seen_before: list[list[str]] = []
     nll_before: list[float] = []
     ns1: dict = {}
-    with pytest.raises(RuntimeError, match="simulated crash"):
+    if budget_stop:
+        monkeypatch.setenv("SB_CHECKPOINT_EVERY_STEPS", "0")
+    with nullcontext() if budget_stop else pytest.raises(RuntimeError, match="simulated crash"):
         for idx, src in enumerate(code_cells, start=2):
             exec(compile(src, f"stage_b_jepa_decoder.ipynb#cell{idx}", "exec"), ns1)
             if "Cell 6:" in src:
@@ -729,7 +734,9 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
                     return _orig(recs)
 
                 def _crashing_loss(llm, projector, batch, _orig=orig_loss):
-                    if len(nll_before) == 1:
+                    if budget_stop:
+                        ns1["wall_budget_sec"] = 0
+                    elif len(nll_before) == 1:
                         raise RuntimeError("simulated crash")
                     loss, nll_v, kl_v = _orig(llm, projector, batch)
                     nll_before.append(float(nll_v))
@@ -738,6 +745,10 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
                 ns1["collate_stage_b_batch"] = _tracking_collate
                 ns1["compute_stage_b_loss"] = _crashing_loss
 
+    if budget_stop:
+        assert ns1["SUMMARY"]["stopped_reason"] == "wall_clock_budget_mid_epoch"
+        assert ns1["SUMMARY"]["best_val_loss"] is None
+        assert ns1["SUMMARY"]["evaluated_steps_in_partial_epoch"] == 1
     latest_path = run_dir / "latest.pt"
     assert latest_path.is_file()
     assert not (run_dir / "best.pt").exists(), "Mid-epoch checkpoint must not publish best.pt"
