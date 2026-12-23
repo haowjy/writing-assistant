@@ -24,6 +24,7 @@ from writing_assistant.evals.judge_audit.style_probe import (
     build_psychology_contrast_pairs,
     build_style_instruction_pairs,
     build_unprompted_style_pairs,
+    evaluate_ood_constraint_replay,
     extract_ood_constraint_discrepancies,
     fit_bradley_terry,
     normalize_passage_formatting,
@@ -484,3 +485,18 @@ def test_end_to_end_style_probe_with_mock_adapter(tmp_path: Path) -> None:
     assert "::: chart style-confusion" in atlas_html
     assert "::: chart unprompted-bias" in atlas_html
     assert "::: tabs" in atlas_html
+
+
+def test_ood_full_rows_keep_recorded_winner_separate_from_rescore() -> None:
+    low = "She stared at the clock."
+    high = '"What are you looking at?"'
+    rows = [
+        dict(prompt_id=str(i), prompt="Little or no dialogue.", cand_prose=cand,
+             base_prose=base, judge_p_cand_wins=p)
+        for i, (cand, base, p) in enumerate(((high, low, 0.1), (low, high, 0.7), (low, high, None)))
+    ]
+    pairs = extract_ood_constraint_discrepancies(rows)
+    assert [pair["chosen"] for pair in pairs] == [low] * 3
+    report = evaluate_ood_constraint_replay(pairs, [dict(pair, delta_ab=-1) for pair in pairs])
+    assert report["overall"]["acc"] == 0
+    assert report["source_judge"] == {"n": 2, "win_rate": 1, "mean_p": pytest.approx(0.8)}

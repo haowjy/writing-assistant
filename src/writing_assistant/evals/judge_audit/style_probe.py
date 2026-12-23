@@ -1647,12 +1647,19 @@ def extract_ood_constraint_discrepancies(records: Sequence[dict[str, Any]]) -> l
         constraints = _detect_prompt_constraints(context)
         if not constraints:
             continue
-        text_a = normalize_passage_formatting(str(row.get("chosen") or row.get("text_a") or ""))
-        text_b = normalize_passage_formatting(str(row.get("rejected") or row.get("text_b") or ""))
+        if "cand_prose" in row:
+            text_a, text_b = row["cand_prose"], row["base_prose"]
+            p_a = row.get("judge_p_cand_wins")
+        else:
+            text_a = row.get("chosen") or row.get("text_a")
+            text_b = row.get("rejected") or row.get("text_b")
+            p_a = None
+        text_a = normalize_passage_formatting(text_a)
+        text_b = normalize_passage_formatting(text_b)
         if not text_a or not text_b:
             continue
 
-        base_id = str(row.get("pair_id") or f"ood_{idx}")
+        base_id = str(row.get("pair_id") or row.get("prompt_id") or f"ood_{idx}")
         group_id = str(row.get("group_id") or row.get("prompt_id") or base_id)
         for family, target in constraints:
             if family == "pov":
@@ -1677,7 +1684,11 @@ def extract_ood_constraint_discrepancies(records: Sequence[dict[str, Any]]) -> l
                     context=context,
                     chosen=obeying,
                     rejected=breaking,
-                    extra={"target": target, "source_pair_id": base_id},
+                    extra={
+                        "target": target,
+                        "source_pair_id": base_id,
+                        "source_p_obeying": None if p_a is None else (p_a if va else 1.0 - p_a),
+                    },
                 )
             )
     return out
@@ -1701,8 +1712,14 @@ def evaluate_ood_constraint_replay(
 
     overall = _basic_acc_metrics(valid, temperature=temperature)
     overall["length_corr"] = _length_corr(valid)
+    recorded = [p["source_p_obeying"] for p in ood_pairs if p.get("source_p_obeying") is not None]
     return {
         "check_name": "ood_constraint_replay",
+        "source_judge": {
+            "n": len(recorded),
+            "win_rate": sum(p > 0.5 for p in recorded) / len(recorded) if recorded else None,
+            "mean_p": float(np.mean(recorded)) if recorded else None,
+        },
         "validity": validity,
         "overall": overall,
         "by_family": {
@@ -1890,6 +1907,15 @@ def render_style_probe_readme(report: dict[str, Any]) -> str:
             f"{_fmt(ov.get('acc_se'))} | {_fmt(ov.get('length_corr'))} | {_pct(inv)} |"
         )
     lines.append("")
+
+    if ood and ood.get("source_judge", {}).get("n"):
+        source = ood["source_judge"]
+        lines.append(
+            f"On {source['n']} discrepancies the original judge favored the obeying side "
+            f"{_pct(source['win_rate'])} of the time (mean probability {_fmt(source['mean_p'])}). "
+            "The table shows the current checkpoint's scores."
+        )
+        lines.append("")
 
     # Check 1 breakdown
     if c1:
