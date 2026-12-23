@@ -257,7 +257,7 @@ def score_premises(
     arm = candidates[0].arm
     samples_per_prompt = len(by_prompt[prompts[0].prompt_id])
     ann_fp = scorer_client.fingerprint()
-    tag = "p1" if stage == "phase1" else "prior"
+    tag = {"phase1": "p1", "race": "race"}.get(stage, "prior")
     sg_ckpt_path = out_dir / f"{stage}_sui_generis.jsonl"
     gr_ckpt_path = out_dir / f"{stage}_guardrails.jsonl"
     sg_cache = load_jsonl_checkpoint(sg_ckpt_path) if not skip_sui_generis else {}

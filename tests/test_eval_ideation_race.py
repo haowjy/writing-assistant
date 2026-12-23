@@ -1,0 +1,522 @@
+"""Unit and mock-OpenAI-server integration tests for the Matched-Token Ideation Race."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from writing_assistant.evals.ideation.__main__ import main as cli_main
+from writing_assistant.evals.ideation.benchmarks import load_phase1_prompts
+from writing_assistant.evals.ideation.client import IdeationLLMClient
+from writing_assistant.evals.ideation.race import (
+    RACE_ARMS,
+    JEPAConcept,
+    JEPAConceptBundle,
+    build_card_shake_messages,
+    build_card_synthesis_messages,
+    build_jepa_bundle_synthesis_messages,
+    build_vs_cot_messages,
+    load_jepa_bundles,
+    run_ideation_race,
+)
+from writing_assistant.evals.ideation.report import write_race_report
+from writing_assistant.priming.tags.steering import JEPACatalog
+
+_WORD_LIMIT_RE = re.compile(
+    r"\b(?:max(?:imum)?\s+\d+\s+words?|\d+\s*[-–to]+\s*\d+\s+words?"
+    r"|under\s+\d+\s+words?|at\s+most\s+\d+\s+words?|no\s+more\s+than\s+\d+\s+words?"
+    r"|within\s+\d+\s+words?|word\s+limit)\b",
+    re.IGNORECASE,
+)
+
+
+def _write_sample_jepa_bundles(path: Path, prompt_ids: list[str], n_per_prompt: int = 2) -> None:
+    lines: list[str] = []
+    for p_idx, pid in enumerate(prompt_ids):
+        for b_idx in range(n_per_prompt):
+            row = {
+                "prompt_id": pid,
+                "bundle_index": b_idx,
+                "concepts": [
+                    {
+                        "id": f"Main/Concept_{p_idx}_{b_idx}_A",
+                        "term": f"Ledger Dispute {p_idx}-{b_idx}",
+                        "gloss": "A clerk uncovers a quietly altered tariff entry.",
+                    },
+                    {
+                        "id": f"Main/Concept_{p_idx}_{b_idx}_B",
+                        "term": f"Borrowed Alibi {p_idx}-{b_idx}",
+                        "gloss": "Two rivals must defend each other's timetable to survive an audit.",
+                    },
+                ],
+                "jepa_coherence": round(0.45 + 0.03 * b_idx, 4),
+                "raw_cooccurrence_rate": 0.012,
+                "mean_r_k": 0.31,
+            }
+            lines.append(json.dumps(row))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class _MockOpenAIState:
+    """Deterministic OpenAI-compatible mock server state with exact token counts."""
+
+    def __init__(self, *, reject_second_prompt_for_arm: str | None = None) -> None:
+        self.chat_calls: list[dict[str, Any]] = []
+        self.embed_calls: list[list[str]] = []
+        self.reject_second_prompt_for_arm = reject_second_prompt_for_arm
+        self._lock = threading.Lock()
+        self._call_counter = 0
+
+    def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._call_counter += 1
+            call_num = self._call_counter
+            self.chat_calls.append(payload)
+
+        messages = payload.get("messages") or []
+        sys_text = messages[0].get("content", "") if messages else ""
+        user_text = messages[-1].get("content", "") if messages else ""
+        is_json = bool(payload.get("response_format"))
+
+        # Exact deterministic token counts per call type so accounting tests are airtight
+        if "Verbalized Sampling with brief chain-of-thought" in sys_text:
+            slot_m = re.search(r"Sample slot:\s*(\d+)", user_text)
+            slot = slot_m.group(1) if slot_m else str(call_num)
+            content = (
+                f"<think>vs_cot plan {call_num}</think>"
+                + json.dumps(
+                    {
+                        "tail_candidates": [
+                            {"angle": f"Tail angle {slot}a", "probability": 0.07},
+                            {"angle": f"Tail angle {slot}b", "probability": 0.05},
+                        ],
+                        "selected_angle": f"Tail angle {slot}b",
+                        "cot_plan": f"Anchor stakes in harbor customs ledger {slot}.",
+                        "premise": (
+                            f"In variation {slot} (call {call_num}), a junior customs weigher "
+                            f"catches a salt-barge manifest discrepancy and forces an inspection "
+                            f"that implicates her own uncle's dry-dock cooperative."
+                        ),
+                    }
+                )
+            )
+            p_tok, c_tok = 110, 65
+        elif "compact 3-field story concept cards" in sys_text:
+            n_m = re.search(r"(?:Generate|Evolve these into)\s+(\d+)", user_text)
+            n_cards = int(n_m.group(1)) if n_m else 2
+            round_tag = "shaken" if "Current concept cards" in user_text else "seed"
+            cards = [
+                {
+                    "mechanism": f"{round_tag} mechanism {call_num}-{i}",
+                    "tension": f"{round_tag} tension {call_num}-{i}",
+                    "twist": f"{round_tag} twist {call_num}-{i}",
+                }
+                for i in range(n_cards)
+            ]
+            content = json.dumps({"cards": cards})
+            p_tok, c_tok = 90, 50
+        elif "turning a compact 3-field concept card" in sys_text:
+            content = (
+                f"Card-synthesized premise #{call_num}: an apprentice locksmith discovers "
+                f"duplicate vault keys issued to a municipal water inspector and must decide "
+                f"whether to report the breach before the winter reservoir freeze."
+            )
+            p_tok, c_tok = 80, 45
+        elif "synthesizing a concept bundle" in sys_text:
+            content = (
+                f"JEPA-synthesized premise #{call_num}: a ferry purser and a retired surveyor "
+                f"trade forged berth receipts to cover a missing ballast shipment, only for "
+                f"the harbor master to schedule a surprise dry-dock audit."
+            )
+            p_tok, c_tok = 85, 42
+        elif "stripping away stylistic polish" in sys_text:
+            snippet = user_text.splitlines()[-1][:80]
+            content = f"Plain substance card ({call_num}): {snippet}"
+            p_tok, c_tok = 35, 20
+        elif "fresh-context fiction development pruner" in sys_text:
+            # Optionally return REJECT_ALL for a specific condition to test reject_all_rate
+            if (
+                self.reject_second_prompt_for_arm
+                and self.reject_second_prompt_for_arm in user_text
+            ):
+                content = json.dumps(
+                    {
+                        "action": "REJECT_ALL",
+                        "selected_label": None,
+                        "rationale": "All candidates lacked concrete stakes.",
+                    }
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "action": "ACCEPT",
+                        "selected_label": "A",
+                        "rationale": "Candidate A has the clearest concrete mechanism.",
+                    }
+                )
+            p_tok, c_tok = 70, 25
+        elif "plot-mechanism uniqueness" in sys_text:
+            content = json.dumps(
+                {
+                    "echoed": False,
+                    "echoed_by": [],
+                    "reason": "Distinct plot mechanism.",
+                }
+            )
+            p_tok, c_tok = 60, 18
+        elif "four independent guardrails" in sys_text:
+            content = json.dumps(
+                {
+                    "calibrated_familiarity": 2,
+                    "spark_fidelity": 2,
+                    "proportionate_invention": 2,
+                    "beat_umphf": 2,
+                    "rationale": "Grounded and concrete.",
+                }
+            )
+            p_tok, c_tok = 65, 22
+        else:
+            content = json.dumps({"ok": True}) if is_json else f"Generic text {call_num}"
+            p_tok, c_tok = 20, 10
+
+        return {
+            "id": f"chatcmpl-mock-{call_num}",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": p_tok + c_tok,
+            },
+        }
+
+    def handle_embeddings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        texts = payload.get("input") or []
+        if isinstance(texts, str):
+            texts = [texts]
+        with self._lock:
+            self.embed_calls.append(list(texts))
+        data = []
+        for idx, text in enumerate(texts):
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            vec = [round((b - 127.5) / 127.5, 5) for b in digest[:16]]
+            if not any(vec):
+                vec[0] = 1.0
+            data.append({"object": "embedding", "index": idx, "embedding": vec})
+        return {"object": "list", "data": data}
+
+
+def _start_mock_server(state: _MockOpenAIState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            if self.path.endswith("/chat/completions"):
+                body = state.handle_chat(payload)
+            elif self.path.endswith("/embeddings"):
+                body = state.handle_embeddings(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            encoded = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/v1"
+
+
+def test_race_prompts_contain_zero_explicit_word_limits() -> None:
+    prompts = load_phase1_prompts()[:4]
+    sample_card = {
+        "mechanism": "Municipal salt-tax audit",
+        "tension": "Duty to guild vs debt to brother",
+        "twist": "The forged stamp belongs to the auditor's own mentor",
+    }
+    sample_bundle = JEPAConceptBundle(
+        prompt_id=prompts[0].prompt_id,
+        bundle_index=0,
+        concepts=(
+            JEPAConcept(id="Main/A", term="Audited Alibi", gloss="A ledger timestamp breaks an alibi."),
+            JEPAConcept(id="Main/B", term="Shared Liability", gloss="Rivals must cover each other's defaults."),
+        ),
+        jepa_coherence=0.5,
+        raw_cooccurrence_rate=0.01,
+        mean_r_k=0.3,
+    )
+
+    for prompt in prompts:
+        vs_msgs, _ = build_vs_cot_messages(prompt, 0)
+        shake0 = build_card_shake_messages(prompt, n_cards=4, round_idx=0)
+        shake1 = build_card_shake_messages(prompt, n_cards=4, round_idx=1, previous_cards=[sample_card])
+        card_syn = build_card_synthesis_messages(prompt, sample_card)
+        jepa_syn = build_jepa_bundle_synthesis_messages(prompt, sample_bundle)
+
+        for label, msgs in (
+            ("vs_cot", vs_msgs),
+            ("shake0", shake0),
+            ("shake1", shake1),
+            ("card_syn", card_syn),
+            ("jepa_syn", jepa_syn),
+        ):
+            joined = "\n".join(m["content"] for m in msgs)
+            assert not _WORD_LIMIT_RE.search(joined), f"Found word limit in {label}: {joined}"
+
+
+def test_jepa_bundle_evo_fails_fast_without_bundles_path(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    state = _MockOpenAIState()
+    server, base_url = _start_mock_server(state)
+    try:
+        client = IdeationLLMClient(base_url=base_url, model="qwen3-14b", embedding_model="mock-embed")
+        with pytest.raises(ValueError, match="--jepa-bundles"):
+            run_ideation_race(
+                prompts,
+                generator_client=client,
+                arms=["jepa_bundle_evo"],
+                samples_per_prompt=2,
+                jepa_bundles_path=None,
+                out_dir=tmp_path / "run",
+            )
+
+        # CLI fail-fast check
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(
+                [
+                    "race",
+                    "--base-url",
+                    base_url,
+                    "--arms",
+                    "vs_cot",
+                    "jepa_bundle_evo",
+                    "--out-dir",
+                    str(tmp_path / "cli_run"),
+                ]
+            )
+        assert exc_info.value.code == 2
+        assert len(state.chat_calls) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_race_end_to_end_token_accounting_resume_and_readme(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:2]
+    bundles_path = tmp_path / "jepa_bundles.jsonl"
+    _write_sample_jepa_bundles(bundles_path, [p.prompt_id for p in prompts], n_per_prompt=2)
+
+    # Trigger REJECT_ALL on one arm's pruner call to verify reject_all_rate > 0
+    state = _MockOpenAIState(reject_second_prompt_for_arm="Card-synthesized premise")
+    server, base_url = _start_mock_server(state)
+    out_dir = tmp_path / "race_out"
+
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+        )
+        pruner_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            thinking=False,
+        )
+
+        report = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            pruner_client=pruner_client,
+            arms=list(RACE_ARMS),
+            samples_per_prompt=2,
+            shake_rounds=2,
+            pruner_batch_size=2,
+            normalize_substance=True,
+            jepa_bundles_path=bundles_path,
+            out_dir=out_dir,
+            use_tfidf_fallback=False,
+            skip_sui_generis=False,
+            skip_guardrails=False,
+        )
+        json_path, md_path = write_race_report(report, out_dir)
+
+        assert json_path.is_file()
+        assert md_path.is_file()
+        assert (out_dir / "race_generations.jsonl").is_file()
+        assert (out_dir / "race_pruner.jsonl").is_file()
+
+        # Verify exact token accounting per arm (2 prompts x 2 samples = 4 premises/arm)
+        # Arm A (vs_cot): 4 calls * (110 prompt + 65 completion = 175) = 700 total gen tokens
+        ta_a = report["results"]["vs_cot"]["token_accounting"]
+        assert ta_a["prompt_tokens"] == 4 * 110
+        assert ta_a["completion_tokens"] == 4 * 65
+        assert ta_a["total_tokens"] == 4 * 175
+        assert ta_a["thinking_chars"] > 0
+        assert ta_a["tokens_per_premise"] == pytest.approx(175.0)
+        assert ta_a["n_pruner_batches"] == 2
+        assert ta_a["n_surviving_premises"] == 2
+        assert ta_a["pruner_accept_rate"] == pytest.approx(1.0)
+        assert ta_a["pruner_reject_all_rate"] == pytest.approx(0.0)
+        assert ta_a["tokens_per_surviving_premise"] == pytest.approx(700.0 / 2)
+
+        # Arm B (llm_card_shake): 2 prompts * 2 shake rounds * (90+50) + 4 synth * (80+45)
+        # = 4 * 140 + 4 * 125 = 560 + 500 = 1060 total gen tokens
+        res_b = report["results"]["llm_card_shake"]
+        ta_b = res_b["token_accounting"]
+        assert res_b["stage_usage"]["shake"]["total_tokens"] == 4 * 140
+        assert res_b["stage_usage"]["synthesis"]["total_tokens"] == 4 * 125
+        assert ta_b["prompt_tokens"] == 4 * 90 + 4 * 80
+        assert ta_b["completion_tokens"] == 4 * 50 + 4 * 45
+        assert ta_b["total_tokens"] == 1060
+        assert ta_b["tokens_per_premise"] == pytest.approx(1060.0 / 4)
+        # Substance-normalized pruner rejected Arm B's batches -> 0 surviving, reject_all_rate == 1.0
+        assert ta_b["n_surviving_premises"] == 0
+        assert ta_b["pruner_accept_rate"] == pytest.approx(0.0)
+        assert ta_b["pruner_reject_all_rate"] == pytest.approx(1.0)
+        assert ta_b["tokens_per_surviving_premise"] is None
+
+        # Arm C (jepa_bundle_evo): 4 synth * (85+42 = 127) = 508 total gen tokens
+        ta_c = report["results"]["jepa_bundle_evo"]["token_accounting"]
+        assert ta_c["prompt_tokens"] == 4 * 85
+        assert ta_c["completion_tokens"] == 4 * 42
+        assert ta_c["total_tokens"] == 4 * 127
+        assert ta_c["tokens_per_premise"] == pytest.approx(127.0)
+        assert ta_c["n_surviving_premises"] == 2
+        assert ta_c["tokens_per_surviving_premise"] == pytest.approx(508.0 / 2)
+        assert ta_c["pruner_accept_rate"] == pytest.approx(1.0)
+
+        # Substance normalizer ran for all 3 arms * 4 premises = 12 normalizer calls
+        for arm in RACE_ARMS:
+            assert report["results"][arm]["stage_usage"]["normalizer"]["n_calls"] == 4
+            assert report["results"][arm]["diversity_scr_vendi"]["vendi_score"] > 1.0
+            assert report["results"][arm]["sui_generis"]["unique_rate"] == pytest.approx(1.0)
+
+        # Plain-English README checks
+        readme_text = md_path.read_text(encoding="utf-8")
+        assert "# Matched-Token Ideation Race Report" in readme_text
+        assert "`vs_cot`" in readme_text
+        assert "`llm_card_shake`" in readme_text
+        assert "`jepa_bundle_evo`" in readme_text
+        assert "Tok / Surviving" in readme_text
+        assert "Pruner Accept" in readme_text
+        assert "Concrete Verbatim Examples" in readme_text
+
+        # Resumable restart: append a corrupt tail to race_generations.jsonl and re-run;
+        # zero new chat completions should be made!
+        calls_before_resume = len(state.chat_calls)
+        with (out_dir / "race_generations.jsonl").open("ab") as fh:
+            fh.write(b'{"id": "corrupt_partial_line"')
+
+        resumed = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            pruner_client=pruner_client,
+            arms=list(RACE_ARMS),
+            samples_per_prompt=2,
+            shake_rounds=2,
+            pruner_batch_size=2,
+            normalize_substance=True,
+            jepa_bundles_path=bundles_path,
+            out_dir=out_dir,
+            use_tfidf_fallback=False,
+            skip_sui_generis=False,
+            skip_guardrails=False,
+        )
+        assert len(state.chat_calls) == calls_before_resume
+        assert resumed["results"]["llm_card_shake"]["token_accounting"]["total_tokens"] == 1060
+        assert resumed["results"]["vs_cot"]["token_accounting"]["total_tokens"] == 700
+        assert resumed["results"]["jepa_bundle_evo"]["token_accounting"]["total_tokens"] == 508
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
+    """Verify scripts/priming/export_jepa_bundles.py outputs valid JSONL for race.load_jepa_bundles."""
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "priming" / "export_jepa_bundles.py"
+    spec = importlib.util.spec_from_file_location("export_jepa_bundles", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rng = np.random.default_rng(7)
+    vocab_size, dim = 24, 16
+    tag_ids = [f"Main/Tag{i:02d}" for i in range(vocab_size)]
+    terms = [f"Harbor Ledger {i}" if i % 3 == 0 else f"Trope Term {i}" for i in range(vocab_size)]
+    support = np.arange(vocab_size, 0, -1, dtype=np.int64) * 5
+    descriptions = {tid: f"Concrete story mechanism involving {terms[i]}." for i, tid in enumerate(tag_ids)}
+
+    # Minimal valid v2-style state_dict for JEPACatalog
+    emb = rng.standard_normal((vocab_size + 1, dim)).astype(np.float32)
+    emb[0] = 0.0
+    state_dict = {
+        "tag_emb.id_emb.weight": emb,
+        "context_encoder.seed_query": rng.standard_normal((1, dim)).astype(np.float32),
+        "context_encoder.attn.in_proj_weight": rng.standard_normal((3 * dim, dim)).astype(np.float32) * 0.1,
+        "context_encoder.attn.in_proj_bias": np.zeros(3 * dim, dtype=np.float32),
+        "context_encoder.attn.out_proj.weight": np.eye(dim, dtype=np.float32),
+        "context_encoder.attn.out_proj.bias": np.zeros(dim, dtype=np.float32),
+        "context_encoder.norm1.weight": np.ones(dim, dtype=np.float32),
+        "context_encoder.norm1.bias": np.zeros(dim, dtype=np.float32),
+        "context_encoder.ffn.0.weight": np.eye(dim, dtype=np.float32),
+        "context_encoder.ffn.0.bias": np.zeros(dim, dtype=np.float32),
+        "context_encoder.norm2.weight": np.ones(dim, dtype=np.float32),
+        "context_encoder.norm2.bias": np.zeros(dim, dtype=np.float32),
+        "predictor.net.0.weight": np.eye(dim, dtype=np.float32) * 0.1,
+        "predictor.net.0.bias": np.zeros(dim, dtype=np.float32),
+    }
+
+    catalog = JEPACatalog(
+        state_dict=state_dict,
+        tag_ids=tag_ids,
+        terms=terms,
+        support=support,
+        descriptions=descriptions,
+        num_heads=4,
+    )
+
+    prompts = load_phase1_prompts()[:2]
+    out_jsonl = tmp_path / "exported_bundles.jsonl"
+    rows = mod.export_bundles_for_catalog(
+        prompts,
+        catalog,
+        out_path=out_jsonl,
+        bundles_per_prompt=3,
+        bundle_size=3,
+        csls_k=4,
+        seed=17,
+    )
+    assert len(rows) == 6
+
+    loaded = load_jepa_bundles(out_jsonl)
+    assert set(loaded.keys()) == {p.prompt_id for p in prompts}
+    for p in prompts:
+        assert len(loaded[p.prompt_id]) == 3
+        assert [b.bundle_index for b in loaded[p.prompt_id]] == [0, 1, 2]
+        assert len(loaded[p.prompt_id][0].concepts) == 3

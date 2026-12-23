@@ -1,4 +1,4 @@
-"""2-Phase Ideation & Pruning evaluation suite (Phase 1, Phase 2, Prior Ablation, Stage A Bridge)."""
+"""2-Phase Ideation & Pruning evaluation suite (Phase 1, Phase 2, Prior Ablation, Stage A Bridge, Race)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,13 @@ from writing_assistant.evals.ideation.priors import (
     RenderedPrior,
     load_eval_priors,
     run_prior_ablation,
+)
+from writing_assistant.evals.ideation.race import (
+    RACE_ARMS,
+    JEPAConcept,
+    JEPAConceptBundle,
+    load_jepa_bundles,
+    run_ideation_race,
 )
 from writing_assistant.evals.ideation.schema import (
     IdeationPrompt,
@@ -21,16 +28,21 @@ from writing_assistant.evals.ideation.schema import (
 
 __all__ = [
     "IdeationPrompt",
+    "JEPAConcept",
+    "JEPAConceptBundle",
     "PRIOR_FORMS",
     "Phase2Batch",
     "Phase2Candidate",
     "Phase2Verdict",
     "PremiseCandidate",
     "PriorSeed",
+    "RACE_ARMS",
     "RenderedPrior",
     "STAGE_A_ARMS",
     "assert_not_fireworks",
     "load_eval_priors",
+    "load_jepa_bundles",
+    "run_ideation_race",
     "run_prior_ablation",
     "run_stage_a_bridge",
 ]

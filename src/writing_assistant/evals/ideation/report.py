@@ -623,3 +623,194 @@ def write_stage_a_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, P
     atomic_write_json(json_path, report)
     atomic_write_text(md_path, render_stage_a_readme(report))
     return json_path, md_path
+
+
+def render_race_readme(report: dict[str, Any]) -> str:
+    """Render a plain-English Matched-Token Ideation Race README with token & survival tables."""
+    arms = report.get("arms") or []
+    results = report.get("results") or {}
+    gen_model = (report.get("generator") or {}).get("model", "unknown")
+    pruner_model = (report.get("pruner") or {}).get("model", "unknown")
+    ann_model = (report.get("annotator") or {}).get("model", "unknown")
+
+    lines: list[str] = [
+        "# Matched-Token Ideation Race Report",
+        "",
+        f"- **Generator model:** `{gen_model}`",
+        f"- **Pruner model:** `{pruner_model}` (substance normalization: `{report.get('normalize_substance', True)}`, batch size: `{report.get('pruner_batch_size', 4)}`)",
+        f"- **Annotator model:** `{ann_model}`",
+        f"- **Prompts evaluated:** {report.get('n_prompts', 0)} prompts × "
+        f"{report.get('samples_per_prompt', 0)} samples per prompt",
+        f"- **Arm B shake rounds:** `{report.get('shake_rounds', 2)}`",
+        f"- **Arm C JEPA bundles:** `{report.get('jepa_bundles_path') or 'not used'}`",
+        f"- **Arms compared:** {', '.join(f'`{a}`' for a in arms)}",
+        "",
+        "## What Each Arm & Metric Measures",
+        "",
+        "- **`vs_cot` (Arm A):** Flat Verbalized Sampling + brief CoT planning — enumerates lower-probability "
+        "tail directions, picks one grounded tail angle, plans its dramatic engine, and outputs the premise.",
+        "- **`llm_card_shake` (Arm B):** Multi-round compact 3-field concept-card evolution (`mechanism`, "
+        "`tension`, `twist`) via mutation, recombination, and divergence, followed by 1-pass premise synthesis. "
+        "All shake-round tokens are charged to Arm B's generation total.",
+        "- **`jepa_bundle_evo` (Arm C):** CPU-evolved Track 2 JEPA concept bundles (low co-occurrence, "
+        "CSLS hubness-suppressed) loaded from plain JSONL and turned into premises in 1 LLM synthesis pass.",
+        "- **Matched-Token Accounting & Pruner Survival:** Every arm's premises are passed through the "
+        "fresh-context Phase 2 Pruner (with style-stripped substance normalization enabled by default). "
+        "`tokens_per_surviving_premise` divides total generation tokens by the number of premises that "
+        "survive the pruner (`ACCEPT`). **Lower `tokens_per_surviving_premise` and higher `pruner_accept_rate` "
+        "with high diversity are better.**",
+        "- **Diversity & Anti-Slop:** Vendi Score (`↑`), Prompt SCR @0.85 (`↓`), Within/Across Cosine (`↓`), "
+        "Sui Generis Plot-Uniqueness (`↑`), Elias Hit Rate (`↓`), and AIStoryHub Red Clichés /1k (`↓`).",
+        "",
+        "## Matched-Token Budget & Substance-Normalized Pruner Survival",
+        "",
+        "| Arm | Prompt Tok | Compl Tok | Think Chars | Total Gen Tok | Tok / Premise | Surviving / Batches | Tok / Surviving (↓) | Pruner Accept (↑) | Pruner Reject-All |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    for arm in arms:
+        ta = results[arm]["token_accounting"]
+        lines.append(
+            f"| `{arm}` | {ta['prompt_tokens']} | {ta['completion_tokens']} | "
+            f"{ta['thinking_chars']} | {ta['total_tokens']} | "
+            f"{_fmt_float(ta['tokens_per_premise'], 1)} | "
+            f"{ta['n_surviving_premises']}/{ta['n_pruner_batches']} | "
+            f"{_fmt_float(ta['tokens_per_surviving_premise'], 1)} | "
+            f"{_fmt_pct(ta['pruner_accept_rate'])} | "
+            f"{_fmt_pct(ta['pruner_reject_all_rate'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Diversity & Anti-Slop Summary",
+            "",
+            "| Arm | Embedding Backend | Vendi (↑) | Prompt SCR @0.85 (↓) | Within Cos (↓) | Across Null | Gap (↓) | Sui Generis Unique (↑) | Elias Story Hit (↓) | AIStoryHub Red /1k (↓) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+
+    for arm in arms:
+        res = results[arm]
+        scr = res["diversity_scr_vendi"]
+        within_cos = (scr.get("within_prompt_cosine") or {}).get("mean")
+        across_cos = (scr.get("across_prompt_cosine_null") or {}).get("mean")
+        gap = scr.get("within_minus_across_cosine_gap")
+        sg = res.get("sui_generis") or {}
+        elias = res["elias"]
+        ash = res["aistoryhub_cliches"]
+        red_rate = (ash.get("red_confidence") or {}).get("rate_per_1k_words")
+        lines.append(
+            f"| `{arm}` | `{res.get('embedding_backend', 'n/a')}` | "
+            f"{_fmt_float(scr.get('vendi_score'), 2)} | "
+            f"{_fmt_pct(scr.get('prompt_scr_at_default'))} | "
+            f"{_fmt_float(within_cos, 3)} | "
+            f"{_fmt_float(across_cos, 3)} | "
+            f"{_fmt_float(gap, 3)} | "
+            f"{_fmt_pct(sg.get('unique_rate'))} | "
+            f"{_fmt_pct(elias.get('story_hit_rate'))} | "
+            f"{_fmt_float(red_rate, 2)} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Stage Token Breakdown (Generation + Pruner)",
+            "",
+            "| Arm | Shake Tok | Synthesis Tok | Normalizer Tok | Pruner Tok | End-to-End Total Tok | E2E Tok / Surviving |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for arm in arms:
+        su = results[arm]["stage_usage"]
+        ta = results[arm]["token_accounting"]
+        shake_tok = (su.get("shake") or {}).get("total_tokens", 0)
+        synth_tok = (su.get("synthesis") or {}).get("total_tokens", 0)
+        norm_tok = (su.get("normalizer") or {}).get("total_tokens", 0)
+        prune_tok = (su.get("pruner") or {}).get("total_tokens", 0)
+        lines.append(
+            f"| `{arm}` | {shake_tok} | {synth_tok} | {norm_tok} | {prune_tok} | "
+            f"{ta['end_to_end_total_tokens']} | "
+            f"{_fmt_float(ta['end_to_end_tokens_per_surviving_premise'], 1)} |"
+        )
+
+    has_guardrails = any(results[arm].get("guardrails") for arm in arms)
+    if has_guardrails:
+        lines.extend(
+            [
+                "",
+                "## Phase-1 Guardrails (Separate Pass Rates & Means on 0–2 Scale)",
+                "",
+                "| Arm | Calibrated Familiarity (Pass / Mean) | Spark Fidelity (Pass / Mean) | Proportionate Invention (Pass / Mean) | Beat Umphf (Pass / Mean) |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for arm in arms:
+            gr = results[arm].get("guardrails")
+            if not gr:
+                lines.append(f"| `{arm}` | skipped | skipped | skipped | skipped |")
+                continue
+            cells = []
+            for gkey in GUARDRAIL_KEYS:
+                g = gr.get(gkey) or {}
+                cells.append(f"{_fmt_pct(g.get('pass_rate'))} ({_fmt_float(g.get('mean_0_to_2'), 2)})")
+            lines.append(f"| `{arm}` | " + " | ".join(cells) + " |")
+
+    lines.extend(["", "## Concrete Verbatim Examples", ""])
+    for arm in arms:
+        lines.append(f"### Arm: `{arm}`")
+        lines.append("")
+        examples = results[arm].get("examples") or []
+        if not examples:
+            lines.append("_No examples recorded._")
+            lines.append("")
+            continue
+        for ex in examples:
+            lines.append(
+                f"**{ex['prompt_id']} (sample {ex['sample_idx']}, "
+                f"{ex.get('completion_tokens', 0)} completion tokens)**"
+            )
+            if "selected_angle" in ex and ex["selected_angle"]:
+                lines.append(f"- VS-CoT selected angle: {ex['selected_angle']}")
+            if "card" in ex:
+                c = ex["card"]
+                lines.append(
+                    f"- Evolved card: mechanism={c.get('mechanism', '')} | "
+                    f"tension={c.get('tension', '')} | twist={c.get('twist', '')}"
+                )
+            if "bundle" in ex:
+                terms = ", ".join(c.get("term", "") for c in ex["bundle"].get("concepts", []))
+                lines.append(
+                    f"- JEPA bundle #{ex['bundle'].get('bundle_index', 0)} "
+                    f"(coherence={ex['bundle'].get('jepa_coherence', 0.0):.3f}): {terms}"
+                )
+            lines.append("")
+            lines.append(f"> {ex['premise_text'].replace(chr(10), ' ')}")
+            lines.append("")
+            if "pruner" in ex:
+                pr = ex["pruner"]
+                lines.append(
+                    f"- Pruner: action=`{pr['action']}`, survived=`{pr['survived']}` — {pr['rationale']}"
+                )
+            if "sui_generis" in ex:
+                sg_ex = ex["sui_generis"]
+                lines.append(
+                    f"- Sui Generis echoed: `{sg_ex['echoed']}` (echoed_by={sg_ex['echoed_by']}) — "
+                    f"{sg_ex['reason']}"
+                )
+            if "guardrails" in ex:
+                gr_ex = ex["guardrails"]
+                scores_str = ", ".join(f"{k}={gr_ex[k]}/2" for k in GUARDRAIL_KEYS)
+                lines.append(f"- Guardrails: {scores_str} — {gr_ex['rationale']}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_race_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
+    """Write Matched-Token Ideation Race report.json and README.md atomically."""
+    json_path = out_dir / "report.json"
+    md_path = out_dir / "README.md"
+    atomic_write_json(json_path, report)
+    atomic_write_text(md_path, render_race_readme(report))
+    return json_path, md_path
