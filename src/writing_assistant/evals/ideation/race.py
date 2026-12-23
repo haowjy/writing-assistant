@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -324,7 +324,6 @@ def _run_race_pruner(
 
     norm_usage_rows: list[dict[str, Any]] = []
     verdict_rows: list[dict[str, Any]] = []
-    surviving_keys: set[tuple[str, int]] = set()
     verdict_by_candidate: dict[tuple[str, int], dict[str, Any]] = {}
 
     for prompt in prompts:
@@ -374,9 +373,8 @@ def _run_race_pruner(
                 display_texts[f"s{cand.sample_idx}"] = cand.premise_text
 
         # 2. Batch candidates (up to 8 per Phase 2 label limit) and prune in fresh context
-        eff_batch_size = min(max(1, int(pruner_batch_size)), 8)
-        for batch_idx, start in enumerate(range(0, len(pool), eff_batch_size)):
-            chunk = pool[start : start + eff_batch_size]
+        for batch_idx, start in enumerate(range(0, len(pool), pruner_batch_size)):
+            chunk = pool[start : start + pruner_batch_size]
             cand_map = {f"s{c.sample_idx}": display_texts[f"s{c.sample_idx}"] for c in chunk}
             p_msgs, label_to_cid = _build_pruner_messages(
                 prompt.seed_text,
@@ -428,8 +426,6 @@ def _run_race_pruner(
             for c in chunk:
                 cid = f"s{c.sample_idx}"
                 survived = vrow["action"] == "ACCEPT" and selected_cid == cid
-                if survived:
-                    surviving_keys.add((prompt.prompt_id, c.sample_idx))
                 verdict_by_candidate[(prompt.prompt_id, c.sample_idx)] = {
                     "batch_idx": batch_idx,
                     "action": vrow["action"],
@@ -449,10 +445,10 @@ def _run_race_pruner(
 
     return {
         "normalize_substance": bool(normalize_substance),
-        "pruner_batch_size": min(max(1, int(pruner_batch_size)), 8),
+        "pruner_batch_size": pruner_batch_size,
         "n_batches": n_batches,
         "n_accepted": n_accepted,
-        "n_surviving_premises": len(surviving_keys),
+        "n_surviving_premises": n_accepted,
         "n_rejected_all": n_rejected_all,
         "n_abstain": n_abstain,
         "accept_rate": (n_accepted / n_batches) if n_batches else 0.0,
@@ -461,7 +457,6 @@ def _run_race_pruner(
         "pruner_only_usage": pruner_only_usage,
         "normalizer_usage": norm_usage if normalize_substance else None,
         "combined_usage": combined_pruner_usage,
-        "surviving_keys": surviving_keys,
         "verdict_by_candidate": verdict_by_candidate,
     }
 
@@ -493,6 +488,7 @@ def run_ideation_race(
         raise ValueError("shake_rounds must be >= 1")
     if pruner_batch_size < 1:
         raise ValueError("pruner_batch_size must be >= 1")
+    pruner_batch_size = min(pruner_batch_size, 8)
     for arm in arms:
         if arm not in RACE_ARMS:
             raise ValueError(f"Unknown race arm {arm!r}; expected one of {RACE_ARMS}")
@@ -531,43 +527,10 @@ def run_ideation_race(
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
         shake_usage_rows: list[dict[str, Any]] = []
 
-        if arm == "vs_cot":
-            for prompt in prompts:
-                for s_idx in range(samples_per_prompt):
-                    messages, meta = build_vs_cot_messages(prompt, s_idx)
-                    cfg_hash = compute_config_hash(
-                        {"stage": "race_vs_cot", "generator": gen_fp, "messages": messages}
-                    )
-                    key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
-                    if key in gen_cache:
-                        cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
-                    else:
-                        resp = generator_client.complete_json(
-                            messages,
-                            task_tag=f"race_vs_cot:{prompt.prompt_id}:s{s_idx}",
-                        )
-                        premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
-                        cand = PremiseCandidate(
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            sample_idx=s_idx,
-                            config_hash=cfg_hash,
-                            premise_text=premise_text,
-                            prompt_tokens=resp.prompt_tokens,
-                            completion_tokens=resp.completion_tokens,
-                            latency_s=resp.latency_s,
-                            thinking_chars=resp.thinking_chars,
-                            raw_meta={**meta, **extra},
-                        )
-                        row = cand.to_checkpoint_row()
-                        append_jsonl_checkpoint(gen_ckpt_path, row)
-                        gen_cache[key] = row
-                    by_prompt[prompt.prompt_id].append(cand)
-
-        elif arm == "llm_card_shake":
-            for prompt in prompts:
+        for prompt in prompts:
+            current_cards: list[dict[str, str]] | None = None
+            if arm == "llm_card_shake":
                 # Multi-round compact 3-field concept-card evolution
-                current_cards: list[dict[str, str]] | None = None
                 for round_idx in range(shake_rounds):
                     s_msgs = build_card_shake_messages(
                         prompt,
@@ -612,78 +575,56 @@ def run_ideation_race(
                     shake_usage_rows.append(srow)
                     current_cards = [dict(c) for c in srow["cards"]]
 
-                assert current_cards is not None
-                # 1-pass premise synthesis from each evolved card
-                for s_idx, card in enumerate(current_cards):
-                    syn_msgs = build_card_synthesis_messages(prompt, card)
-                    syn_cfg_hash = compute_config_hash(
-                        {
-                            "stage": "race_card_synth",
-                            "generator": gen_fp,
-                            "messages": syn_msgs,
-                        }
-                    )
-                    key = checkpoint_key(prompt.prompt_id, arm, s_idx, syn_cfg_hash)
-                    if key in gen_cache:
-                        cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
-                    else:
-                        resp = generator_client.complete_text(
-                            syn_msgs,
-                            task_tag=f"race_card_synth:{prompt.prompt_id}:s{s_idx}",
-                        )
-                        cand = PremiseCandidate(
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            sample_idx=s_idx,
-                            config_hash=syn_cfg_hash,
-                            premise_text=resp.text,
-                            prompt_tokens=resp.prompt_tokens,
-                            completion_tokens=resp.completion_tokens,
-                            latency_s=resp.latency_s,
-                            thinking_chars=resp.thinking_chars,
-                            raw_meta={"arm": arm, "shake_rounds": shake_rounds, "card": card},
-                        )
-                        row = cand.to_checkpoint_row()
-                        append_jsonl_checkpoint(gen_ckpt_path, row)
-                        gen_cache[key] = row
-                    by_prompt[prompt.prompt_id].append(cand)
 
-        else:  # jepa_bundle_evo
-            for prompt in prompts:
-                bundles = jepa_bundles_by_prompt[prompt.prompt_id][:samples_per_prompt]
-                for s_idx, bundle in enumerate(bundles):
-                    syn_msgs = build_jepa_bundle_synthesis_messages(prompt, bundle)
-                    syn_cfg_hash = compute_config_hash(
-                        {
-                            "stage": "race_jepa_synth",
-                            "generator": gen_fp,
-                            "messages": syn_msgs,
-                        }
-                    )
-                    key = checkpoint_key(prompt.prompt_id, arm, s_idx, syn_cfg_hash)
-                    if key in gen_cache:
-                        cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
+            for s_idx in range(samples_per_prompt):
+                if arm == "vs_cot":
+                    messages, meta = build_vs_cot_messages(prompt, s_idx)
+                    stage = "race_vs_cot"
+                elif arm == "llm_card_shake":
+                    assert current_cards is not None
+                    card = current_cards[s_idx]
+                    messages = build_card_synthesis_messages(prompt, card)
+                    meta = {"arm": arm, "shake_rounds": shake_rounds, "card": card}
+                    stage = "race_card_synth"
+                else:
+                    bundle = jepa_bundles_by_prompt[prompt.prompt_id][s_idx]
+                    messages = build_jepa_bundle_synthesis_messages(prompt, bundle)
+                    meta = {"arm": arm, "bundle": bundle.to_dict()}
+                    stage = "race_jepa_synth"
+
+                cfg_hash = compute_config_hash(
+                    {"stage": stage, "generator": gen_fp, "messages": messages}
+                )
+                key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
+                if key in gen_cache:
+                    cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
+                    # Reuse identical model requests, not stale bundle scores or shake counts.
+                    cand = replace(cand, raw_meta={**cand.raw_meta, **meta})
+                else:
+                    task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
+                    if arm == "vs_cot":
+                        resp = generator_client.complete_json(messages, task_tag=task_tag)
+                        premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
+                        meta.update(extra)
                     else:
-                        resp = generator_client.complete_text(
-                            syn_msgs,
-                            task_tag=f"race_jepa_synth:{prompt.prompt_id}:s{s_idx}",
-                        )
-                        cand = PremiseCandidate(
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            sample_idx=s_idx,
-                            config_hash=syn_cfg_hash,
-                            premise_text=resp.text,
-                            prompt_tokens=resp.prompt_tokens,
-                            completion_tokens=resp.completion_tokens,
-                            latency_s=resp.latency_s,
-                            thinking_chars=resp.thinking_chars,
-                            raw_meta={"arm": arm, "bundle": bundle.to_dict()},
-                        )
-                        row = cand.to_checkpoint_row()
-                        append_jsonl_checkpoint(gen_ckpt_path, row)
-                        gen_cache[key] = row
-                    by_prompt[prompt.prompt_id].append(cand)
+                        resp = generator_client.complete_text(messages, task_tag=task_tag)
+                        premise_text = resp.text
+                    cand = PremiseCandidate(
+                        prompt_id=prompt.prompt_id,
+                        arm=arm,
+                        sample_idx=s_idx,
+                        config_hash=cfg_hash,
+                        premise_text=premise_text,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        latency_s=resp.latency_s,
+                        thinking_chars=resp.thinking_chars,
+                        raw_meta=meta,
+                    )
+                    row = cand.to_checkpoint_row()
+                    append_jsonl_checkpoint(gen_ckpt_path, row)
+                    gen_cache[key] = row
+                by_prompt[prompt.prompt_id].append(cand)
 
         # Phase 1 diversity, anti-slop, Sui Generis, and optional guardrails (reused)
         scored = score_premises(
@@ -800,7 +741,7 @@ def run_ideation_race(
         "n_prompts": len(prompts),
         "samples_per_prompt": samples_per_prompt,
         "shake_rounds": shake_rounds,
-        "pruner_batch_size": min(max(1, int(pruner_batch_size)), 8),
+        "pruner_batch_size": pruner_batch_size,
         "jepa_bundles_path": str(jepa_bundles_path) if jepa_bundles_path is not None else None,
         "arms": list(arms),
         "results": arm_reports,

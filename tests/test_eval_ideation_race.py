@@ -16,7 +16,7 @@ import pytest
 
 from writing_assistant.evals.ideation.__main__ import main as cli_main
 from writing_assistant.evals.ideation.benchmarks import load_phase1_prompts
-from writing_assistant.evals.ideation.client import IdeationLLMClient
+from writing_assistant.evals.ideation.client import IdeationLLMClient, MockIdeationClient
 from writing_assistant.evals.ideation.race import (
     RACE_ARMS,
     JEPAConcept,
@@ -537,3 +537,24 @@ def test_invalid_bundle_never_counts_toward_coverage(tmp_path: Path, bad: dict) 
         stream.write(json.dumps(second))
     with pytest.raises(ValueError, match="bundles.jsonl line 2"):
         load_jepa_bundles(path)
+
+
+def test_resume_updates_bundle_metadata_without_rebilling_synthesis(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    path = tmp_path / "bundles.jsonl"
+    _write_sample_jepa_bundles(path, [prompts[0].prompt_id], 1)
+    bundle = json.loads(path.read_text())
+    client = MockIdeationClient(json_fn=lambda *_: {"action": "REJECT_ALL"})
+    for coherence in (0.1, 0.9):
+        bundle["jepa_coherence"] = coherence
+        path.write_text(json.dumps(bundle))
+        report = run_ideation_race(
+            prompts, generator_client=client, arms=["jepa_bundle_evo"],
+            samples_per_prompt=1, jepa_bundles_path=path, out_dir=tmp_path,
+            skip_sui_generis=True, skip_guardrails=True,
+        )
+        result = report["results"]["jepa_bundle_evo"]
+        assert result["examples"][0]["bundle"]["jepa_coherence"] == coherence
+        assert result["token_accounting"]["tokens_per_surviving_premise"] is None
+    assert len(client.text_calls) == 2  # synthesis and normalization
+    assert len(client.json_calls) == 1
