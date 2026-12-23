@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from writing_assistant.evals.judge_audit.adapters import (
+from writing_assistant.judges.adapters import (
     AuditCache,
     Capability,
     OfflineReplayAdapter,
@@ -41,7 +41,7 @@ from writing_assistant.evals.judge_audit.checkpoint_select import (
     select_checkpoint,
     validate_disjoint_splits,
 )
-from writing_assistant.evals.judge_audit.layer0_gate import (
+from writing_assistant.judges.layer0_gate import (
     audit_layer0_on_probes,
     check_layer0_veto,
 )

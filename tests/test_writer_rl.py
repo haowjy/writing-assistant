@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from writing_assistant.evals.judge_audit.adapters import PairwiseOpenAIAdapter
+from writing_assistant.judges.adapters import PairwiseOpenAIAdapter
 from writing_assistant.priming.ral.eval_ood import distinct_n
 from writing_assistant.priming.ral.writer_rl import (
     WriterRLConfig,

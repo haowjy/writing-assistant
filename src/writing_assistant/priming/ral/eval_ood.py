@@ -20,8 +20,8 @@ from typing import Any
 
 import numpy as np
 
-from writing_assistant.evals.judge_audit.adapters import AuditCache, PairwiseOpenAIAdapter
-from writing_assistant.evals.judge_audit.layer0_gate import check_layer0_veto
+from writing_assistant.judges.adapters import AuditCache, PairwiseOpenAIAdapter
+from writing_assistant.judges.layer0_gate import check_layer0_veto
 from writing_assistant.judges.fiction_prompts import format_fiction_messages
 from writing_assistant.priming.ral.rollout import (
     DEFAULT_WRITER_MODEL,

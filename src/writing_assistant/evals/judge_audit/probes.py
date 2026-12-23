@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from writing_assistant.evals.judge_audit.adapters import check_prompt_budget
+from writing_assistant.judges.adapters import check_prompt_budget
 from writing_assistant.judges.fiction_prompts import format_fiction_messages
 from writing_assistant.judges.fiction_taxonomy import (
     NON_NAME_CAPS as _NON_NAME_CAPS,
