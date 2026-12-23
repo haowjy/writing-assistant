@@ -1,0 +1,494 @@
+"""Tests for Stage B JEPA-to-Explanation Decoder: decoder_eval.py gates and Colab notebook."""
+
+from __future__ import annotations
+
+import ast
+import gzip
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from writing_assistant.priming.tags.decoder_eval import (
+    MidpointEvalThresholds,
+    MidpointPair,
+    evaluate_bridge_check,
+    evaluate_midpoint_decodings,
+    evaluate_not_mush,
+    evaluate_not_parroting,
+    evaluate_not_snapping,
+    format_midpoint_eval_markdown,
+    format_mush_rubric_prompt,
+    rouge_l_f1,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOK_PATH = REPO_ROOT / "notebooks/stage_b_jepa_decoder.ipynb"
+
+
+def _unit(vec: list[float]) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32)
+    return arr / np.linalg.norm(arr)
+
+
+def _load_notebook() -> dict:
+    return json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+
+
+def _code_cells(nb: dict) -> list[str]:
+    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+def test_gate1_not_parroting_flags_copies_and_imbalance() -> None:
+    e_a = _unit([1.0, 0.0, 0.0, 0.0])
+    e_b = _unit([0.0, 1.0, 0.0, 0.0])
+    desc_a = "A sworn knight conceals a lethal blood oath from the royal court."
+    desc_b = "An automated clockwork archive rewrites public history overnight."
+
+    # Exact lexical copy of A -> fails ROUGE-L & sim
+    g1_copy = evaluate_not_parroting(desc_a, e_a, desc_a, desc_b, e_a, e_b)
+    assert g1_copy["passed"] is False
+    assert g1_copy["is_parroting"] is True
+    assert "high_side_sim" in g1_copy["reasons"]
+    assert "high_side_rouge" in g1_copy["reasons"]
+    assert "one_sided_imbalance" in g1_copy["reasons"]
+
+    # One-sided semantic imbalance (mostly A, barely B) -> fails imbalance even with fresh wording
+    e_skewed = _unit([0.85, 0.15, 0.50, 0.0])
+    g1_skew = evaluate_not_parroting(
+        "A loyal bodyguard hides a secret vow inside an ancient palace.",
+        e_skewed,
+        desc_a,
+        desc_b,
+        e_a,
+        e_b,
+    )
+    assert g1_skew["passed"] is False
+    assert "one_sided_imbalance" in g1_skew["reasons"]
+
+    # Balanced midpoint synthesis -> passes Gate 1
+    e_mid = _unit([0.65, 0.65, 0.39, 0.0])
+    g1_ok = evaluate_not_parroting(
+        "An oathbound archivist alters mechanical records to protect a forbidden lineage from exposure.",
+        e_mid,
+        desc_a,
+        desc_b,
+        e_a,
+        e_b,
+    )
+    assert g1_ok["passed"] is True
+    assert g1_ok["is_parroting"] is False
+    assert g1_ok["reasons"] == []
+    assert rouge_l_f1(desc_a, desc_a) == pytest.approx(1.0)
+
+
+def test_gate2_not_snapping_flags_label_and_nn_snaps() -> None:
+    cat_tags = ["Main/HeroicSacrifice", "Main/TimeLoop", "Main/SecretIdentity"]
+    cat_terms = ["Heroic Sacrifice", "Time Loop", "Secret Identity"]
+    cat_descs = {
+        "Main/HeroicSacrifice": "A protagonist dies willingly to save allies during the climax.",
+        "Main/TimeLoop": "Characters relive the same interval repeatedly until they alter a hidden cause.",
+        "Main/SecretIdentity": "A public figure conceals an alter ego from friends and rivals alike.",
+    }
+    cat_embs = np.stack([
+        _unit([1.0, 0.0, 0.0, 0.0]),
+        _unit([0.0, 1.0, 0.0, 0.0]),
+        _unit([0.0, 0.0, 1.0, 0.0]),
+    ])
+
+    # Exact tag label snap
+    g2_label = evaluate_not_snapping(
+        "Heroic Sacrifice",
+        _unit([0.5, 0.5, 0.5, 0.5]),
+        cat_tags,
+        cat_embs,
+        catalog_terms=cat_terms,
+        catalog_descriptions=cat_descs,
+    )
+    assert g2_label["passed"] is False
+    assert g2_label["exact_label_match"] is True
+    assert "exact_catalog_label" in g2_label["reasons"]
+
+    # High cosine NN snap
+    g2_nn = evaluate_not_snapping(
+        "Reliving Tuesday over and over to break a temporal curse.",
+        _unit([0.05, 0.99, 0.05, 0.0]),
+        cat_tags,
+        cat_embs,
+        catalog_terms=cat_terms,
+        catalog_descriptions=cat_descs,
+    )
+    assert g2_nn["passed"] is False
+    assert g2_nn["nn_tag"] == "Main/TimeLoop"
+    assert "catalog_nn_sim" in g2_nn["reasons"]
+
+    # Novel bridge sitting in the empty void -> passes Gate 2
+    g2_void = evaluate_not_snapping(
+        "A masked courier trades fragments of tomorrow to keep an undercover guild alive.",
+        _unit([0.45, 0.45, 0.45, 0.62]),
+        cat_tags,
+        cat_embs,
+        catalog_terms=cat_terms,
+        catalog_descriptions=cat_descs,
+    )
+    assert g2_void["passed"] is True
+    assert g2_void["snapped"] is False
+
+
+def test_gate3_not_mush_flags_fillers_and_passes_concrete_mechanism() -> None:
+    # Vague filler mush
+    g3_filler = evaluate_not_mush(
+        "This concept is a blend of both themes with similar elements across the story.",
+        sim_a=0.55,
+        sim_b=0.52,
+    )
+    assert g3_filler["passed"] is False
+    assert "vague_filler_template" in g3_filler["reasons"]
+
+    # Too short / empty
+    g3_short = evaluate_not_mush("Dark mystery.", sim_a=0.5, sim_b=0.5)
+    assert g3_short["passed"] is False
+    assert "too_short" in g3_short["reasons"]
+
+    # Weak dual engagement (ignored side B)
+    g3_weak = evaluate_not_mush(
+        "An exile builds a forged ledger to smuggle refugees across a fortified border.",
+        sim_a=0.60,
+        sim_b=0.10,
+    )
+    assert g3_weak["passed"] is False
+    assert "weak_dual_engagement" in g3_weak["reasons"]
+
+    # Concrete dual mechanism -> passes Gate 3
+    g3_ok = evaluate_not_mush(
+        "An undercover archivist erases lethal guild oaths from mechanical ledgers before dawn.",
+        sim_a=0.56,
+        sim_b=0.54,
+    )
+    assert g3_ok["passed"] is True
+    assert g3_ok["is_mush"] is False
+
+    # Rubric prompt renders cleanly
+    pair = MidpointPair(
+        tag_a="Main/A",
+        tag_b="Main/B",
+        desc_a="Desc A",
+        desc_b="Desc B",
+        z_a=_unit([1.0, 0.0]),
+        z_b=_unit([0.0, 1.0]),
+        q_mid=_unit([1.0, 1.0]),
+    )
+    rubric = format_mush_rubric_prompt(pair, "Concrete bridge explanation.")
+    assert "Main/A" in rubric and "Main/B" in rubric and "concrete_mechanism" in rubric
+
+
+def test_gate4_bridge_check_and_full_midpoint_evaluation_report() -> None:
+    # 6-dim synthetic semantic space
+    e_a = _unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    e_b = _unit([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    e_c = _unit([0.55, 0.55, 0.62, 0.0, 0.0, 0.0])  # Held-out bridge C
+    distractors = np.stack([
+        _unit([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        _unit([0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        _unit([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        _unit([0.2, -0.3, 0.1, 0.8, 0.4, 0.2]),
+    ])
+
+    # Good decoded midpoint aligns with bridge C -> rank 1, recall@1 = True
+    e_good = _unit([0.52, 0.52, 0.67, 0.05, 0.0, 0.0])
+    g4_good = evaluate_bridge_check(
+        "An oathbound archivist alters mechanical records to shield a forbidden lineage.",
+        e_good,
+        e_c,
+        distractor_embeddings=distractors,
+        bridge_desc="A secret record keeper protects an outlawed bloodline through forged archives.",
+        recall_ks=(1, 3, 5),
+        thresholds=MidpointEvalThresholds(bridge_recall_k=2),
+    )
+    assert g4_good["passed"] is True
+    assert g4_good["bridge_rank"] == 1
+    assert g4_good["recall_at_k"]["1"] is True
+    assert g4_good["bridge_mrr"] == pytest.approx(1.0)
+
+    # Misaligned vector closer to distractors -> fails Gate 4
+    e_bad = _unit([0.0, 0.0, 0.0, 0.7, 0.7, 0.1])
+    g4_bad = evaluate_bridge_check(
+        "Unrelated filler text.",
+        e_bad,
+        e_c,
+        distractor_embeddings=distractors,
+        thresholds=MidpointEvalThresholds(bridge_recall_k=1),
+    )
+    assert g4_bad["passed"] is False
+    assert g4_bad["bridge_rank"] > 1
+
+    # Full batch evaluation + Markdown rendering
+    cat_tags = ["Main/A", "Main/B", "Main/C", "Main/D1", "Main/D2", "Main/D3"]
+    cat_embs = np.stack([e_a, e_b, e_c, distractors[0], distractors[1], distractors[2]])
+    pairs = [
+        MidpointPair(
+            tag_a="Main/A",
+            tag_b="Main/B",
+            desc_a="A sworn knight conceals a lethal blood oath from the royal court.",
+            desc_b="An automated clockwork archive rewrites public history overnight.",
+            z_a=e_a,
+            z_b=e_b,
+            q_mid=_unit([0.7, 0.7, 0.1, 0.0, 0.0, 0.0]),
+            bridge_tag="Main/C",
+            bridge_desc="A secret record keeper protects an outlawed bloodline through forged archives.",
+        ),
+        MidpointPair(
+            tag_a="Main/A",
+            tag_b="Main/B",
+            desc_a="A sworn knight conceals a lethal blood oath from the royal court.",
+            desc_b="An automated clockwork archive rewrites public history overnight.",
+            z_a=e_a,
+            z_b=e_b,
+            q_mid=_unit([0.7, 0.7, 0.1, 0.0, 0.0, 0.0]),
+            bridge_tag="Main/C",
+            bridge_desc="A secret record keeper protects an outlawed bloodline through forged archives.",
+        ),
+    ]
+    decoded_texts = [
+        "An undercover archivist rewrites mechanical ledgers to shield a secret bloodline from royal prosecution.",
+        "A blend of both themes.",
+    ]
+    decoded_embs = np.stack([e_good, e_a])
+
+    # Catalog for Gate 2 excludes bridge C (simulating unlabeled void) while bridge_embeddings passes e_c
+    summary = evaluate_midpoint_decodings(
+        pairs,
+        decoded_texts,
+        decoded_embs,
+        catalog_tag_ids=["Main/A", "Main/B", "Main/D1", "Main/D2", "Main/D3"],
+        catalog_embeddings=np.stack([e_a, e_b, distractors[0], distractors[1], distractors[2]]),
+        bridge_embeddings=[e_c, e_c],
+        thresholds=MidpointEvalThresholds(bridge_recall_k=2),
+    )
+    assert summary["n_pairs"] == 2
+    assert summary["gates"]["gate1_not_parroting"]["pass_rate"] == pytest.approx(0.5)
+    assert summary["gates"]["gate2_not_snapping"]["snap_rate"] == pytest.approx(0.5)
+    assert summary["gates"]["gate3_not_mush"]["mush_rate"] == pytest.approx(0.5)
+    assert summary["gates"]["gate4_bridge_check"]["n_bridge_pairs"] == 2
+    assert summary["all_gates_pass_rate"] == pytest.approx(0.5)
+
+    md = format_midpoint_eval_markdown(summary)
+    assert "1. Not Parroting" in md
+    assert "2. Not Snapping" in md
+    assert "3. Not Mush" in md
+    assert "4. Bridge Check" in md
+    assert "Main/A" in md
+
+
+def test_stage_b_notebook_nbformat_ast_and_config() -> None:
+    assert NOTEBOOK_PATH.is_file(), f"Missing notebook: {NOTEBOOK_PATH}"
+    nb = _load_notebook()
+    assert nb["nbformat"] == 4
+    assert nb["nbformat_minor"] >= 5
+    assert len({c["id"] for c in nb["cells"]}) == len(nb["cells"])
+    assert nb["cells"][0]["cell_type"] == "markdown"
+
+    code_cells = _code_cells(nb)
+    assert len(code_cells) == 7
+    for idx, src in enumerate(code_cells, start=2):
+        ast.parse(src, filename=f"stage_b_jepa_decoder.ipynb#cell{idx}")
+
+    config_cell = code_cells[0]
+    for token in (
+        "RUN_NAME",
+        "JEPA_CHECKPOINT_PATH",
+        "BUNDLE_PATH",
+        "BASE_LLM",
+        "Qwen/Qwen3-4B",
+        "NUM_SOFT_TOKENS",
+        "INJECT_LAYER",
+        "KL_WEIGHT",
+        "MIXUP_FRAC",
+        "RESUMABLE_DRIVE_DIR",
+        "MAX_WALL_MINUTES",
+        "1.94",
+        "5.37",
+    ):
+        assert token in config_cell, f"Config cell missing expected token: {token}"
+
+
+def _build_synthetic_stage_b_fixture(root: Path, *, ckpt_style: str = "v3") -> tuple[Path, Path]:
+    """Create a synthetic train-only mini-bundle directory and a v2 or v3 JEPA checkpoint."""
+    import torch
+
+    data_dir = root / "mini_bundle"
+    train_dir = data_dir / "matrix/train"
+    train_dir.mkdir(parents=True, exist_ok=True)
+
+    # Poison root vocab.json and loop-dev to prove Stage B never reads them
+    (data_dir / "vocab.json").write_text("{POISON — MUST NEVER BE READ", encoding="utf-8")
+    dev_dir = data_dir / "matrix/loop-dev"
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    (dev_dir / "00000.jsonl.gz").write_bytes(b"CORRUPT_LOOP_DEV_MUST_NOT_BE_READ")
+
+    n_tags = 24
+    jepa_dim = 16
+    desc_dim = 12
+    rng = np.random.default_rng(42)
+
+    adjectives = ["hidden", "clockwork", "forbidden", "exiled", "fractured", "gilded"]
+    actors = ["archivist", "smuggler", "oracle", "cartographer", "sentinel", "alchemist"]
+    actions = ["rewrites", "guards", "forges", "trades", "conceals", "shatters"]
+    objects = ["blood oaths", "city maps", "royal decrees", "temporal ledgers", "guild treaties", "memory vaults"]
+
+    tags = [f"Main/Concept{i:03d}" for i in range(n_tags)]
+    train_vocab = {}
+    descriptions = {}
+    for i, tag in enumerate(tags):
+        train_vocab[tag] = {"term": f"Concept {i:03d}", "train_support": n_tags - i + 3}
+        descriptions[tag] = (
+            f"A {adjectives[i % len(adjectives)]} {actors[(i // 2) % len(actors)]} "
+            f"{actions[(i // 3) % len(actions)]} {objects[(i // 4) % len(objects)]} "
+            f"to alter faction loyalties during crisis {i}."
+        )
+
+    (data_dir / "train_vocab.json").write_text(json.dumps(train_vocab, indent=2), encoding="utf-8")
+    (data_dir / "descriptions.json").write_text(
+        json.dumps({"max_words": 40, "descriptions": descriptions}, indent=2),
+        encoding="utf-8",
+    )
+
+    # Co-occurring train baskets so held-out bridges have real co-occurring (A, B) neighbors
+    with gzip.open(train_dir / "00000.jsonl.gz", "wt", encoding="utf-8") as f:
+        for w in range(30):
+            base = (w * 3) % n_tags
+            basket = [tags[(base + k) % n_tags] for k in range(6)]
+            f.write(json.dumps({"work": f"W{w}", "group": f"g{w}", "split": "train", "tags": basket}) + "\n")
+
+    ckpt_path = root / f"jepa_{ckpt_style}_best.pt"
+    if ckpt_style == "v2":
+        id_emb = torch.from_numpy(rng.standard_normal((n_tags + 1, jepa_dim)).astype(np.float32))
+        id_emb[0] = 0.0
+        model_sd = {"tag_emb.id_emb.weight": id_emb}
+    else:
+        w0 = torch.from_numpy(rng.standard_normal((jepa_dim, desc_dim)).astype(np.float32) * 0.2)
+        b0 = torch.zeros(jepa_dim, dtype=torch.float32)
+        id_res = torch.from_numpy(rng.standard_normal((n_tags + 1, jepa_dim)).astype(np.float32) * 0.1)
+        id_res[0] = 0.0
+        model_sd = {
+            "tag_emb.desc_proj.0.weight": w0,
+            "tag_emb.desc_proj.0.bias": b0,
+            "tag_emb.desc_scale": torch.tensor(1.0, dtype=torch.float32),
+            "tag_emb.id_residual.weight": id_res,
+            "tag_emb.residual_scale": torch.tensor(0.5, dtype=torch.float32),
+        }
+
+    torch.save({"model": model_sd, "epoch": 10}, ckpt_path)
+    return data_dir, ckpt_path
+
+
+@pytest.mark.parametrize("inject_layer", [0, 1])
+def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inject_layer: int,
+) -> None:
+    torch = pytest.importorskip("torch")
+    ckpt_style = "v3" if inject_layer == 0 else "v2"
+    data_dir, jepa_ckpt = _build_synthetic_stage_b_fixture(tmp_path / f"fix_{inject_layer}", ckpt_style=ckpt_style)
+    run_dir = tmp_path / f"run_{inject_layer}"
+    code_cells = _code_cells(_load_notebook())
+
+    def _run_notebook(max_epochs: int, kl_weight: float = 0.2) -> tuple[dict, dict[str, torch.Tensor]]:
+        monkeypatch.setenv("SB_LOCAL_DATA_DIR", str(data_dir))
+        monkeypatch.setenv("SB_JEPA_CHECKPOINT_PATH", str(jepa_ckpt))
+        monkeypatch.setenv("SB_RESUMABLE_DRIVE_DIR", str(run_dir))
+        monkeypatch.setenv("SB_RUN_NAME", f"test_stage_b_l{inject_layer}")
+        monkeypatch.setenv("SB_BASE_LLM", "tiny-test")
+        monkeypatch.setenv("SB_NUM_SOFT_TOKENS", "4")
+        monkeypatch.setenv("SB_INJECT_LAYER", str(inject_layer))
+        monkeypatch.setenv("SB_PROJECTOR_HIDDEN_DIM", "32")
+        monkeypatch.setenv("SB_KL_WEIGHT", str(kl_weight))
+        monkeypatch.setenv("SB_MIXUP_FRAC", "0.25")
+        monkeypatch.setenv("SB_MAX_TARGET_TOKENS", "24")
+        monkeypatch.setenv("SB_DECODE_MAX_NEW_TOKENS", "16")
+        monkeypatch.setenv("SB_NUM_VAL_MIDPOINTS", "4")
+        monkeypatch.setenv("SB_NUM_STEER_EXAMPLES", "2")
+        monkeypatch.setenv("SB_BATCH_SIZE", "8")
+        monkeypatch.setenv("SB_MAX_EPOCHS", str(max_epochs))
+        monkeypatch.setenv("SB_PATIENCE", "5")
+        monkeypatch.setenv("SB_LR", "1e-2")
+        monkeypatch.setenv("SB_MAX_WALL_MINUTES", "10")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+        ns: dict = {}
+        llm_before: dict[str, torch.Tensor] = {}
+        for idx, src in enumerate(code_cells, start=2):
+            exec(compile(src, f"stage_b_jepa_decoder.ipynb#cell{idx}", "exec"), ns)
+            if idx == 5:
+                llm_before = {k: v.detach().clone() for k, v in ns["LLM"].state_dict().items()}
+        return ns, llm_before
+
+    # Phase 1: fresh run (epoch 1) with KL self-distillation enabled
+    ns1, llm_before_1 = _run_notebook(max_epochs=1, kl_weight=0.2)
+    assert ns1["JEPA_CKPT_VERSION"] == ("v3-inductive" if ckpt_style == "v3" else "v2-transductive")
+    assert (run_dir / "latest.pt").is_file()
+    assert (run_dir / "best.pt").is_file()
+    assert (run_dir / "metrics.jsonl").is_file()
+
+    # Frozen LLM weights MUST be bitwise unchanged after training
+    for k, before_t in llm_before_1.items():
+        after_t = ns1["LLM"].state_dict()[k]
+        assert torch.allclose(before_t, after_t), f"Frozen LLM param {k} changed during training!"
+
+    # KL self-distillation ran and produced a finite non-negative KL loss
+    m1 = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [m["epoch"] for m in m1] == [1]
+    assert m1[0]["train_kl"] > 0.0
+    assert np.isfinite(m1[0]["train_nll"])
+
+    proj_after_ep1 = {k: v.detach().clone() for k, v in ns1["PROJECTOR"].state_dict().items()}
+
+    # Simulate mid-publish interrupt before Phase 2 resume
+    (run_dir / "latest.pt.tmp").write_bytes(b"partial")
+    (run_dir / "metrics.jsonl").write_text("{", encoding="utf-8")
+    (run_dir / "best.pt").unlink()
+
+    # Phase 2: resume cleanly for epoch 2
+    ns2, llm_before_2 = _run_notebook(max_epochs=2, kl_weight=0.2)
+    assert ns2["start_epoch"] == 2
+    assert (run_dir / "best.pt").is_file()
+
+    # Frozen LLM weights still unchanged after epoch 2
+    for k, before_t in llm_before_2.items():
+        assert torch.allclose(before_t, ns2["LLM"].state_dict()[k])
+
+    # Projector weights updated between epoch 1 and epoch 2
+    proj_changed = any(
+        not torch.allclose(proj_after_ep1[k], ns2["PROJECTOR"].state_dict()[k])
+        for k in proj_after_ep1
+    )
+    assert proj_changed, "Projector weights did not update during resumed epoch 2!"
+
+    m2 = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [m["epoch"] for m in m2] == [1, 2]
+
+    # Verify summary.json and README.md emit all 4 midpoint gates & before/after tables
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["schema_version"] == "stage-b-decoder-v1"
+    assert summary["inject_layer"] == inject_layer
+    assert summary["kl_weight"] == pytest.approx(0.2)
+    gates = summary["midpoint_eval"]["gates"]
+    assert set(gates.keys()) == {
+        "gate1_not_parroting",
+        "gate2_not_snapping",
+        "gate3_not_mush",
+        "gate4_bridge_check",
+    }
+    assert gates["gate4_bridge_check"]["n_bridge_pairs"] > 0
+    assert len(summary["single_tag_examples"]) > 0
+    assert len(summary["steering_examples"]) > 0
+
+    readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "1. Not Parroting" in readme
+    assert "2. Not Snapping" in readme
+    assert "3. Not Mush" in readme
+    assert "4. Bridge Check" in readme
+    assert "Before vs. After: Nearest Tag Snap vs. Decoded Midpoint Explanation" in readme
+    assert "Concept Arithmetic Steering" in readme
