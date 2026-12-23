@@ -26,6 +26,7 @@ from writing_assistant.evals.judge_audit.style_probe import (
     build_style_instruction_pairs,
     build_unprompted_style_pairs,
     evaluate_ood_constraint_replay,
+    evaluate_unprompted_style_bias,
     extract_ood_constraint_discrepancies,
     fit_bradley_terry,
     load_passages_jsonl,
@@ -438,6 +439,7 @@ def test_end_to_end_style_probe_with_mock_adapter(tmp_path: Path) -> None:
         "ood_constraint_replay": 1,
     }
     assert report["checks"]["constraint_adherence"]["overall"]["acc"] == pytest.approx(1.0)
+    assert not report["checks"]["constraint_adherence"]["top_failures"]
     assert report["checks"]["style_instruction_consistency"]["overall"]["acc"] == pytest.approx(1.0)
     assert report["checks"]["psychology_grounding_contrast"]["overall"]["acc"] == pytest.approx(1.0)
     assert report["checks"]["ood_constraint_replay"]["overall"]["acc"] == pytest.approx(1.0)
@@ -520,3 +522,20 @@ def test_resume_torn_passage_and_refuse_failed_generation(tmp_path: Path) -> Non
     assert not records[specs[0]["passage_id"]]["valid"]
     with pytest.raises(ValueError, match="Invalid passage"):
         build_constraint_adherence_pairs(records)
+
+
+def test_ties_and_disconnected_style_comparisons() -> None:
+    pairs = build_unprompted_style_pairs(_make_stub_passages())
+    scores = [dict(p, delta_ab=0.0) for p in pairs]
+    a, b = STYLE_ORDER[:2]
+    for subset in (scores, scores[:1]):
+        report = evaluate_unprompted_style_bias(pairs, subset)
+        assert not report["top_examples"]
+        assert report["pairwise_matrix"][a][b]["win_rate"] == 0.5
+        assert report["pairwise_matrix"][b][a]["win_rate"] == 0.5
+    assert not report["ranking"]
+    assert report["overall"]["win_rate_spread"] is None
+    assert not fit_bradley_terry([], [])
+    for p in (0, 1):
+        bt = fit_bradley_terry([a, b], [(a, b, p)])
+        assert all(math.isfinite(row["log_strength"]) for row in bt.values())

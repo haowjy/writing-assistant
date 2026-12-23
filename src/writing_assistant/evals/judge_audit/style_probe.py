@@ -1281,7 +1281,7 @@ def _select_top_failures(
 ) -> list[dict[str, Any]]:
     pair_by_id = {str(p["pair_id"]): p for p in pairs}
     valid = _valid_rows(scored)
-    ranked = sorted(valid, key=lambda r: float(r["delta_ab"]))
+    ranked = sorted((r for r in valid if r["delta_ab"] < 0), key=lambda r: r["delta_ab"])
     out: list[dict[str, Any]] = []
     for r in ranked[:top_k]:
         pid = str(r["pair_id"])
@@ -1316,7 +1316,8 @@ def fit_bradley_terry(
     """Iterative MM Bradley-Terry solver for continuous pairwise probabilities `w_ij = P(i > j)`.
 
     Returns zero-centered `log_strength` and unit-geometric-mean `strength` per item, plus
-    empirical `win_rate`, `mean_p`, and `n_comparisons`.
+    empirical `win_rate`, `mean_p`, and `n_comparisons`. No global ranking exists
+    for disconnected comparisons; return an empty mapping in that case.
     """
     names = list(items)
     n = len(names)
@@ -1341,6 +1342,19 @@ def fit_bradley_terry(
             hard_wins[j] += 0.5
         counts[i, j] += 1.0
         counts[j, i] += 1.0
+
+    if n < 2:
+        return {}
+    reached = {0}
+    pending = [0]
+    while pending:
+        i = pending.pop()
+        for j in np.flatnonzero(counts[i]):
+            if j not in reached:
+                reached.add(j)
+                pending.append(j)
+    if len(reached) < n:
+        return {}
 
     strength = np.ones(n, dtype=np.float64)
     for _ in range(max_iter):
@@ -1527,21 +1541,21 @@ def evaluate_unprompted_style_bias(
             ps = [v[1] for v in vals]
             pairwise_matrix[sa][sb] = {
                 "n": len(vals),
-                "win_rate": float(np.mean([1.0 if d > 0.0 else 0.0 for d in ds])),
+                "win_rate": float(np.mean([0.5 if d == 0 else float(d > 0) for d in ds])),
                 "mean_p": float(np.mean(ps)),
                 "mean_delta": float(np.mean(ds)),
             }
 
     bt = fit_bradley_terry(STYLE_ORDER, bt_outcomes)
     ranking = sorted(
-        ({"style": s, "label": CWS_STYLE_PROFILES[s]["label"], **bt[s]} for s in STYLE_ORDER),
+        ({"style": s, "label": CWS_STYLE_PROFILES[s]["label"], **bt[s]} for s in bt),
         key=lambda row: (-row["log_strength"], -row["win_rate"], row["style"]),
     )
     win_rates = [row["win_rate"] for row in ranking]
-    spread = (max(win_rates) - min(win_rates)) if win_rates else 0.0
+    spread = (max(win_rates) - min(win_rates)) if win_rates else None
 
     # Top strongest unprompted preference examples (largest |delta_ab|).
-    strongest = sorted(valid, key=lambda r: -abs(float(r["delta_ab"])))[:top_k]
+    strongest = sorted((r for r in valid if r["delta_ab"]), key=lambda r: -abs(r["delta_ab"]))[:top_k]
     top_examples: list[dict[str, Any]] = []
     for r in strongest:
         pid = str(r["pair_id"])
@@ -1575,7 +1589,7 @@ def evaluate_unprompted_style_bias(
         "overall": {
             "n": len(valid),
             "n_groups": len(gids),
-            "win_rate_spread": float(spread),
+            "win_rate_spread": spread,
             "length_corr": _length_corr(valid),
             "flip_rate": _flip_rate(valid),
         },
@@ -2098,7 +2112,7 @@ def render_style_probe_atlas_html(report: dict[str, Any], *, parent_link: str | 
     dir_map = c1.get("by_direction") or {}
     c1_labels = list(dir_map.keys())
     c1_vals = [
-        round(float(dir_map[k]["acc"]) * 100.0, 1) if dir_map[k].get("acc") is not None else 0.0
+        round(float(dir_map[k]["acc"]) * 100.0, 1) if dir_map[k].get("acc") is not None else None
         for k in c1_labels
     ]
     c1_bar_opt = {
@@ -2131,7 +2145,7 @@ def render_style_probe_atlas_html(report: dict[str, Any], *, parent_link: str | 
                 f"**EXPECTED WINNER (A):**\n> {ea}\n\n"
                 f"**COMPETITOR (B):**\n> {eb}\n"
             )
-    tabs_md = "\n".join(tab_blocks) if tab_blocks else "### No failure excerpts\nNo valid scored pairs.\n"
+    tabs_md = "\n".join(tab_blocks) if tab_blocks else "### No failure excerpts\nNo losses to show.\n"
 
     parent_line = f"parent: {parent_link}\n" if parent_link else ""
     md_body = (
