@@ -53,10 +53,10 @@ from writing_assistant.evals.ideation.schema import (
     load_jsonl_checkpoint,
 )
 from writing_assistant.evals.longform_structural.llm_client import resolve_api_key
+from writing_assistant.judges.adapters import inspect_ab_top_logprobs
 from writing_assistant.judges.fiction_prompts import format_fiction_messages
 from writing_assistant.judges.layer0_gate import check_layer0_veto
 from writing_assistant.judges.pairwise.scoring import (
-    extract_ab_logprobs,
     swap_debiased_score,
 )
 
@@ -286,7 +286,10 @@ class PairwiseCraftJudgeClient:
                 if not content_lp:
                     raise ValueError(f"Missing logprobs.content in judge response: {data}")
                 top_lps = content_lp[0].get("top_logprobs") or []
-                return extract_ab_logprobs(top_lps)
+                la, lb, status = inspect_ab_top_logprobs(top_lps)
+                if status == "neither_observed":
+                    raise ValueError("No A/B verdict token in judge top_logprobs")
+                return la, lb
             except Exception as exc:
                 last_err = exc
                 if attempt < self.max_retries:
@@ -853,7 +856,7 @@ def run_stage_a_bridge(
                     rev_msgs = format_fiction_messages(pair_dict, "rev")
                     j_cfg_hash = compute_config_hash(
                         {
-                            "stage": "stage_a_craft_judge",
+                            "stage": "stage_a_craft_judge_ab_observed",
                             "comparison": comp_name,
                             "judge": judge_fp,
                             "fwd_messages": fwd_msgs,

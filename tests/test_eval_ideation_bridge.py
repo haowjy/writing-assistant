@@ -648,3 +648,14 @@ def test_shared_render_costs_across_retries_and_resume(tmp_path: Path) -> None:
         for call in calls
     )
     assert run(prompts[1:])["primer_latency_s"] == pytest.approx(0.06)
+
+
+def test_missing_judge_verdict_is_not_a_tie() -> None:
+    content = [{"top_logprobs": [{"token": "<think>", "logprob": 0.0}]}]
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"choices": [{"logprobs": {"content": content}}]})
+    )
+    with httpx.Client(transport=transport) as http:
+        judge = PairwiseCraftJudgeClient(http_client=http, max_retries=1)
+        with pytest.raises(RuntimeError, match="No A/B"):
+            judge.score_pair(text_a="first", text_b="second", context="story")
