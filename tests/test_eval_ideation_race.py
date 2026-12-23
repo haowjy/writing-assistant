@@ -1110,3 +1110,137 @@ def test_exhausted_client_retries_persist_accumulated_usage(tmp_path: Path) -> N
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_restart_replays_all_cached_samples_despite_failed_overshoot(tmp_path: Path) -> None:
+    """p24685 regression: cached s0 (175) and s1 (175) + failed s2 (300) under 450 budget.
+
+    On restart, both cached samples must be retained, all 650 tokens must be reported,
+    and zero new generation calls may be made.
+    """
+    prompts = load_phase1_prompts()[:1]
+    out_dir = tmp_path / "p24685_out"
+
+    class _FailSample2State(_MockOpenAIState):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gen_calls = 0
+
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            messages = payload.get("messages") or []
+            sys_text = messages[0].get("content", "") if messages else ""
+            user_text = messages[-1].get("content", "") if messages else ""
+            if "Verbalized Sampling with brief chain-of-thought" in sys_text:
+                with self._lock:
+                    self._call_counter += 1
+                    call_num = self._call_counter
+                    self.gen_calls += 1
+                    self.chat_calls.append(payload)
+                if "Sample slot: 1" in user_text:
+                    return {
+                        "id": f"chatcmpl-s0-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json.dumps(
+                                        {
+                                            "tail_candidates": [{"angle": "a", "probability": 0.1}],
+                                            "selected_angle": "a",
+                                            "cot_plan": "plan",
+                                            "premise": "Valid sample 0 premise about a clockwork tide.",
+                                        }
+                                    ),
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 105, "completion_tokens": 70, "total_tokens": 175},
+                    }
+                if "Sample slot: 2" in user_text:
+                    return {
+                        "id": f"chatcmpl-s1-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json.dumps(
+                                        {
+                                            "tail_candidates": [{"angle": "b", "probability": 0.1}],
+                                            "selected_angle": "b",
+                                            "cot_plan": "plan",
+                                            "premise": "Valid sample 1 premise about glass orchards.",
+                                        }
+                                    ),
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 105, "completion_tokens": 70, "total_tokens": 175},
+                    }
+                if "Sample slot: 3" in user_text:
+                    return {
+                        "id": f"chatcmpl-s2-bad-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": json.dumps({"premise": ""})},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 180, "completion_tokens": 120, "total_tokens": 300},
+                    }
+            return super().handle_chat(payload)
+
+    state = _FailSample2State()
+    server, base_url = _start_mock_server(state)
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+        )
+
+        # First run: s0 (175) + s1 (175) succeed (350 < 450), s2 fails validation (300) -> 650 total
+        with pytest.raises(ValueError, match="premise"):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["vs_cot"],
+                samples_per_prompt=3,
+                token_budget_per_prompt=450,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+        assert state.gen_calls == 3
+
+        # Restart: must replay both cached s0 and s1, charge failed s2, make 0 new generation calls
+        report = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["vs_cot"],
+            samples_per_prompt=3,
+            token_budget_per_prompt=450,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        assert state.gen_calls == 3
+        ta = report["results"]["vs_cot"]["token_accounting"]
+        assert ta["n_premises"] == 2
+        assert ta["failed_generation_calls"] == 1
+        assert ta["failed_generation_tokens"] == 300
+        assert ta["prompt_tokens"] == 105 + 105 + 180
+        assert ta["completion_tokens"] == 70 + 70 + 120
+        assert ta["total_tokens"] == 650
+        assert ta["mean_budget_utilization"] == pytest.approx(650 / 450)
+    finally:
+        server.shutdown()
+        server.server_close()

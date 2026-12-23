@@ -833,7 +833,23 @@ def run_ideation_race(
                 )
                 sample_specs.append((s_idx, stage, messages, meta, cfg_hash))
 
+            prompt_cands: dict[int, PremiseCandidate] = {}
+            uncached_specs: list[
+                tuple[int, str, list[dict[str, str]], dict[str, Any], str, str]
+            ] = []
+            # Replay and charge all cached successful samples before checking budget for new calls.
             for s_idx, stage, messages, meta, cfg_hash in sample_specs:
+                key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
+                if key in gen_cache:
+                    cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
+                    # Reuse identical model requests, not stale bundle scores or shake counts.
+                    cand = replace(cand, raw_meta={**cand.raw_meta, **meta})
+                    prompt_cands[s_idx] = cand
+                    prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
+                else:
+                    uncached_specs.append((s_idx, stage, messages, meta, cfg_hash, key))
+
+            for s_idx, stage, messages, meta, cfg_hash, key in uncached_specs:
                 if (
                     token_budget_per_prompt is not None
                     and s_idx > 0
@@ -841,93 +857,91 @@ def run_ideation_race(
                 ):
                     break
 
-                key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
-                if key in gen_cache:
-                    cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
-                    # Reuse identical model requests, not stale bundle scores or shake counts.
-                    cand = replace(cand, raw_meta={**cand.raw_meta, **meta})
+                task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
+                if arm == "vs_cot":
+                    try:
+                        resp = generator_client.complete_json(messages, task_tag=task_tag)
+                    except LLMRequestError as exc:
+                        _record_failed_spend(
+                            spend_ckpt_path,
+                            spend_rows,
+                            prompt_id=prompt.prompt_id,
+                            arm=arm,
+                            stage=stage,
+                            sample_idx=s_idx,
+                            config_hash=cfg_hash,
+                            resp=exc,
+                            error=exc,
+                        )
+                        raise
+                    try:
+                        premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
+                    except ValueError as exc:
+                        _record_failed_spend(
+                            spend_ckpt_path,
+                            spend_rows,
+                            prompt_id=prompt.prompt_id,
+                            arm=arm,
+                            stage=stage,
+                            sample_idx=s_idx,
+                            config_hash=cfg_hash,
+                            resp=resp,
+                            error=exc,
+                        )
+                        raise
+                    meta.update(extra)
                 else:
-                    task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
-                    if arm == "vs_cot":
-                        try:
-                            resp = generator_client.complete_json(messages, task_tag=task_tag)
-                        except LLMRequestError as exc:
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage=stage,
-                                sample_idx=s_idx,
-                                config_hash=cfg_hash,
-                                resp=exc,
-                                error=exc,
-                            )
-                            raise
-                        try:
-                            premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
-                        except ValueError as exc:
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage=stage,
-                                sample_idx=s_idx,
-                                config_hash=cfg_hash,
-                                resp=resp,
-                                error=exc,
-                            )
-                            raise
-                        meta.update(extra)
-                    else:
-                        try:
-                            resp = generator_client.complete_text(messages, task_tag=task_tag)
-                        except LLMRequestError as exc:
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage=stage,
-                                sample_idx=s_idx,
-                                config_hash=cfg_hash,
-                                resp=exc,
-                                error=exc,
-                            )
-                            raise
-                        premise_text = (resp.text or "").strip()
-                        if not premise_text:
-                            exc = ValueError(f"Empty premise text returned for {task_tag}")
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage=stage,
-                                sample_idx=s_idx,
-                                config_hash=cfg_hash,
-                                resp=resp,
-                                error=exc,
-                            )
-                            raise exc
-                    cand = PremiseCandidate(
-                        prompt_id=prompt.prompt_id,
-                        arm=arm,
-                        sample_idx=s_idx,
-                        config_hash=cfg_hash,
-                        premise_text=premise_text,
-                        prompt_tokens=resp.prompt_tokens,
-                        completion_tokens=resp.completion_tokens,
-                        latency_s=resp.latency_s,
-                        thinking_chars=resp.thinking_chars,
-                        raw_meta=meta,
-                    )
-                    row = cand.to_checkpoint_row()
-                    append_jsonl_checkpoint(gen_ckpt_path, row)
-                    gen_cache[key] = row
-                by_prompt[prompt.prompt_id].append(cand)
+                    try:
+                        resp = generator_client.complete_text(messages, task_tag=task_tag)
+                    except LLMRequestError as exc:
+                        _record_failed_spend(
+                            spend_ckpt_path,
+                            spend_rows,
+                            prompt_id=prompt.prompt_id,
+                            arm=arm,
+                            stage=stage,
+                            sample_idx=s_idx,
+                            config_hash=cfg_hash,
+                            resp=exc,
+                            error=exc,
+                        )
+                        raise
+                    premise_text = (resp.text or "").strip()
+                    if not premise_text:
+                        exc = ValueError(f"Empty premise text returned for {task_tag}")
+                        _record_failed_spend(
+                            spend_ckpt_path,
+                            spend_rows,
+                            prompt_id=prompt.prompt_id,
+                            arm=arm,
+                            stage=stage,
+                            sample_idx=s_idx,
+                            config_hash=cfg_hash,
+                            resp=resp,
+                            error=exc,
+                        )
+                        raise exc
+                cand = PremiseCandidate(
+                    prompt_id=prompt.prompt_id,
+                    arm=arm,
+                    sample_idx=s_idx,
+                    config_hash=cfg_hash,
+                    premise_text=premise_text,
+                    prompt_tokens=resp.prompt_tokens,
+                    completion_tokens=resp.completion_tokens,
+                    latency_s=resp.latency_s,
+                    thinking_chars=resp.thinking_chars,
+                    raw_meta=meta,
+                )
+                row = cand.to_checkpoint_row()
+                append_jsonl_checkpoint(gen_ckpt_path, row)
+                gen_cache[key] = row
+                prompt_cands[s_idx] = cand
                 prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
+
+            by_prompt[prompt.prompt_id].extend(
+                cand for _, cand in sorted(prompt_cands.items())
+            )
 
         # Phase 1 diversity, anti-slop, Sui Generis, and optional guardrails (reused)
         scored = score_premises(
