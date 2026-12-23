@@ -36,6 +36,7 @@ from writing_assistant.priming.ral.writer_rl import (
     DEFAULT_JUDGE_BASE_URL,
     DEFAULT_JUDGE_MODEL,
     DEFAULT_JUDGE_TEMPERATURE,
+    _encode_prompt,
     _read_jsonl,
     _write_jsonl,
 )
@@ -111,7 +112,7 @@ def generate_arm_rollouts(
     FastLanguageModel.for_inference(model)
     eos_id = tok.eos_token_id
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else eos_id
-    max_prompt_len = max(256, max_seq_len - max_new_tokens)
+    max_prompt_len = max_seq_len - max_new_tokens
 
     rows: list[dict[str, Any]] = []
     try:
@@ -123,13 +124,7 @@ def generate_arm_rollouts(
 
             encoded_list: list[list[int]] = []
             for p in batch_prompts:
-                chat_str = tok.apply_chat_template(
-                    [{"role": "user", "content": str(p["prompt"])}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=enable_thinking,
-                )
-                ids = tok.encode(chat_str, add_special_tokens=False)[:max_prompt_len]
+                ids = _encode_prompt(tok, str(p["prompt"]), enable_thinking, max_prompt_len)
                 encoded_list.append(ids)
 
             max_len = max(len(x) for x in encoded_list)

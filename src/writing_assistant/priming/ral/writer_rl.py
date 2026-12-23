@@ -166,11 +166,10 @@ def build_stratified_splits(
     for k in keys:
         rng.shuffle(by_stratum[k])
 
-    # Proportional round-robin pick for val across task_type x genre strata
+    # Round-robin pick for val across task_type x genre strata
     val_rows: list[dict[str, Any]] = []
     # Sort strata by size descending so largest strata contribute first
     sized_keys = sorted(keys, key=lambda k: (-len(by_stratum[k]), k))
-    idx = 0
     while len(val_rows) < val_size:
         progressed = False
         for k in sized_keys:
@@ -179,9 +178,8 @@ def build_stratified_splits(
             if len(by_stratum[k]) > 1:  # keep at least 1 for train
                 val_rows.append(by_stratum[k].pop())
                 progressed = True
-        idx += 1
         if not progressed:
-            break
+            raise ValueError(f"Cannot reserve {val_size} validation prompts while retaining every train stratum")
 
     # Interleave remaining train prompts round-robin across shuffled strata
     train_rows: list[dict[str, Any]] = []
@@ -258,6 +256,9 @@ def score_group_tournament(
             counts[id(ri)] += 1
             counts[id(rj)] += 1
 
+    if pairs and not valid_pair_count:
+        raise ValueError("No valid judge pairs for training step")
+
     for r in rollouts:
         if not r.layer0_passed:
             r.win_rate = 0.0
@@ -323,6 +324,19 @@ def check_stop_rules(
     return False, ""
 
 
+def _encode_prompt(tok: Any, prompt_text: str, enable_thinking: bool, budget: int) -> list[int]:
+    chat_str = tok.apply_chat_template(
+        [{"role": "user", "content": prompt_text}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+    )
+    prompt_ids = tok.encode(chat_str, add_special_tokens=False)
+    if len(prompt_ids) > budget:
+        raise ValueError(f"Chat prompt needs {len(prompt_ids)} tokens, only {budget} available")
+    return prompt_ids
+
+
 def _generate_prompt_group(
     model: Any,
     tok: Any,
@@ -334,16 +348,7 @@ def _generate_prompt_group(
     import torch
 
     prompt_text = str(prompt_row["prompt"])
-    chat_str = tok.apply_chat_template(
-        [{"role": "user", "content": prompt_text}],
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=cfg.enable_thinking,
-    )
-    max_prompt_len = max(256, cfg.max_seq_len - cfg.max_new_tokens)
-    prompt_ids = tok.encode(chat_str, add_special_tokens=False)
-    if len(prompt_ids) > max_prompt_len:
-        prompt_ids = prompt_ids[:max_prompt_len]
+    prompt_ids = _encode_prompt(tok, prompt_text, cfg.enable_thinking, cfg.max_seq_len - cfg.max_new_tokens)
 
     batch_ids = torch.tensor([prompt_ids] * cfg.group_size, dtype=torch.long, device=model.device)
     attn_mask = torch.ones_like(batch_ids)

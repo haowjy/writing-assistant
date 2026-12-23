@@ -211,3 +211,15 @@ async def test_tinker_rejudges_changed_prose(tmp_path, monkeypatch):
             [dict(pair, cand_prose=text)], cache_path=tmp_path / "cache.jsonl"
         )
     assert len(calls) == 4
+
+
+def test_prompt_budget_does_not_drop_chat_suffix():
+    import pytest
+    from unittest.mock import Mock
+    from writing_assistant.priming.ral.writer_rl import _encode_prompt
+
+    tok = Mock()
+    tok.encode.return_value = [1, 2, 3]
+    assert _encode_prompt(tok, "prompt", False, 3) == [1, 2, 3]
+    with pytest.raises(ValueError, match="only 2"):
+        _encode_prompt(tok, "prompt", False, 2)
