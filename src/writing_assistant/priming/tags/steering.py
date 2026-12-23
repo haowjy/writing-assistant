@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+from itertools import combinations
 import json
 import math
 from pathlib import Path
@@ -229,33 +230,6 @@ class CooccurrenceIndex:
             baskets = Baskets(npz["values"], npz["offsets"])
             ids = [str(x) for x in npz["ids"]]
         return cls.from_baskets(baskets, ids, tag_to_index)
-
-    @classmethod
-    def from_work_tag_lists(cls, works: Sequence[Sequence[int]], n_tags: int) -> "CooccurrenceIndex":
-        """Build inverted index directly from 0-based catalog tag index lists."""
-        rows: list[int] = []
-        cols: list[int] = []
-        for w_idx, tags in enumerate(works):
-            for t in set(int(x) for x in tags):
-                if 0 <= t < n_tags:
-                    rows.append(t)
-                    cols.append(w_idx)
-        if not rows:
-            return cls(
-                n_works=len(works),
-                n_tags=n_tags,
-                offsets=np.zeros(n_tags + 1, dtype=np.int64),
-                work_ids=np.zeros(0, dtype=np.int32),
-            )
-        tags_arr = np.asarray(rows, dtype=np.int32)
-        works_arr = np.asarray(cols, dtype=np.int32)
-        order = np.lexsort((works_arr, tags_arr))
-        tags_sorted = tags_arr[order]
-        works_sorted = works_arr[order]
-        counts = np.bincount(tags_sorted, minlength=n_tags)
-        offsets = np.zeros(n_tags + 1, dtype=np.int64)
-        np.cumsum(counts, out=offsets[1:])
-        return cls(n_works=len(works), n_tags=n_tags, offsets=offsets, work_ids=works_sorted)
 
     def pool_cooccurrence(self, pool_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (jaccard_rate_matrix, raw_count_matrix) of shape (M, M) for catalog pool_indices."""
@@ -768,6 +742,10 @@ def evolve_concept_bundles(
         raise ValueError(f"Not enough available candidates ({available}) for bundle_size={bundle_size}")
 
     eff_pool = min(int(pool_size), available)
+    if math.comb(eff_pool, bundle_size) < n_bundles:
+        raise ValueError(f"Cannot form {n_bundles} distinct bundles of {bundle_size} from {eff_pool} tags")
+    if pop_size < 1:
+        raise ValueError("pop_size must be positive")
     seed_take = min(eff_pool, max(bundle_size * 4, eff_pool // 2))
     pool_list: list[int] = rank_candidates(base_scores, top_k=seed_take)
     seen_pool = set(pool_list)
@@ -827,7 +805,8 @@ def evolve_concept_bundles(
 
     selected_bundles_local: list[np.ndarray] = []
     selected_centroids: list[np.ndarray] = []
-    used_local_tags: set[int] = set()
+    used_mask = np.zeros(m, dtype=np.float32)
+    selected_fitness: list[float] = []
 
     def _eval_population(
         pop: np.ndarray,
@@ -849,22 +828,16 @@ def evolve_concept_bundles(
         else:
             inter_pen = np.zeros(len(pop), dtype=np.float32)
 
-        return (coherence - cooc_weight * mean_cooc - hub_weight * mean_rk - overlap_weight * inter_pen).astype(
-            np.float32
-        )
-
-    def _sample_distinct_bundle(preferred: np.ndarray, fallback: np.ndarray) -> np.ndarray:
-        if len(preferred) >= bundle_size:
-            return rng.choice(preferred, size=bundle_size, replace=False)
-        return rng.choice(fallback, size=bundle_size, replace=False)
+        fitness = coherence - cooc_weight * mean_cooc - hub_weight * mean_rk - overlap_weight * inter_pen
+        if selected_bundles_local:
+            canonical = np.sort(pop, axis=1)
+            for previous in selected_bundles_local:
+                fitness[np.all(canonical == previous, axis=1)] = -np.inf
+        return fitness.astype(np.float32)
 
     all_local = np.arange(m, dtype=np.int64)
-    n_elites = max(4, pop_size // 4)
-
+    n_elites = max(1, pop_size // 4)
     for _ in range(n_bundles):
-        used_mask = np.zeros(m, dtype=np.float32)
-        if used_local_tags:
-            used_mask[list(used_local_tags)] = 1.0
         unused_local = np.flatnonzero(used_mask == 0.0)
         archive_mat = np.asarray(selected_centroids, dtype=np.float32) if selected_centroids else None
 
@@ -872,11 +845,17 @@ def evolve_concept_bundles(
         pop = np.empty((pop_size, bundle_size), dtype=np.int64)
         for p_i in range(pop_size):
             if p_i < pop_size // 2 and len(unused_local) >= bundle_size:
-                pop[p_i] = _sample_distinct_bundle(unused_local, all_local)
+                pop[p_i] = rng.choice(unused_local, size=bundle_size, replace=False)
             else:
                 pop[p_i] = rng.choice(all_local, size=bundle_size, replace=False)
 
         fitness = _eval_population(pop, archive_mat, used_mask)
+
+        # Elitism retains at least one distinct option even in a nearly exhausted pool.
+        if not np.isfinite(fitness).any():
+            taken = {tuple(b) for b in selected_bundles_local}
+            pop[0] = next(b for b in combinations(range(m), bundle_size) if b not in taken)
+            fitness = _eval_population(pop, archive_mat, used_mask)
 
         for _gen in range(n_generations):
             elite_order = np.argsort(-fitness)[:n_elites]
@@ -924,10 +903,7 @@ def evolve_concept_bundles(
                     p1 = elites[int(rng.integers(n_elites))]
                     p2 = elites[int(rng.integers(n_elites))]
                     union = np.unique(np.concatenate((p1, p2)))
-                    if len(union) >= bundle_size:
-                        next_pop[child_i] = rng.choice(union, size=bundle_size, replace=False)
-                    else:
-                        next_pop[child_i] = _sample_distinct_bundle(unused_local, all_local)
+                    next_pop[child_i] = rng.choice(union, size=bundle_size, replace=False)
 
             pop = next_pop
             fitness = _eval_population(pop, archive_mat, used_mask)
@@ -937,7 +913,8 @@ def evolve_concept_bundles(
         best_centroid = _l2_normalize(z_pool[best_local].mean(axis=0))
         selected_bundles_local.append(best_local)
         selected_centroids.append(best_centroid)
-        used_local_tags.update(int(x) for x in best_local)
+        used_mask[best_local] = 1.0
+        selected_fitness.append(float(fitness[best_idx]))
 
     # Compute final metrics and inter-bundle pairwise centroid diversity
     centroid_mat = np.asarray(selected_centroids, dtype=np.float32)
@@ -962,11 +939,10 @@ def evolve_concept_bundles(
         else:
             max_inter_cos = 0.0
 
-        bundle_fitness = float(coherence - cooc_weight * mean_cooc_rate - hub_weight * mean_rk)
         entry: dict[str, Any] = {
             "rank": b_rank + 1,
             "tag_indices": cat_indices,
-            "fitness": round(bundle_fitness, 6),
+            "fitness": round(selected_fitness[b_rank], 6),
             "jepa_coherence": round(coherence, 6),
             "query_cosine": round(q_align, 6),
             "intra_jepa_cosine": round(intra_cos, 6),

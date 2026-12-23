@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from writing_assistant.priming.tags.baskets import Baskets
 from writing_assistant.priming.tags.steering import (
     CooccurrenceIndex,
     JEPACatalog,
@@ -145,7 +146,7 @@ def test_evolve_concept_bundles_prefers_low_cooccurrence_and_is_deterministic() 
     d = 32
     rng = np.random.default_rng(42)
 
-    # Create 4 distinct semantic clusters, each with 6 tags:
+    # Create 5 distinct semantic clusters, each with 6 tags:
     # Cluster 0 has high co-occurrence among its tags; Cluster 1 has identical JEPA geometry but ZERO co-occurrence.
     q = np.zeros(d, dtype=np.float32)
     q[0] = 1.0
@@ -179,12 +180,13 @@ def test_evolve_concept_bundles_prefers_low_cooccurrence_and_is_deterministic() 
     for t in range(6, 12):
         for _ in range(10):
             works.append([t])
-    cooc = CooccurrenceIndex.from_work_tag_lists(works, n_tags=len(tag_ids))
+    baskets = Baskets(
+        np.array([i + 1 for work in works for i in work]),
+        np.r_[0, np.cumsum([len(w) for w in works])],
+    )
+    cooc = CooccurrenceIndex.from_baskets(baskets, tag_ids, {t: i for i, t in enumerate(tag_ids)})
 
-    bundles_a = evolve_concept_bundles(
-        q,
-        tag_vecs,
-        r_k,
+    options = dict(
         cooc_index=cooc,
         tag_ids=tag_ids,
         terms=terms,
@@ -199,24 +201,8 @@ def test_evolve_concept_bundles_prefers_low_cooccurrence_and_is_deterministic() 
         pop_size=36,
         seed=17,
     )
-    bundles_b = evolve_concept_bundles(
-        q,
-        tag_vecs,
-        r_k,
-        cooc_index=cooc,
-        tag_ids=tag_ids,
-        terms=terms,
-        descriptions=descriptions,
-        n_bundles=4,
-        bundle_size=3,
-        pool_size=len(tag_ids),
-        cooc_weight=1.5,
-        hub_weight=0.3,
-        overlap_weight=0.7,
-        n_generations=35,
-        pop_size=36,
-        seed=17,
-    )
+    bundles_a = evolve_concept_bundles(q, tag_vecs, r_k, **options)
+    bundles_b = evolve_concept_bundles(q, tag_vecs, r_k, **options)
 
     # Exact determinism by seed
     assert bundles_a == bundles_b
