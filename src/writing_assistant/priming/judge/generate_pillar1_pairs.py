@@ -34,6 +34,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -1685,7 +1686,7 @@ def _verified_row(
         return None
     if row.get("judge_model") != expected.judge_model:
         return None
-    if row.get("backend") != expected.backend:
+    if row.get("backend") != expected.backend or row.get("sampling") != expected.sampling:
         return None
     return row
 
@@ -1709,12 +1710,8 @@ async def _run_resumable_judge_jobs(
     for cand in candidates:
         for order in ("AB", "BA"):
             req = request_fn(cand, order)
-            existing = cache.get(req.request_key)
-            if (
-                existing is None
-                or not existing.get("ok")
-                or existing.get("messages_hash") != req.messages_hash
-            ):
+            existing = _verified_row(cache, req)
+            if not existing or not existing.get("ok"):
                 jobs.append((req, cand))
 
     print(
@@ -2447,12 +2444,17 @@ class FamilyJudgmentCache:
     verified_rows: int
     unverifiable_rows: int
 
+    def verdict(self, cand: CandidatePair, order: str) -> str | None:
+        if self.request_fn is None:
+            return None
+        row = _verified_row(self.judgments, self.request_fn(cand, order))
+        if not row or not row.get("ok"):
+            return None
+        verdict = row.get("verdict")
+        return verdict if verdict in ("A", "B") else None
 
-def load_family_judgment_cache(
-    cache_path: Path,
-    *,
-    judge_model_filter: str | None = None,
-) -> FamilyJudgmentCache:
+
+def load_family_judgment_cache(cache_path: Path) -> FamilyJudgmentCache:
     """Load a single-family AB/BA judgment JSONL cache indexed by canonical `request_key`.
 
     Later rows win for the same `request_key`. Rejects unverifiable legacy rows lacking
@@ -2463,11 +2465,10 @@ def load_family_judgment_cache(
         raise FileNotFoundError(f"Judgment cache not found: {cache_path}")
 
     by_request_key: dict[str, dict[str, Any]] = {}
-    model_counts: Counter[str] = Counter()
     total_rows = 0
     verified_rows = 0
     unverifiable_rows = 0
-    last_spec: tuple[str, str, dict[str, Any]] | None = None
+    spec: tuple[str, str, dict[str, Any]] | None = None
 
     with cache_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -2479,12 +2480,7 @@ def load_family_judgment_cache(
             except json.JSONDecodeError:
                 continue
             total_rows += 1
-            row_model = str(
-                row.get("judge_model") or row.get("judge_id") or row.get("judge_short") or ""
-            ).strip()
-            if judge_model_filter is not None and row_model != judge_model_filter:
-                continue
-
+            row_model = row.get("judge_model")
             request_key = row.get("request_key")
             messages_hash = row.get("messages_hash")
             backend = row.get("backend")
@@ -2498,57 +2494,36 @@ def load_family_judgment_cache(
                 or backend not in ("tinker_free", "local_thinking")
                 or not isinstance(sampling, dict)
                 or order not in ("AB", "BA")
-                or not row_model
+                or not isinstance(row_model, str)
+                or not row_model.strip()
             ):
                 unverifiable_rows += 1
                 continue
 
             verified_rows += 1
             by_request_key[request_key] = row
-            model_counts[row_model] += 1
-            last_spec = (backend, row_model, dict(sampling))
+            row_spec = (backend, row_model, sampling)
+            if spec is not None and spec != row_spec:
+                raise ValueError(
+                    f"Mixed judge models, backends or sampling settings in {cache_path}; "
+                    "use a separate cache per configuration (--judge-cache-name)."
+                )
+            spec = row_spec
 
-    request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None = None
-    if last_spec is not None:
-        spec_backend, spec_model, spec_sampling = last_spec
+    request_fn = None
+    label = cache_path.stem
+    if spec is not None:
+        backend, label, sampling = spec
+        request_fn = partial(_build_request_from_spec, backend=backend, judge_model=label, sampling=sampling)
 
-        def _inferred_request(
-            cand: CandidatePair,
-            order: str,
-            _backend: str = spec_backend,
-            _model: str = spec_model,
-            _sampling: dict[str, Any] = spec_sampling,
-        ) -> OrderedJudgeRequest:
-            return _build_request_from_spec(
-                cand,
-                order,
-                backend=_backend,
-                judge_model=_model,
-                sampling=_sampling,
-            )
-
-        request_fn = _inferred_request
-
-    inferred_label = (
-        judge_model_filter
-        if judge_model_filter is not None
-        else (model_counts.most_common(1)[0][0] if model_counts else cache_path.stem)
-    )
     return FamilyJudgmentCache(
         judgments=by_request_key,
-        judge_label=inferred_label,
+        judge_label=label,
         request_fn=request_fn,
         total_rows=total_rows,
         verified_rows=verified_rows,
         unverifiable_rows=unverifiable_rows,
     )
-
-
-def _extract_valid_verdict(row: dict[str, Any] | None) -> str | None:
-    if not row or not row.get("ok", True):
-        return None
-    v = row.get("verdict")
-    return v if v in ("A", "B") else None
 
 
 def _swap_consistent_winner(v_ab: str | None, v_ba: str | None) -> str | None:
@@ -2561,21 +2536,18 @@ def _swap_consistent_winner(v_ab: str | None, v_ba: str | None) -> str | None:
 
 def assemble_two_family_pairs(
     candidates: Sequence[CandidatePair],
-    family1_judgments: dict[str, dict[str, Any]],
-    family2_judgments: dict[str, dict[str, Any]],
+    family1: FamilyJudgmentCache,
+    family2: FamilyJudgmentCache,
     *,
-    family1_label: str,
-    family2_label: str,
-    family1_request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None,
-    family2_request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None,
-    family1_unverifiable_rows: int = 0,
-    family2_unverifiable_rows: int = 0,
     target_same_model_min: float = 0.35,
     target_same_model_max: float = 0.45,
     target_max_pairs: int = 1100,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Filter candidates to 100% 4-way consensus across two request-verified families, then balance & stratify."""
+    if (family1.verified_rows and family2.verified_rows
+            and family1.judge_label.strip() == family2.judge_label.strip()):
+        raise ValueError("Two-family consensus requires distinct judge models.")
     outcome_counts: Counter[str] = Counter()
     same_verified: list[dict[str, Any]] = []
     cross_verified: list[dict[str, Any]] = []
@@ -2590,30 +2562,10 @@ def assemble_two_family_pairs(
     cross_family_disagreed = 0
 
     for idx, cand in enumerate(candidates):
-        r1_ab = (
-            _verified_row(family1_judgments, family1_request_fn(cand, "AB"))
-            if family1_request_fn is not None
-            else None
-        )
-        r1_ba = (
-            _verified_row(family1_judgments, family1_request_fn(cand, "BA"))
-            if family1_request_fn is not None
-            else None
-        )
-        r2_ab = (
-            _verified_row(family2_judgments, family2_request_fn(cand, "AB"))
-            if family2_request_fn is not None
-            else None
-        )
-        r2_ba = (
-            _verified_row(family2_judgments, family2_request_fn(cand, "BA"))
-            if family2_request_fn is not None
-            else None
-        )
-        v1_ab = _extract_valid_verdict(r1_ab)
-        v1_ba = _extract_valid_verdict(r1_ba)
-        v2_ab = _extract_valid_verdict(r2_ab)
-        v2_ba = _extract_valid_verdict(r2_ba)
+        v1_ab = family1.verdict(cand, "AB")
+        v1_ba = family1.verdict(cand, "BA")
+        v2_ab = family2.verdict(cand, "AB")
+        v2_ba = family2.verdict(cand, "BA")
 
         f1_parsed = v1_ab is not None and v1_ba is not None
         f2_parsed = v2_ab is not None and v2_ba is not None
@@ -2679,7 +2631,7 @@ def assemble_two_family_pairs(
             "dialogue_weight": cand.dialogue_weight,
             "prose_density": cand.prose_density,
             "same_model": c_model == r_model,
-            "consensus_judges": [family1_label, family2_label],
+            "consensus_judges": [family1.judge_label, family2.judge_label],
             "chosen_words": c_words,
             "rejected_words": r_words,
             "delta_words": c_words - r_words,
@@ -2745,7 +2697,7 @@ def assemble_two_family_pairs(
     n_cands = len(candidates)
     judge_agreement = {
         "family1": {
-            "judge_model": family1_label,
+            "judge_model": family1.judge_label,
             "pairs_both_parsed": f1_both_parsed,
             "pairs_swap_consistent": f1_swap_consistent,
             "swap_consistency_over_parsed": (
@@ -2756,7 +2708,7 @@ def assemble_two_family_pairs(
             ),
         },
         "family2": {
-            "judge_model": family2_label,
+            "judge_model": family2.judge_label,
             "pairs_both_parsed": f2_both_parsed,
             "pairs_swap_consistent": f2_swap_consistent,
             "swap_consistency_over_parsed": (
@@ -2787,8 +2739,8 @@ def assemble_two_family_pairs(
         "total_candidates": n_cands,
         "consensus_outcomes": dict(outcome_counts),
         "unverifiable_cache_rows": {
-            "family1": family1_unverifiable_rows,
-            "family2": family2_unverifiable_rows,
+            "family1": family1.unverifiable_rows,
+            "family2": family2.unverifiable_rows,
         },
         "judge_agreement": judge_agreement,
         "same_model_verified": len(same_verified),
@@ -2823,8 +2775,6 @@ def assemble_two_family_from_caches(
     family1_cache_path: Path,
     family2_cache_path: Path,
     *,
-    family1_request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None = None,
-    family2_request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None = None,
     target_same_model_min: float = 0.35,
     target_same_model_max: float = 0.45,
     target_max_pairs: int = 1100,
@@ -2844,14 +2794,8 @@ def assemble_two_family_from_caches(
         )
     return assemble_two_family_pairs(
         candidates,
-        f1_cache.judgments,
-        f2_cache.judgments,
-        family1_label=f1_cache.judge_label,
-        family2_label=f2_cache.judge_label,
-        family1_request_fn=family1_request_fn or f1_cache.request_fn,
-        family2_request_fn=family2_request_fn or f2_cache.request_fn,
-        family1_unverifiable_rows=f1_cache.unverifiable_rows,
-        family2_unverifiable_rows=f2_cache.unverifiable_rows,
+        f1_cache,
+        f2_cache,
         target_same_model_min=target_same_model_min,
         target_same_model_max=target_same_model_max,
         target_max_pairs=target_max_pairs,
