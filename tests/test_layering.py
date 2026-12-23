@@ -6,6 +6,7 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parents[1] / "src" / "writing_assistant"
 
 ALLOWED = {
+    "grounding": set(),
     "__init__": set(),
     "episode": set(),
     "llm": {"episode"},
