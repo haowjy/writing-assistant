@@ -18,7 +18,6 @@ import pytest
 
 from writing_assistant.priming.tags.descriptions import (
     extract_lead_paragraph,
-    extract_tvtropes_descriptions,
     join_registry_glosses,
 )
 
@@ -578,3 +577,27 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     assert "3.10%" in readme
     assert "CSLS" in readme
     assert "SLERP Midpoints" in readme
+
+
+@pytest.mark.parametrize("bad_input", ["tags", "group", "work", "test", "vocab.json"])
+def test_packer_rejects_malformed_or_held_out_input(tmp_path: Path, bad_input: str) -> None:
+    train = {"work": "w", "group": "g", "split": "train", "tags": ["a", "b"]}
+    dev = {"work": "v", "group": "h", "split": "loop-dev", "tags": ["a", "b"]}
+    source = tmp_path / "matrix.jsonl"
+    if bad_input == "tags":
+        train["tags"] = "wrong"
+    elif bad_input in ("work", "group"):
+        dev[bad_input] = train[bad_input]
+    elif bad_input == "test":
+        source = tmp_path / "test" / "matrix.jsonl"
+        source.parent.mkdir()
+    else:
+        source = tmp_path / bad_input
+    source.write_text(json.dumps(train) + "\n" + json.dumps(dev))
+    proc = subprocess.run(
+        [sys.executable, str(PACKER_V3_SCRIPT), "--tvtropes-matrix", str(source),
+         "--idea-panel", str(tmp_path), "--dry-run"],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode != 0
+    assert ("tag IDs" if bad_input == "tags" else "Anti-leakage") in proc.stderr

@@ -28,6 +28,8 @@ import shlex
 import tarfile
 from typing import Any
 
+from writing_assistant.priming.tags.descriptions import join_registry_glosses
+
 PROTOCOL_VERSION = "tag-reconstruction-v0"
 ALLOWED_SPLITS = frozenset({"train", "loop-dev"})
 SCHEMA_VERSION = "track2-v3"
@@ -100,7 +102,16 @@ def parse_named_path(spec: str) -> tuple[str, Path]:
     return name, Path(path_str).expanduser().resolve()
 
 
+def _check_input(path: Path, *, split_vocab: bool = False) -> None:
+    resolved = path.resolve()
+    if {"audit-dev", "test"}.intersection(resolved.parts) or (
+        resolved.name == "vocab.json" and not (split_vocab and resolved.parent.name in ALLOWED_SPLITS)
+    ):
+        raise ValueError(f"Anti-leakage violation: forbidden input {resolved}")
+
+
 def _iter_jsonl_rows(path: Path):
+    _check_input(path)
     opener = gzip.open if path.name.endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -110,6 +121,13 @@ def _iter_jsonl_rows(path: Path):
             row = json.loads(line)
             if not isinstance(row, dict):
                 raise ValueError(f"Expected JSON object at {path}:{line_no}")
+            for field in ("group", "work"):
+                if not isinstance(row.get(field), str) or not row[field].strip():
+                    raise ValueError(f"Invalid {field} at {path}:{line_no}")
+            if not isinstance(row.get("tags"), list) or not all(
+                isinstance(t, str) and t.strip() for t in row["tags"]
+            ):
+                raise ValueError(f"Expected list of tag IDs at {path}:{line_no}")
             yield row
 
 
@@ -119,10 +137,11 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
     dev_rows: list[dict[str, Any]] = []
     term_labels: dict[str, str] = {}
 
+    _check_input(spec.path)
     if spec.path.is_file():
         for row in _iter_jsonl_rows(spec.path):
             split = row.get("split")
-            if split not in ALLOWED_SPLITS:
+            if not isinstance(split, str) or split not in ALLOWED_SPLITS:
                 raise ValueError(
                     f"Anti-leakage violation in {spec.name} ({spec.path}): "
                     f"row for work={row.get('work')!r} has disallowed split={split!r}"
@@ -157,31 +176,21 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
                 bucket.append(row)
         vocab_path = split_dir / "vocab.json"
         if vocab_path.is_file():
+            _check_input(vocab_path, split_vocab=True)
             vocab_data = json.loads(vocab_path.read_text(encoding="utf-8"))
             for tag_id, meta in vocab_data.items():
                 if isinstance(meta, dict) and meta.get("term"):
-                    term_labels[tag_id] = str(meta["term"])
+                    term_labels.setdefault(tag_id, str(meta["term"]))
 
     return train_rows, dev_rows, term_labels
 
 
 def _load_descriptions_map(path: Path) -> tuple[dict[str, str], int]:
     """Load tag -> description text from descriptions.json or registry/terms.jsonl."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Descriptions file not found: {path}")
+    _check_input(path)
     if path.name.endswith(".jsonl"):
-        out: dict[str, str] = {}
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                tid = str(row.get("term_id") or "")
-                gloss = str(row.get("gloss") or "").strip()
-                if tid and gloss:
-                    out[tid] = gloss
-        return out, 40
+        registry = join_registry_glosses(path)
+        return registry["descriptions"], registry["max_words"]
     payload = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(payload, dict) and isinstance(payload.get("descriptions"), dict):
         return (
@@ -241,17 +250,10 @@ def pack_v3_bundle(
     def _ns_tag(source_name: str, tag: str) -> str:
         return f"{source_name}:{tag}" if multi_source else tag
 
-    def _ns_group(source_name: str, group: str) -> str:
-        if not multi_source or source_name == "tvtropes":
-            return group
-        prefix = f"{source_name}:"
-        return group if group.startswith(prefix) else f"{prefix}{group}"
-
-    def _ns_work(source_name: str, work: str) -> str:
-        if not multi_source or source_name == "tvtropes":
-            return work
-        prefix = f"{source_name}:"
-        return work if work.startswith(prefix) else f"{prefix}{work}"
+    def _ns_key(source_name: str, key: str) -> str:
+        if source_name == "tvtropes":
+            return key
+        return f"{source_name}:{key}"
 
     packed_train_rows: list[dict[str, Any]] = []
     packed_dev_rows: list[dict[str, Any]] = []
@@ -263,77 +265,54 @@ def pack_v3_bundle(
 
     for spec in all_sources:
         raw_train, raw_dev, labels = _read_source_rows(spec)
+        for field in ("group", "work"):
+            overlap = {r[field] for r in raw_train}.intersection(r[field] for r in raw_dev)
+            if overlap:
+                raise ValueError(f"Anti-leakage violation: {spec.name} {field} in both splits: {min(overlap)}")
+
         selected_train = _filter_train_groups(raw_train, spec.max_groups)
+        # The frozen TV panel weights and frequency bands use full train support,
+        # even when only a subset of works goes to the optimizer.
+        support_rows = raw_train if spec.name == "tvtropes" else selected_train
+        src_train_tags = set()
+        for row in support_rows:
+            for raw in set(row["tags"]):
+                tag = _ns_tag(spec.name, raw)
+                train_support[tag] += 1
+                src_train_tags.add(tag)
+                tag_source[tag] = spec.name
+                tag_term[tag] = labels.get(raw, _default_term(raw))
 
-        src_train_groups: set[str] = set()
-        src_dev_groups: set[str] = set()
-        src_train_tags: set[str] = set()
-
-        for row in selected_train:
-            if row.get("split") != "train":
-                raise ValueError(f"Unexpected split in train row: {row.get('split')!r}")
-            tags = sorted({_ns_tag(spec.name, str(t)) for t in row.get("tags", [])})
-            if not tags:
-                continue
-            grp = _ns_group(spec.name, str(row["group"]))
-            wrk = _ns_work(spec.name, str(row["work"]))
-            src_train_groups.add(grp)
-            for raw_t in set(row.get("tags", [])):
-                ns_t = _ns_tag(spec.name, str(raw_t))
-                train_support[ns_t] += 1
-                src_train_tags.add(ns_t)
-                tag_source[ns_t] = spec.name
-                if ns_t not in tag_term:
-                    tag_term[ns_t] = labels.get(str(raw_t), _default_term(str(raw_t)))
-            packed_train_rows.append({
-                "source": spec.name,
-                "work": wrk,
-                "group": grp,
-                "split": "train",
-                "tags": tags,
-            })
-
-        for row in raw_dev:
-            if row.get("split") != "loop-dev":
-                raise ValueError(f"Unexpected split in loop-dev row: {row.get('split')!r}")
-            tags = sorted({_ns_tag(spec.name, str(t)) for t in row.get("tags", [])})
-            if not tags:
-                continue
-            grp = _ns_group(spec.name, str(row["group"]))
-            wrk = _ns_work(spec.name, str(row["work"]))
-            src_dev_groups.add(grp)
-            for raw_t in set(row.get("tags", [])):
-                ns_t = _ns_tag(spec.name, str(raw_t))
-                if ns_t not in tag_source:
-                    tag_source[ns_t] = spec.name
-                if ns_t not in tag_term:
-                    tag_term[ns_t] = labels.get(str(raw_t), _default_term(str(raw_t)))
-                if ns_t not in train_support:
-                    dev_only_tags.add(ns_t)
-            packed_dev_rows.append({
-                "source": spec.name,
-                "work": wrk,
-                "group": grp,
-                "split": "loop-dev",
-                "tags": tags,
-            })
-
-        source_stats[spec.name] = {
-            "train_groups": len(src_train_groups),
-            "train_works": sum(1 for r in packed_train_rows if r["source"] == spec.name),
-            "loop_dev_groups": len(src_dev_groups),
-            "loop_dev_works": sum(1 for r in packed_dev_rows if r["source"] == spec.name),
-            "train_tags": len(src_train_tags),
-            "max_groups": spec.max_groups,
-        }
-
-    # Final anti-leakage assertion across every packed row
-    for row in packed_train_rows:
-        if row["split"] != "train":
-            raise ValueError(f"Non-train row in packed train rows: {row['split']!r}")
-    for row in packed_dev_rows:
-        if row["split"] != "loop-dev":
-            raise ValueError(f"Non-loop-dev row in packed loop-dev rows: {row['split']!r}")
+        stats = {"train_tags": len(src_train_tags), "max_groups": spec.max_groups}
+        for split, rows, destination in (
+            ("train", selected_train, packed_train_rows),
+            ("loop_dev", raw_dev, packed_dev_rows),
+        ):
+            groups = set()
+            start = len(destination)
+            for row in rows:
+                if not row["tags"]:
+                    continue
+                tags = sorted({_ns_tag(spec.name, raw) for raw in row["tags"]})
+                if split == "loop_dev":
+                    for raw in row["tags"]:
+                        tag = _ns_tag(spec.name, raw)
+                        if tag not in train_support:
+                            tag_source[tag] = spec.name
+                            tag_term[tag] = labels.get(raw, _default_term(raw))
+                            dev_only_tags.add(tag)
+                group = _ns_key(spec.name, row["group"])
+                groups.add(group)
+                destination.append({
+                    "source": spec.name,
+                    "work": _ns_key(spec.name, row["work"]),
+                    "group": group,
+                    "split": row["split"],
+                    "tags": tags,
+                })
+            stats[f"{split}_groups"] = len(groups)
+            stats[f"{split}_works"] = len(destination) - start
+        source_stats[spec.name] = stats
 
     # Deterministic ordering of ids.json: train_support desc, tag_id asc
     ranked_ids = [t for t, _ in sorted(train_support.items(), key=lambda kv: (-kv[1], kv[0]))]
@@ -415,6 +394,7 @@ def pack_v3_bundle(
     if idea_panel_dir is not None:
         for name in ("labels.tsv", "design.json", "result.json", "README.md"):
             p = idea_panel_dir / name
+            _check_input(p)
             if not p.is_file():
                 raise FileNotFoundError(f"Missing required idea-panel file: {p}")
             disk_entries.append((f"idea-panel/{name}", p))
