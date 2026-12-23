@@ -357,3 +357,18 @@ def test_query_builders_valid_sparql():
     assert "wdt:P179" in build_series_query(("Q11424",))
     assert "wdt:P577" in build_years_query(("Q11424",))
     assert "schema:description" in build_tag_meta_query(("Q1107", "Q63952888"))
+
+
+def test_series_is_itself_a_work_across_media(tmp_path: Path):
+    child = _find_qid_for_split("train")
+    parent = _find_qid_for_split("audit-dev")
+    edges = {
+        media: [{"work": work, "prop": "P136", "tag": "Q12"}]
+        for media, work in (("anime", child), ("tv", parent))
+    }
+    receipt = build_popculture_dataset(
+        tmp_path, media_edges=edges, min_tags=1,
+        media_series={"anime": [{"work": child, "series": parent}]},
+    )
+    assert receipt["counts"]["accepted_works"] == 2
+    assert receipt["counts"]["total_groups"] == 1

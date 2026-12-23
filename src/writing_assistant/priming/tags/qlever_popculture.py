@@ -447,7 +447,7 @@ def build_popculture_dataset(
     if min_tags < 1:
         raise ValueError(f"min_tags must be >= 1, got {min_tags}")
 
-    # 1. Union-find over P179 series links (matching games.py).
+    # 1. A P179 series may itself be a work or belong to another series.
     cc = Components()
     series_pairs = 0
     invalid_series = 0
@@ -458,7 +458,7 @@ def build_popculture_dataset(
             if work is None or series is None:
                 invalid_series += 1
                 continue
-            cc.union(work, f"series:{series}")
+            cc.union(work, series)
             series_pairs += 1
 
     # 2. Earliest publication year per work (P577).
@@ -540,7 +540,7 @@ def build_popculture_dataset(
             skipped["too_few_tags"] += 1
             continue
 
-        group_root = cc.find(work) if work in cc.parent else work
+        group_root = cc.find(work)
         group_id = f"{source_name}:{group_root}"
         split = split_by_edges(group_id, TAG_EDGES)
         media_list = sorted(work_media[work])
