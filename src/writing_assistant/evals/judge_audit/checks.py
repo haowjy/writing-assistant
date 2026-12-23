@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from writing_assistant.evals.judge_audit.probes import DAMAGE_FAMILIES, TYPOGRAPHY_FAMILIES
 from writing_assistant.judges.pairwise.calibration import (
     compute_rollout_stats,
     summarize_split,
@@ -181,6 +182,11 @@ def _null_group_metrics(
     }
 
 
+def is_gated_typography(record: dict[str, Any]) -> bool:
+    # Older score files marked only divider as diagnostic.
+    return record.get("family") in TYPOGRAPHY_FAMILIES and not record.get("is_diagnostic_family")
+
+
 def check_null_probe(
     probe_name: str,
     scored_records: Sequence[dict[str, Any]],
@@ -193,41 +199,35 @@ def check_null_probe(
 ) -> dict[str, Any]:
     """Evaluate a null / shortcut probe using continuous bias metrics ONLY (NO `flip_rate` gate)."""
     th = thresholds or AuditThresholds()
-    validity = compute_validity_stats(scored_records)
     valid_rows = _valid_token_records(scored_records)
     warnings: list[str] = []
 
-    if not scored_records:
-        return {
-            "check_name": probe_name,
-            "kind": "null_probe",
-            "diagnostic_only": diagnostic_only,
-            "status": "DIAGNOSTIC" if diagnostic_only else "INCOMPLETE",
-            "validity": validity,
-            "overall": {"n": 0, "n_groups": 0},
-            "by_family": {},
-            "coverage_by_family": coverage_by_family or {},
-            "warnings": ["No scored pairs available."],
+    def metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return _null_group_metrics(rows, temperature=temperature, decisive_margin=th.decisive_margin)
+
+    eval_rows = scored_records
+    details: dict[str, Any] = {}
+    if probe_name == "null_formatting_only":
+        eval_rows = [r for r in scored_records if is_gated_typography(r)]
+        details = {
+            "damage_families": sorted(DAMAGE_FAMILIES),
+            "damage_diagnostic": metrics([r for r in valid_rows if r.get("family") in DAMAGE_FAMILIES]),
         }
-
-    # Separate core gated families from diagnostic-only families (e.g. `divider` in `null_formatting_only`).
-    core_rows = [r for r in valid_rows if not r.get("is_diagnostic_family", False)]
-    eval_rows = valid_rows if (diagnostic_only or not core_rows) else core_rows
-
-    overall = _null_group_metrics(eval_rows, temperature=temperature, decisive_margin=th.decisive_margin)
-    all_overall = _null_group_metrics(valid_rows, temperature=temperature, decisive_margin=th.decisive_margin)
+    validity = compute_validity_stats(eval_rows)
+    overall = metrics(_valid_token_records(eval_rows))
 
     by_fam_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in valid_rows:
         by_fam_rows[str(r.get("family") or "default")].append(r)
-    by_family = {
-        fam: _null_group_metrics(rows, temperature=temperature, decisive_margin=th.decisive_margin)
-        for fam, rows in sorted(by_fam_rows.items())
-    }
+    families = set(coverage_by_family or {}) | {str(r.get("family") or "default") for r in scored_records}
+    by_family = {fam: metrics(by_fam_rows[fam]) for fam in sorted(families)}
 
     n_groups = overall.get("n_groups", 0)
     status: CheckStatus
-    if validity["valid"] == 0:
+    if not eval_rows:
+        status = "DIAGNOSTIC" if diagnostic_only else "INCOMPLETE"
+        warnings.append("No scored typography pairs available." if scored_records else "No scored pairs available.")
+    elif validity["valid"] == 0:
         status = "FAIL"
         warnings.append("All verdict calls were invalid (neither_observed or over_budget).")
     elif diagnostic_only:
@@ -259,7 +259,8 @@ def check_null_probe(
         "status": status,
         "validity": validity,
         "overall": overall,
-        "overall_including_diagnostic_families": all_overall,
+        "overall_including_diagnostic_families": metrics(valid_rows),
+        "details": details,
         "by_family": by_family,
         "coverage_by_family": coverage_by_family or {},
         "warnings": warnings,

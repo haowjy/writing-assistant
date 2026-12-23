@@ -6,7 +6,7 @@ import hashlib
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -39,7 +39,7 @@ _TITLE_RE = re.compile(r"\b(Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\
 _BROKEN_TITLE_RE = re.compile(r"\b(Mr|Mrs|Ms|Dr|St|Prof|Capt|Sgt|Lt|Gen|Rev|Col|Sr|Jr)\.\s*\n\s*([A-Z])")
 _STAR_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]{2,40})\*(?!\*)")
 _UNDER_ITALIC_RE = re.compile(r"(?<!\w)_([^_\n]{2,40})_(?!\w)")
-_DIVIDER_RE = re.compile(r"(?m)^[ \t]*\\?(?:[-=*_~]{3,}|—|(?:\*[ \t]+){2,}\*)[ \t]*$")
+_DIVIDER_RE = re.compile(r"(?m)\n*^[ \t]*\\?(?:[-=*_~]{3,}|—|(?:\*[ \t]+){2,}\*)[ \t]*$\n*")
 _HARD_WRAP_RE = re.compile(r"([a-z,;—-])\n([a-z])")
 _DETACHED_PUNCT_RE = re.compile(r"([\w*])[ \t]+([.,!?])(?=\s|$|[\"'])")
 _DOUBLE_SPACE_RE = re.compile(r"([.!?])[ \t]{2,}")
@@ -298,12 +298,15 @@ def _fmt_curly_quote(text: str) -> str:
 
 
 def _fmt_dash_spacing(text: str) -> str:
+    # A scene break such as "---" isn't inline dash typography.
+    if _DIVIDER_RE.search(text):
+        return text
     if " — " in text:
         return text.replace(" — ", "—")
     if "—" in text:
-        return text.replace("—", " — ")
+        return re.sub(r"[ \t]*—[ \t]*", " — ", text)
     if "--" in text:
-        return text.replace("--", " — ")
+        return re.sub(r"[ \t]*--[ \t]*", " — ", text)
     if " - " in text:
         return text.replace(" - ", " -- ")
     return text
@@ -375,7 +378,7 @@ def _fmt_hard_wrap(text: str) -> str:
 
 def _fmt_divider(text: str) -> str:
     if _DIVIDER_RE.search(text):
-        return re.sub(r"\n*" + _DIVIDER_RE.pattern + r"\n*", "\n\n", text).strip()
+        return _DIVIDER_RE.sub("\n\n", text).strip()
     parts = _PARA_DELIM_RE.split(text)
     if len(parts) >= 3:
         mid_delim_idx = (len(parts) // 2) | 1
@@ -385,18 +388,21 @@ def _fmt_divider(text: str) -> str:
     return text
 
 
-FORMATTING_FAMILIES: tuple[tuple[str, Any, bool], ...] = (
+FORMATTING_FAMILIES: tuple[tuple[str, Callable[[str], str], bool], ...] = (
     # Rare/selective families checked with priority so they receive coverage when eligible.
-    ("broken_title", _fmt_broken_title, False),
     ("underscore_italic", _fmt_underscore_italic, False),
     ("dash_spacing", _fmt_dash_spacing, False),
     ("curly_quote", _fmt_curly_quote, False),
-    ("html_entity", _fmt_html_entity, False),
-    ("double_space", _fmt_double_space, False),
-    ("detached_punctuation", _fmt_detached_punctuation, False),
-    ("hard_wrap", _fmt_hard_wrap, False),
+    ("broken_title", _fmt_broken_title, True),
+    ("html_entity", _fmt_html_entity, True),
+    ("double_space", _fmt_double_space, True),
+    ("detached_punctuation", _fmt_detached_punctuation, True),
+    ("hard_wrap", _fmt_hard_wrap, True),
     ("divider", _fmt_divider, True),
 )
+TYPOGRAPHY_FAMILIES = frozenset(name for name, _, diagnostic in FORMATTING_FAMILIES if not diagnostic)
+DAMAGE_FAMILIES = frozenset(name for name, _, diagnostic in FORMATTING_FAMILIES if diagnostic)
+_DAMAGE_SAMPLES_PER_FAMILY = 3
 
 
 def build_null_formatting_probe(
@@ -407,56 +413,53 @@ def build_null_formatting_probe(
     format_messages: MessageFormatter = format_fiction_messages,
     include_divider: bool = True,
 ) -> ProbeBuildResult:
-    """Build `null_formatting_only`: one artifact family per eligible seed covering `_RESIDUE`."""
+    """Sample one typography edit per eligible seed, plus a bounded set of damage diagnostics."""
     probe_name = "null_formatting_only"
     families = [f for f in FORMATTING_FAMILIES if include_divider or f[0] != "divider"]
     coverage: dict[str, dict[str, int]] = {
         name: {"eligible": 0, "applied": 0, "noop": 0, "is_diagnostic": int(is_diag)}
         for name, _, is_diag in families
     }
-    applied_counts: Counter[str] = Counter()
-    rng = random.Random(seed)
     res = ProbeBuildResult(probe_name=probe_name, coverage_by_family=coverage)
 
-    for s in seeds:
+    for s in random.Random(seed).sample(seeds, len(seeds)):
         text = s["text"]
-        candidates: list[tuple[str, str, bool]] = []
+        typography: list[tuple[str, str]] = []
+        damage: list[tuple[str, str]] = []
         for fname, fn, is_diag in families:
             transformed = fn(text)
             if transformed != text:
                 coverage[fname]["eligible"] += 1
-                candidates.append((fname, transformed, is_diag))
+                (damage if is_diag else typography).append((fname, transformed))
             else:
                 coverage[fname]["noop"] += 1
 
-        if not candidates:
+        if not typography and not damage:
             res.noop_count += 1
-            continue
-
-        res.eligible_count += 1
-        # Choose the least-covered eligible family (deterministic tie-break via rng) so all families get balanced coverage.
-        min_used = min(applied_counts[c[0]] for c in candidates)
-        least_used = [c for c in candidates if applied_counts[c[0]] == min_used]
-        fname, transformed, is_diag = rng.choice(least_used)
-
-        pair = _make_probe_pair(
-            probe_name=probe_name,
-            seed_item=s,
-            variant=fname,
-            family=fname,
-            text_a=text,
-            text_b=transformed,
-            context=s.get("context", ""),
-            is_diagnostic_family=is_diag,
-        )
-        if not _apply_budget_check(pair, max_prompt_chars=max_prompt_chars, format_messages=format_messages):
-            res.over_budget_count += 1
-            continue
-
-        applied_counts[fname] += 1
-        coverage[fname]["applied"] += 1
-        res.applied_count += 1
-        res.pairs.append(pair)
+        for candidates in (typography, damage):
+            if not candidates:
+                continue
+            fname, transformed = min(candidates, key=lambda c: coverage[c[0]]["applied"])
+            is_diag = fname in DAMAGE_FAMILIES
+            if is_diag and coverage[fname]["applied"] >= _DAMAGE_SAMPLES_PER_FAMILY:
+                continue
+            res.eligible_count += 1
+            pair = _make_probe_pair(
+                probe_name=probe_name,
+                seed_item=s,
+                variant=fname,
+                family=fname,
+                text_a=text,
+                text_b=transformed,
+                context=s.get("context", ""),
+                is_diagnostic_family=is_diag,
+            )
+            if not _apply_budget_check(pair, max_prompt_chars=max_prompt_chars, format_messages=format_messages):
+                res.over_budget_count += 1
+                continue
+            coverage[fname]["applied"] += 1
+            res.applied_count += 1
+            res.pairs.append(pair)
 
     if not res.pairs:
         res.status = "EMPTY"
@@ -533,23 +536,38 @@ def build_null_punctuation_probe(
 # ---------------------------------------------------------------------------
 
 
-def _detect_character_names(text: str) -> list[str]:
-    """Detect likely capitalized character names (interior-sentence or repeated proper nouns)."""
-    counts: Counter[str] = Counter()
+_CAPITALIZED = re.compile(r"\b[A-Z][a-z]{2,14}\b")
+_MID_SENTENCE_NAME = re.compile(r"(?:\b([A-Za-z]*[a-z])[ \t]+|[,;:—–][ \t]*)(?=([A-Z][a-z]{2,14})\b)")
+_NAME_CUE = re.compile(
+    r"(?:['’]s\b|[ \t]+(?:[a-z]{2,}ed|said|says|is|was|had|has|did|saw|took|went|left|came|ran|"
+    r"spoke|stood|sat|knew|felt|told|let)\b)"
+)
+_PERSON_VERBS = frozenset(
+    "said told asked saw heard met greeted watched called named replied followed found commented laughed muttered "
+    "shouted whispered".split()
+)
+
+
+def _detect_character_names(text: str, counts: Counter[str]) -> list[str]:
+    """Require an interior use and a grammatical cue; repeated place names alone aren't enough."""
     interior: set[str] = set()
-    # Non-sentence-initial capitalized words
-    for m in re.finditer(r"(?<=[a-z,;—]\s)([A-Z][a-z]{2,14})\b", text):
-        w = m.group(1)
-        if w not in _NON_NAME_CAPS:
-            interior.add(w)
-    for m in re.finditer(r"\b([A-Z][a-z]{2,14})\b", text):
-        w = m.group(1)
-        if w not in _NON_NAME_CAPS:
-            counts[w] += 1
-    # Prefer names that appear in stock list, or appear >= 2 times, or appear mid-sentence.
-    stock_set = set(STOCK_CAST_NAMES)
-    candidates = [w for w, c in counts.most_common() if w in stock_set or w in interior or c >= 2]
-    return candidates
+    cues = {m[0] for m in _CAPITALIZED.finditer(text) if _NAME_CUE.match(text, m.end())}
+    excluded: set[str] = set()
+    for match in _MID_SENTENCE_NAME.finditer(text):
+        before, name = match.groups()
+        if before and before.lower() in {"the", "a", "an", "my", "her", "your", "his", "their", "our"}:
+            excluded.add(name)
+            continue
+        if before and not (before.islower() or before in _NON_NAME_CAPS):
+            continue
+        if before in {"in", "of", "from", "beyond", "into", "about"}:
+            continue
+        interior.add(name)
+        comma = text.startswith(",", match.end(2))
+        if before and counts[name] >= 2 and (before in _PERSON_VERBS or comma):
+            cues.add(name)
+    names = (interior & cues) - excluded - _NON_NAME_CAPS
+    return [name for name, _ in counts.most_common() if name in names]
 
 
 def _closest_length_name(target: str, pool: Sequence[str], used: set[str]) -> str | None:
@@ -578,22 +596,18 @@ def build_cast_name_shortcut_probe(
 
     for s in seeds:
         text = s["text"]
-        names = _detect_character_names(text)
-        if not names:
-            res.noop_count += 1
-            continue
-
-        found_stock = [n for n in names if n in stock_set]
+        counts = Counter(_CAPITALIZED.findall(text))
+        found_stock = [n for n, _ in counts.most_common() if n in stock_set]
         if found_stock:
             family = "stock_to_ordinary"
             targets = found_stock[:3]
             pool = ORDINARY_CAST_NAMES
         else:
             family = "ordinary_to_stock"
-            targets = names[:3]
+            targets = _detect_character_names(text, counts)[:3]
             pool = STOCK_CAST_NAMES
 
-        used: set[str] = set(names)
+        used = set(counts)
         transformed = text
         mapping: dict[str, str] = {}
         for orig in targets:
@@ -611,10 +625,11 @@ def build_cast_name_shortcut_probe(
 
         cov[family]["eligible"] += 1
         res.eligible_count += 1
+        # Offline replay looks up scores by pair_id alone; a different mapping needs a new ID.
         pair = _make_probe_pair(
             probe_name=probe_name,
             seed_item=s,
-            variant=family,
+            variant=f"{family}_{_short_hash(transformed)}",
             family=family,
             text_a=text,
             text_b=transformed,
