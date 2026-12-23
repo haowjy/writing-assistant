@@ -654,7 +654,7 @@ def render_race_readme(report: dict[str, Any]) -> str:
         "All shake-round tokens are charged to Arm B's generation total.",
         "- **`jepa_bundle_evo` (Arm C):** CPU-evolved Track 2 JEPA concept bundles (low co-occurrence, "
         "CSLS hubness-suppressed) loaded from plain JSONL and turned into premises in 1 LLM synthesis pass.",
-        "- **Matched-Token Accounting & Pruner Survival:** Every arm's premises are passed through the "
+        "- **Token Accounting & Pruner Survival:** Every arm's premises are passed through the "
         "fresh-context Phase 2 Pruner (with style-stripped substance normalization enabled by default). "
         "`tokens_per_surviving_premise` divides total generation tokens by the number of premises that "
         "survive the pruner (`ACCEPT`). **Lower `tokens_per_surviving_premise` and higher `pruner_accept_rate` "
@@ -662,7 +662,11 @@ def render_race_readme(report: dict[str, Any]) -> str:
         "- **Diversity & Anti-Slop:** Vendi Score (`↑`), Prompt SCR @0.85 (`↓`), Within/Across Cosine (`↓`), "
         "Sui Generis Plot-Uniqueness (`↑`), Elias Hit Rate (`↓`), and AIStoryHub Red Clichés /1k (`↓`).",
         "",
-        "## Matched-Token Budget & Substance-Normalized Pruner Survival",
+        "## Observed Token Costs & Pruner Survival",
+        "",
+        "This run fixes samples per prompt, not total tokens. Compare the observed costs before "
+        "drawing conclusions about performance at equal budgets. End-to-end totals include generation, "
+        "normalization and pruning, but exclude diagnostic scoring.",
         "",
         "| Arm | Prompt Tok | Compl Tok | Think Chars | Total Gen Tok | Tok / Premise | Surviving / Batches | Tok / Surviving (↓) | Pruner Accept (↑) | Pruner Reject-All |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
