@@ -326,6 +326,8 @@ def test_stage_b_notebook_nbformat_ast_and_config() -> None:
         "NO_REPEAT_NGRAM_SIZE",
         "MAX_VAL_SAMPLES",
         "LOG_EVERY_STEPS",
+        "PREVIEW_SAMPLES_PER_EPOCH",
+        "CHECKPOINT_EVERY_STEPS",
         "RESUMABLE_DRIVE_DIR",
         "MAX_WALL_MINUTES",
         "1.94",
@@ -488,6 +490,11 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     ns1, llm_before_1 = _run_notebook(max_epochs=1)
     out1 = capsys.readouterr().out
     assert "ep 001 | step 2/" in out1 and "eta=" in out1
+    assert f"[preview ep 001 | single] {ns1['VAL_SINGLE_RECORDS'][0]['tag']} ->" in out1
+    assert (
+        f"[preview ep 001 | midpoint] {ns1['HELD_OUT_MIDPOINTS'][0]['tag_a']} + "
+        f"{ns1['HELD_OUT_MIDPOINTS'][0]['tag_b']} ->"
+    ) in out1
     np.testing.assert_allclose(ns1["Z_TAGS"], np.load(jepa_ckpt.parent / "expected.npy"), atol=1e-6)
     trained = {tag for rec in ns1["TRAIN_RECORDS"] for tag in rec["tag"].split("+")}
     for mp in ns1["HELD_OUT_MIDPOINTS"]:
@@ -661,3 +668,137 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     np.save(vec_path, vectors)
     with pytest.raises(ValueError, match="Training data or settings changed"):
         _run_notebook(max_epochs=3)
+
+
+def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    data_dir, jepa_ckpt = _build_synthetic_stage_b_fixture(tmp_path / "fix_mid", ckpt_style="v2")
+    drive_root = tmp_path / "drive_mid"
+    run_dir = tmp_path / "run_mid"
+    code_cells = _code_cells(_load_notebook())
+
+    def _set_env() -> None:
+        monkeypatch.setenv("SB_DRIVE_ROOT", str(drive_root))
+        monkeypatch.setenv("SB_LOCAL_DATA_DIR", str(data_dir))
+        monkeypatch.setenv("SB_JEPA_CHECKPOINT_PATH", str(jepa_ckpt))
+        monkeypatch.delenv("SB_JEPA_DESC_VECTORS_PATH", raising=False)
+        monkeypatch.delenv("SB_EVAL_EMBED_MODEL", raising=False)
+        monkeypatch.setenv("SB_RESUMABLE_DRIVE_DIR", str(run_dir))
+        monkeypatch.setenv("SB_RUN_NAME", "test_stage_b_mid_resume")
+        monkeypatch.setenv("SB_BASE_LLM", "tiny-test")
+        monkeypatch.setenv("SB_NUM_SOFT_TOKENS", "4")
+        monkeypatch.setenv("SB_INJECT_LAYER", "0")
+        monkeypatch.setenv("SB_PROJECTOR_HIDDEN_DIM", "32")
+        monkeypatch.setenv("SB_KL_WEIGHT", "0.0")
+        monkeypatch.setenv("SB_MIXUP_FRAC", "0.25")
+        monkeypatch.setenv("SB_MAX_TARGET_TOKENS", "24")
+        monkeypatch.setenv("SB_DECODE_MAX_NEW_TOKENS", "12")
+        monkeypatch.setenv("SB_MAX_VAL_SAMPLES", "2")
+        monkeypatch.setenv("SB_LOG_EVERY_STEPS", "1")
+        monkeypatch.setenv("SB_PREVIEW_SAMPLES_PER_EPOCH", "1")
+        monkeypatch.setenv("SB_CHECKPOINT_EVERY_STEPS", "1")
+        monkeypatch.setenv("SB_NUM_VAL_MIDPOINTS", "2")
+        monkeypatch.setenv("SB_NUM_STEER_EXAMPLES", "1")
+        monkeypatch.setenv("SB_BATCH_SIZE", "4")
+        monkeypatch.setenv("SB_MAX_EPOCHS", "1")
+        monkeypatch.setenv("SB_PATIENCE", "5")
+        monkeypatch.setenv("SB_LR", "1e-2")
+        monkeypatch.setenv("SB_MAX_WALL_MINUTES", "10")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    _set_env()
+    seen_before: list[list[str]] = []
+    nll_before: list[float] = []
+    ns1: dict = {}
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        for idx, src in enumerate(code_cells, start=2):
+            exec(compile(src, f"stage_b_jepa_decoder.ipynb#cell{idx}", "exec"), ns1)
+            if "Cell 6:" in src:
+                orig_collate = ns1["collate_stage_b_batch"]
+                orig_loss = ns1["compute_stage_b_loss"]
+
+                def _tracking_collate(recs, _orig=orig_collate):
+                    if ns1.get("PROJECTOR") is None or ns1["PROJECTOR"].training:
+                        seen_before.append([r["tag"] for r in recs])
+                    return _orig(recs)
+
+                def _crashing_loss(llm, projector, batch, _orig=orig_loss):
+                    if len(nll_before) == 1:
+                        raise RuntimeError("simulated crash")
+                    loss, nll_v, kl_v = _orig(llm, projector, batch)
+                    nll_before.append(float(nll_v))
+                    return loss, nll_v, kl_v
+
+                ns1["collate_stage_b_batch"] = _tracking_collate
+                ns1["compute_stage_b_loss"] = _crashing_loss
+
+    latest_path = run_dir / "latest.pt"
+    assert latest_path.is_file()
+    assert not (run_dir / "best.pt").exists(), "Mid-epoch checkpoint must not publish best.pt"
+    mid_ckpt = torch.load(latest_path, map_location="cpu", weights_only=True)
+    assert mid_ckpt["epoch"] == 0
+    assert mid_ckpt["in_progress_epoch"] == 1
+    assert mid_ckpt["next_batch_idx"] == 1
+    assert mid_ckpt["running_steps"] == 1
+    assert mid_ckpt["running_train_nll_sum"] == pytest.approx(nll_before[0])
+
+    # Clear captured output before resume
+    capsys.readouterr()
+    _set_env()
+    seen_after: list[list[str]] = []
+    nll_after: list[float] = []
+    ns2: dict = {}
+    for idx, src in enumerate(code_cells, start=2):
+        exec(compile(src, f"stage_b_jepa_decoder.ipynb#cell{idx}", "exec"), ns2)
+        if "Cell 6:" in src:
+            orig_collate2 = ns2["collate_stage_b_batch"]
+            orig_loss2 = ns2["compute_stage_b_loss"]
+
+            def _tracking_collate2(recs, _orig=orig_collate2):
+                if ns2.get("PROJECTOR") is None or ns2["PROJECTOR"].training:
+                    seen_after.append([r["tag"] for r in recs])
+                return _orig(recs)
+
+            def _tracking_loss2(llm, projector, batch, _orig=orig_loss2):
+                loss, nll_v, kl_v = _orig(llm, projector, batch)
+                if projector.training:
+                    nll_after.append(float(nll_v))
+                return loss, nll_v, kl_v
+
+            ns2["collate_stage_b_batch"] = _tracking_collate2
+            ns2["compute_stage_b_loss"] = _tracking_loss2
+
+    out2 = capsys.readouterr().out
+    assert "Resumed mid-epoch from" in out2 and "next_batch_idx=1" in out2
+
+    # Zero duplicate batches and exact coverage of the deterministic epoch permutation
+    epoch_rng = np.random.default_rng(ns2["CONFIG"]["SEED"] + 1000 * 1)
+    expected_order = epoch_rng.permutation(len(ns2["TRAIN_RECORDS"])).tolist()
+    expected_batches = [
+        [ns2["TRAIN_RECORDS"][i]["tag"] for i in expected_order[s : s + 4]]
+        for s in range(0, len(expected_order), 4)
+    ]
+    assert seen_before[:1] == expected_batches[:1]
+    assert seen_after == expected_batches[1:]
+
+    # Completed epoch clears in-progress resume fields and records accumulated train_nll
+    final_ckpt = torch.load(latest_path, map_location="cpu", weights_only=True)
+    assert final_ckpt["epoch"] == 1
+    assert final_ckpt["in_progress_epoch"] is None
+    assert final_ckpt["next_batch_idx"] == 0
+    assert (run_dir / "best.pt").is_file()
+
+    metrics = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [m["epoch"] for m in metrics] == [1]
+    expected_train_nll = sum(nll_before + nll_after) / len(expected_batches)
+    assert metrics[0]["train_nll"] == pytest.approx(expected_train_nll, rel=1e-5)
