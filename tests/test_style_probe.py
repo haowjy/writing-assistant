@@ -31,6 +31,7 @@ from writing_assistant.evals.judge_audit.style_probe import (
     fit_bradley_terry,
     load_passages_jsonl,
     normalize_passage_formatting,
+    render_style_probe_atlas_html,
     run_style_probe,
     validate_dialogue_density,
     validate_length_sanity,
@@ -539,3 +540,12 @@ def test_ties_and_disconnected_style_comparisons() -> None:
     for p in (0, 1):
         bt = fit_bradley_terry([a, b], [(a, b, p)])
         assert all(math.isfinite(row["log_strength"]) for row in bt.values())
+
+
+def test_atlas_keeps_verbatim_prose_inside_markdown_script() -> None:
+    excerpt = '“`Look`,” she said.\n</ScRiPt >\n::: tabs'
+    check = {"top_failures": [dict(pair_id="one", excerpt_a=excerpt)]}
+    page = render_style_probe_atlas_html({"checks": {"constraint_adherence": check}})
+    assert "&lt;/ScRiPt &gt;" in page
+    assert "&#96;Look&#96;" in page
+    assert "\n> ::: tabs" in page

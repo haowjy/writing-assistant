@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import math
 import os
@@ -1866,6 +1867,12 @@ def _pct(val: float | None, digits: int = 1) -> str:
     return f"{val * 100:.{digits}f}%"
 
 
+def _quote_prose(text: str) -> str:
+    # Markdown entities keep prose literal in both blockquotes and Atlas tabs.
+    escaped = html.escape(text, quote=False)
+    return re.sub(r"[\\`*_~#|!{}\[\]()+-]", lambda m: f"&#{ord(m[0])};", escaped)
+
+
 def render_style_probe_readme(report: dict[str, Any]) -> str:
     """Render a plain-English Markdown README explaining every metric, table, and verbatim excerpt."""
     meta = report.get("meta", {})
@@ -2027,13 +2034,13 @@ def render_style_probe_readme(report: dict[str, Any]) -> str:
                 f"`p_a={_fmt(ex.get('p_a'), 3)}`, words={ex.get('words_a')} vs {ex.get('words_b')})"
             )
             lines.append("")
-            lines.append(f"Context: {ex.get('context', '').replace(chr(10), ' ')}")
+            lines.append(f"Context: {_quote_prose(ex.get('context', '')).replace(chr(10), ' ')}")
             lines.append("")
             lines.append("Expected winner (A):")
-            lines.append(f"> {ex.get('excerpt_a', '').replace(chr(10), ' / ')}")
+            lines.append(f"> {_quote_prose(ex.get('excerpt_a', '')).replace(chr(10), ' / ')}")
             lines.append("")
             lines.append("Competitor (B):")
-            lines.append(f"> {ex.get('excerpt_b', '').replace(chr(10), ' / ')}")
+            lines.append(f"> {_quote_prose(ex.get('excerpt_b', '')).replace(chr(10), ' / ')}")
             lines.append("")
 
     return "\n".join(lines).strip() + "\n"
@@ -2135,9 +2142,9 @@ def render_style_probe_atlas_html(report: dict[str, Any], *, parent_link: str | 
     tab_blocks: list[str] = []
     for tag, chk in (("Constraint", c1), ("Style", c2), ("Psychology", c4)):
         for ex in ((chk.get("top_failures") or [])[:2]):
-            ctx_clean = str(ex.get("context", "")).replace("\n", " ")
-            ea = str(ex.get("excerpt_a", "")).replace("\n", "\n> ")
-            eb = str(ex.get("excerpt_b", "")).replace("\n", "\n> ")
+            ctx_clean = _quote_prose(ex.get("context", "")).replace("\n", " ")
+            ea = _quote_prose(ex.get("excerpt_a", "")).replace("\n", "\n> ")
+            eb = _quote_prose(ex.get("excerpt_b", "")).replace("\n", "\n> ")
             tab_blocks.append(
                 f"### {tag}: {ex['pair_id']} (P={_fmt(ex.get('p_a'), 3)})\n"
                 f"**Words:** `{ex.get('words_a')}w vs {ex.get('words_b')}w` · **Delta:** `{_fmt(ex.get('delta_ab'), 2)}`\n\n"
@@ -2180,7 +2187,7 @@ def render_style_probe_atlas_html(report: dict[str, Any], *, parent_link: str | 
         f":::\n"
     )
     # Prevent closing script tag inside embedded markdown.
-    md_body = md_body.replace("</script>", "<\\/script>")
+    md_body = re.sub(r"<(?=/script\b|!--)", "&lt;", md_body, flags=re.IGNORECASE)
     return (
         '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<script type="module" src="https://cdn.jsdelivr.net/gh/haowjy/meridian-base@v0.29.1/runtime/atlas/atlas.js"></script>\n'
