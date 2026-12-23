@@ -463,6 +463,7 @@ def test_v3_notebook_nbformat_ast_and_config() -> None:
         "MAX_TRAIN_GROUPS",
         "RESIDUAL_DROPOUT",
         "NOT_IDEA_WEIGHT",
+        "TARGET_SUPPORT_POWER",
         "CSLS_K",
         "CU_RATES_PER_HOUR",
         "1.94",
@@ -624,3 +625,95 @@ def test_packer_rejects_malformed_or_held_out_input(tmp_path: Path, bad_input: s
     )
     assert proc.returncode != 0
     assert ("tag IDs" if bad_input == "tags" else "Anti-leakage") in proc.stderr
+
+
+def test_v31_target_support_weighting_and_v2_baseline_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    nb = _load_v3_notebook()
+    md_cell = "".join(nb["cells"][0]["source"])
+    assert "3,622" in md_cell
+    assert "4,461" not in md_cell
+
+    matrix_dir, desc_path, panel_dir = _build_synthetic_tvtropes_source(tmp_path / "src")
+    bundle_tar = tmp_path / "bundle/track2_v3_bundle.tar.gz"
+    subprocess.run(
+        [
+            sys.executable,
+            str(PACKER_V3_SCRIPT),
+            "--tvtropes-matrix",
+            str(matrix_dir),
+            "--descriptions",
+            str(desc_path),
+            "--idea-panel",
+            str(panel_dir),
+            "--out",
+            str(bundle_tar),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    code_cells = _code_cells(nb)
+    cache_dir = tmp_path / "drive-cache"
+    work_dir = tmp_path / "work"
+
+    def _run_with_power(run_name: str, power: str) -> tuple[dict, dict, str]:
+        run_dir = tmp_path / "runs" / run_name
+        monkeypatch.delenv("LOCAL_DATA_DIR", raising=False)
+        monkeypatch.delenv("T2_LOCAL_DATA_DIR", raising=False)
+        monkeypatch.setenv("T2_BUNDLE_PATH", str(bundle_tar))
+        monkeypatch.setenv("T2_WORK_DIR", str(work_dir))
+        monkeypatch.setenv("T2_RUN_DIR", str(run_dir))
+        monkeypatch.setenv("T2_CACHE_DIR", str(cache_dir))
+        monkeypatch.setenv("T2_RUN_NAME", run_name)
+        monkeypatch.setenv("T2_EMBED_MODEL", "hash-test")
+        monkeypatch.setenv("T2_TEST_DESC_DIM", "24")
+        monkeypatch.setenv("T2_MAX_EPOCHS", "1")
+        monkeypatch.setenv("T2_PATIENCE", "5")
+        monkeypatch.setenv("T2_BATCH_SIZE", "8")
+        monkeypatch.setenv("T2_EMBED_DIM", "32")
+        monkeypatch.setenv("T2_NUM_LAYERS", "1")
+        monkeypatch.setenv("T2_NUM_HEADS", "4")
+        monkeypatch.setenv("T2_RESIDUAL_DROPOUT", "0.3")
+        monkeypatch.setenv("T2_NOT_IDEA_WEIGHT", "0.25")
+        monkeypatch.setenv("T2_TARGET_SUPPORT_POWER", power)
+        monkeypatch.setenv("T2_CSLS_K", "5")
+        monkeypatch.setenv("T2_NUM_NEGATIVES", "16")
+        monkeypatch.setenv("T2_MAX_WALL_MINUTES", "10")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+        ns: dict = {}
+        for idx, src in enumerate(code_cells, start=2):
+            exec(compile(src, f"track2_jepa_v3.ipynb#cell{idx}", "exec"), ns)
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        readme = (run_dir / "README.md").read_text(encoding="utf-8")
+        return ns, summary, readme
+
+    ns0, sum0, _ = _run_with_power("v3_p0", "0.0")
+    ns5, sum5, readme5 = _run_with_power("v31_p05", "0.5")
+
+    assert np.allclose(ns0["TAG_SUPPORT_WEIGHT"][1:], 1.0)
+    assert float(ns5["TAG_SUPPORT_WEIGHT"][1:].mean()) == pytest.approx(1.0, abs=1e-5)
+
+    non_meta = [i for i in range(1, ns5["VOCAB_SIZE"] + 1) if ns5["TAG_META_WEIGHT"][i] == 1.0]
+    head_idx = max(non_meta, key=lambda i: int(ns5["TAG_SUPPORT"][i]))
+    rare_idx = min(non_meta, key=lambda i: int(ns5["TAG_SUPPORT"][i]))
+    assert int(ns5["TAG_SUPPORT"][rare_idx]) < int(ns5["TAG_SUPPORT"][head_idx])
+    assert float(ns5["TAG_TRAIN_WEIGHT"][rare_idx]) > float(ns5["TAG_TRAIN_WEIGHT"][head_idx])
+
+    assert sum5["config"]["TARGET_SUPPORT_POWER"] == 0.5
+    assert "TARGET_SUPPORT_POWER=0.5" in readme5
+    assert sum5["baselines"]["t2_jepa_tvtropes_v2"]["seen_10"] == 3622
+    assert "3,622 (4.24%)" in readme5
+    assert "6.19%" in readme5
+    assert "4,461" not in readme5
+
+    assert sum5["loop_dev"]["transductive"]["totals"] == sum0["loop_dev"]["transductive"]["totals"]
+    assert sum5["loop_dev"]["zero_shot_inductive"]["totals"] == sum0["loop_dev"]["zero_shot_inductive"]["totals"]
+
+    # Resuming with a different TARGET_SUPPORT_POWER must fail the config fingerprint check
+    with pytest.raises(ValueError, match="Training data or settings changed"):
+        _run_with_power("v31_p05", "0.25")
