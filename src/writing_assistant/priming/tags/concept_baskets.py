@@ -161,7 +161,7 @@ def _coerce_row(raw: BasketRow | Mapping[str, Any]) -> tuple[str, str, list[str]
     return str(work or "").strip(), str(group or "").strip(), [tag.strip() for tag in tags]
 
 
-def _prepare_split_baskets(
+def prepare_split_baskets(
     rows: Iterable[BasketRow | Mapping[str, Any]],
     descriptions: Mapping[str, str],
     *,
@@ -308,7 +308,7 @@ def write_split_baskets(
     if not source_name or "/" in source_name or ":" in source_name:
         raise ValueError(f"Invalid source_name: {source_name!r}")
 
-    prepared = _prepare_split_baskets(
+    prepared = prepare_split_baskets(
         rows,
         descriptions,
         labels=labels,
@@ -328,7 +328,13 @@ def write_split_baskets(
 
     if dry_run:
         return receipt
+    return publish_split_baskets(out_dir, prepared, receipt)
 
+
+def publish_split_baskets(
+    out_dir: Path, prepared: Mapping[str, Any], receipt: dict[str, Any],
+) -> dict[str, Any]:
+    """Publish prepared shards and split-visible metadata, committing the receipt last."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if (out_dir / "vocab.json").exists():
@@ -654,7 +660,7 @@ def _binding_value(binding: Mapping[str, Any], *keys: str) -> str:
     return ""
 
 
-def _format_label_description(label: str, description: str, *, max_words: int = DEFAULT_MAX_WORDS) -> str:
+def format_tag_description(label: str, description: str, *, max_words: int = DEFAULT_MAX_WORDS) -> str:
     clean_label = _clean_text(label)
     clean_desc = _clean_text(description)
     text = f"{clean_label}: {clean_desc}" if (clean_label and clean_desc) else (clean_label or clean_desc)
@@ -790,7 +796,7 @@ def parse_wikidata_sparql_rows(
         label = meta.labels.get(tid, label)
         if label:
             labels[tid] = label
-        text = _format_label_description(label, meta.descriptions.get(tid, desc), max_words=max_words)
+        text = format_tag_description(label, meta.descriptions.get(tid, desc), max_words=max_words)
         if text:
             descriptions[tid] = text
 
@@ -1122,7 +1128,7 @@ def parse_folklore_table(
         if tag in extra_descs:
             descriptions[tag] = extra_descs[tag]
         elif tag in meta.descriptions:
-            descriptions[tag] = _format_label_description(lbl or tag, meta.descriptions[tag], max_words=max_words)
+            descriptions[tag] = format_tag_description(lbl or tag, meta.descriptions[tag], max_words=max_words)
         elif tag in reg_descs:
             descriptions[tag] = reg_descs[tag]
         elif lbl:
