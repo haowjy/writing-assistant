@@ -475,8 +475,10 @@ def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> 
         if not weights_path.is_file():
             raise FileNotFoundError(f"Missing recovery adapter weights: {weights_path}")
         incompatible = set_peft_model_state_dict(model, load_file(str(weights_path)))
-        if getattr(incompatible, "missing_keys", None) or getattr(incompatible, "unexpected_keys", None):
-            raise RuntimeError(f"Adapter state mismatch on resume: {incompatible}")
+        missing_lora = [k for k in getattr(incompatible, "missing_keys", ()) if "lora_" in k]
+        unexpected = list(getattr(incompatible, "unexpected_keys", ()))
+        if missing_lora or unexpected:
+            raise RuntimeError(f"Adapter state mismatch on resume: missing_lora={missing_lora[:5]}, unexpected={unexpected[:5]}")
     return model, tok
 
 
