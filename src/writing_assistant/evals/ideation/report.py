@@ -308,3 +308,318 @@ def write_phase2_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, Pa
     atomic_write_json(json_path, report)
     atomic_write_text(md_path, render_phase2_readme(report))
     return json_path, md_path
+
+
+def render_prior_ablation_readme(report: dict[str, Any]) -> str:
+    """Render a plain-English 4-form prior ablation README with decoy FP and verbatim examples."""
+    forms = report.get("forms") or []
+    results = report.get("results") or {}
+    gen_model = (report.get("generator") or {}).get("model", "unknown")
+    ann_model = (report.get("annotator") or {}).get("model", "unknown")
+
+    lines: list[str] = [
+        "# 4-Form Prior Representation Ablation Report",
+        "",
+        f"- **Generator model:** `{gen_model}`",
+        f"- **Annotator model:** `{ann_model}`",
+        f"- **Prompts evaluated:** {report.get('n_prompts', 0)} prompts × "
+        f"{report.get('samples_per_prompt', 0)} samples per prompt "
+        f"({report.get('priors_per_sample', 0)} matched prior(s) per sample, seed={report.get('seed', 0)})",
+        f"- **Eval prior pool size:** {report.get('n_prior_pool', 0)}",
+        f"- **Prior forms compared:** {', '.join(f'`{f}`' for f in forms)}",
+        "",
+        "## What Each Prior Form & Metric Measures",
+        "",
+        "- **Matched 4 Prior Forms** (evaluated on the exact same seeded prior draws per prompt/sample):\n"
+        "  - `bare_label`: Raw term name only (tests whether the label alone is legible or triggers shallow name-dropping).\n"
+        "  - `mechanism_gloss`: Term plus a cleaned mechanism gloss (from on-disk registry/TV Tropes description when available, otherwise cached 1-sentence LLM gloss).\n"
+        "  - `concrete_example`: Cached 1–2 sentence observable behavioral or environmental manifestation (StoryBox/CCI style).\n"
+        "  - `causal_question`: Cached provocative causal constraint or dilemma question (YARN/Apocalypse-World style).",
+        "- **Blind Plot-Enactment Rate (`true_enacted_rate`) vs. Decoy False-Positive Rate (`decoy_false_positive_rate`)**: "
+        "For each premise, a fresh-context annotator receives a shuffled list containing the actual supplied prior(s) plus 1 random decoy prior from the same eval pool, without knowing which is which, and labels each as `enacted_in_plot`, `mention_only`, or `absent`. "
+        "**Higher `true_enacted_rate` and larger `enactment_lift_over_decoy` (`true_enacted - decoy_fp`) are better**; `decoy_false_positive_rate` calibrates how often the annotator hallucinates enactment on an unsupplied prior (**lower is better**).",
+        "- **Vendi Score (`vendi_score`) & Prompt SCR @0.85**: Semantic diversity across generated premises (**higher Vendi / lower SCR is better**).",
+        "- **Sui Generis Unique Rate (`unique_rate`)**: Fraction of premises whose core plot mechanism is not echoed by another premise in the same prompt pool (**higher is better**).",
+        "- **Elias Hit Rate & AIStoryHub Red Clichés /1k**: Anti-slop diagnostics (**lower is better**).",
+        "- **4 Phase-1 Guardrails** (`calibrated_familiarity`, `spark_fidelity`, `proportionate_invention`, `beat_umphf`): Scored separately on `0/1/2` (**higher is better**).",
+        "",
+        "## Blind Plot-Enactment & Decoy Calibration",
+        "",
+        "| Form | True Enacted (↑) | True Mention-Only | True Absent (↓) | Decoy FP Rate (↓) | Decoy Any Hit (↓) | Enactment Lift (↑) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    for form in forms:
+        en = (results.get(form) or {}).get("blind_enactment")
+        if not en:
+            lines.append(f"| `{form}` | skipped | skipped | skipped | skipped | skipped | skipped |")
+            continue
+        lines.append(
+            f"| `{form}` | {_fmt_pct(en.get('true_enacted_rate'))} | "
+            f"{_fmt_pct(en.get('true_mention_only_rate'))} | "
+            f"{_fmt_pct(en.get('true_absent_rate'))} | "
+            f"{_fmt_pct(en.get('decoy_false_positive_rate'))} | "
+            f"{_fmt_pct(en.get('decoy_any_hit_rate'))} | "
+            f"{_fmt_pct(en.get('enactment_lift_over_decoy'))} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Diversity & Anti-Slop Summary",
+            "",
+            "| Form | Embedding Backend | Vendi (↑) | Prompt SCR @0.85 (↓) | Within Cos (↓) | Gap (↓) | Sui Generis Unique (↑) | Elias Story Hit (↓) | AIStoryHub Red /1k (↓) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for form in forms:
+        res = results[form]
+        scr = res["diversity_scr_vendi"]
+        within_cos = (scr.get("within_prompt_cosine") or {}).get("mean")
+        gap = scr.get("within_minus_across_cosine_gap")
+        sg = res.get("sui_generis") or {}
+        elias = res["elias"]
+        ash = res["aistoryhub_cliches"]
+        red_rate = (ash.get("red_confidence") or {}).get("rate_per_1k_words")
+        lines.append(
+            f"| `{form}` | `{res.get('embedding_backend', 'n/a')}` | "
+            f"{_fmt_float(scr.get('vendi_score'), 2)} | "
+            f"{_fmt_pct(scr.get('prompt_scr_at_default'))} | "
+            f"{_fmt_float(within_cos, 3)} | "
+            f"{_fmt_float(gap, 3)} | "
+            f"{_fmt_pct(sg.get('unique_rate'))} | "
+            f"{_fmt_pct(elias.get('story_hit_rate'))} | "
+            f"{_fmt_float(red_rate, 2)} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Phase-1 Guardrails (Separate Pass Rates & Means on 0–2 Scale)",
+            "",
+            "| Form | Calibrated Familiarity (Pass / Mean) | Spark Fidelity (Pass / Mean) | Proportionate Invention (Pass / Mean) | Beat Umphf (Pass / Mean) |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for form in forms:
+        gr = results[form].get("guardrails")
+        if not gr:
+            lines.append(f"| `{form}` | skipped | skipped | skipped | skipped |")
+            continue
+        cells = []
+        for gkey in GUARDRAIL_KEYS:
+            g = gr.get(gkey) or {}
+            cells.append(f"{_fmt_pct(g.get('pass_rate'))} ({_fmt_float(g.get('mean_0_to_2'), 2)})")
+        lines.append(f"| `{form}` | " + " | ".join(cells) + " |")
+
+    lines.extend(
+        [
+            "",
+            "## Token & Latency Accounting",
+            "",
+            "| Form | Prior Render Tok | Gen Calls | Gen Prompt Tok | Gen Completion Tok | Total Gen Tok | Gen Latency (s) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for form in forms:
+        ru = results[form]["render_usage"]
+        gu = results[form]["generation_usage"]
+        lines.append(
+            f"| `{form}` | {ru['total_tokens']} | {gu['n_calls']} | {gu['prompt_tokens']} | "
+            f"{gu['completion_tokens']} | {gu['total_tokens']} | {_fmt_float(gu['latency_s'], 2)} |"
+        )
+
+    lines.extend(["", "## Concrete Verbatim Examples", ""])
+    for form in forms:
+        lines.append(f"### Form: `{form}`")
+        lines.append("")
+        examples = results[form].get("examples") or []
+        if not examples:
+            lines.append("_No examples recorded._")
+            lines.append("")
+            continue
+        for ex in examples:
+            lines.append(
+                f"**{ex['prompt_id']} (sample {ex['sample_idx']}, "
+                f"{ex.get('completion_tokens', 0)} completion tokens)**"
+            )
+            for p in ex.get("priors") or []:
+                lines.append(
+                    f"- Supplied prior `{p['term_id']}` ({p['source']}): {p['rendered_form']}"
+                )
+            lines.append("")
+            lines.append(f"> {ex['premise_text'].replace(chr(10), ' ')}")
+            lines.append("")
+            if "enactment" in ex:
+                en_ex = ex["enactment"]
+                item_bits = [
+                    f"{it['raw_term']}{' [DECOY]' if it['is_decoy'] else ''}={it['verdict']}"
+                    for it in (en_ex.get("items") or [])
+                ]
+                lines.append(f"- Blind enactment: {', '.join(item_bits)} — {en_ex['rationale']}")
+            if "guardrails" in ex:
+                gr_ex = ex["guardrails"]
+                scores_str = ", ".join(f"{k}={gr_ex[k]}/2" for k in GUARDRAIL_KEYS)
+                lines.append(f"- Guardrails: {scores_str} — {gr_ex['rationale']}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_prior_ablation_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
+    """Write 4-form prior ablation report.json and README.md atomically."""
+    json_path = out_dir / "report.json"
+    md_path = out_dir / "README.md"
+    atomic_write_json(json_path, report)
+    atomic_write_text(md_path, render_prior_ablation_readme(report))
+    return json_path, md_path
+
+
+def render_stage_a_readme(report: dict[str, Any]) -> str:
+    """Render a plain-English Goal 3 Stage A 2-model bridge README with token budget & craft wins."""
+    arms = report.get("arms") or []
+    results = report.get("results") or {}
+    comparisons = report.get("craft_comparisons")
+    judge_info = report.get("craft_judge")
+
+    lines: list[str] = [
+        "# Goal 3 Stage A: 2-Model Text Bridge Evaluation Report",
+        "",
+        f"- **Direct Writer (`thinking=False`):** `{(report.get('direct_writer') or {}).get('model', 'unknown')}`",
+        f"- **Thinking Writer (`thinking=True`):** `{(report.get('thinking_writer') or {}).get('model', 'unknown')}`",
+        f"- **Bridge Primer / Pruner:** `{(report.get('primer') or {}).get('model', 'unknown')}` / "
+        f"`{(report.get('pruner') or {}).get('model', 'unknown')}`",
+        f"- **Bridge config:** `prior_form={report.get('prior_form')}`, "
+        f"`k_candidates={report.get('k_candidates')}`, "
+        f"`priors_per_candidate={report.get('priors_per_candidate')}`, seed={report.get('seed')}",
+        f"- **Prompts evaluated:** {report.get('n_prompts', 0)} prompts × "
+        f"{report.get('samples_per_prompt', 0)} samples per prompt",
+        f"- **Arms compared:** {', '.join(f'`{a}`' for a in arms)}",
+        "",
+        "## What Each Arm & Metric Measures",
+        "",
+        "- **`one_model_direct`**: Disciplined Writer drafts the scene directly from the prompt (`thinking=False`).",
+        "- **`one_model_thinking`**: Disciplined Writer plans and drafts in a single model with `thinking=True`.",
+        "- **`two_model_bridge`**: Model 1 (Unconstrained Primer) generates `K` prior-conditioned rough premise notes → "
+        "Fresh-Context Phase 2 Pruner selects 1 winner (allowing at most 1 widened regeneration batch on `REJECT_ALL`) → "
+        "Model 2 (Disciplined Writer, `thinking=False`) writes the scene conditioned ONLY on the prompt + winning note "
+        "(never seeing rejected notes). On abstention or a second rejection it drafts directly.",
+        "- **Token Accounting**: Tracks exact `primer_tokens`, `pruner_tokens`, `writer_tokens`, and `total_tokens` "
+        "(prompt + completion). Reports charge each shared render to its first scene; checkpoints list renders separately.",
+        "- **Layer-0 Hard Veto Pass Rate (`layer0_veto.pass_rate`)**: Deterministic zero-latency gate checking script leaks, "
+        "mojibake, repetition loops, unclosed `<think>` tags, and prompt-echo copying. **Higher is better (`100.0%` ideal).**",
+        "- **Pairwise Prose-Craft Win Rate**: Bidirectional A/B swap-debiased logprob judge "
+        f"(`{judge_info['model'] if judge_info else 'skipped'}`, `T_ral={judge_info['temperature'] if judge_info else 'n/a'}`). "
+        "Cancels position bias in logit space (`delta_ab = 0.5 * ((lA_fwd - lB_fwd) - (lA_rev - lB_rev))`). "
+        "**`A Win Rate > 50%` and `Mean P(A > B) > 0.50` favor Arm A.**",
+        "",
+        "## Token & Latency Budget Comparison",
+        "",
+        "| Arm | Scenes | Primer Tok | Pruner Tok | Writer Tok | Total Tok | Mean Total Tok/Scene | Mean Latency (s) | Thinking Chars | Reject-All Retries | Fallbacks |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    for arm in arms:
+        ta = results[arm]["token_accounting"]
+        lines.append(
+            f"| `{arm}` | {ta['n_scenes']} | {ta['primer_tokens']} | {ta['pruner_tokens']} | "
+            f"{ta['writer_tokens']} | {ta['total_tokens']} | {_fmt_float(ta['mean_total_tokens'], 1)} | "
+            f"{_fmt_float(ta['mean_latency_s'], 2)} | {ta['thinking_chars']} | "
+            f"{ta['reject_all_retries']} | {ta['fallback_count']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Pairwise Prose-Craft Win Rates (Swap-Debiased)",
+            "",
+        ]
+    )
+    if not comparisons:
+        lines.append("_Pairwise prose-craft judge was skipped (`--skip-craft-judge`)._")
+    else:
+        lines.extend(
+            [
+                "| Arm A | Arm B | Pairs | A Win Rate | B Win Rate | Tie Rate | Mean P(A > B) | Mean Δ_AB | Mean |Pos Bias| |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for comp in comparisons.values():
+            lines.append(
+                f"| `{comp['arm_a']}` | `{comp['arm_b']}` | {comp['n_pairs']} | "
+                f"{_fmt_pct(comp['a_win_rate'])} | {_fmt_pct(comp['b_win_rate'])} | "
+                f"{_fmt_pct(comp['tie_rate'])} | {_fmt_float(comp['mean_p_a'], 3)} | "
+                f"{_fmt_float(comp['mean_delta_ab'], 3)} | {_fmt_float(comp['mean_abs_pos_bias'], 3)} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Diversity, Anti-Slop & Layer-0 Hard Veto Summary",
+            "",
+            "| Arm | Vendi (↑) | Prompt SCR @0.85 (↓) | Within Cos (↓) | Gap (↓) | Elias Story Hit (↓) | AIStoryHub Red /1k (↓) | Layer-0 Pass (↑) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for arm in arms:
+        res = results[arm]
+        scr = res["diversity_scr_vendi"]
+        within_cos = (scr.get("within_prompt_cosine") or {}).get("mean")
+        gap = scr.get("within_minus_across_cosine_gap")
+        elias = res["elias"]
+        ash = res["aistoryhub_cliches"]
+        red_rate = (ash.get("red_confidence") or {}).get("rate_per_1k_words")
+        l0 = res["layer0_veto"]
+        lines.append(
+            f"| `{arm}` | {_fmt_float(scr.get('vendi_score'), 2)} | "
+            f"{_fmt_pct(scr.get('prompt_scr_at_default'))} | "
+            f"{_fmt_float(within_cos, 3)} | {_fmt_float(gap, 3)} | "
+            f"{_fmt_pct(elias.get('story_hit_rate'))} | {_fmt_float(red_rate, 2)} | "
+            f"{_fmt_pct(l0.get('pass_rate'))} ({l0.get('n_passed', 0)}/{l0.get('n_scenes', 0)}) |"
+        )
+
+    lines.extend(["", "## Concrete Verbatim Examples", ""])
+    for arm in arms:
+        lines.append(f"### Arm: `{arm}`")
+        lines.append("")
+        examples = results[arm].get("examples") or []
+        if not examples:
+            lines.append("_No examples recorded._")
+            lines.append("")
+            continue
+        for ex in examples:
+            lines.append(
+                f"**{ex['prompt_id']} (sample {ex['sample_idx']}, "
+                f"total={ex['total_tokens']} tok: primer={ex['primer_tokens']}, "
+                f"pruner={ex['pruner_tokens']}, writer={ex['writer_tokens']})**"
+            )
+            if arm == "two_model_bridge":
+                lines.append(
+                    f"- Reject-all retries: `{ex.get('reject_all_retries', 0)}`, "
+                    f"fallback_used: `{ex.get('fallback_used', False)}`"
+                )
+                for p in ex.get("winning_priors") or []:
+                    lines.append(
+                        f"- Winning prior `{p['term_id']}` ({p['source']}): {p['rendered_form']}"
+                    )
+                if ex.get("winning_note"):
+                    lines.append(
+                        f"- Winning compact note: > {ex['winning_note'].replace(chr(10), ' ')}"
+                    )
+            lines.append("")
+            excerpt = ex["scene_text"].replace("\n", " ")
+            if len(excerpt) > 600:
+                excerpt = excerpt[:600].rstrip() + "..."
+            lines.append(f"> {excerpt}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_stage_a_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
+    """Write Goal 3 Stage A bridge report.json and README.md atomically."""
+    json_path = out_dir / "report.json"
+    md_path = out_dir / "README.md"
+    atomic_write_json(json_path, report)
+    atomic_write_text(md_path, render_stage_a_readme(report))
+    return json_path, md_path

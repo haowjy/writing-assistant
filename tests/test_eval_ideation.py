@@ -452,3 +452,67 @@ def test_embedding_vector_validation(monkeypatch, bad, reason):
     client = IdeationLLMClient("http://localhost", "model", embedding_model="embed")
     with pytest.raises(ValueError, match=reason):
         client.embed_texts(["a"])
+
+
+def test_embedding_client_does_not_forward_chat_secret_to_separate_host(monkeypatch):
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def post(self, url, **kwargs):
+        seen.append((str(url), dict(kwargs.get("headers") or {})))
+        if str(url).endswith("/embeddings"):
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]},
+            )
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.delenv("IDEATION_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    # Separate embedding host must NOT receive the chat secret
+    client = IdeationLLMClient(
+        "https://chat-host.internal/v1",
+        "qwen3-14b",
+        embedding_base_url="http://embed-host.internal:8400/v1",
+        embedding_model="qwen3-embed-0.6b",
+        api_key="chat-secret-token",
+    )
+    client.complete_text([{"role": "user", "content": "hi"}])
+    client.embed_texts(["hello"])
+    assert seen[0][0] == "https://chat-host.internal/v1/chat/completions"
+    assert seen[0][1].get("Authorization") == "Bearer chat-secret-token"
+    assert seen[1][0] == "http://embed-host.internal:8400/v1/embeddings"
+    assert "Authorization" not in seen[1][1]
+
+    # Same origin reuses chat secret; explicit embedding key overrides for separate host
+    seen.clear()
+    same_client = IdeationLLMClient(
+        "http://minibox:8400/v1",
+        "qwen3-14b",
+        embedding_base_url="http://minibox:8400/v1",
+        embedding_model="qwen3-embed-0.6b",
+        api_key="shared-token",
+    )
+    same_client.embed_texts(["hello"])
+    assert seen[0][1].get("Authorization") == "Bearer shared-token"
+
+    seen.clear()
+    split_client = IdeationLLMClient(
+        "https://chat-host.internal/v1",
+        "qwen3-14b",
+        embedding_base_url="http://embed-host.internal:8400/v1",
+        embedding_model="qwen3-embed-0.6b",
+        api_key="chat-secret-token",
+        embedding_api_key="embed-only-token",
+    )
+    split_client.embed_texts(["hello"])
+    assert seen[0][1].get("Authorization") == "Bearer embed-only-token"

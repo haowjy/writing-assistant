@@ -12,10 +12,29 @@ from writing_assistant.evals.ideation.benchmarks import (
     load_phase2_batches,
     validate_benchmarks,
 )
+from writing_assistant.evals.ideation.bridge import (
+    DEFAULT_CRAFT_JUDGE_BASE_URL,
+    DEFAULT_CRAFT_JUDGE_MODEL,
+    DEFAULT_CRAFT_JUDGE_TEMPERATURE,
+    STAGE_A_ARMS,
+    run_stage_a_bridge,
+)
 from writing_assistant.evals.ideation.client import IdeationLLMClient
 from writing_assistant.evals.ideation.phase1 import VALID_PHASE1_ARMS, run_phase1_eval
 from writing_assistant.evals.ideation.phase2 import run_phase2_eval
-from writing_assistant.evals.ideation.report import write_phase1_report, write_phase2_report
+from writing_assistant.evals.ideation.priors import (
+    DEFAULT_REGISTRY_PATH,
+    DEFAULT_TVTROPES_DESC_PATH,
+    PRIOR_FORMS,
+    load_eval_priors,
+    run_prior_ablation,
+)
+from writing_assistant.evals.ideation.report import (
+    write_phase1_report,
+    write_phase2_report,
+    write_prior_ablation_report,
+    write_stage_a_report,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -76,6 +95,86 @@ def _build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--batches-path", type=Path, default=None)
     p2.add_argument("--max-tokens", type=int, default=2048)
     p2.add_argument("--out-dir", type=Path, required=True)
+
+    # prior-ablation
+    pa = sub.add_parser(
+        "prior-ablation",
+        help="Run 4-form prior representation ablation with blind plot-enactment scoring.",
+    )
+    pa.add_argument("--base-url", default="http://minibox:8400/v1")
+    pa.add_argument("--model", default="qwen3-14b")
+    pa.add_argument("--annotator-base-url", default=None)
+    pa.add_argument("--annotator-model", default=None)
+    pa.add_argument("--embedding-base-url", default=None)
+    pa.add_argument("--embedding-model", default="qwen3-embed-0.6b")
+    pa.add_argument("--thinking", action="store_true")
+    pa.add_argument("--annotator-thinking", action="store_true")
+    pa.add_argument(
+        "--forms",
+        nargs="+",
+        default=list(PRIOR_FORMS),
+        choices=list(PRIOR_FORMS),
+    )
+    pa.add_argument("--samples-per-prompt", type=int, default=4)
+    pa.add_argument("--priors-per-sample", type=int, default=2)
+    pa.add_argument("--seed", type=int, default=42)
+    pa.add_argument("--limit-prompts", type=int, default=None)
+    pa.add_argument("--prompts-path", type=Path, default=None)
+    pa.add_argument("--registry-path", type=Path, default=DEFAULT_REGISTRY_PATH)
+    pa.add_argument("--tvtropes-desc-path", type=Path, default=DEFAULT_TVTROPES_DESC_PATH)
+    pa.add_argument("--sources", nargs="+", default=None)
+    pa.add_argument("--require-gloss", action="store_true")
+    pa.add_argument("--use-tfidf-fallback", action="store_true")
+    pa.add_argument("--skip-sui-generis", action="store_true")
+    pa.add_argument("--skip-guardrails", action="store_true")
+    pa.add_argument("--skip-enactment", action="store_true")
+    pa.add_argument("--max-tokens", type=int, default=2048)
+    pa.add_argument("--out-dir", type=Path, required=True)
+
+    # stage-a
+    sa = sub.add_parser(
+        "stage-a",
+        help="Run Goal 3 Stage A 2-model text bridge benchmark across 3 arms.",
+    )
+    sa.add_argument("--base-url", default="http://minibox:8400/v1")
+    sa.add_argument("--model", default="qwen3-14b")
+    sa.add_argument("--primer-base-url", default=None)
+    sa.add_argument("--primer-model", default=None)
+    sa.add_argument("--pruner-base-url", default=None)
+    sa.add_argument("--pruner-model", default=None)
+    sa.add_argument("--writer-base-url", default=None)
+    sa.add_argument("--writer-model", default=None)
+    sa.add_argument("--embedding-base-url", default=None)
+    sa.add_argument("--embedding-model", default="qwen3-embed-0.6b")
+    sa.add_argument(
+        "--arms",
+        nargs="+",
+        default=list(STAGE_A_ARMS),
+        choices=list(STAGE_A_ARMS),
+    )
+    sa.add_argument(
+        "--prior-form",
+        default="mechanism_gloss",
+        choices=list(PRIOR_FORMS),
+    )
+    sa.add_argument("--k-candidates", type=int, default=4)
+    sa.add_argument("--priors-per-candidate", type=int, default=2)
+    sa.add_argument("--samples-per-prompt", type=int, default=2)
+    sa.add_argument("--seed", type=int, default=42)
+    sa.add_argument("--limit-prompts", type=int, default=None)
+    sa.add_argument("--prompts-path", type=Path, default=None)
+    sa.add_argument("--registry-path", type=Path, default=DEFAULT_REGISTRY_PATH)
+    sa.add_argument("--tvtropes-desc-path", type=Path, default=DEFAULT_TVTROPES_DESC_PATH)
+    sa.add_argument("--sources", nargs="+", default=None)
+    sa.add_argument("--require-gloss", action="store_true")
+    sa.add_argument("--use-tfidf-fallback", action="store_true")
+    sa.add_argument("--craft-judge-base-url", default=DEFAULT_CRAFT_JUDGE_BASE_URL)
+    sa.add_argument("--craft-judge-model", default=DEFAULT_CRAFT_JUDGE_MODEL)
+    sa.add_argument("--craft-judge-temperature", type=float, default=DEFAULT_CRAFT_JUDGE_TEMPERATURE)
+    sa.add_argument("--skip-craft-judge", action="store_true")
+    sa.add_argument("--max-tokens", type=int, default=2048)
+    sa.add_argument("--thinking-max-tokens", type=int, default=4096)
+    sa.add_argument("--out-dir", type=Path, required=True)
 
     return parser
 
@@ -160,6 +259,126 @@ def main(argv: list[str] | None = None) -> int:
         )
         json_path, md_path = write_phase2_report(report, args.out_dir)
         print(f"Wrote Phase 2 report: {json_path} and {md_path}")
+        return 0
+
+    if args.command == "prior-ablation":
+        prompts = load_phase1_prompts(args.prompts_path)
+        if args.limit_prompts is not None:
+            prompts = prompts[: args.limit_prompts]
+
+        priors = load_eval_priors(
+            args.registry_path,
+            args.tvtropes_desc_path,
+            sources=args.sources,
+            require_gloss=args.require_gloss,
+        )
+
+        emb_model = None if args.use_tfidf_fallback else args.embedding_model
+        gen_client = IdeationLLMClient(
+            base_url=args.base_url,
+            model=args.model,
+            embedding_base_url=args.embedding_base_url or args.base_url,
+            embedding_model=emb_model,
+            thinking=args.thinking,
+            max_tokens=args.max_tokens,
+        )
+        ann_client = gen_client
+        if args.annotator_base_url or args.annotator_model or args.annotator_thinking != args.thinking:
+            ann_client = IdeationLLMClient(
+                base_url=args.annotator_base_url or args.base_url,
+                model=args.annotator_model or args.model,
+                thinking=args.annotator_thinking,
+                max_tokens=args.max_tokens,
+            )
+
+        report = run_prior_ablation(
+            prompts,
+            priors,
+            generator_client=gen_client,
+            annotator_client=ann_client,
+            forms=args.forms,
+            samples_per_prompt=args.samples_per_prompt,
+            priors_per_sample=args.priors_per_sample,
+            seed=args.seed,
+            out_dir=args.out_dir,
+            use_tfidf_fallback=args.use_tfidf_fallback,
+            skip_sui_generis=args.skip_sui_generis,
+            skip_guardrails=args.skip_guardrails,
+            skip_enactment=args.skip_enactment,
+        )
+        json_path, md_path = write_prior_ablation_report(report, args.out_dir)
+        print(f"Wrote prior-ablation report: {json_path} and {md_path}")
+        return 0
+
+    if args.command == "stage-a":
+        prompts = load_phase1_prompts(args.prompts_path)
+        if args.limit_prompts is not None:
+            prompts = prompts[: args.limit_prompts]
+
+        priors = (
+            load_eval_priors(
+                args.registry_path,
+                args.tvtropes_desc_path,
+                sources=args.sources,
+                require_gloss=args.require_gloss,
+            )
+            if "two_model_bridge" in args.arms
+            else []
+        )
+
+        emb_model = None if args.use_tfidf_fallback else args.embedding_model
+        writer_url = args.writer_base_url or args.base_url
+        writer_model = args.writer_model or args.model
+
+        direct_writer_client = IdeationLLMClient(
+            base_url=writer_url,
+            model=writer_model,
+            embedding_base_url=args.embedding_base_url or args.base_url,
+            embedding_model=emb_model,
+            thinking=False,
+            max_tokens=args.max_tokens,
+        )
+        thinking_writer_client = IdeationLLMClient(
+            base_url=writer_url,
+            model=writer_model,
+            thinking=True,
+            max_tokens=args.thinking_max_tokens,
+        )
+        primer_client = IdeationLLMClient(
+            base_url=args.primer_base_url or args.base_url,
+            model=args.primer_model or args.model,
+            thinking=False,
+            max_tokens=args.max_tokens,
+        )
+        pruner_client = IdeationLLMClient(
+            base_url=args.pruner_base_url or args.base_url,
+            model=args.pruner_model or args.model,
+            thinking=False,
+            max_tokens=args.max_tokens,
+        )
+
+        report = run_stage_a_bridge(
+            prompts,
+            priors,
+            direct_writer_client=direct_writer_client,
+            thinking_writer_client=thinking_writer_client,
+            primer_client=primer_client,
+            pruner_client=pruner_client,
+            arms=args.arms,
+            prior_form=args.prior_form,
+            k_candidates=args.k_candidates,
+            priors_per_candidate=args.priors_per_candidate,
+            samples_per_prompt=args.samples_per_prompt,
+            seed=args.seed,
+            out_dir=args.out_dir,
+            use_tfidf_fallback=args.use_tfidf_fallback,
+            craft_judge_base_url=args.craft_judge_base_url,
+            craft_judge_model=args.craft_judge_model,
+            craft_judge_temperature=args.craft_judge_temperature,
+            skip_craft_judge=args.skip_craft_judge,
+        )
+        json_path, md_path = write_stage_a_report(report, args.out_dir)
+        print(f"Wrote Stage A bridge report: {json_path} and {md_path}")
         return 0
 
     parser.error(f"Unknown command: {args.command}")
