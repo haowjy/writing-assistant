@@ -34,6 +34,13 @@ from writing_assistant.judges.adapters import (
     PairwiseLocalAdapter,
     PairwiseOpenAIAdapter,
 )
+from writing_assistant.judges.tinker_free import (
+    TINKER_FREE_MODEL_ID,
+    InklingClient,
+    assert_safe_tinker_free_model,
+    extract_inkling_parsed_response,
+    resolve_tinker_api_key,
+)
 from writing_assistant.judges.fiction_taxonomy import (
     CWS_PSYCHOLOGY_CONTRAST_FAMILIES,
     CWS_STYLE_PROFILES,
@@ -47,8 +54,6 @@ from writing_assistant.judges.pairwise.scoring import (
     sigmoid,
 )
 
-TINKER_FREE_MODEL_ID: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
-DEFAULT_TINKER_ENV_PATH: Path = Path(__file__).resolve().parents[4] / ".env"
 FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404, 422})
 
 STYLE_ORDER: tuple[str, ...] = tuple(CWS_STYLE_PROFILES.keys())
@@ -955,63 +960,6 @@ def build_psychology_contrast_pairs(passages_by_id: dict[str, dict[str, Any]]) -
 # ---------------------------------------------------------------------------
 
 
-def assert_safe_tinker_free_model(model_id: str) -> str:
-    """Fail-closed billing guard: allow ONLY ':free' Tinker SDK base_model IDs ($0)."""
-    cleaned = (model_id or "").strip()
-    lowered = cleaned.lower()
-    if not cleaned:
-        raise ValueError("Refusing empty Tinker model_id: style_probe requires a ':free' model ID.")
-    if "http://" in lowered or "https://" in lowered or "://" in cleaned or "fireworks" in lowered or "/v1" in lowered:
-        raise ValueError(
-            f"Refusing remote HTTP/Fireworks endpoint {model_id!r}: style_probe uses Tinker Free SDK only."
-        )
-    if not cleaned.endswith(":free"):
-        raise ValueError(
-            f"Refusing non-free Tinker model {model_id!r}: style_probe strictly requires a ':free' model ID."
-        )
-    return cleaned
-
-
-def resolve_tinker_api_key(env_path: Path | None = None) -> str:
-    """Resolve TINKER_API_KEY from environment or repo `.env`."""
-    existing = os.environ.get("TINKER_API_KEY", "").strip()
-    if existing:
-        return existing
-
-    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", DEFAULT_TINKER_ENV_PATH]
-    for path in candidates:
-        if path is None or not path.is_file():
-            continue
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or not line.startswith("TINKER_API_KEY="):
-                continue
-            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-            if val:
-                os.environ["TINKER_API_KEY"] = val
-                return val
-
-    raise RuntimeError(f"TINKER_API_KEY not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}.")
-
-
-def _extract_inkling_text(parsed_result: Any) -> tuple[str, str]:
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
-    for msg in getattr(parsed_result, "messages", ()) or ():
-        content = getattr(msg, "content", None)
-        if content is None:
-            continue
-        cls_name = type(content).__name__
-        text_val = getattr(content, "text", None)
-        if not isinstance(text_val, str):
-            continue
-        if cls_name == "Text":
-            text_parts.append(text_val)
-        elif cls_name == "Thinking":
-            thinking_parts.append(text_val)
-    return "\n".join(text_parts).strip(), "\n".join(thinking_parts).strip()
-
-
 def _build_generation_messages(spec: dict[str, Any], retry_feedback: str = "") -> list[dict[str, str]]:
     sys_msg = (
         "You are a skilled fiction writer. Write a single self-contained fiction scene in plain "
@@ -1051,7 +999,7 @@ def load_passages_jsonl(path: Path | str) -> dict[str, dict[str, Any]]:
     return out
 
 
-class TinkerFreePassageGenerator:
+class TinkerFreePassageGenerator(InklingClient):
     """Async $0 passage generator using Tinker SDK `Inkling-2-Mini:peft:65536:free`."""
 
     def __init__(
@@ -1062,55 +1010,13 @@ class TinkerFreePassageGenerator:
         max_tokens: int = 4096,
         concurrency: int = 8,
     ) -> None:
-        self.model_id = assert_safe_tinker_free_model(model_id)
-        self.effort = float(effort)
+        super().__init__(model_id=model_id, effort=effort)
         self.max_tokens = int(max_tokens)
         self.concurrency = max(1, int(concurrency))
-        self._service_client: Any = None
-        self._sampling_client: Any = None
-        self._renderer: Any = None
-        self._stop: Any = None
-
-    async def initialize(self) -> None:
-        model_id = assert_safe_tinker_free_model(self.model_id)
-        if os.environ.get("TINKER_BASE_URL"):
-            raise ValueError("Unset TINKER_BASE_URL: free generation requires the default Tinker endpoint.")
-        resolve_tinker_api_key()
-        import tinker
-        import tml_renderers.renderers as tr_renderers
-
-        self._renderer = tr_renderers.Inkling2(effort=self.effort)
-        self._stop = self._renderer.stop()
-        self._service_client = tinker.ServiceClient()
-        self._sampling_client = await self._service_client.create_sampling_client(base_model=model_id)
 
     async def _sample_once(self, messages: list[dict[str, str]], *, max_api_retries: int = 5) -> str:
-        if self._sampling_client is None or self._renderer is None:
-            await self.initialize()
-
-        import tinker
-        import tml_renderers.chat as tr_chat
+        model_input, parser, params = await self._prepare_sample(messages, self.max_tokens)
         import tml_renderers.parse_errors as tr_parse_errors
-        import tml_renderers.tinker as tr_tinker
-
-        tml_msgs = []
-        for m in messages:
-            role = m["role"]
-            if role == "system":
-                author = tr_chat.Author(tr_chat.AuthorKind.System)
-            elif role == "user":
-                author = tr_chat.Author(tr_chat.AuthorKind.User)
-            else:
-                raise ValueError(f"Unsupported role: {role!r}")
-            tml_msgs.append(tr_chat.Message(tr_chat.Text(m["content"]), author))
-
-        spans, parser = self._renderer.render_for_completion(tml_msgs)
-        model_input = tr_tinker.token_spans_to_tinker_model_input(spans)
-        params = tinker.types.SamplingParams(
-            max_tokens=self.max_tokens,
-            temperature=1.0,
-            stop=self._stop,
-        )
 
         last_err: Exception | None = None
         for attempt in range(max_api_retries):
@@ -1123,7 +1029,7 @@ class TinkerFreePassageGenerator:
                 tokens = list(resp.sequences[0].tokens)
                 try:
                     parsed = parser.parse_tokens(tokens)
-                    final_text, _ = _extract_inkling_text(parsed)
+                    final_text, _ = extract_inkling_parsed_response(parsed)
                     return final_text
                 except tr_parse_errors.ParseError:
                     return ""

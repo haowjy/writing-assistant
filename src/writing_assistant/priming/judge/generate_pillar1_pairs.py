@@ -27,7 +27,6 @@ import asyncio
 import hashlib
 import ipaddress
 import json
-import os
 import random
 import re
 import time
@@ -53,6 +52,12 @@ from writing_assistant.judges.fiction_taxonomy import (
     classify_pacing,
     classify_prose_density,
     classify_tone,
+)
+from writing_assistant.judges.tinker_free import (
+    TINKER_FREE_MODEL_ID,
+    InklingClient,
+    assert_safe_tinker_free_model,
+    extract_inkling_parsed_response,
 )
 from writing_assistant.priming.judge.build_deconfounded_prose import (
     DEFAULT_HELDOUT_PROMPT_PATHS,
@@ -173,8 +178,6 @@ DEFAULT_MANIFEST_JSON = DEFAULT_CP_ROOT / "judge" / "pillar1_manifest.json"
 DEFAULT_README_MD = DEFAULT_CP_ROOT / "judge" / "pillar1_README.md"
 DEFAULT_GEN_CACHE_DIR = DEFAULT_CP_ROOT / "judge" / "cache" / "pillar1_gen"
 
-TINKER_FREE_MODEL_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
-DEFAULT_TINKER_ENV_PATH = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
 DEFAULT_TINKER_JUDGE_CACHE_NAME = "judgments_tinker_free.jsonl"
 
 DEFAULT_LOCAL_JUDGE_URL = "http://127.0.0.1:8000/v1"
@@ -1747,50 +1750,6 @@ async def _run_resumable_judge_jobs(
 # ---------------------------------------------------------------------------
 
 
-def assert_safe_tinker_free_model(model_id: str) -> str:
-    """Fail-closed guard: allow ONLY ':free' Tinker SDK base_model IDs ($0).
-
-    Never allows paid Tinker model IDs, Tinker Serving URLs, or Fireworks endpoints.
-    """
-    cleaned = (model_id or "").strip()
-    lowered = cleaned.lower()
-    if not cleaned:
-        raise ValueError("Refusing empty Tinker model_id: tinker_free requires a ':free' model ID.")
-    if "://" in cleaned or "api.fireworks.ai" in lowered or "/v1" in lowered:
-        raise ValueError(
-            f"Refusing remote HTTP/serving endpoint {model_id!r}: tinker_free uses Tinker SDK sample() only."
-        )
-    if not cleaned.endswith(":free"):
-        raise ValueError(
-            f"Refusing non-free Tinker model {model_id!r}: tinker_free strictly requires a ':free' model ID."
-        )
-    return cleaned
-
-
-def resolve_tinker_api_key(env_path: Path | None = None) -> str:
-    """Resolve TINKER_API_KEY from environment, falling back to repo .env."""
-    existing = os.environ.get("TINKER_API_KEY", "").strip()
-    if existing:
-        return existing
-
-    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", DEFAULT_TINKER_ENV_PATH]
-    for path in candidates:
-        if path is None or not path.is_file():
-            continue
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or not line.startswith("TINKER_API_KEY="):
-                continue
-            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-            if val:
-                os.environ["TINKER_API_KEY"] = val
-                return val
-
-    raise RuntimeError(
-        f"TINKER_API_KEY not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}."
-    )
-
-
 def build_tinker_judge_request(
     cand: CandidatePair,
     order: str,
@@ -1811,25 +1770,6 @@ def build_tinker_judge_request(
             "max_tokens": int(max_tokens),
         },
     )
-
-
-def extract_inkling_parsed_response(parsed_result: Any) -> tuple[str, str]:
-    """Extract (final_text, thinking_text) from a tml_renderers ParseResult."""
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
-    for msg in getattr(parsed_result, "messages", ()) or ():
-        content = getattr(msg, "content", None)
-        if content is None:
-            continue
-        cls_name = type(content).__name__
-        text_val = getattr(content, "text", None)
-        if not isinstance(text_val, str):
-            continue
-        if cls_name == "Text":
-            text_parts.append(text_val)
-        elif cls_name == "Thinking":
-            thinking_parts.append(text_val)
-    return "\n".join(text_parts).strip(), "\n".join(thinking_parts).strip()
 
 
 def select_stratified_candidates(
@@ -1878,31 +1818,13 @@ def select_stratified_candidates(
     return selected
 
 
-class TinkerFreeSampler:
+class TinkerFreeSampler(InklingClient):
     """Async wrapper around Tinker SDK SamplingClient + Inkling2 renderer ($0 ':free' only)."""
 
+    env_fallback = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
+
     def __init__(self, *, model_id: str = TINKER_FREE_MODEL_ID, effort: float = 0.2) -> None:
-        self.model_id = assert_safe_tinker_free_model(model_id)
-        self.effort = float(effort)
-        self._service_client: Any = None
-        self._sampling_client: Any = None
-        self._renderer: Any = None
-        self._stop: Any = None
-
-    async def initialize(self) -> None:
-        """Lazily import tinker/tml_renderers and create a ':free' SamplingClient."""
-        model_id = assert_safe_tinker_free_model(self.model_id)
-        resolve_tinker_api_key()
-
-        import tinker
-        import tml_renderers.renderers as tr_renderers
-
-        self._renderer = tr_renderers.Inkling2(effort=self.effort)
-        self._stop = self._renderer.stop()
-        self._service_client = tinker.ServiceClient()
-        self._sampling_client = await self._service_client.create_sampling_client(
-            base_model=model_id
-        )
+        super().__init__(model_id=model_id, effort=effort)
 
     async def sample_judge(
         self,
@@ -1912,32 +1834,9 @@ class TinkerFreeSampler:
         max_retries: int = 6,
     ) -> dict[str, Any]:
         """Run one Inkling-2-Mini sample call at T=1.0 with renderer.stop() and parse response."""
-        if self._sampling_client is None or self._renderer is None:
-            await self.initialize()
-
+        model_input, parser, params = await self._prepare_sample(messages, max_tokens)
         import tinker
-        import tml_renderers.chat as tr_chat
         import tml_renderers.parse_errors as tr_parse_errors
-        import tml_renderers.tinker as tr_tinker
-
-        tml_msgs: list[Any] = []
-        for m in messages:
-            role = m["role"]
-            if role == "system":
-                author = tr_chat.Author(tr_chat.AuthorKind.System)
-            elif role == "user":
-                author = tr_chat.Author(tr_chat.AuthorKind.User)
-            else:
-                raise ValueError(f"Unsupported role for TinkerFreeSampler (no assistant prefill): {role!r}")
-            tml_msgs.append(tr_chat.Message(tr_chat.Text(m["content"]), author))
-
-        spans, parser = self._renderer.render_for_completion(tml_msgs)
-        model_input = tr_tinker.token_spans_to_tinker_model_input(spans)
-        params = tinker.types.SamplingParams(
-            max_tokens=max_tokens,
-            temperature=1.0,
-            stop=self._stop,
-        )
 
         fatal_types = tuple(
             cls
