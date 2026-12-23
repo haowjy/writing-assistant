@@ -485,9 +485,19 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     config = {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}
     if config_path.exists():
         previous = json.loads(config_path.read_text())
-        changed = [k for k in config if k != "num_steps" and previous.get(k) != config[k]]
+        mutable_on_resume = {
+            "num_steps",
+            "max_kl_stop",
+            "min_words_ratio_stop",
+            "max_words_ratio_stop",
+            "max_veto_rate_stop",
+            "hard_veto_rate_stop",
+            "max_jsat_stop",
+            "max_trunc_stop",
+        }
+        changed = [k for k in config if k not in mutable_on_resume and previous.get(k) != config[k]]
         if changed or previous["num_steps"] > cfg.num_steps:
-            raise ValueError(f"Only extending num_steps is supported on resume; changed: {changed}")
+            raise ValueError(f"Only extending num_steps or adjusting stop guardrails is supported on resume; changed: {changed}")
 
     if not config_path.exists():
         atomic_write_json(config_path, config)
@@ -773,6 +783,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--max-new-tokens", type=int, default=1536)
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--max-kl-stop", type=float, default=0.10)
+    parser.add_argument("--min-words-ratio-stop", type=float, default=0.70)
+    parser.add_argument("--max-words-ratio-stop", type=float, default=2.00)
     parser.add_argument("--max-jsat-stop", type=float, default=1.00)
     parser.add_argument("--max-trunc-stop", type=float, default=1.00)
     parser.add_argument("--enable-thinking", action="store_true")
@@ -798,6 +810,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         max_seq_len=max_seq_len,
         max_new_tokens=args.max_new_tokens,
         max_kl_stop=args.max_kl_stop,
+        min_words_ratio_stop=args.min_words_ratio_stop,
+        max_words_ratio_stop=args.max_words_ratio_stop,
         max_jsat_stop=args.max_jsat_stop,
         max_trunc_stop=args.max_trunc_stop,
         enable_thinking=args.enable_thinking,
