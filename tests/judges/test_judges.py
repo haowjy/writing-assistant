@@ -122,3 +122,19 @@ def test_readability_on_fixed_text():
     empty, word = profile(""), profile("Run!")
     assert empty["n_tokens"] == 0 and all(math.isnan(empty[k]) for k in empty if k not in ("n_tokens", "n_sentences"))
     assert word["n_tokens"] == 1 and math.isnan(word["mean_dep_length"]) and word["stacked_nouns_per_1k"] == 0
+
+
+def test_fixed_temperature_without_val(tmp_path, monkeypatch):
+    from writing_assistant.judges.fiction_prompts import format_fiction_messages
+    from writing_assistant.judges.pairwise import calibration
+
+    calib = tmp_path / "calib.jsonl"
+    calib.write_text('{"delta_ab":1,"pos_bias":0,"margin_fwd":1,"margin_rev":-1}\n')
+    monkeypatch.setattr(calibration, "score_pairs_openai", lambda pairs, **kwargs: pairs)
+    report = calibration.run_calibration(
+        backend="openai", output_dir=tmp_path, format_messages=format_fiction_messages,
+        calib_path=calib, fixed_temperature=1.328,
+    )
+    assert report["temperature"] == report["calib_calibrated"]["overall"]["temperature"] == 1.328
+    readme = (tmp_path / "README.md").read_text()
+    assert "1.3280" in readme and "calib (T=1.328)" in readme

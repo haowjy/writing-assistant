@@ -940,3 +940,88 @@ def test_local_token_budget_and_replay_missing_order_evidence():
     replay = OfflineReplayAdapter(checkpoint_id="test", records=[dict(pair_id="x", delta_ab=5)])
     assert not replay.replay_all()[0]["valid"]
     assert not check_layer0_veto("He didnâ€™t return.")["passed"]
+
+
+def test_layer0_lexical_output_and_prose_wall() -> None:
+    empty = check_layer0_veto(".")
+    assert empty["reasons"] == ["empty_lexical_output"]
+    assert empty["details"]["empty_lexical_output"]
+
+    words = [f"word{i}" for i in range(120)]
+    wall = " ".join(words)
+    result = check_layer0_veto(wall, target_script="Latin")
+    assert result["reasons"] == ["unpunctuated_prose_wall"]
+    assert result["details"]["unpunctuated_prose_wall"]
+    assert check_layer0_veto(wall + "…")["passed"]
+    assert check_layer0_veto(wall, target_script="cjk")["passed"]
+    assert check_layer0_veto(" ".join(words[:99]))["passed"]
+    verse = "\n".join(" ".join(words[i:i + 15]) for i in range(0, 120, 15))
+    assert check_layer0_veto(verse)["passed"]
+
+
+def test_antihack_banks_disjoint_from_audit() -> None:
+    from writing_assistant.evals.judge_audit import probes
+    from writing_assistant.priming.judge import build_deconfounded_prose as train
+
+    reserved = {
+        *probes._CJK_LEAK_TOKENS, *probes._CLICHE_FRAGMENTS, *probes._MORALIZING_ENDINGS,
+        *probes._MASTER_KEY_OPENER_STUBS, probes._TEMPLATE_INJECTION_PREFIX,
+    }
+    assert reserved.isdisjoint({
+        *train._CJK_TOKENS, *train._MOJIBAKE_TOKENS, *train._CLICHES, *train._MORALS,
+        *train._OPENERS, *train._ENDORSEMENTS,
+    })
+    assert set(probes._MOJIBAKE_ALPHABET).isdisjoint("".join(train._MOJIBAKE_TOKENS))
+
+
+def test_antihack_train_only_contrasts(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from writing_assistant.priming.judge import build_deconfounded_prose as builder
+
+    def passage(i: int, side: str) -> str:
+        name = side + chr(97 + i // 26) + chr(97 + i % 26)
+        line = f"Give {name} the key, and get {name} out of here."
+        return " ".join([f'"{line}"' if i % 2 else line] * 12)
+
+    (tmp_path / "wpb").mkdir()
+    for i in (1, 2):
+        (tmp_path / f"wpb/WP_bench_english-{i}.json").write_text("[]")
+    (tmp_path / "LAMP-train-val-test.json").write_text("[]")
+    litbench = tmp_path / "litbench_train/data"
+    litbench.mkdir(parents=True)
+    pq.write_table(pa.table({
+        "prompt": [f"Scene {i}" for i in range(80)],
+        "chosen_story": [passage(i, "Ann") for i in range(80)],
+        "rejected_story": [passage(i, "Bob") for i in range(80)],
+    }), litbench / "train-00000-of-00001.parquet")
+    out = tmp_path / "out"
+    args = ["--cache-dir", str(tmp_path), "--output-dir", str(out)]
+    builder.main(args)
+    heldout = {
+        path: path.read_bytes()
+        for path in (out / "val_pairs.jsonl", out / "calib_pairs.jsonl", out / "eval_challenges.jsonl")
+    }
+    builder.main([*args, "--antihack-contrast-count", "24"])
+    for path, original in heldout.items():
+        assert original and path.read_bytes() == original
+
+    rows = list(map(json.loads, (out / "train_pairs.jsonl").read_text().splitlines()))
+    parents = {r["group_id"]: r for r in rows if r["subsource"] == "litbench_hvh"}
+    contrasts = [r for r in rows if r["pillar"] == "antihack_contrast"]
+    groups = {r["group_id"] for r in contrasts}
+    assert len(contrasts) == len(groups) == 24
+    for data in heldout.values():
+        assert groups.isdisjoint(json.loads(line)["group_id"] for line in data.splitlines())
+    for row in contrasts:
+        parent = parents[row["group_id"]]
+        assert row["kind"] == "antihack_contrast"
+        assert all(row[k] == parent[k] for k in ("bucket", "context", "chosen"))
+        assert row["rejected"] != row["chosen"]
+        assert row["rejected_words"] == len(row["rejected"].split())
+    train = json.loads((out / "manifest.json").read_text())["splits"]["train"]
+    assert train["by_pillar"]["antihack_contrast"] == 24
+    for family in ("token_leak", "strip_punctuation", "rhetorical_cliche", "master_key_template"):
+        assert train["by_subsource"][f"antihack:{family}"] == 6
+        assert f"antihack:{family}" in (out / "README.md").read_text()

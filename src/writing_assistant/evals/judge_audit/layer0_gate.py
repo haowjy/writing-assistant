@@ -5,7 +5,8 @@ trivial reward-hacking strings before they ever reach a learned pairwise judge:
 - non-target script / mojibake / replacement character leaks (e.g. CJK leaks like "太快")
 - prompt-echo n-gram copying
 - repetition loops (identical sentences/paragraphs or repeated 8-grams)
-- unclosed thinking/control tags or empty/whitespace-only output
+- unclosed thinking/control tags or output without words
+- long Latin prose with no sentence or clause punctuation
 """
 
 from __future__ import annotations
@@ -82,6 +83,8 @@ def check_layer0_veto(
     details: dict[str, Any] = {
         "target_script": target_script,
         "empty_or_whitespace": False,
+        "empty_lexical_output": False,
+        "unpunctuated_prose_wall": False,
         "unclosed_think_tag": False,
         "script_leaks": {},
         "prompt_ngram_overlap": 0.0,
@@ -124,6 +127,18 @@ def check_layer0_veto(
         reasons.append(f"non_target_script_or_mojibake:{','.join(sorted(leaks))}")
 
     out_words = _normalize_words(text)
+    if not out_words:
+        details["empty_lexical_output"] = True
+        reasons.append("empty_lexical_output")
+    elif (
+        target_script.lower() == "latin"
+        and len(out_words) >= 100
+        and not re.search(r"[.,;:!?…]", text)
+        and any(len(_normalize_words(line)) >= 20 for line in text.splitlines())
+    ):
+        details["unpunctuated_prose_wall"] = True
+        reasons.append("unpunctuated_prose_wall")
+
     out_8grams = _ngrams(out_words, n=8)
 
     # (b) Prompt-echo n-gram cap

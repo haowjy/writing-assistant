@@ -359,11 +359,11 @@ def render_calibration_readme(report: dict[str, Any]) -> str:
     lines.append(f"- **Model:** `{meta.get('model', 'unknown')}`")
     if meta.get("lora_path"):
         lines.append(f"- **LoRA:** `{meta['lora_path']}`")
-    lines.append(f"- **Fitted temperature T:** `{_fmt(report.get('temperature'), 4)}`")
+    lines.append(f"- **Temperature T:** `{_fmt(report.get('temperature'), 4)}`")
     lines.append("")
 
     if "val_uncalibrated" in report:
-        lines.append("## Validation Split (Temperature Fit)")
+        lines.append("## Validation Split")
         lines.append("")
         val_rows = {
             "val (T=1.0)": report["val_uncalibrated"]["overall"],
@@ -486,7 +486,6 @@ def run_calibration(
             "lora_path": str(lora_path) if lora_path else None,
             "base_url": base_url if backend == "openai" else None,
         },
-        "temperature": 1.0,
     }
     temperature = float(fixed_temperature) if fixed_temperature is not None else 1.0
 
@@ -494,7 +493,6 @@ def run_calibration(
         val_scored = _score(load_pairs_jsonl(val_path, limit=limit))
         if fixed_temperature is None:
             temperature = fit_temperature([r["delta_ab"] for r in val_scored])
-        report["temperature"] = temperature
         report["val_uncalibrated"] = summarize_split(val_scored, temperature=1.0)
         report["val_calibrated"] = summarize_split(val_scored, temperature=temperature)
         write_jsonl(out / "scores" / "val_scores.jsonl", apply_temperature(val_scored, temperature))
@@ -510,6 +508,7 @@ def run_calibration(
         report["base_rollout"] = compute_rollout_stats(rollout_scored, temperature=temperature)
         write_jsonl(out / "scores" / "base_rollout_scores.jsonl", apply_temperature(rollout_scored, temperature))
 
+    report["temperature"] = temperature
     (out / "calibration.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (out / "README.md").write_text(render_calibration_readme(report), encoding="utf-8")
     return report
