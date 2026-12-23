@@ -126,6 +126,8 @@ def run_probe(
     top_k: int = 10,
     seed: int = 17,
 ) -> dict[str, Any]:
+    if csls_k < 1 or top_k < 1 or support_penalty < 0:
+        raise ValueError("csls_k and top_k must be positive and support_penalty nonnegative")
     t_start = time.perf_counter()
     tv_dir = protocol_dir / "tvtropes/20000"
     matrix_dir = tv_dir / "matrix"
@@ -158,6 +160,20 @@ def run_probe(
         w: catalog.encode_context(examples_by_work[w]["visible"]) for w in needed_works
     }
 
+    def rank(query: np.ndarray, mode: str, excluded: np.ndarray) -> list[dict[str, Any]]:
+        scores = score_candidates(
+            query, catalog.tag_vecs, mode=mode, r_k_tags=r_k, k=csls_k,
+            support=catalog.support, support_penalty=support_penalty, exclude_mask=excluded,
+        )
+        return _format_ranked(catalog, rank_candidates(scores, top_k=top_k), scores, r_k)
+
+    masks = {
+        w: catalog.build_exclude_mask(
+            visible_tags=examples_by_work[w]["visible"], exclude_head=True, exclude_not_idea=True,
+        )
+        for w in needed_works
+    }
+
     # 1. Work-to-work SLERP
     slerp_results: dict[str, Any] = {"pairs": [], "summary": {}}
     slerp_lists_by_mode: dict[str, list[list[dict[str, Any]]]] = {m: [] for m in SCORING_MODES}
@@ -165,27 +181,12 @@ def run_probe(
     for src_work, dst_work in SLERP_PAIRS:
         q_src = work_queries[src_work]
         q_dst = work_queries[dst_work]
-        excl = catalog.build_exclude_mask(
-            visible_tags=examples_by_work[src_work]["visible"],
-            exclude_head=True,
-            exclude_not_idea=True,
-        )
         pair_entry: dict[str, Any] = {"source": src_work, "target": dst_work, "steps": []}
         for alpha in SLERP_ALPHAS:
             q_interp = slerp(q_src, q_dst, alpha)
             step_modes: dict[str, list[dict[str, Any]]] = {}
             for mode in SCORING_MODES:
-                scores = score_candidates(
-                    q_interp,
-                    catalog.tag_vecs,
-                    mode=mode,
-                    r_k_tags=r_k,
-                    k=csls_k,
-                    support=catalog.support,
-                    support_penalty=support_penalty if mode == "csls_inv_support" else 0.0,
-                    exclude_mask=excl,
-                )
-                ranked = _format_ranked(catalog, rank_candidates(scores, top_k=top_k), scores, r_k)
+                ranked = rank(q_interp, mode, masks[src_work])
                 step_modes[mode] = ranked
                 slerp_lists_by_mode[mode].append(ranked)
             pair_entry["steps"].append({"alpha": alpha, "modes": step_modes})
@@ -213,36 +214,16 @@ def run_probe(
         add_vecs=[(0.4, catalog.tag_vector("Main/HeistEpisode"))],
         sub_vecs=[(0.3, catalog.tag_vector("Main/RealityWarper"))],
     )
-    arith_excl = catalog.build_exclude_mask(
-        visible_tags=examples_by_work[arith_work]["visible"],
-        exclude_head=True,
-        exclude_not_idea=True,
-    )
     arith_results: dict[str, Any] = {
         "formula": "Literature/LastMage + 0.4 Heist Episode - 0.3 Reality Warper",
         "modes": {},
     }
     for mode in SCORING_MODES:
-        scores = score_candidates(
-            q_arith,
-            catalog.tag_vecs,
-            mode=mode,
-            r_k_tags=r_k,
-            k=csls_k,
-            support=catalog.support,
-            support_penalty=support_penalty if mode == "csls_inv_support" else 0.0,
-            exclude_mask=arith_excl,
-        )
-        arith_results["modes"][mode] = _format_ranked(catalog, rank_candidates(scores, top_k=top_k), scores, r_k)
+        arith_results["modes"][mode] = rank(q_arith, mode, masks[arith_work])
 
     # 3. Orthogonal tangent spread around Literature/LastMage (alpha=0.35 & alpha=0.60)
     seed_work = "Literature/LastMage"
     q_seed = work_queries[seed_work]
-    seed_excl = catalog.build_exclude_mask(
-        visible_tags=examples_by_work[seed_work]["visible"],
-        exclude_head=True,
-        exclude_not_idea=True,
-    )
     # Pick 4 remote works from a seeded random pool of loop-dev works by lowest cosine to q_seed
     rng = np.random.default_rng(seed)
     all_dev_works = sorted(w for w in examples_by_work if w != seed_work)
@@ -273,17 +254,7 @@ def run_probe(
                 shifts_ranked: list[list[dict[str, Any]]] = []
                 shift_term_lists: list[list[str]] = []
                 for s_vec in shifted:
-                    scores = score_candidates(
-                        s_vec,
-                        catalog.tag_vecs,
-                        mode=mode,
-                        r_k_tags=r_k,
-                        k=csls_k,
-                        support=catalog.support,
-                        support_penalty=support_penalty if mode == "csls_inv_support" else 0.0,
-                        exclude_mask=seed_excl,
-                    )
-                    ranked = _format_ranked(catalog, rank_candidates(scores, top_k=top_k), scores, r_k)
+                    ranked = rank(s_vec, mode, masks[seed_work])
                     shifts_ranked.append(ranked)
                     shift_term_lists.append([item["term"] for item in ranked])
                 unique_tags = len({t for lst in shift_term_lists for t in lst})
@@ -301,18 +272,13 @@ def run_probe(
     t_evo_start = time.perf_counter()
     evolved_bundles: dict[str, Any] = {}
     for work_name in ("Literature/LastMage", "Film/MarginCall"):
-        excl = catalog.build_exclude_mask(
-            visible_tags=examples_by_work[work_name]["visible"],
-            exclude_head=True,
-            exclude_not_idea=True,
-        )
         bundles = evolve_concept_bundles(
             work_queries[work_name],
             catalog.tag_vecs,
             r_k,
             cooc_index=cooc_index,
             support=catalog.support,
-            exclude_mask=excl,
+            exclude_mask=masks[work_name],
             tag_ids=catalog.tag_ids,
             terms=catalog.terms,
             descriptions=catalog.descriptions,
@@ -353,6 +319,7 @@ def run_probe(
 
 def render_readme(report: dict[str, Any]) -> str:
     meta = report["meta"]
+    slots = report["slerp"]["summary"]["raw_cosine"]["total_slots"]
     lines: list[str] = [
         "# Track 2 JEPA — CSLS Hubness-Suppressed Steering & Concept-Bundle Evolution",
         "",
@@ -363,15 +330,15 @@ def render_readme(report: dict[str, Any]) -> str:
         "",
         "## What Each Metric Means",
         "",
-        "- **Top-1 repeated tag (across 12 SLERP lists):** highest number of SLERP top-10 lists in which any single trope appears. Lower means less hub collapse.",
-        "- **`Punch-Clock Villain` count:** how many of the 12 SLERP lists contain the mid-frequency hub `Punch-Clock Villain` (was `10/12` under raw cosine).",
-        "- **Unique tags (out of 120 SLERP slots or 40 tangent slots):** total distinct tropes surfaced across lists. Higher means broader semantic coverage.",
+        f"- **Top-1 repeated tag (across 12 SLERP lists):** highest number of SLERP top-{meta['top_k']} lists in which any single trope appears. Lower means less hub collapse.",
+        "- **`Punch-Clock Villain` count:** how many of the 12 SLERP lists contain the mid-frequency hub `Punch-Clock Villain`.",
+        "- **Unique tags:** total distinct tropes surfaced across lists. Higher means broader semantic coverage.",
         "- **Cross-shift Jaccard overlap:** mean pairwise Jaccard similarity across the 4 orthogonal tangent shifts. Lower means the shifts actually escape the source basin.",
-        "- **JEPA coherence / raw co-occurrence rate:** evolved bundles maximize JEPA alignment + intra-bundle cosine while penalizing Jaccard train co-occurrence rate and CSLS hubness `r_k`.",
+        "- **JEPA coherence / raw co-occurrence rate:** evolved bundles maximize JEPA alignment + intra-bundle cosine while penalizing Jaccard co-occurrence in the train sample (unobserved tags count as zero overlap) and CSLS hubness `r_k`.",
         "",
-        "## 1. Work-to-Work SLERP Hub Concentration (12 Lists, 120 Slots)",
+        f"## 1. Work-to-Work SLERP Hub Concentration (12 Lists, {slots} Slots)",
         "",
-        "| Scoring Mode | Unique Tags (/120) | Top-1 Repeated Tag | `Punch-Clock Villain` (/12) | Median Train Support |",
+        f"| Scoring Mode | Unique Tags (/{slots}) | Top-1 Repeated Tag | `Punch-Clock Villain` (/12) | Median Train Support |",
         "|---|---:|---|---:|---:|",
     ]
     for mode in SCORING_MODES:
@@ -407,7 +374,7 @@ def render_readme(report: dict[str, Any]) -> str:
         "",
         f"Remote seed works: {', '.join(f'`{w}`' for w in report['orthogonal_tangent_spread']['remote_seed_works'])}",
         "",
-        "| Alpha | Basis | Mode | Mean Pairwise Jaccard | Unique Tags (/40) | `Reality Warper` (/4 shifts) |",
+        "| Alpha | Basis | Mode | Mean Pairwise Jaccard | Unique Tags  | `Reality Warper` (/4 shifts) |",
         "|---:|---|---|---:|---:|---:|",
     ])
     for alpha in TANGENT_ALPHAS:
@@ -439,7 +406,7 @@ def render_readme(report: dict[str, Any]) -> str:
             )
             lines.append(
                 f"- JEPA coherence `{b['jepa_coherence']:.3f}` (query `{b['query_cosine']:.3f}`, intra `{b['intra_jepa_cosine']:.3f}`) | "
-                f"raw co-occ rate `{b['mean_raw_cooccurrence_rate']:.4f}` (mean count `{b['mean_raw_cooccurrence_count']:.2f}`, "
+                f"sample Jaccard `{b['mean_raw_cooccurrence_rate']:.4f}` (mean count `{b['mean_raw_cooccurrence_count']:.2f}`, "
                 f"zero-cooc pairs `{b['zero_cooccurrence_pair_frac']*100:.0f}%`) | "
                 f"mean hubness `r_k={b['mean_hubness_rk']:.3f}` | max inter-bundle cos `{b['max_inter_bundle_cosine']:.3f}`"
             )
@@ -486,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     for mode in SCORING_MODES:
         s = report["slerp"]["summary"][mode]
         print(
-            f"  SLERP [{mode:16s}] unique={s['unique_tags']:3d}/120  "
+            f"  SLERP [{mode:16s}] unique={s['unique_tags']:3d}/{s['total_slots']}  "
             f"top1={s['top1_repeated_term']} ({s['top1_repeated_count']}/12)  "
             f"Punch-Clock Villain={s['punch_clock_villain_count']}/12  "
             f"median_sup={s['median_support']:.0f}"
