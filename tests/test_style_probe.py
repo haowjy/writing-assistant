@@ -556,3 +556,12 @@ def test_perfect_contractions_count_one_finite_auxiliary() -> None:
         result = validate_tense(text * 6, target)
         assert result["ok"]
         assert result["total_verbs"] == 6
+
+
+def test_sparse_narration_is_not_evidence_of_the_opposite_pov_or_tense() -> None:
+    row = {
+        "prompt": "Close third person, past tense.",
+        "base_prose": "She waited. " * 8,
+        "cand_prose": 'She waited. "I am here."',
+    }
+    assert not extract_ood_constraint_discrepancies([row])

@@ -1706,6 +1706,16 @@ def extract_ood_constraint_discrepancies(records: Sequence[dict[str, Any]]) -> l
             if va == vb:
                 continue
             obeying, breaking = (text_a, text_b) if va else (text_b, text_a)
+            # Sparse narration can fail both POV or both tense tests. Only
+            # label a violation when there is evidence of the opposite.
+            if family == "pov":
+                opposite = "first_person" if target == "close_third" else "close_third"
+                if not validate_pov(breaking, opposite)["ok"]:
+                    continue
+            if family == "tense":
+                opposite = "past" if target == "present" else "present"
+                if not validate_tense(breaking, opposite)["ok"]:
+                    continue
             out.append(
                 _make_pair_record(
                     pair_id=f"ood__{family}__{target}__{base_id}",
