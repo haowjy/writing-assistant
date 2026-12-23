@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
+import hashlib
 import os
 from pathlib import Path
 import time
@@ -30,7 +31,6 @@ from writing_assistant.priming.tags.qlever_popculture import (
     build_years_query,
     fetch_cached_query,
     parse_media_arg,
-    parse_sparql_response,
     query_qlever,
 )
 
@@ -97,22 +97,24 @@ def fetch_and_build(
     for m in media:
         qids = MEDIA_CLASSES[m]
         queries = (
-            ("edges", build_edges_query(qids)),
-            ("series", build_series_query(qids)),
-            ("years", build_years_query(qids)),
-            ("tag_meta", build_tag_meta_query(qids)),
+            ("edges", ("work", "prop", "tag"), build_edges_query(qids)),
+            ("series", ("work", "series"), build_series_query(qids)),
+            ("years", ("work", "year"), build_years_query(qids)),
+            ("tag_meta", ("tag", "label", "desc"), build_tag_meta_query(qids)),
         )
         parsed: dict[str, list[dict[str, str]]] = {}
-        for kind, sparql in queries:
-            cache_path = resolved_cache / f"{kind}_{m}{ext}"
+        for kind, columns, sparql in queries:
+            digest = hashlib.sha256(f"{endpoint}\n{sparql}".encode()).hexdigest()[:16]
+            cache_path = resolved_cache / f"{kind}_{m}_{digest}{ext}"
             cached_before = (not force_fetch) and cache_path.is_file() and cache_path.stat().st_size > 0
             if not cached_before and live_requests > 0 and request_delay_s > 0:
                 time.sleep(request_delay_s)
             t0 = time.monotonic()
-            fetch_cached_query(cache_path, sparql, force=force_fetch, query_fn=runner)
+            rows = fetch_cached_query(
+                cache_path, sparql, columns=columns, force=force_fetch, query_fn=runner,
+            )
             if not cached_before:
                 live_requests += 1
-            rows = parse_sparql_response(cache_path.read_bytes())
             dt = time.monotonic() - t0
             status = "cache" if cached_before else "fetched"
             log_fn(f"  [{m}:{kind}] {len(rows):,} rows ({status}, {dt:.2f}s) -> {cache_path.name}")

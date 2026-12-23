@@ -11,14 +11,16 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
 import re
 import statistics
+from tempfile import NamedTemporaryFile
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -127,14 +129,12 @@ def parse_year(raw: str | None) -> int | None:
         return None
 
 
-def parse_sparql_tsv(text: str) -> list[dict[str, str]]:
+def parse_sparql_tsv(text: str, *, columns: Sequence[str] | None = None) -> list[dict[str, str]]:
     """Parse W3C/QLever ``text/tab-separated-values`` into row dicts keyed without ``?``."""
     lines = text.replace("\r\n", "\n").split("\n")
-    if not lines:
-        return []
     header = [col.strip().lstrip("?") for col in lines[0].split("\t")]
-    if not any(header):
-        return []
+    if not any(header) or (columns and header != list(columns)):
+        raise ValueError(f"Unexpected TSV header: {header!r}")
     rows: list[dict[str, str]] = []
     n_cols = len(header)
     for line in lines[1:]:
@@ -151,13 +151,17 @@ def parse_sparql_tsv(text: str) -> list[dict[str, str]]:
     return rows
 
 
-def parse_sparql_json(text: str) -> list[dict[str, str]]:
+def parse_sparql_json(text: str, *, columns: Sequence[str] | None = None) -> list[dict[str, str]]:
     """Parse ``application/sparql-results+json`` into row dicts matching ``parse_sparql_tsv``."""
     payload = json.loads(text)
     if not isinstance(payload, dict):
         raise ValueError("Expected JSON object in SPARQL results")
-    vars_list = payload.get("head", {}).get("vars") or []
-    bindings = payload.get("results", {}).get("bindings") or []
+    vars_list = payload.get("head", {}).get("vars")
+    bindings = payload.get("results", {}).get("bindings")
+    if not isinstance(vars_list, list) or not isinstance(bindings, list) or "exception" in payload:
+        raise ValueError("Invalid SPARQL JSON response")
+    if columns and vars_list != list(columns):
+        raise ValueError(f"Unexpected SPARQL variables: {vars_list!r}")
     rows: list[dict[str, str]] = []
     for binding in bindings:
         row: dict[str, str] = {}
@@ -168,13 +172,13 @@ def parse_sparql_json(text: str) -> list[dict[str, str]]:
     return rows
 
 
-def parse_sparql_response(raw: bytes | str) -> list[dict[str, str]]:
+def parse_sparql_response(raw: bytes | str, *, columns: Sequence[str] | None = None) -> list[dict[str, str]]:
     """Auto-detect SPARQL JSON vs TSV and parse into a list of row dicts."""
-    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     stripped = text.lstrip()
     if stripped.startswith("{"):
-        return parse_sparql_json(text)
-    return parse_sparql_tsv(text)
+        return parse_sparql_json(text, columns=columns)
+    return parse_sparql_tsv(text, columns=columns)
 
 
 def _pagination_clause(limit: int | None, offset: int | None) -> str:
@@ -323,56 +327,51 @@ def query_qlever(
     else:
         raise ValueError(f"Unsupported HTTP method: {method!r}")
 
-    last_err: Exception | None = None
+    if max_retries < 0:
+        raise ValueError("max_retries must be nonnegative")
     for attempt in range(max_retries + 1):
         req = Request(url, data=data, headers=headers, method=method_upper)
         try:
             with urlopen(req, timeout=timeout_s) as resp:
                 return resp.read()
-        except HTTPError as exc:
-            last_err = exc
-            if exc.code not in _RETRYABLE_STATUS or attempt == max_retries:
-                raise
-            retry_after = exc.headers.get("Retry-After") if exc.headers else None
-            delay = backoff_s * (2**attempt)
-            if retry_after:
-                try:
-                    delay = max(delay, float(retry_after))
-                except ValueError:
-                    pass
-            if on_retry is not None:
-                on_retry(attempt + 1, delay, exc)
-            sleep_fn(delay)
-        except (URLError, TimeoutError, OSError) as exc:
-            last_err = exc
+        except OSError as exc:
             if attempt == max_retries:
                 raise
             delay = backoff_s * (2**attempt)
+            if isinstance(exc, HTTPError):
+                if exc.code not in _RETRYABLE_STATUS:
+                    raise
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if retry_after:
+                    try:
+                        seconds = (int(retry_after) if retry_after.isdecimal()
+                                   else parsedate_to_datetime(retry_after).timestamp() - time.time())
+                        delay = max(delay, seconds)
+                    except ValueError:
+                        pass
             if on_retry is not None:
                 on_retry(attempt + 1, delay, exc)
             sleep_fn(delay)
-
-    assert last_err is not None
-    raise last_err
 
 
 def fetch_cached_query(
     cache_path: Path,
     sparql: str,
     *,
+    columns: Sequence[str],
     force: bool = False,
-    query_fn: Callable[[str], bytes] | None = None,
-) -> Path:
-    """Fetch a SPARQL query into ``cache_path`` atomically, reusing an existing non-empty file."""
-    if not force and cache_path.is_file() and cache_path.stat().st_size > 0:
-        return cache_path
+    query_fn: Callable[[str], bytes] = query_qlever,
+) -> list[dict[str, str]]:
+    """Validate results before replacing a previously successful response."""
+    if not force and cache_path.is_file() and cache_path.stat().st_size:
+        return parse_sparql_response(cache_path.read_bytes(), columns=columns)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    runner = query_fn or query_qlever
-    payload = runner(sparql)
-    tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
-    tmp_path.write_bytes(payload)
-    os.replace(tmp_path, cache_path)
-    return cache_path
+    payload = query_fn(sparql)
+    rows = parse_sparql_response(payload, columns=columns)
+    with NamedTemporaryFile(dir=cache_path.parent, delete=False) as tmp:
+        tmp.write(payload)
+    os.replace(tmp.name, cache_path)
+    return rows
 
 
 def build_popculture_dataset(

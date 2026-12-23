@@ -388,3 +388,34 @@ def test_only_wikidata_ids_enter_queries():
     for query in (build_edges_query, build_tag_meta_query):
         with pytest.raises(ValueError):
             query(("Q1",), properties=("oops",))
+
+
+@pytest.mark.parametrize("payload", [b'{"exception":"failed"}', b"?work\t?series\nQ1", b"error"])
+def test_invalid_response_does_not_replace_cache(tmp_path, payload):
+    from writing_assistant.priming.tags.qlever_popculture import fetch_cached_query
+
+    path = tmp_path / "series.tsv"
+    valid = b"?work\t?series\nQ1\tQ2\n"
+    path.write_bytes(valid)
+    with pytest.raises(ValueError):
+        fetch_cached_query(path, "query", columns=("work", "series"), force=True, query_fn=lambda _: payload)
+    assert path.read_bytes() == valid
+
+
+@pytest.mark.parametrize("header", ["10", "Thu, 01 Jan 1970 00:00:10 GMT"])
+def test_retry_after(monkeypatch, header):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from writing_assistant.priming.tags import qlever_popculture as q
+
+    delays = []
+
+    def respond(req, timeout):
+        if not delays:
+            raise HTTPError(req.full_url, 429, "busy", {"Retry-After": header}, None)
+        return BytesIO(b"ok")
+
+    monkeypatch.setattr(q, "urlopen", respond)
+    monkeypatch.setattr(q.time, "time", lambda: 0)
+    assert q.query_qlever("query", sleep_fn=delays.append) == b"ok"
+    assert delays == [10]
