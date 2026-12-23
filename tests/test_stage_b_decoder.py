@@ -361,23 +361,39 @@ def _build_synthetic_stage_b_fixture(root: Path, *, ckpt_style: str = "v3") -> t
             basket = [tags[(base + k) % n_tags] for k in range(6)]
             f.write(json.dumps({"work": f"W{w}", "group": f"g{w}", "split": "train", "tags": basket}) + "\n")
 
+    with gzip.open(train_dir / "00001.jsonl.gz", "wt") as f:
+        f.write(json.dumps({"split": "train", "tags": tags}) + "\n")
+
     ckpt_path = root / f"jepa_{ckpt_style}_best.pt"
-    if ckpt_style == "v2":
-        id_emb = torch.from_numpy(rng.standard_normal((n_tags + 1, jepa_dim)).astype(np.float32))
-        id_emb[0] = 0.0
-        model_sd = {"tag_emb.id_emb.weight": id_emb}
+    from torch import nn
+
+    v3 = ckpt_style == "v3"
+    rows = tags[::-1] if v3 else tags
+    vector_ids = tags[::-1] if v3 else tags[::-2]
+    (data_dir / "ids.json").write_text(json.dumps(vector_ids))
+    vectors = rng.standard_normal((len(vector_ids) + 1, desc_dim)).astype(np.float32)
+    vectors[0] = 0
+    np.save(data_dir / "vectors.npy", vectors)
+    torch.manual_seed(42)
+    table = nn.Module()
+    if v3:
+        table.id_residual = nn.Embedding(n_tags + 1, jepa_dim, padding_idx=0)
+        table.residual_scale = nn.Parameter(torch.tensor(0.5))
+        table.desc_proj = nn.Sequential(
+            nn.Linear(desc_dim, jepa_dim), nn.GELU(), nn.Linear(jepa_dim, jepa_dim), nn.LayerNorm(jepa_dim)
+        )
+        expected = table.residual_scale * table.id_residual.weight[1:]
     else:
-        w0 = torch.from_numpy(rng.standard_normal((jepa_dim, desc_dim)).astype(np.float32) * 0.2)
-        b0 = torch.zeros(jepa_dim, dtype=torch.float32)
-        id_res = torch.from_numpy(rng.standard_normal((n_tags + 1, jepa_dim)).astype(np.float32) * 0.1)
-        id_res[0] = 0.0
-        model_sd = {
-            "tag_emb.desc_proj.0.weight": w0,
-            "tag_emb.desc_proj.0.bias": b0,
-            "tag_emb.desc_scale": torch.tensor(1.0, dtype=torch.float32),
-            "tag_emb.id_residual.weight": id_res,
-            "tag_emb.residual_scale": torch.tensor(0.5, dtype=torch.float32),
-        }
+        table.id_emb = nn.Embedding(n_tags + 1, jepa_dim, padding_idx=0)
+        table.desc_scale = nn.Parameter(torch.tensor(0.35))
+        table.desc_proj = nn.Sequential(nn.Linear(desc_dim, jepa_dim, bias=False), nn.LayerNorm(jepa_dim))
+        expected = table.id_emb.weight[1:].clone()
+    for i, tag in enumerate(vector_ids, 1):
+        expected[rows.index(tag)] += (1 if v3 else table.desc_scale) * table.desc_proj(
+            torch.from_numpy(_unit(vectors[i]))
+        )
+    np.save(root / "expected.npy", nn.functional.normalize(expected).detach().numpy())
+    model_sd = table.state_dict(prefix="tag_emb.")
 
     torch.save({"model": model_sd, "epoch": 10}, ckpt_path)
     return data_dir, ckpt_path
@@ -427,6 +443,10 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
 
     # Phase 1: fresh run (epoch 1) with KL self-distillation enabled
     ns1, llm_before_1 = _run_notebook(max_epochs=1, kl_weight=0.2)
+    np.testing.assert_allclose(ns1["Z_TAGS"], np.load(jepa_ckpt.parent / "expected.npy"), atol=1e-6)
+    trained = {tag for rec in ns1["TRAIN_RECORDS"] for tag in rec["tag"].split("+")}
+    for mp in ns1["HELD_OUT_MIDPOINTS"]:
+        assert trained.isdisjoint({mp["tag_a"], mp["tag_b"], mp["bridge_tag"]})
     assert ns1["JEPA_CKPT_VERSION"] == ("v3-inductive" if ckpt_style == "v3" else "v2-transductive")
     assert (run_dir / "latest.pt").is_file()
     assert (run_dir / "best.pt").is_file()
