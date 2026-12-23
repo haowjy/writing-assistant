@@ -54,6 +54,10 @@ def collect_bundle_entries(source_dir: Path) -> tuple[list[tuple[str, Path]], di
     for split in ("train", "loop-dev"):
         split_dir = tv / "matrix" / split
         shards = sorted(split_dir.glob("*.jsonl.gz"))
+        for counts in split_dir.glob("*.jsonl.counts.json"):
+            shard = counts.with_suffix("").with_suffix(".gz")
+            if not shard.is_file():
+                raise FileNotFoundError(f"Missing matrix shard: {shard}")
         if not shards:
             raise FileNotFoundError(f"No .jsonl.gz shards found in {split_dir}")
         for shard in shards:
