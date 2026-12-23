@@ -20,7 +20,7 @@ from writing_assistant.evals.ideation.bridge import (
     build_direct_writer_messages,
     run_stage_a_bridge,
 )
-from writing_assistant.evals.ideation.client import MockIdeationClient
+from writing_assistant.evals.ideation.client import IdeationLLMClient, MockIdeationClient
 from writing_assistant.evals.ideation.priors import (
     PRIOR_FORMS,
     PriorSeed,
@@ -689,3 +689,18 @@ def test_invalid_blind_verdict_is_not_scored(tmp_path: Path, verdicts) -> None:
             skip_guardrails=True, out_dir=tmp_path,
         )
     assert "bare_label" not in str(client.json_calls[0]["messages"])
+
+
+def test_pruner_counts_invalid_json_before_retry(monkeypatch) -> None:
+    replies = iter(["invalid", '{"action":"ABSTAIN"}'])
+
+    def post(self, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": next(replies)}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        })
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    client = IdeationLLMClient("http://localhost", "qwen3", retry_backoff_s=0)
+    response = client.complete_json([])
+    assert (response.prompt_tokens, response.completion_tokens) == (10, 6)

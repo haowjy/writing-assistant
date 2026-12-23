@@ -179,7 +179,7 @@ class IdeationLLMClient:
         messages: list[dict[str, str]],
         *,
         json_mode: bool,
-    ) -> LLMResponse:
+    ) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Content-Type": "application/json",
@@ -187,7 +187,6 @@ class IdeationLLMClient:
         }
         payload = self._build_chat_payload(messages, json_mode=json_mode)
 
-        t0 = time.monotonic()
         with httpx.Client(timeout=self.timeout_s) as client:
             resp = client.post(url, json=payload, headers=headers)
             if resp.status_code == 400 and "response_format" in payload:
@@ -195,80 +194,65 @@ class IdeationLLMClient:
                 fallback.pop("response_format", None)
                 resp = client.post(url, json=fallback, headers=headers)
             resp.raise_for_status()
-            data = resp.json()
-        latency_s = time.monotonic() - t0
+            return resp.json()
 
-        choice = data["choices"][0]
-        finish_reason = choice.get("finish_reason")
-        if finish_reason not in (None, "stop"):
-            raise ValueError(f"Incomplete response: finish_reason={finish_reason!r}")
-
-        msg = choice.get("message") or {}
-        raw_content = msg.get("content") or ""
-        reasoning_content = msg.get("reasoning_content")
-        cleaned, thinking_chars = strip_thinking(
-            raw_content,
-            reasoning_content=reasoning_content if isinstance(reasoning_content, str) else None,
-        )
-        if not cleaned:
-            raise ValueError("Empty response after stripping <think> blocks")
-
-        usage = data.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
-
-        return LLMResponse(
-            text=cleaned,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            latency_s=latency_s,
-            thinking_chars=thinking_chars,
-        )
+    def _complete(
+        self, messages: list[dict[str, str]], *, json_mode: bool, task_tag: str
+    ) -> LLMResponse:
+        start = time.monotonic()
+        prompt_tokens = completion_tokens = thinking_chars = 0
+        last_err: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                data = self._post_chat_once(messages, json_mode=json_mode)
+            except httpx.HTTPError as exc:
+                last_err = exc
+            else:
+                # A malformed or truncated generation still consumed tokens.
+                usage = data["usage"]
+                prompt_tokens += int(usage["prompt_tokens"])
+                completion_tokens += int(usage["completion_tokens"])
+                choice = data["choices"][0]
+                msg = choice.get("message") or {}
+                reasoning = msg.get("reasoning_content")
+                cleaned, chars = strip_thinking(
+                    msg.get("content") or "",
+                    reasoning_content=reasoning if isinstance(reasoning, str) else None,
+                )
+                thinking_chars += chars
+                try:
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason not in (None, "stop"):
+                        raise ValueError(f"Incomplete response: finish_reason={finish_reason!r}")
+                    if not cleaned:
+                        raise ValueError("Empty response after stripping <think> blocks")
+                    parsed = extract_json_object(cleaned) if json_mode else None
+                except ValueError as exc:
+                    last_err = exc
+                else:
+                    return LLMResponse(
+                        text=cleaned,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        latency_s=time.monotonic() - start,
+                        thinking_chars=thinking_chars,
+                        parsed_json=parsed,
+                    )
+            if attempt < self.max_retries:
+                time.sleep(self.retry_backoff_s * attempt)
+        raise RuntimeError(
+            f"Call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
+        ) from last_err
 
     def complete_text(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        task_tag: str = "",
+        self, messages: list[dict[str, str]], *, task_tag: str = ""
     ) -> LLMResponse:
-        last_err: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                return self._post_chat_once(messages, json_mode=False)
-            except Exception as exc:
-                last_err = exc
-                if attempt < self.max_retries:
-                    time.sleep(self.retry_backoff_s * attempt)
-        raise RuntimeError(
-            f"Text call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
-        ) from last_err
+        return self._complete(messages, json_mode=False, task_tag=task_tag)
 
     def complete_json(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        task_tag: str = "",
+        self, messages: list[dict[str, str]], *, task_tag: str = ""
     ) -> LLMResponse:
-        last_err: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                resp = self._post_chat_once(messages, json_mode=True)
-                parsed = extract_json_object(resp.text)
-                return LLMResponse(
-                    text=resp.text,
-                    prompt_tokens=resp.prompt_tokens,
-                    completion_tokens=resp.completion_tokens,
-                    latency_s=resp.latency_s,
-                    thinking_chars=resp.thinking_chars,
-                    parsed_json=parsed,
-                )
-            except Exception as exc:
-                last_err = exc
-                if attempt < self.max_retries:
-                    time.sleep(self.retry_backoff_s * attempt)
-        raise RuntimeError(
-            f"JSON call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
-        ) from last_err
+        return self._complete(messages, json_mode=True, task_tag=task_tag)
 
     def embed_texts(self, texts: list[str], *, batch_size: int = 32) -> np.ndarray:
         """Fetch unit L2-normalized embeddings; raises on zero or non-finite vectors."""
