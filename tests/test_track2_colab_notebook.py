@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import gzip
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -151,7 +150,7 @@ def test_notebook_nbformat_ast_and_config() -> None:
     nb = _load_notebook()
     assert nb["nbformat"] == 4
     assert nb["nbformat_minor"] >= 5
-    assert len(nb["cells"]) == 7
+    assert len({c["id"] for c in nb["cells"]}) == 7
     assert nb["cells"][0]["cell_type"] == "markdown"
 
     code_cells = _code_cells(nb)
@@ -236,13 +235,18 @@ def test_notebook_end_to_end_interrupt_resume_and_eval(tmp_path: Path, monkeypat
         return ns
 
     # Phase 1: run 1 epoch and simulate disconnect/interrupt
-    ns1 = _run_notebook_cells(max_epochs=1)
+    _run_notebook_cells(max_epochs=1)
     assert (run_dir / "latest.pt").is_file()
     assert (run_dir / "best.pt").is_file()
     metrics_1 = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
     assert [m["epoch"] for m in metrics_1] == [1]
     assert np.isfinite(metrics_1[0]["vicreg_loss"])
     assert metrics_1[0]["train_q_norm"] > 0.1
+
+    # Disconnect after latest.pt commits but before the other writes finish.
+    (run_dir / "latest.pt.tmp").write_bytes(b"incomplete")
+    (run_dir / "metrics.jsonl").write_text("{")
+    (run_dir / "best.pt").unlink()
 
     # Phase 2: resume from latest.pt and train epoch 2 -> final eval
     ns2 = _run_notebook_cells(max_epochs=2)
@@ -275,3 +279,26 @@ def test_notebook_end_to_end_interrupt_resume_and_eval(tmp_path: Path, monkeypat
     assert "EASE 8,192" in readme
     assert "Description L³AE" in readme
     assert "10 Concrete Top-10 Prediction Examples" in readme
+
+    assert (run_dir / "best.pt").is_file()
+    for example in summary["loop_dev"]["examples"]:
+        assert not set(example["visible"]).intersection(example["top10"])
+
+    # Same schedule as the resumed run (epoch 1 always uses the initial LR).
+    resumed = torch.load(run_dir / "latest.pt", weights_only=False)
+    run_dir = tmp_path / "continuous"
+    _run_notebook_cells(max_epochs=2)
+    continuous = torch.load(run_dir / "latest.pt", weights_only=False)
+    for key, tensor in continuous["model"].items():
+        assert torch.equal(resumed["model"][key], tensor), key
+    assert torch.equal(resumed["rng_torch"], continuous["rng_torch"])
+
+    # A nearly exhausted catalog must not return masked-out visible candidates.
+    tags = ns2["RANKED_TAGS"]
+    result = ns2["evaluate_examples"](
+        ns2["MODEL"],
+        [{"group": "g", "work": "w", "visible": tags[:-1], "masked": tags[-1:]}],
+        ns2["TAG_TO_IDX"], ns2["IDX_TO_TAG"], ns2["BAND_OF"],
+        ns2["TAG_INV_SQRT_SUPPORT"], ns2["DEVICE"], collect_examples=1,
+    )
+    assert result["examples"][0]["top10"] == tags[-1:]
