@@ -25,6 +25,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -896,15 +897,15 @@ def build_thompson_atu_registry_baskets(
             if not line:
                 continue
             row = json.loads(line)
+            tid = str(row.get("term_id") or "").strip()
+            if not tid:
+                continue
             src = str(row.get("source") or "")
             if src == "scholarly/thompson" and include_thompson:
                 thompson_rows.append(row)
             elif src == "scholarly/atu" and include_atu:
                 atu_rows.append(row)
             else:
-                continue
-            tid = str(row.get("term_id") or "").strip()
-            if not tid:
                 continue
             term = _clean_text(str(row.get("term") or ""))
             if term:
@@ -915,13 +916,13 @@ def build_thompson_atu_registry_baskets(
 
     baskets: list[BasketRow] = []
 
+    grouped: dict[str, set[str]] = defaultdict(set)
     if thompson_rows:
         code_to_tid = {
             str(r["term_id"]).split(":", 1)[1]: str(r["term_id"])
             for r in thompson_rows
             if ":" in str(r.get("term_id") or "")
         }
-        grouped: dict[str, set[str]] = defaultdict(set)
         for row in thompson_rows:
             tid = str(row["term_id"])
             code = tid.split(":", 1)[1] if ":" in tid else tid
@@ -945,40 +946,18 @@ def build_thompson_atu_registry_baskets(
                         key = f"thompson:section:{_slugify(path[0])}:{_slugify(path[-2])}"
                         grouped[key].add(tid)
 
-        for key in sorted(grouped):
-            members = sorted(grouped[key])
-            if len(members) < min_tags:
-                continue
-            if len(members) <= max_basket_size:
-                baskets.append(BasketRow(work=key, group=key, tags=tuple(members)))
-            else:
-                for idx in range(0, len(members), max_basket_size):
-                    chunk = members[idx : idx + max_basket_size]
-                    if len(chunk) >= min_tags:
-                        chunk_key = f"{key}:c{idx // max_basket_size:03d}"
-                        baskets.append(BasketRow(work=chunk_key, group=chunk_key, tags=tuple(chunk)))
+    for row in atu_rows:
+        path = row.get("path") or []
+        category = str(path[0]) if path else "unclassified"
+        grouped[f"atu:{_slugify(category)}"].add(row["term_id"])
 
-    if atu_rows:
-        atu_grouped: dict[str, set[str]] = defaultdict(set)
-        for row in atu_rows:
-            tid = str(row["term_id"])
-            path = [_clean_text(str(p)) for p in (row.get("path") or []) if _clean_text(str(p))]
-            category = path[0] if path else "unclassified"
-            atu_grouped[_slugify(category)].add(tid)
-
-        for cat_slug in sorted(atu_grouped):
-            members = sorted(atu_grouped[cat_slug])
-            if len(members) < min_tags:
-                continue
-            if len(members) <= max_basket_size:
-                key = f"atu:{cat_slug}"
-                baskets.append(BasketRow(work=key, group=key, tags=tuple(members)))
-            else:
-                for idx in range(0, len(members), max_basket_size):
-                    chunk = members[idx : idx + max_basket_size]
-                    if len(chunk) >= min_tags:
-                        chunk_key = f"atu:{cat_slug}:c{idx // max_basket_size:03d}"
-                        baskets.append(BasketRow(work=chunk_key, group=chunk_key, tags=tuple(chunk)))
+    for key, tags in sorted(grouped.items()):
+        members = sorted(tags)
+        for idx in range(0, len(members), max_basket_size):
+            chunk = members[idx : idx + max_basket_size]
+            if len(chunk) >= min_tags:
+                chunk_key = key if len(members) <= max_basket_size else f"{key}:c{idx // max_basket_size:03d}"
+                baskets.append(BasketRow(work=chunk_key, group=chunk_key, tags=tuple(chunk)))
 
     return baskets, descriptions, labels
 
@@ -1033,23 +1012,16 @@ def _find_col(fieldnames: list[str], candidates: tuple[str, ...]) -> str | None:
     return None
 
 
-def _is_binary_matrix(fieldnames: list[str], rows: list[dict[str, str]]) -> bool:
-    if len(fieldnames) < 3 or not rows:
+def _motif_present(cell: str) -> bool:
+    value = cell.strip().casefold()
+    if value in _BINARY_TRUE:
+        return True
+    if value in _BINARY_FALSE:
         return False
-    motif_cols = fieldnames[1:]
-    checked = 0
-    for row in rows[:20]:
-        for col in motif_cols:
-            val = (row.get(col) or "").strip().casefold()
-            if val in _BINARY_TRUE or val in _BINARY_FALSE:
-                checked += 1
-                continue
-            try:
-                float(val)
-                checked += 1
-            except ValueError:
-                return False
-    return checked > 0
+    count = float(value)
+    if not math.isfinite(count):
+        raise ValueError(f"Invalid motif count: {cell!r}")
+    return count > 0
 
 
 def parse_folklore_table(
@@ -1106,39 +1078,27 @@ def parse_folklore_table(
     else:
         with _open_text(path) as f:
             header_line = f.readline()
-            if not header_line.strip():
-                return [], {}, {}
             delim = _detect_delimiter(path, header_line)
             f.seek(0)
             reader = csv.DictReader(f, delimiter=delim)
-            fieldnames = list(reader.fieldnames or [])
+            fieldnames = [name.strip().lstrip("\ufeff") for name in reader.fieldnames or []]
+            if len(fieldnames) < 2 or not all(fieldnames[1:]) or len(set(fieldnames)) != len(fieldnames):
+                raise ValueError(f"Invalid folklore headers in {path}: {fieldnames}")
+            reader.fieldnames = fieldnames
             table_rows = list(reader)
+            for line, row in enumerate(table_rows, 2):
+                if None in row or None in row.values():
+                    raise ValueError(f"Wrong number of cells at {path}:{line}")
 
         motif_col = _find_col(fieldnames, ("motif", "motifs", "motif_id", "motif_ids", "tag", "tags"))
-        use_binary = table_format == "binary" or (
-            table_format == "auto" and motif_col is None and _is_binary_matrix(fieldnames, table_rows)
-        )
-
-        if use_binary:
-            id_col = fieldnames[0]
-            motif_cols = fieldnames[1:]
+        if table_format == "binary" or (table_format == "auto" and motif_col is None):
             for row in table_rows:
-                raw_work = (row.get(id_col) or "").strip()
+                raw_work = row[fieldnames[0]].strip()
                 if not raw_work:
                     continue
                 work_key = raw_work if ":" in raw_work else f"{source_prefix}:{raw_work}"
-                for col in motif_cols:
-                    val = (row.get(col) or "").strip().casefold()
-                    present = False
-                    if val in _BINARY_TRUE:
-                        present = True
-                    elif val not in _BINARY_FALSE:
-                        try:
-                            present = float(val) > 0.0
-                        except ValueError:
-                            present = False
-                    if present:
-                        works.add(work_key, work_key, [col.strip()])
+                motifs = [col for col in fieldnames[1:] if _motif_present(row[col])]
+                works.add(work_key, work_key, motifs)
         else:
             work_col = _find_col(fieldnames, ("work", "tale_id", "tale", "id", "story_id", "title"))
             group_col = _find_col(fieldnames, ("group", "atu", "atu_type", "type", "culture", "collection"))
@@ -1153,9 +1113,9 @@ def parse_folklore_table(
                 raw_motif = (row.get(motif_col) or "").strip()
                 if not raw_work or not raw_motif:
                     continue
-                raw_group = (row.get(group_col) or "").strip() if group_col else raw_work
+                raw_group = ((row.get(group_col) or "").strip() if group_col else "") or raw_work
                 work_key = raw_work if ":" in raw_work else f"{source_prefix}:{raw_work}"
-                group_key = raw_group if ":" in raw_group else f"{source_prefix}:{raw_group or raw_work}"
+                group_key = raw_group if ":" in raw_group else f"{source_prefix}:{raw_group}"
                 parts = [p.strip() for p in _TAG_SPLIT_RE.split(raw_motif) if p.strip()]
                 works.add(work_key, group_key, parts)
                 for tag in parts:

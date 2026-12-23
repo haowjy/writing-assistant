@@ -15,7 +15,6 @@ import pytest
 from writing_assistant.priming.contract import TAG_EDGES, split_by_edges
 from writing_assistant.priming.tags.concept_baskets import (
     BasketRow,
-    build_folklore_motif_baskets,
     build_openalex_topic_baskets,
     build_thompson_atu_registry_baskets,
     build_wikidata_entity_baskets,
@@ -385,9 +384,10 @@ def test_folklore_registry_and_table_parsers(tmp_path: Path) -> None:
     ]
     reg_path.write_text("\n".join(json.dumps(r) for r in reg_rows) + "\n", encoding="utf-8")
 
-    baskets, descs, labels = build_thompson_atu_registry_baskets(reg_path, max_basket_size=2)
-    by_work = {b.work: b for b in baskets}
-    # Decimal parent basket A1 includes A1, A1.1, A1.2 (chunked at max_basket_size=2 -> 2 chunks? Wait: 3 items chunked by 2 leaves 1 singleton chunk dropped, so let's check max_basket_size=10 too)
+    baskets, _, _ = build_thompson_atu_registry_baskets(reg_path, max_basket_size=2)
+    chunks = {b.work for b in baskets}
+    assert {"thompson:code:A1:c000", "atu:tales_of_magic:c000"} <= chunks
+    assert all(len(b.tags) == 2 for b in baskets)
     baskets_full, descs_full, _ = build_thompson_atu_registry_baskets(reg_path, max_basket_size=10)
     by_work_full = {b.work: b for b in baskets_full}
     assert "thompson:code:A1" in by_work_full
@@ -401,7 +401,6 @@ def test_folklore_registry_and_table_parsers(tmp_path: Path) -> None:
     # Motif term appears FIRST even when middle path has a 60-word note!
     assert descs_full["scholarly/thompson:A1.1"].startswith("Sun-god as creator (A. Mythological motifs > A0. Creator)")
     assert "Cinderella (Tales of magic): Persecuted heroine" in descs_full["scholarly/atu:Q1"]
-    assert by_work  # chunking ran without error
 
     # 2. Long/delimited Hagedorn/ATU-style TSV
     long_tsv = tmp_path / "hagedorn.tsv"
@@ -440,7 +439,7 @@ def test_folklore_registry_and_table_parsers(tmp_path: Path) -> None:
 
 
 def test_pack_track2_v3_bundle_round_trip_with_concept_baskets(tmp_path: Path) -> None:
-    """End-to-end: build OpenAlex + Wikidata + Thompson baskets and pack them with pack_track2_v3_bundle.py."""
+    """End-to-end: build OpenAlex + Wikidata baskets and pack them with pack_track2_v3_bundle.py."""
     # 1. Minimal synthetic TV Tropes matrix + descriptions
     tv_dir = tmp_path / "tvtropes"
     for sub in ("train", "loop-dev"):
@@ -624,3 +623,14 @@ def test_binding_rows_preserve_group_integrity(tmp_path):
     table.write_text("id,group,motif\nb,x,A\nb,y,B\n")
     with pytest.raises(ValueError, match="conflicting groups"):
         parse_folklore_table(table)
+
+
+def test_folklore_matrix_validates_all_cells_and_headers(tmp_path):
+    path = tmp_path / "matrix.csv"
+    path.write_text("id,A,B,C\none,1,,x\n")
+    rows, _, _ = parse_folklore_table(path)
+    assert rows[0].tags == ("A", "C")
+    for text in ("id,A,\na,1,1", "id,A,A\na,1,1", "id,A,B\na,1", "id,A,B\n" + "a,1,1\n" * 20 + "b,1,typo"):
+        path.write_text(text)
+        with pytest.raises(ValueError):
+            parse_folklore_table(path)
