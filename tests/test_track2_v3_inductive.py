@@ -521,6 +521,7 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
         monkeypatch.setenv("T2_EMBED_MODEL", "hash-test")
         monkeypatch.setenv("T2_TEST_DESC_DIM", "24")
         monkeypatch.setenv("T2_MAX_EPOCHS", str(max_epochs))
+        monkeypatch.delenv("T2_TARGET_SUPPORT_POWER", raising=False)
         monkeypatch.setenv("T2_PATIENCE", "5")
         monkeypatch.setenv("T2_BATCH_SIZE", "8")
         monkeypatch.setenv("T2_EMBED_DIM", "32")
@@ -544,6 +545,11 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     assert ns1["META_TAG_COUNT"] >= 2
     assert (run_dir / "latest.pt").is_file()
     assert (run_dir / "best.pt").is_file()
+
+    # Pre-v3.1 runs always used power zero but did not record the key.
+    checkpoint = torch.load(run_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert checkpoint["training_config"].pop("TARGET_SUPPORT_POWER") == 0.0
+    torch.save(checkpoint, run_dir / "latest.pt")
 
     # Simulate partial disconnect
     (run_dir / "latest.pt.tmp").write_bytes(b"corrupt")
