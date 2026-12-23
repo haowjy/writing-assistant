@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from writing_assistant.evals.judge_audit.adapters import AuditCache
+from writing_assistant.judges.adapters import AuditCache
 from writing_assistant.evals.judge_audit.checks import (
     AuditMode,
     AuditThresholds,

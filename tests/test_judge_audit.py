@@ -975,7 +975,7 @@ def test_collapsed_siblings_fail_even_when_temperature_fixes_saturation() -> Non
 
 
 def test_local_token_budget_and_replay_missing_order_evidence():
-    from writing_assistant.evals.judge_audit.adapters import PairwiseLocalAdapter
+    from writing_assistant.judges.adapters import PairwiseLocalAdapter
 
     class Tokenizer:
         def apply_chat_template(self, messages, **kwargs):

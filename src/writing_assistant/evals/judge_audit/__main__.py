@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from writing_assistant.evals.judge_audit.adapters import (
+from writing_assistant.judges.adapters import (
     OfflineReplayAdapter,
     PairwiseLocalAdapter,
     PairwiseOpenAIAdapter,
