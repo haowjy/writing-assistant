@@ -51,6 +51,30 @@ def strip_thinking(
     return cleaned, thinking_chars
 
 
+class LLMRequestError(RuntimeError):
+    """Raised when chat completion retries are exhausted, carrying accumulated usage."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, int] | None = None,
+        latency_s: float = 0.0,
+        thinking_chars: int = 0,
+    ) -> None:
+        super().__init__(message)
+        u = usage or {}
+        self.prompt_tokens = int(u.get("prompt_tokens", 0))
+        self.completion_tokens = int(u.get("completion_tokens", 0))
+        self.usage: dict[str, int] = {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+        }
+        self.latency_s = float(latency_s)
+        self.thinking_chars = int(thinking_chars)
+
+
 @dataclass(frozen=True)
 class LLMResponse:
     """Result of one text or JSON completion with exact token/latency accounting."""
@@ -268,8 +292,14 @@ class IdeationLLMClient:
                     )
             if attempt < self.max_retries:
                 time.sleep(self.retry_backoff_s * attempt)
-        raise RuntimeError(
-            f"Call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}"
+        raise LLMRequestError(
+            f"Call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}",
+            usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+            latency_s=time.monotonic() - start,
+            thinking_chars=thinking_chars,
         ) from last_err
 
     def complete_text(

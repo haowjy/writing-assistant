@@ -29,10 +29,12 @@ from writing_assistant.evals.ideation.priors import (
     load_eval_priors,
     run_prior_ablation,
 )
+from writing_assistant.evals.ideation.race import RACE_ARMS, BundleError, run_ideation_race
 from writing_assistant.evals.ideation.report import (
     write_phase1_report,
     write_phase2_report,
     write_prior_ablation_report,
+    write_race_report,
     write_stage_a_report,
 )
 
@@ -175,6 +177,50 @@ def _build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--max-tokens", type=int, default=2048)
     sa.add_argument("--thinking-max-tokens", type=int, default=4096)
     sa.add_argument("--out-dir", type=Path, required=True)
+
+    # race
+    rc = sub.add_parser(
+        "race",
+        help="Run Matched-Token Ideation Race (VS-CoT vs LLM Card Shake vs JEPA Bundle Evo).",
+    )
+    rc.add_argument("--base-url", default="http://minibox:8400/v1")
+    rc.add_argument("--model", default="qwen3-14b")
+    rc.add_argument("--embedding-base-url", default=None)
+    rc.add_argument("--embedding-model", default="qwen3-embed-0.6b")
+    rc.add_argument("--pruner-base-url", default=None)
+    rc.add_argument("--pruner-model", default=None)
+    rc.add_argument("--annotator-base-url", default=None)
+    rc.add_argument("--annotator-model", default=None)
+    rc.add_argument("--thinking", action="store_true", help="Enable Qwen3 thinking mode for generator.")
+    rc.add_argument(
+        "--arms",
+        nargs="+",
+        default=list(RACE_ARMS),
+        choices=list(RACE_ARMS),
+    )
+    rc.add_argument(
+        "--normalize-substance",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Strip prose polish into substance cards before pruning (default: True).",
+    )
+    rc.add_argument("--limit-prompts", type=int, default=None)
+    rc.add_argument("--prompts-path", type=Path, default=None)
+    rc.add_argument("--samples-per-prompt", type=int, default=8)
+    rc.add_argument(
+        "--token-budget-per-prompt",
+        type=int,
+        default=None,
+        help="Optional per-prompt generation token budget cap (enables matched_token_budget mode).",
+    )
+    rc.add_argument("--shake-rounds", type=int, default=2)
+    rc.add_argument("--pruner-batch-size", type=int, default=4)
+    rc.add_argument("--jepa-bundles", type=Path, default=None)
+    rc.add_argument("--use-tfidf-fallback", action="store_true")
+    rc.add_argument("--skip-sui-generis", action="store_true")
+    rc.add_argument("--skip-guardrails", action="store_true")
+    rc.add_argument("--max-tokens", type=int, default=2048)
+    rc.add_argument("--out-dir", type=Path, required=True)
 
     return parser
 
@@ -379,6 +425,66 @@ def main(argv: list[str] | None = None) -> int:
         )
         json_path, md_path = write_stage_a_report(report, args.out_dir)
         print(f"Wrote Stage A bridge report: {json_path} and {md_path}")
+        return 0
+
+    if args.command == "race":
+        prompts = load_phase1_prompts(args.prompts_path)
+        if args.limit_prompts is not None:
+            prompts = prompts[: args.limit_prompts]
+
+        emb_model = None if args.use_tfidf_fallback else args.embedding_model
+        gen_client = IdeationLLMClient(
+            base_url=args.base_url,
+            model=args.model,
+            embedding_base_url=args.embedding_base_url or args.base_url,
+            embedding_model=emb_model,
+            thinking=args.thinking,
+            max_tokens=args.max_tokens,
+        )
+        pruner_url = args.pruner_base_url or args.base_url
+        pruner_model = args.pruner_model or args.model
+        if args.pruner_base_url or args.pruner_model or args.thinking:
+            pruner_client = IdeationLLMClient(
+                base_url=pruner_url,
+                model=pruner_model,
+                thinking=False,
+                max_tokens=args.max_tokens,
+            )
+        else:
+            pruner_client = gen_client
+
+        ann_client = pruner_client
+        if args.annotator_base_url or args.annotator_model:
+            ann_client = IdeationLLMClient(
+                base_url=args.annotator_base_url or pruner_url,
+                model=args.annotator_model or pruner_model,
+                thinking=False,
+                max_tokens=args.max_tokens,
+            )
+
+        try:
+            report = run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                pruner_client=pruner_client,
+                normalizer_client=pruner_client,
+                annotator_client=ann_client,
+                arms=args.arms,
+                samples_per_prompt=args.samples_per_prompt,
+                shake_rounds=args.shake_rounds,
+                pruner_batch_size=args.pruner_batch_size,
+                token_budget_per_prompt=args.token_budget_per_prompt,
+                normalize_substance=args.normalize_substance,
+                jepa_bundles_path=args.jepa_bundles,
+                out_dir=args.out_dir,
+                use_tfidf_fallback=args.use_tfidf_fallback,
+                skip_sui_generis=args.skip_sui_generis,
+                skip_guardrails=args.skip_guardrails,
+            )
+        except BundleError as exc:
+            parser.error(str(exc))
+        json_path, md_path = write_race_report(report, args.out_dir)
+        print(f"Wrote ideation race report: {json_path} and {md_path}")
         return 0
 
     parser.error(f"Unknown command: {args.command}")

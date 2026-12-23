@@ -255,9 +255,11 @@ def score_premises(
     """Score one complete arm of matched premise samples."""
     candidates = [c for prompt in prompts for c in by_prompt[prompt.prompt_id]]
     arm = candidates[0].arm
-    samples_per_prompt = len(by_prompt[prompts[0].prompt_id])
+    samples_by_prompt = {prompt.prompt_id: len(by_prompt[prompt.prompt_id]) for prompt in prompts}
+    unique_counts = set(samples_by_prompt.values())
+    samples_per_prompt = next(iter(unique_counts)) if len(unique_counts) == 1 else None
     ann_fp = scorer_client.fingerprint()
-    tag = "p1" if stage == "phase1" else "prior"
+    tag = {"phase1": "p1", "race": "race"}.get(stage, "prior")
     sg_ckpt_path = out_dir / f"{stage}_sui_generis.jsonl"
     gr_ckpt_path = out_dir / f"{stage}_guardrails.jsonl"
     sg_cache = load_jsonl_checkpoint(sg_ckpt_path) if not skip_sui_generis else {}
@@ -296,10 +298,12 @@ def score_premises(
     # 3. Local Sui Generis plot-uniqueness scorer (resumable)
     sg_rows: list[dict[str, Any]] = []
     sg_summary: dict[str, Any] | None = None
-    if not skip_sui_generis and samples_per_prompt >= 2:
+    if not skip_sui_generis and any(len(by_prompt[p.prompt_id]) >= 2 for p in prompts):
         per_prompt_sg: dict[str, dict[str, Any]] = {}
         for prompt in prompts:
             pool = by_prompt[prompt.prompt_id]
+            if len(pool) < 2:
+                continue
             pool_texts = [c.premise_text for c in pool]
             prompt_echoes = 0
             for s_idx in range(len(pool)):
@@ -449,6 +453,7 @@ def score_premises(
     return {
         "n_prompts": len(prompts),
         "samples_per_prompt": samples_per_prompt,
+        "samples_per_prompt_by_id": samples_by_prompt,
         "n_candidates": len(candidates),
         "embedding_backend": embedding_backend,
         "generation_usage": _aggregate_usage([c.to_checkpoint_row() for c in candidates]),
