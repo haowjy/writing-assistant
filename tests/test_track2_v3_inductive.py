@@ -717,3 +717,11 @@ def test_v31_target_support_weighting_and_v2_baseline_row(
     # Resuming with a different TARGET_SUPPORT_POWER must fail the config fingerprint check
     with pytest.raises(ValueError, match="Training data or settings changed"):
         _run_with_power("v31_p05", "0.25")
+
+
+@pytest.mark.parametrize("power", ["-1", "nan", "inf"])
+def test_v31_rejects_invalid_power(monkeypatch: pytest.MonkeyPatch, power: str) -> None:
+    pytest.importorskip("torch")
+    monkeypatch.setenv("T2_TARGET_SUPPORT_POWER", power)
+    with pytest.raises(ValueError, match="T2_TARGET_SUPPORT_POWER"):
+        exec(_code_cells(_load_v3_notebook())[0], {})
