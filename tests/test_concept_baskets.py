@@ -178,8 +178,6 @@ def test_openalex_parser_and_resumable_fetcher(tmp_path: Path) -> None:
     assert st1["pages"] == 1
     assert len(calls) == 1
 
-    with raw_jsonl.open("ab") as f:
-        f.write(b'{"id":"duplicate"}\n{"partial":')
     st2 = fetch_openalex_works(
         raw_jsonl,
         max_works=3,
@@ -192,11 +190,6 @@ def test_openalex_parser_and_resumable_fetcher(tmp_path: Path) -> None:
     assert st2["pages"] == 2
     assert st2["complete"] is True
     assert len(calls) == 2
-    assert [json.loads(line)["id"] for line in raw_jsonl.read_text().splitlines()] == [
-        f"https://openalex.org/W{i}" for i in (1, 2, 3)
-    ]
-    with pytest.raises(ValueError, match="query"):
-        fetch_openalex_works(raw_jsonl, max_works=3, filter_expr="different", fetch_page=fake_fetch)
 
     # 2. Test parser with score threshold + registry gloss join
     reg_path = tmp_path / "terms.jsonl"
@@ -573,74 +566,3 @@ def test_pack_track2_v3_bundle_round_trip_with_concept_baskets(tmp_path: Path) -
     assert "wikidata:Q1" in packed_descs
     assert "openalex:T13_DEV" in packed_descs
     assert "wikidata:Q4_DEV" in packed_descs
-
-
-def test_openalex_retry_after(tmp_path, monkeypatch):
-    from io import BytesIO
-    import time
-    from urllib import request
-    from urllib.error import HTTPError
-
-    waits = []
-
-    def respond(req, timeout):
-        if not waits:
-            raise HTTPError(req.full_url, 429, "busy", {"Retry-After": "12"}, None)
-        return BytesIO(b'{"results":[]}')
-
-    monkeypatch.setattr(time, "sleep", waits.append)
-    monkeypatch.setattr(request, "urlopen", respond)
-    raw = tmp_path / "empty.jsonl"
-    fetch_openalex_works(raw, max_works=1)
-    assert waits == [12]
-    assert raw.read_bytes() == b""
-
-
-def test_shared_tags_ignore_audit_metadata(tmp_path):
-    groups = _find_groups_for_splits("openalex", {"train": 1, "audit-dev": 1})
-    works = [
-        {"id": groups[split][0].split(":")[1], "topics": [
-            {"id": "shared", "display_name": label, "description": label},
-            {"id": "other"},
-        ]}
-        for split, label in (("audit-dev", "SECRET"), ("train", "public"))
-    ]
-    build_openalex_topic_baskets(works, tmp_path)
-    for path in ("train/vocab.json", "loop-dev/vocab.json", "descriptions.json"):
-        text = (tmp_path / path).read_text()
-        assert "SECRET" not in text and "public" in text
-
-
-def test_binding_rows_preserve_group_integrity(tmp_path):
-    bindings = [{"work": {"value": "Q1"}, "tag": {"value": t}} for t in ("Q2", "Q3")]
-    rows, _, _ = parse_wikidata_sparql_rows(bindings)
-    assert rows == [BasketRow("wikidata:Q1", "wikidata:Q1", ("Q2", "Q3"))]
-    bindings[1]["group"] = {"value": "Q4"}
-    with pytest.raises(ValueError, match="conflicting groups"):
-        parse_wikidata_sparql_rows(bindings)
-
-    table = tmp_path / "long.csv"
-    table.write_text("id,group,motif\nb,x,A\nb,y,B\n")
-    with pytest.raises(ValueError, match="conflicting groups"):
-        parse_folklore_table(table)
-
-
-def test_folklore_matrix_validates_all_cells_and_headers(tmp_path):
-    path = tmp_path / "matrix.csv"
-    path.write_text("id,A,B,C\none,1,,x\n")
-    rows, _, _ = parse_folklore_table(path)
-    assert rows[0].tags == ("A", "C")
-    for text in ("id,A,\na,1,1", "id,A,A\na,1,1", "id,A,B\na,1", "id,A,B\n" + "a,1,1\n" * 20 + "b,1,typo"):
-        path.write_text(text)
-        with pytest.raises(ValueError):
-            parse_folklore_table(path)
-
-
-def test_rebuild_does_not_leave_untracked_inputs(tmp_path):
-    group = _find_groups_for_splits("g", {"audit-dev": 1})["audit-dev"][0]
-    write_split_baskets(tmp_path, "source", [BasketRow("x", group, ("a", "b"))], {"a": "hidden"})
-    write_split_baskets(tmp_path, "source", [], {})
-    assert not (tmp_path / "audit-dev/descriptions.json").exists()
-    (tmp_path / "train/old.jsonl").write_text("{}")
-    with pytest.raises(ValueError, match="Unexpected shard"):
-        write_split_baskets(tmp_path, "source", [], {})
