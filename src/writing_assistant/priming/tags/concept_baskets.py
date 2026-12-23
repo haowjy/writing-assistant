@@ -38,7 +38,6 @@ from ..contract import TAG_EDGES, split_by_edges
 from .descriptions import DEFAULT_MAX_WORDS, truncate_words
 
 SCHEMA_VERSION = "concept-baskets-v1"
-LOOP_SPLITS = frozenset({"train", "loop-dev"})
 DEFAULT_OPENALEX_API = "https://api.openalex.org/works"
 DEFAULT_OPENALEX_FILTER = "topics.id:!null"
 DEFAULT_OPENALEX_SELECT = "id,primary_topic,topics"
@@ -58,6 +57,47 @@ class BasketRow:
     work: str
     group: str
     tags: tuple[str, ...]
+
+
+class _InlineMetadata:
+    """For shared tags, use only metadata from the earliest split observing the tag."""
+
+    def __init__(self):
+        self._priority: dict[str, int] = {}
+        self.labels: dict[str, str] = {}
+        self.descriptions: dict[str, str] = {}
+
+    def record(self, group: str, tag: str, label: str = "", description: str = "") -> None:
+        priority = TAG_EDGES[split_by_edges(group, TAG_EDGES)][0]
+        previous = self._priority.get(tag)
+        if previous is not None and previous < priority:
+            return
+        if previous != priority:
+            self._priority[tag] = priority
+            self.labels.pop(tag, None)
+            self.descriptions.pop(tag, None)
+        if label:
+            self.labels.setdefault(tag, _clean_text(label))
+        if description:
+            self.descriptions.setdefault(tag, _clean_text(description))
+
+
+class _Works:
+    def __init__(self):
+        self.groups: dict[str, str] = {}
+        self.tags: dict[str, set[str]] = defaultdict(set)
+
+    def add(self, work: str, group: str, tags: Iterable[str]) -> None:
+        previous = self.groups.setdefault(work, group)
+        if previous != group:
+            raise ValueError(f"Duplicate work {work!r} assigned to conflicting groups: {previous!r} vs {group!r}")
+        self.tags[work].update(tags)
+
+    def rows(self, min_tags: int) -> list[BasketRow]:
+        return [
+            BasketRow(work, self.groups[work], tuple(sorted(tags)))
+            for work, tags in sorted(self.tags.items()) if len(tags) >= min_tags
+        ]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -116,12 +156,12 @@ def _open_text(path: Path):
 
 def _coerce_row(raw: BasketRow | Mapping[str, Any]) -> tuple[str, str, list[str]]:
     if isinstance(raw, BasketRow):
-        return raw.work, raw.group, list(raw.tags)
-    work = str(raw.get("work") or "").strip()
-    group = str(raw.get("group") or "").strip()
-    tags_raw = raw.get("tags") or []
-    tags = [str(t).strip() for t in tags_raw if isinstance(t, str) and t.strip()]
-    return work, group, tags
+        work, group, tags = raw.work, raw.group, raw.tags
+    else:
+        work, group, tags = raw.get("work"), raw.get("group"), raw.get("tags", [])
+    if not isinstance(tags, (tuple, list)) or not all(isinstance(tag, str) and tag.strip() for tag in tags):
+        raise ValueError(f"Invalid tags for work {work!r}")
+    return str(work or "").strip(), str(group or "").strip(), [tag.strip() for tag in tags]
 
 
 def _prepare_split_baskets(
@@ -145,8 +185,7 @@ def _prepare_split_baskets(
     desc_map = {k: v for k, v in desc_map.items() if v}
 
     skipped = Counter()
-    work_to_group: dict[str, str] = {}
-    work_tags: dict[str, set[str]] = {}
+    works = _Works()
     input_rows = 0
 
     for raw in rows:
@@ -155,21 +194,15 @@ def _prepare_split_baskets(
         if not work or not group:
             skipped["missing_id"] += 1
             continue
-        prev_group = work_to_group.get(work)
-        if prev_group is not None and prev_group != group:
-            raise ValueError(
-                f"Duplicate work {work!r} assigned to conflicting groups: {prev_group!r} vs {group!r}"
-            )
-        work_to_group[work] = group
-        work_tags.setdefault(work, set()).update(tags)
+        works.add(work, group, tags)
 
     split_rows: dict[str, list[dict[str, Any]]] = {s: [] for s in TAG_EDGES}
     split_groups: dict[str, set[str]] = {s: set() for s in TAG_EDGES}
     split_tags: dict[str, set[str]] = {s: set() for s in TAG_EDGES}
     train_support: Counter[str] = Counter()
 
-    for work, group in sorted(work_to_group.items(), key=lambda kv: (kv[1], kv[0])):
-        dedup_tags = sorted(work_tags[work])
+    for work, group in sorted(works.groups.items(), key=lambda kv: (kv[1], kv[0])):
+        dedup_tags = sorted(works.tags[work])
         if len(dedup_tags) < min_tags:
             skipped["too_few_tags"] += 1
             continue
@@ -522,9 +555,8 @@ def parse_openalex_works(
                         if line:
                             yield json.loads(line)
 
-    rows: list[BasketRow] = []
-    descriptions: dict[str, str] = {}
-    labels: dict[str, str] = {}
+    works = _Works()
+    meta = _InlineMetadata()
 
     for work_obj in _iter_works():
         raw_id = str(work_obj.get("id") or "").strip()
@@ -534,12 +566,13 @@ def parse_openalex_works(
         if not work_id:
             continue
 
+        canonical = f"openalex:{work_id}"
         topic_entries: list[Mapping[str, Any]] = []
         raw_topics = work_obj.get("topics")
         if isinstance(raw_topics, list):
             topic_entries.extend(t for t in raw_topics if isinstance(t, Mapping))
         primary = work_obj.get("primary_topic")
-        if isinstance(primary, Mapping):
+        if isinstance(primary, Mapping) and not any(t.get("id") == primary.get("id") for t in topic_entries):
             topic_entries.append(primary)
 
         tags: list[str] = []
@@ -574,25 +607,13 @@ def parse_openalex_works(
                 if not inline_desc:
                     inline_desc = _clean_text(str(reg.get("gloss") or ""))
 
-            if display_name and tid not in labels:
-                labels[tid] = display_name
-            if tid not in descriptions:
-                desc = _format_openalex_description(
-                    display_name or tid,
-                    subfield=subfield,
-                    field=field,
-                    gloss=inline_desc,
-                    max_words=max_words,
-                )
-                if desc:
-                    descriptions[tid] = desc
+            desc = _format_openalex_description(
+                display_name or tid, subfield=subfield, field=field, gloss=inline_desc, max_words=max_words,
+            )
+            meta.record(canonical, tid, display_name, desc)
+        works.add(canonical, canonical, tags)
 
-        if len(tags) < min_tags:
-            continue
-        canonical = f"openalex:{work_id}"
-        rows.append(BasketRow(work=canonical, group=canonical, tags=tuple(sorted(tags))))
-
-    return rows, descriptions, labels
+    return works.rows(min_tags), meta.descriptions, meta.labels
 
 
 def build_openalex_topic_baskets(
@@ -660,16 +681,9 @@ def parse_wikidata_sparql_rows(
 ) -> tuple[list[BasketRow], dict[str, str], dict[str, str]]:
     """Parse Wikidata SPARQL JSON results or entity JSONL/JSONL.GZ into baskets."""
     prop_set = {str(p).strip() for p in properties if str(p).strip()}
-    work_tags: dict[str, set[str]] = defaultdict(set)
-    work_groups: dict[str, str] = {}
-    labels: dict[str, str] = {}
-    raw_descs: dict[str, str] = {}
-
-    def _record_tag_meta(tid: str, label: str, desc: str) -> None:
-        if label and tid not in labels:
-            labels[tid] = _clean_text(label)
-        if desc and tid not in raw_descs:
-            raw_descs[tid] = _clean_text(desc)
+    works = _Works()
+    meta = _InlineMetadata()
+    entity_meta: dict[str, tuple[str, str]] = {}
 
     def _ingest_binding(binding: Mapping[str, Any]) -> None:
         work_raw = _binding_value(binding, "work", "item", "entity", "subjectEntity")
@@ -685,14 +699,13 @@ def parse_wikidata_sparql_rows(
 
         work_key = f"wikidata:{work_qid}"
         group_key = f"wikidata:{group_qid}"
-        work_groups.setdefault(work_key, group_key)
-        work_tags[work_key].add(tag_qid)
+        works.add(work_key, group_key, [tag_qid])
 
         tag_label = _binding_value(binding, "tagLabel", "conceptLabel", "subjectLabel", "genreLabel", "label")
         tag_desc = _binding_value(
             binding, "tagDescription", "conceptDescription", "subjectDescription", "genreDescription", "description"
         )
-        _record_tag_meta(tag_qid, tag_label, tag_desc)
+        meta.record(group_key, tag_qid, tag_label, tag_desc)
 
     def _ingest_entity(obj: Mapping[str, Any]) -> None:
         # SPARQL JSON root object
@@ -702,11 +715,12 @@ def parse_wikidata_sparql_rows(
                     _ingest_binding(binding)
             return
 
-        # Pre-extracted entity row with explicit tags list
+        if not obj.get("id") and not isinstance(obj.get("tags"), list) and "claims" not in obj:
+            _ingest_binding(obj)
+            return
+
         raw_id = str(obj.get("id") or obj.get("work") or "").strip()
         if not raw_id:
-            # Might be a single SPARQL binding dict in JSONL
-            _ingest_binding(obj)
             return
         qid = _extract_uri_id(raw_id)
         if not qid:
@@ -723,7 +737,6 @@ def parse_wikidata_sparql_rows(
             en_desc = str(obj["descriptions"]["en"].get("value") or "")
         elif isinstance(obj.get("description"), str):
             en_desc = obj["description"]
-        _record_tag_meta(qid, en_label, en_desc)
 
         work_key = f"wikidata:{qid}"
         raw_group = str(obj.get("group") or "").strip()
@@ -738,7 +751,7 @@ def parse_wikidata_sparql_rows(
                     tid = _extract_uri_id(str(entry.get("id") or entry.get("qid") or ""))
                     if tid:
                         found_tags.append(tid)
-                        _record_tag_meta(tid, str(entry.get("label") or ""), str(entry.get("description") or ""))
+                        meta.record(group_key, tid, str(entry.get("label") or ""), str(entry.get("description") or ""))
         elif isinstance(obj.get("claims"), Mapping):
             claims = obj["claims"]
             for prop in prop_set:
@@ -752,15 +765,20 @@ def parse_wikidata_sparql_rows(
                         found_tags.append(str(val["id"]).strip())
 
         if found_tags:
-            work_groups.setdefault(work_key, group_key)
-            work_tags[work_key].update(t for t in found_tags if t)
+            if en_label or en_desc:
+                meta.record(group_key, qid, en_label, en_desc)
+            works.add(work_key, group_key, found_tags)
+            for tid in found_tags:
+                meta.record(group_key, tid)
+        elif en_label or en_desc:
+            entity_meta[qid] = (en_label, en_desc)
 
     for item in inputs:
         if isinstance(item, Mapping):
             _ingest_entity(item)
             continue
         path = Path(item)
-        if path.name.endswith(".json") and not path.name.endswith(".jsonl"):
+        if path.suffix == ".json":
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload, Mapping):
                 _ingest_entity(payload)
@@ -775,19 +793,17 @@ def parse_wikidata_sparql_rows(
                     if line:
                         _ingest_entity(json.loads(line))
 
-    rows: list[BasketRow] = []
-    for work_key in sorted(work_tags):
-        tags = sorted(work_tags[work_key])
-        if len(tags) < min_tags:
-            continue
-        rows.append(BasketRow(work=work_key, group=work_groups[work_key], tags=tuple(tags)))
-
-    descriptions: dict[str, str] = {}
-    all_tags = {t for r in rows for t in r.tags}
-    for tid in sorted(all_tags):
-        desc = _format_label_description(labels.get(tid, ""), raw_descs.get(tid, ""), max_words=max_words)
-        if desc:
-            descriptions[tid] = desc
+    rows = works.rows(min_tags)
+    labels = {}
+    descriptions = {}
+    for tid in sorted({t for r in rows for t in r.tags}):
+        label, desc = entity_meta.get(tid, ("", ""))
+        label = meta.labels.get(tid, label)
+        if label:
+            labels[tid] = label
+        text = _format_label_description(label, meta.descriptions.get(tid, desc), max_words=max_words)
+        if text:
+            descriptions[tid] = text
 
     return rows, descriptions, labels
 
@@ -803,6 +819,7 @@ def build_wikidata_entity_baskets(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Build and write leak-safe Layer 1/3 Wikidata entity -> genre/subject baskets."""
+    properties = sorted(set(properties))
     rows, descriptions, labels = parse_wikidata_sparql_rows(
         inputs,
         properties=properties,
@@ -817,7 +834,7 @@ def build_wikidata_entity_baskets(
         labels=labels,
         min_tags=min_tags,
         max_words=max_words,
-        metadata={"layer": "1/3", "properties": sorted(set(properties))},
+        metadata={"layer": "1/3", "properties": properties},
         dry_run=dry_run,
     )
 
@@ -1057,10 +1074,8 @@ def parse_folklore_table(
         if str(k).strip() and str(v).strip()
     }
 
-    work_tags: dict[str, set[str]] = defaultdict(set)
-    work_groups: dict[str, str] = {}
-    inline_labels: dict[str, str] = {}
-    inline_descs: dict[str, str] = {}
+    works = _Works()
+    meta = _InlineMetadata()
 
     is_jsonl = table_format == "jsonl" or (
         table_format == "auto" and (path.name.endswith(".jsonl") or path.name.endswith(".jsonl.gz"))
@@ -1087,8 +1102,7 @@ def parse_folklore_table(
                 else:
                     motifs = []
                 if motifs:
-                    work_groups.setdefault(work_key, group_key)
-                    work_tags[work_key].update(motifs)
+                    works.add(work_key, group_key, motifs)
     else:
         with _open_text(path) as f:
             header_line = f.readline()
@@ -1113,7 +1127,6 @@ def parse_folklore_table(
                 if not raw_work:
                     continue
                 work_key = raw_work if ":" in raw_work else f"{source_prefix}:{raw_work}"
-                work_groups.setdefault(work_key, work_key)
                 for col in motif_cols:
                     val = (row.get(col) or "").strip().casefold()
                     present = False
@@ -1125,7 +1138,7 @@ def parse_folklore_table(
                         except ValueError:
                             present = False
                     if present:
-                        work_tags[work_key].add(col.strip())
+                        works.add(work_key, work_key, [col.strip()])
         else:
             work_col = _find_col(fieldnames, ("work", "tale_id", "tale", "id", "story_id", "title"))
             group_col = _find_col(fieldnames, ("group", "atu", "atu_type", "type", "culture", "collection"))
@@ -1143,35 +1156,25 @@ def parse_folklore_table(
                 raw_group = (row.get(group_col) or "").strip() if group_col else raw_work
                 work_key = raw_work if ":" in raw_work else f"{source_prefix}:{raw_work}"
                 group_key = raw_group if ":" in raw_group else f"{source_prefix}:{raw_group or raw_work}"
-                work_groups.setdefault(work_key, group_key)
-
                 parts = [p.strip() for p in _TAG_SPLIT_RE.split(raw_motif) if p.strip()]
-                work_tags[work_key].update(parts)
-                if len(parts) == 1:
-                    m_id = parts[0]
-                    if label_col and (row.get(label_col) or "").strip():
-                        inline_labels.setdefault(m_id, _clean_text(row[label_col]))
-                    if desc_col and (row.get(desc_col) or "").strip():
-                        inline_descs.setdefault(m_id, _clean_text(row[desc_col]))
+                works.add(work_key, group_key, parts)
+                for tag in parts:
+                    label = row.get(label_col) if label_col and len(parts) == 1 else ""
+                    desc = row.get(desc_col) if desc_col and len(parts) == 1 else ""
+                    meta.record(group_key, tag, label or "", desc or "")
 
-    rows: list[BasketRow] = []
-    for work_key in sorted(work_tags):
-        tags = sorted(work_tags[work_key])
-        if len(tags) < min_tags:
-            continue
-        rows.append(BasketRow(work=work_key, group=work_groups[work_key], tags=tuple(tags)))
-
+    rows = works.rows(min_tags)
     labels: dict[str, str] = {}
     descriptions: dict[str, str] = {}
     all_tags = {t for r in rows for t in r.tags}
     for tag in sorted(all_tags):
-        lbl = inline_labels.get(tag) or reg_labels.get(tag)
+        lbl = meta.labels.get(tag) or reg_labels.get(tag)
         if lbl:
             labels[tag] = lbl
         if tag in extra_descs:
             descriptions[tag] = extra_descs[tag]
-        elif tag in inline_descs:
-            descriptions[tag] = _format_label_description(lbl or tag, inline_descs[tag], max_words=max_words)
+        elif tag in meta.descriptions:
+            descriptions[tag] = _format_label_description(lbl or tag, meta.descriptions[tag], max_words=max_words)
         elif tag in reg_descs:
             descriptions[tag] = reg_descs[tag]
         elif lbl:

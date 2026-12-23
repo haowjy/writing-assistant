@@ -595,3 +595,32 @@ def test_openalex_retry_after(tmp_path, monkeypatch):
     fetch_openalex_works(raw, max_works=1)
     assert waits == [12]
     assert raw.read_bytes() == b""
+
+
+def test_shared_tags_ignore_audit_metadata(tmp_path):
+    groups = _find_groups_for_splits("openalex", {"train": 1, "audit-dev": 1})
+    works = [
+        {"id": groups[split][0].split(":")[1], "topics": [
+            {"id": "shared", "display_name": label, "description": label},
+            {"id": "other"},
+        ]}
+        for split, label in (("audit-dev", "SECRET"), ("train", "public"))
+    ]
+    build_openalex_topic_baskets(works, tmp_path)
+    for path in ("train/vocab.json", "loop-dev/vocab.json", "descriptions.json"):
+        text = (tmp_path / path).read_text()
+        assert "SECRET" not in text and "public" in text
+
+
+def test_binding_rows_preserve_group_integrity(tmp_path):
+    bindings = [{"work": {"value": "Q1"}, "tag": {"value": t}} for t in ("Q2", "Q3")]
+    rows, _, _ = parse_wikidata_sparql_rows(bindings)
+    assert rows == [BasketRow("wikidata:Q1", "wikidata:Q1", ("Q2", "Q3"))]
+    bindings[1]["group"] = {"value": "Q4"}
+    with pytest.raises(ValueError, match="conflicting groups"):
+        parse_wikidata_sparql_rows(bindings)
+
+    table = tmp_path / "long.csv"
+    table.write_text("id,group,motif\nb,x,A\nb,y,B\n")
+    with pytest.raises(ValueError, match="conflicting groups"):
+        parse_folklore_table(table)
