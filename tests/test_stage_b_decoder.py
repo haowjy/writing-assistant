@@ -136,6 +136,16 @@ def test_gate2_not_snapping_flags_label_and_nn_snaps() -> None:
     assert g2_void["snapped"] is False
 
 
+def test_empty_vectors_do_not_retrieve_and_ties_rank_last():
+    cat = np.eye(2)
+    assert evaluate_not_snapping("Main/TimeLoop", np.zeros(2), ["Main/TimeLoop"], cat[:1])["snapped"]
+    for decoded, bridge in ((np.zeros(2), cat[0]), (cat[0], np.zeros(2))):
+        result = evaluate_bridge_check("text", decoded, bridge, distractor_embeddings=cat)
+        assert not result["passed"] and result["bridge_mrr"] == 0
+    result = evaluate_bridge_check("text", cat[0], cat[0], distractor_embeddings=cat)
+    assert result["bridge_rank"] == 2
+
+
 def test_gate3_not_mush_flags_fillers_and_passes_concrete_mechanism() -> None:
     # Vague filler mush
     g3_filler = evaluate_not_mush(
@@ -256,16 +266,17 @@ def test_gate4_bridge_check_and_full_midpoint_evaluation_report() -> None:
     ]
     decoded_embs = np.stack([e_good, e_a])
 
-    # Catalog for Gate 2 excludes bridge C (simulating unlabeled void) while bridge_embeddings passes e_c
+    # The batch scorer must remove C from the snap pool and A/B/C from distractors.
     summary = evaluate_midpoint_decodings(
         pairs,
         decoded_texts,
         decoded_embs,
-        catalog_tag_ids=["Main/A", "Main/B", "Main/D1", "Main/D2", "Main/D3"],
-        catalog_embeddings=np.stack([e_a, e_b, distractors[0], distractors[1], distractors[2]]),
+        catalog_tag_ids=cat_tags,
+        catalog_embeddings=cat_embs,
         bridge_embeddings=[e_c, e_c],
         thresholds=MidpointEvalThresholds(bridge_recall_k=2),
     )
+    assert summary["examples"][0]["gate4_bridge_check"]["pool_size"] == 4
     assert summary["n_pairs"] == 2
     assert summary["gates"]["gate1_not_parroting"]["pass_rate"] == pytest.approx(0.5)
     assert summary["gates"]["gate2_not_snapping"]["snap_rate"] == pytest.approx(0.5)

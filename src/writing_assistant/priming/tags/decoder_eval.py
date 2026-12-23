@@ -107,7 +107,8 @@ class MidpointPair:
 
 @dataclass(frozen=True)
 class MidpointEvalThresholds:
-    """Configurable thresholds for the 4 Stage B midpoint synthesis gates."""
+    """Heuristics, not calibrated quality cutoffs. Similarities are text-space cosines.
+    Bridge similarity is a fallback only when no valid distractor exists."""
 
     # Gate 1: Not Parroting
     parrot_sim_threshold: float = 0.88
@@ -271,32 +272,39 @@ def evaluate_not_snapping(
     thresholds: MidpointEvalThresholds = MidpointEvalThresholds(),
 ) -> dict[str, Any]:
     """Gate 2: check whether decoded output snaps to an existing catalog tag or description."""
-    e_y = _l2_normalize_1d(decoded_embedding)
-    cat_emb = _l2_normalize_2d(catalog_embeddings)
-    if len(catalog_tag_ids) != cat_emb.shape[0]:
-        raise ValueError(
-            f"catalog_tag_ids length ({len(catalog_tag_ids)}) != catalog_embeddings rows ({cat_emb.shape[0]})"
-        )
+    sims = _catalog_scores(_l2_normalize_2d(catalog_embeddings), _l2_normalize_1d(decoded_embedding))
+    if len(catalog_tag_ids) != len(sims):
+        raise ValueError("Expected one catalog embedding per tag")
+    if normalized_catalog_labels is None:
+        normalized_catalog_labels = _build_normalized_label_set(catalog_tag_ids, catalog_terms)
+    if not np.any(decoded_embedding):
+        sims[:] = -np.inf
+    return _snap(decoded_text, sims, catalog_tag_ids, catalog_terms, catalog_descriptions,
+                 normalized_catalog_labels, thresholds)
 
+
+def _catalog_scores(catalog, query):
+    if not len(catalog):
+        return np.full(len(catalog), -np.inf)
+    scores = catalog @ query
+    scores[~np.any(catalog, axis=1)] = -np.inf
+    return scores
+
+
+def _snap(decoded_text, sims, catalog_tag_ids, catalog_terms, catalog_descriptions,
+          normalized_catalog_labels, thresholds):
     nn_tag: str | None = None
     nn_term: str | None = None
     nn_sim = 0.0
     nn_desc_rouge = 0.0
 
-    if len(catalog_tag_ids) > 0 and np.any(e_y):
-        sims = (cat_emb @ e_y).astype(np.float32, copy=False)
-        valid = np.any(cat_emb, axis=1)
-        sims = np.where(valid, sims, -np.inf)
-        if np.any(valid):
-            nn_idx = int(np.argmax(sims))
-            nn_tag = str(catalog_tag_ids[nn_idx])
-            nn_term = str(catalog_terms[nn_idx]) if catalog_terms is not None else nn_tag
-            nn_sim = float(sims[nn_idx])
-            if catalog_descriptions is not None and nn_tag in catalog_descriptions:
-                nn_desc_rouge = rouge_l_f1(decoded_text, catalog_descriptions[nn_tag])
-
-    if normalized_catalog_labels is None:
-        normalized_catalog_labels = _build_normalized_label_set(catalog_tag_ids, catalog_terms)
+    if np.isfinite(sims).any():
+        nn_idx = int(np.argmax(sims))  # Catalog order breaks ties.
+        nn_tag = str(catalog_tag_ids[nn_idx])
+        nn_term = str(catalog_terms[nn_idx]) if catalog_terms is not None else nn_tag
+        nn_sim = float(sims[nn_idx])
+        if catalog_descriptions is not None and nn_tag in catalog_descriptions:
+            nn_desc_rouge = rouge_l_f1(decoded_text, catalog_descriptions[nn_tag])
 
     norm_y = normalize_text(decoded_text)
     head_prefix = normalize_text(decoded_text.split(":", 1)[0]) if ":" in decoded_text else ""
@@ -384,6 +392,13 @@ def evaluate_bridge_check(
     """Gate 4: measure similarity and retrieval rank of a held-out bridge concept C."""
     e_y = _l2_normalize_1d(decoded_embedding)
     e_c = _l2_normalize_1d(bridge_embedding)
+    scores = np.empty(0)
+    if distractor_embeddings is not None and len(distractor_embeddings):
+        scores = _catalog_scores(_l2_normalize_2d(distractor_embeddings), e_y)
+    return _bridge(decoded_text, e_y, e_c, scores, bridge_desc, recall_ks, thresholds)
+
+
+def _bridge(decoded_text, e_y, e_c, scores, bridge_desc, recall_ks, thresholds):
     bridge_cos = _cosine_sim(e_y, e_c)
     bridge_rouge = rouge_l_f1(decoded_text, bridge_desc) if bridge_desc else None
 
@@ -391,27 +406,17 @@ def evaluate_bridge_check(
     if thresholds.bridge_recall_k not in ks_sorted:
         ks_sorted = sorted(set(ks_sorted) | {int(thresholds.bridge_recall_k)})
 
-    if distractor_embeddings is not None and len(distractor_embeddings) > 0:
-        dist = _l2_normalize_2d(distractor_embeddings)
-        valid = np.any(dist, axis=1)
-        dist = dist[valid]
-        if len(dist) > 0 and np.any(e_y):
-            dist_sims = (dist @ e_y).astype(np.float32, copy=False)
-            # Conservative tie handling: ties count against the bridge so constant vectors cannot cheat.
-            rank = 1 + int(np.sum(dist_sims >= bridge_cos))
-            pool_size = int(len(dist) + 1)
-        else:
-            rank = int(len(dist) + 1)
-            pool_size = int(len(dist) + 1)
-        recall_at_k = {str(k): bool(rank <= k) for k in ks_sorted}
-        passed = bool(rank <= thresholds.bridge_recall_k)
-        mrr = 1.0 / float(rank)
-    else:
-        rank = 1 if bridge_cos >= thresholds.bridge_sim_threshold else 2
-        pool_size = 1
-        recall_at_k = {str(k): bool(bridge_cos >= thresholds.bridge_sim_threshold) for k in ks_sorted}
-        passed = bool(bridge_cos >= thresholds.bridge_sim_threshold)
-        mrr = 1.0 if passed else 0.0
+    scores = scores[np.isfinite(scores)]
+    pool_size = len(scores) + 1
+    valid = bool(decoded_text.strip() and np.any(e_y) and np.any(e_c))
+    # Conservative ranking: ties (including float32 rounding) count against C.
+    rank = 1 + int(np.sum(scores >= bridge_cos - 1e-6)) if valid else None
+    if not len(scores):
+        valid = valid and bridge_cos >= thresholds.bridge_sim_threshold
+        rank = 1 if valid else None
+    recall_at_k = {str(k): bool(valid and rank <= k) for k in ks_sorted}
+    passed = recall_at_k[str(thresholds.bridge_recall_k)]
+    mrr = 1.0 / rank if valid else 0.0
 
     return {
         "passed": passed,
@@ -430,6 +435,8 @@ def _build_normalized_label_set(
 ) -> set[str]:
     labels: set[str] = set()
     for tag in catalog_tag_ids:
+        labels.add(normalize_text(tag))
+        labels.add(normalize_text(tag.rsplit("/", 1)[-1]))
         norm = normalize_tag_label(tag)
         if norm:
             labels.add(norm)
@@ -457,7 +464,9 @@ def evaluate_midpoint_decodings(
 ) -> dict[str, Any]:
     """Run all 4 midpoint synthesis gates across a batch of decoded midpoint explanations."""
     n = len(pairs)
-    dec_emb = _l2_normalize_2d(np.asarray(decoded_embeddings, dtype=np.float32).reshape(n, -1) if n > 0 else np.zeros((0, 1), dtype=np.float32))
+    dec_emb = _l2_normalize_2d(decoded_embeddings)
+    if len(dec_emb) != n:
+        raise ValueError("Expected one decoded embedding per pair")
     if len(decoded_texts) != n:
         raise ValueError(f"Expected {n} decoded_texts, got {len(decoded_texts)}")
     if side_embeddings is not None and len(side_embeddings) != n:
@@ -466,6 +475,8 @@ def evaluate_midpoint_decodings(
         raise ValueError(f"Expected {n} bridge_embeddings, got {len(bridge_embeddings)}")
 
     cat_emb = _l2_normalize_2d(catalog_embeddings)
+    if len(cat_emb) != len(catalog_tag_ids):
+        raise ValueError("Expected one catalog embedding per tag")
     tag_to_cat_idx = {str(tag): i for i, tag in enumerate(catalog_tag_ids)}
     norm_labels = _build_normalized_label_set(catalog_tag_ids, catalog_terms)
     ks_sorted = sorted(set(int(k) for k in recall_ks if int(k) > 0) | {int(thresholds.bridge_recall_k)})
@@ -507,16 +518,13 @@ def evaluate_midpoint_decodings(
             e_b,
             thresholds=thresholds,
         )
-        g2 = evaluate_not_snapping(
-            y_text,
-            e_y,
-            catalog_tag_ids,
-            cat_emb,
-            catalog_terms=catalog_terms,
-            catalog_descriptions=catalog_descriptions,
-            normalized_catalog_labels=norm_labels,
-            thresholds=thresholds,
-        )
+        # C is the held-out semantic target, not a distractor or a nearest-tag
+        # snap. Naming any catalog label outright still counts as snapping.
+        scores = _catalog_scores(cat_emb, e_y)
+        if pair.bridge_tag in tag_to_cat_idx:
+            scores[tag_to_cat_idx[pair.bridge_tag]] = -np.inf
+        g2 = _snap(y_text, scores if np.any(e_y) else np.empty(0), catalog_tag_ids, catalog_terms, catalog_descriptions,
+                   norm_labels, thresholds)
         g3 = evaluate_not_mush(
             y_text,
             g1["sim_a"],
@@ -533,20 +541,10 @@ def evaluate_midpoint_decodings(
 
         g4: dict[str, Any] | None = None
         if e_bridge is not None:
-            exclude = {pair.tag_a, pair.tag_b}
-            if pair.bridge_tag is not None:
-                exclude.add(pair.bridge_tag)
-            keep_idxs = [idx for idx, tag in enumerate(catalog_tag_ids) if tag not in exclude]
-            distractors = cat_emb[keep_idxs] if keep_idxs else None
-            g4 = evaluate_bridge_check(
-                y_text,
-                e_y,
-                e_bridge,
-                distractor_embeddings=distractors,
-                bridge_desc=pair.bridge_desc,
-                recall_ks=ks_sorted,
-                thresholds=thresholds,
-            )
+            for tag in (pair.tag_a, pair.tag_b):
+                if tag in tag_to_cat_idx:
+                    scores[tag_to_cat_idx[tag]] = -np.inf
+            g4 = _bridge(y_text, e_y, e_bridge, scores, pair.bridge_desc, ks_sorted, thresholds)
 
         g1_pass += int(g1["passed"])
         g2_pass += int(g2["passed"])
