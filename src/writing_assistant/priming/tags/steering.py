@@ -509,24 +509,28 @@ def compute_csls_neighborhood_means(
     tag_vecs: np.ndarray,
     k: int = 10,
     chunk_size: int = 2048,
+    *,
+    reference_vecs: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute CSLS mean top-k cosine neighborhood r_k(x) for each tag, excluding self."""
+    """Mean top-k cosine to other tags, or to a separate set of reference queries."""
     z = _l2_normalize(tag_vecs)
-    n = z.shape[0]
-    if n <= 1:
+    n = len(z)
+    refs = z if reference_vecs is None else _l2_normalize(reference_vecs)
+    valid = np.any(refs, axis=1)
+    eff_k = min(max(1, int(k)), int(valid.sum()) - int(reference_vecs is None))
+    if eff_k <= 0:
         return np.zeros(n, dtype=np.float32)
-    eff_k = min(max(1, int(k)), n - 1)
     step = max(1, int(chunk_size))
     r_k = np.empty(n, dtype=np.float32)
-    z_t = np.ascontiguousarray(z.T)
-
+    refs_t = np.ascontiguousarray(refs.T)
     for start in range(0, n, step):
         end = min(start + step, n)
-        sims = z[start:end] @ z_t  # (B, N)
-        rows = np.arange(end - start)
-        sims[rows, np.arange(start, end)] = -np.inf
-        topk = np.partition(sims, -eff_k, axis=1)[:, -eff_k:]
-        r_k[start:end] = topk.mean(axis=1)
+        sims = z[start:end] @ refs_t
+        sims[:, ~valid] = -np.inf
+        if reference_vecs is None:
+            sims[np.arange(end - start), np.arange(start, end)] = -np.inf
+        sims.partition(-eff_k, axis=1)
+        r_k[start:end] = sims[:, -eff_k:].mean(axis=1)
     return r_k
 
 
@@ -546,15 +550,17 @@ def score_candidates(
     z = _l2_normalize(tag_vecs)
     cos = (z @ q).astype(np.float32, copy=False)
 
+    # Exclusions filter results, not the reference catalog for r_k(q).
+    valid = np.any(z, axis=1)
     if mode == "raw_cosine":
-        scores = cos.copy()
+        scores = cos
     elif mode in ("csls", "csls_inv_support"):
         if r_k_tags is None:
             r_k_tags = compute_csls_neighborhood_means(z, k=k)
         else:
             r_k_tags = np.asarray(r_k_tags, dtype=np.float32)
-        eff_k = min(max(1, int(k)), len(cos))
-        r_k_q = float(np.partition(cos, -eff_k)[-eff_k:].mean()) if eff_k > 0 else 0.0
+        eff_k = min(max(1, int(k)), int(valid.sum()))
+        r_k_q = float(np.partition(cos[valid], -eff_k)[-eff_k:].mean()) if eff_k > 0 else 0.0
         scores = (2.0 * cos - r_k_q - r_k_tags).astype(np.float32, copy=False)
         if mode == "csls_inv_support":
             if support is None:
@@ -566,8 +572,8 @@ def score_candidates(
     else:
         raise ValueError(f"Unsupported scoring mode: {mode!r}")
 
+    scores[~valid] = -np.inf
     if exclude_mask is not None:
-        scores = scores.copy()
         scores[np.asarray(exclude_mask, dtype=bool)] = -np.inf
     return scores
 
@@ -575,7 +581,9 @@ def score_candidates(
 def rank_candidates(scores: np.ndarray, top_k: int = 10) -> list[int]:
     """Return up to top_k finite-scored candidate indices sorted by (-score, index)."""
     s = np.asarray(scores, dtype=np.float32)
-    valid_count = int(np.isfinite(s).sum())
+    finite = np.isfinite(s)
+    valid_count = int(finite.sum())
+    s = np.where(finite, s, -np.inf)
     n = min(int(top_k), valid_count)
     if n <= 0:
         return []
