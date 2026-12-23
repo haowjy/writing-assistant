@@ -113,6 +113,14 @@ class RenderedPrior:
     latency_s: float = 0.0
     thinking_chars: int = 0
 
+    def usage(self) -> dict[str, Any]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "latency_s": self.latency_s,
+            "thinking_chars": self.thinking_chars,
+        }
+
     def to_trace_dict(self) -> dict[str, Any]:
         return {
             "term_id": self.term_id,
@@ -668,7 +676,7 @@ def run_prior_ablation(
     for form in forms:
         candidates: list[PremiseCandidate] = []
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
-        render_usage_rows: list[dict[str, Any]] = []
+        render_usage: dict[str, dict[str, Any]] = {}
 
         # 1. Render priors + generate premises (resumable)
         for prompt in prompts:
@@ -685,14 +693,7 @@ def run_prior_ablation(
                     )
                     rendered_list.append(rp)
                     if rp.used_llm:
-                        render_usage_rows.append(
-                            {
-                                "prompt_tokens": rp.prompt_tokens,
-                                "completion_tokens": rp.completion_tokens,
-                                "latency_s": rp.latency_s,
-                                "thinking_chars": rp.thinking_chars,
-                            }
-                        )
+                        render_usage[rp.term_id] = rp.usage()
 
                 messages, meta = build_prior_premise_messages(prompt, rendered_list, form)
                 gen_cfg_hash = compute_config_hash(
@@ -1000,7 +1001,7 @@ def run_prior_ablation(
             "priors_per_sample": priors_per_sample,
             "n_candidates": len(candidates),
             "embedding_backend": embedding_backend,
-            "render_usage": _aggregate_usage(render_usage_rows),
+            "render_usage": _aggregate_usage(list(render_usage.values())),
             "generation_usage": _aggregate_usage([c.to_checkpoint_row() for c in candidates]),
             "diversity_scr_vendi": scr_metrics,
             "elias": elias_metrics,

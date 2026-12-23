@@ -325,6 +325,10 @@ def test_prior_ablation_blind_enactment_decoy_fp_resume_and_readme(tmp_path: Pat
         if line.strip()
     ]
     assert len(gen_rows) == 2 * 2 * 4  # 2 prompts * 2 samples * 4 forms
+    for form in PRIOR_FORMS:
+        assert report["results"][form]["render_usage"]["n_calls"] == sum(
+            call["task_tag"].startswith(f"prior_render:{form}:") for call in client.text_calls
+        )
     for r in gen_rows:
         priors_meta = r["raw_meta"]["priors"]
         assert len(priors_meta) == 2
@@ -618,3 +622,29 @@ def test_abstention_drafts_directly_and_pool_change_invalidates_scene(tmp_path: 
         assert not result["examples"][0]["winning_priors"]
         assert client.text_calls[-1]["messages"] == build_direct_writer_messages(prompts[0])
     assert len(client.json_calls) == 2
+
+
+def test_shared_render_costs_across_retries_and_resume(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:2]
+    priors = load_eval_priors(*_write_tiny_prior_fixtures(tmp_path))[:2]
+    client = MockIdeationClient(json_fn=lambda *_: {"action": "REJECT_ALL"})
+
+    def run(batch):
+        return run_stage_a_bridge(
+            batch, priors, direct_writer_client=client, arms=["two_model_bridge"],
+            samples_per_prompt=1, k_candidates=2, prior_form="concrete_example",
+            out_dir=tmp_path, skip_craft_judge=True,
+        )["results"]["two_model_bridge"]["token_accounting"]
+
+    first = run(prompts[:1])
+    full = run(prompts)
+    assert full == run(prompts)
+    assert len(client.text_calls) == 12  # two renders, eight notes, two scenes
+    assert first["primer_latency_s"] == pytest.approx(0.06)
+    assert full["primer_latency_s"] == pytest.approx(0.10)
+    assert full["total_tokens"] == sum(
+        sum(len(m["content"].split()) for m in call["messages"]) + completion
+        for calls, completion in [(client.text_calls, 8), (client.json_calls, 24)]
+        for call in calls
+    )
+    assert run(prompts[1:])["primer_latency_s"] == pytest.approx(0.06)

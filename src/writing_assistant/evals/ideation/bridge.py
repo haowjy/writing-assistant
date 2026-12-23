@@ -403,6 +403,7 @@ def _run_two_model_bridge_sample(
     pruner_thinking_chars = 0
 
     used_term_ids: set[str] = set()
+    renders: dict[str, dict[str, Any]] = {}
     winning_note = ""
     winning_priors_trace: list[dict[str, Any]] = []
     all_drawn_priors_trace: list[dict[str, Any]] = []
@@ -436,10 +437,7 @@ def _run_two_model_bridge_sample(
                 )
                 rendered_list.append(rp)
                 if rp.used_llm:
-                    primer_prompt_tokens += rp.prompt_tokens
-                    primer_completion_tokens += rp.completion_tokens
-                    primer_latency_s += rp.latency_s
-                    primer_thinking_chars += rp.thinking_chars
+                    renders[rp.term_id] = rp.usage()
 
             p_msgs, p_meta = build_prior_premise_messages(prompt, rendered_list, prior_form)
             if attempt == 1:
@@ -521,6 +519,7 @@ def _run_two_model_bridge_sample(
 
     return {
         "scene_text": w_resp.text,
+        "renders": renders,
         "winning_note": winning_note,
         "winning_priors": winning_priors_trace,
         "all_drawn_priors": all_drawn_priors_trace,
@@ -625,6 +624,7 @@ def run_stage_a_bridge(
     scenes_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     scene_lookup: dict[tuple[str, str, int], dict[str, Any]] = {}
 
+    charged_renders: set[str] = set()
     # 1. Generate final scenes per arm (resumable)
     for arm in arms:
         for prompt in prompts:
@@ -722,6 +722,21 @@ def run_stage_a_bridge(
                         }
                         append_jsonl_checkpoint(scene_ckpt_path, row)
                         scene_cache[key] = row
+
+                    # Checkpoint only scene-local costs. Allocate shared renders on
+                    # first use in this report, including when replaying a subset.
+                    row = row.copy()
+                    for term_id, usage in row["renders"].items():
+                        if term_id in charged_renders:
+                            continue
+                        charged_renders.add(term_id)
+                        for field in ("prompt_tokens", "completion_tokens", "latency_s"):
+                            row[f"primer_{field}"] += usage[field]
+                        tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+                        row["primer_tokens"] += tokens
+                        row["total_tokens"] += tokens
+                        row["total_latency_s"] += usage["latency_s"]
+                        row["thinking_chars"] += usage["thinking_chars"]
 
                 scenes_by_arm[arm].append(row)
                 scene_lookup[(arm, prompt.prompt_id, s_idx)] = row

@@ -504,8 +504,8 @@ def render_stage_a_readme(report: dict[str, Any]) -> str:
         "Fresh-Context Phase 2 Pruner selects 1 winner (allowing at most 1 widened regeneration batch on `REJECT_ALL`) → "
         "Model 2 (Disciplined Writer, `thinking=False`) writes the scene conditioned ONLY on the prompt + winning note "
         "(never seeing rejected notes). On abstention or a second rejection it drafts directly.",
-        "- **Equal-Budget Token Accounting**: Tracks exact `primer_tokens`, `pruner_tokens`, `writer_tokens`, and `total_tokens` "
-        "(prompt + completion) per scene and per arm so any diversity or prose-craft gain can be judged directly against token cost.",
+        "- **Token Accounting**: Tracks exact `primer_tokens`, `pruner_tokens`, `writer_tokens`, and `total_tokens` "
+        "(prompt + completion). Reports charge each shared render to its first scene; checkpoints list renders separately.",
         "- **Layer-0 Hard Veto Pass Rate (`layer0_veto.pass_rate`)**: Deterministic zero-latency gate checking script leaks, "
         "mojibake, repetition loops, unclosed `<think>` tags, and prompt-echo copying. **Higher is better (`100.0%` ideal).**",
         "- **Pairwise Prose-Craft Win Rate**: Bidirectional A/B swap-debiased logprob judge "
