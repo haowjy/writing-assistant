@@ -66,7 +66,7 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 def normalize_prior_key(text: str, *, strip_namespace: bool = False) -> str:
     """Normalize a trope/prior key (CamelCase, punctuation, optional `Main/` prefix)."""
     raw = (text or "").strip()
-    if strip_namespace and "/" in raw:
+    if strip_namespace and raw.lower().startswith("main/"):
         raw = raw.split("/", 1)[1]
     return _NON_ALNUM_RE.sub("", raw.lower())
 
@@ -143,6 +143,7 @@ def _load_tvtropes_descriptions(tvtropes_desc_path: Path | None) -> dict[str, st
             f"Expected 'descriptions' dict in TV Tropes file {tvtropes_desc_path}"
         )
     index: dict[str, str] = {}
+    ambiguous: set[str] = set()
     for key, val in descs.items():
         if not isinstance(val, str):
             continue
@@ -150,8 +151,12 @@ def _load_tvtropes_descriptions(tvtropes_desc_path: Path | None) -> dict[str, st
         if not cleaned:
             continue
         nk = normalize_prior_key(str(key), strip_namespace=True)
-        if nk and nk not in index:
-            index[nk] = cleaned
+        if nk and nk not in ambiguous:
+            if nk in index and index[nk] != cleaned:
+                del index[nk]
+                ambiguous.add(nk)
+            else:
+                index[nk] = cleaned
     return index
 
 
@@ -211,10 +216,7 @@ def load_eval_priors(
 
             raw_gloss = " ".join(str(row.get("gloss") or "").split()).strip()
             if not raw_gloss and "tvtropes" in source.lower() and tvt_index:
-                nk = normalize_prior_key(term, strip_namespace=False)
-                matched = tvt_index.get(nk)
-                if not matched and "/" in term:
-                    matched = tvt_index.get(normalize_prior_key(term, strip_namespace=True))
+                matched = tvt_index.get(normalize_prior_key(term, strip_namespace=True))
                 if matched:
                     raw_gloss = matched
 
@@ -294,14 +296,12 @@ def draw_decoy_prior(
 ) -> PriorSeed:
     """Deterministically pick 1 random decoy prior not in `supplied`."""
     supplied_ids = {p.term_id for p in supplied}
-    supplied_terms = {normalize_prior_key(p.term) for p in supplied}
+    supplied_terms = {normalize_prior_key(p.term, strip_namespace=True) for p in supplied}
     eligible = [
         p
         for p in priors
-        if p.term_id not in supplied_ids and normalize_prior_key(p.term) not in supplied_terms
+        if p.term_id not in supplied_ids and normalize_prior_key(p.term, strip_namespace=True) not in supplied_terms
     ]
-    if not eligible:
-        eligible = [p for p in priors if p.term_id not in supplied_ids]
     if not eligible:
         raise ValueError("No eligible decoy prior available outside the supplied priors")
     rng = Random(f"decoy:{seed_key}")
@@ -520,7 +520,10 @@ def _build_enactment_messages(
         desc = f"{seed.term}: {seed.raw_gloss}" if seed.raw_gloss else seed.term
         items_block.append(f"[{label}] {desc}")
     items_str = "\n".join(items_block)
-    labels_list = ", ".join(f'"{label}"' for label, _ in labeled_items)
+    schema = json.dumps({
+        "verdicts": {label: "enacted_in_plot | mention_only | absent" for label, _ in labeled_items},
+        "rationale": "brief explanation",
+    })
 
     system = (
         "You are a strict blind story-structure analyst. You are given a story premise and a "
@@ -539,8 +542,7 @@ def _build_enactment_messages(
         f"Story seed:\n{prompt.seed_text}\n\n"
         f"Candidate premise:\n{premise_text}\n\n"
         f"Concepts to classify:\n{items_str}\n\n"
-        f"Return JSON with exact keys {{\"verdicts\": {{{labels_list}: "
-        '"enacted_in_plot" | "mention_only" | "absent"}}, "rationale": "brief explanation"}'
+        f"Return JSON with these exact keys, choosing one verdict per concept: {schema}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -552,17 +554,12 @@ def _parse_enactment_verdicts(
     raw_verdicts = parsed.get("verdicts")
     if not isinstance(raw_verdicts, dict):
         raise ValueError(f"Invalid enactment response missing 'verdicts' dict: {parsed}")
-    cleaned: dict[str, str] = {}
-    for label in expected_labels:
-        val = str(raw_verdicts.get(label) or "").strip().lower()
-        if val not in ENACTMENT_LABELS:
-            raise ValueError(
-                f"Invalid enactment label for {label!r}: {raw_verdicts.get(label)!r}; "
-                f"expected one of {sorted(ENACTMENT_LABELS)}"
-            )
-        cleaned[label] = val
-    rationale = str(parsed.get("rationale") or "").strip()
-    return cleaned, rationale
+    if set(raw_verdicts) != set(expected_labels):
+        raise ValueError(f"Expected enactment verdicts for {expected_labels}, got {raw_verdicts}")
+    for label, value in raw_verdicts.items():
+        if not isinstance(value, str) or value not in ENACTMENT_LABELS:
+            raise ValueError(f"Invalid enactment label for {label!r}: {value!r}")
+    return raw_verdicts, str(parsed.get("rationale") or "").strip()
 
 
 def _aggregate_enactment(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -639,6 +636,8 @@ def run_prior_ablation(
         raise ValueError("Prior ablation requires prompts and forms")
     if samples_per_prompt < 1:
         raise ValueError("samples_per_prompt must be >= 1")
+    if len(set(forms)) != len(forms):
+        raise ValueError("Prior forms must be distinct")
     for form in forms:
         if form not in PRIOR_FORMS:
             raise ValueError(f"Unknown prior form {form!r}; expected one of {PRIOR_FORMS}")
@@ -701,6 +700,7 @@ def run_prior_ablation(
                         "stage": "prior_ablation_gen",
                         "form": form,
                         "generator": gen_fp,
+                        "metadata": meta,
                         "messages": messages,
                     }
                 )

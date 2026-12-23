@@ -25,6 +25,7 @@ from writing_assistant.evals.ideation.priors import (
     PRIOR_FORMS,
     PriorSeed,
     build_prior_premise_messages,
+    draw_decoy_prior,
     load_eval_priors,
     render_prior_form,
     run_prior_ablation,
@@ -118,6 +119,8 @@ def _write_tiny_prior_fixtures(tmp_path: Path) -> tuple[Path, Path]:
             "licence": "CC0 1.0",
         },
     ]
+    for value in (1, "true"):
+        rows.append({**rows[0], "term_id": str(value), "purpose": {"eval": value}})
     registry_path.write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n",
         encoding="utf-8",
@@ -329,6 +332,10 @@ def test_prior_ablation_blind_enactment_decoy_fp_resume_and_readme(tmp_path: Pat
         assert report["results"][form]["render_usage"]["n_calls"] == sum(
             call["task_tag"].startswith(f"prior_render:{form}:") for call in client.text_calls
         )
+    assert len({
+        (r["prompt_id"], r["sample_idx"], tuple(p["term_id"] for p in r["raw_meta"]["priors"]))
+        for r in gen_rows
+    }) == 4
     for r in gen_rows:
         priors_meta = r["raw_meta"]["priors"]
         assert len(priors_meta) == 2
@@ -659,3 +666,26 @@ def test_missing_judge_verdict_is_not_a_tie() -> None:
         judge = PairwiseCraftJudgeClient(http_client=http, max_retries=1)
         with pytest.raises(RuntimeError, match="No A/B"):
             judge.score_pair(text_a="first", text_b="second", context="story")
+
+def test_no_decoy_from_same_concept(tmp_path: Path) -> None:
+    priors = load_eval_priors(*_write_tiny_prior_fixtures(tmp_path))
+    alias = PriorSeed("other", "tvtropes", "Main/AgainstTheSettingSun", "", "", [])
+    with pytest.raises(ValueError, match="decoy"):
+        draw_decoy_prior(priors[:1], [alias], seed_key="test")
+
+
+@pytest.mark.parametrize("verdicts", [
+    {"P1": "absent"},
+    {"P1": "absent", "P2": "invalid"},
+    {"P1": "absent", "P2": "absent", "P3": "absent"},
+])
+def test_invalid_blind_verdict_is_not_scored(tmp_path: Path, verdicts) -> None:
+    priors = load_eval_priors(*_write_tiny_prior_fixtures(tmp_path))
+    client = MockIdeationClient(text_fn=lambda *_: "A clerk resigns.", json_fn=lambda *_: {"verdicts": verdicts})
+    with pytest.raises(ValueError, match="enactment"):
+        run_prior_ablation(
+            load_phase1_prompts()[:1], priors, generator_client=client,
+            forms=["bare_label"], samples_per_prompt=1, priors_per_sample=1,
+            skip_guardrails=True, out_dir=tmp_path,
+        )
+    assert "bare_label" not in str(client.json_calls[0]["messages"])
