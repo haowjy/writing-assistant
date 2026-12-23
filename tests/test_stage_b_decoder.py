@@ -444,6 +444,9 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
         cache_npy.with_suffix(".ids.json").write_text(
             (data_dir / "ids.json").read_text(encoding="utf-8"), encoding="utf-8"
         )
+        other = cache_dir / "desc_embeddings_Qwen_Qwen3-Embedding-4B_other.npy"
+        other.touch()
+        other.with_suffix(".ids.json").write_text('["other"]')
     run_dir = tmp_path / f"run_{inject_layer}"
     code_cells = _code_cells(_load_notebook())
     # Test default KL_WEIGHT=0.0 on v3 (inject_layer=0) and explicit KL_WEIGHT=0.2 on v2 (inject_layer=1)
@@ -657,6 +660,49 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     assert "4. Bridge Check" in readme
     assert "Before vs. After: Nearest Tag Snap vs. Decoded Midpoint Explanation" in readme
     assert "Concept Arithmetic Steering" in readme
+
+    if ckpt_style == "v3":
+        # Run the HF evaluation branch offline with a tiny model and known last-token outputs.
+        import transformers
+        from types import SimpleNamespace
+
+        class Encoder:
+            config = SimpleNamespace(hidden_size=ns2["PRECOMPUTED_DESC_EMBS"].shape[1])
+
+            def to(self, device):
+                return self
+
+            def eval(self):
+                pass
+
+            def __call__(self, input_ids, **kwargs):
+                states = torch.full((*input_ids.shape, self.config.hidden_size), 3.0)
+                states[:, -1, 1:] = 0
+                return SimpleNamespace(last_hidden_state=states)
+
+        embedded = []
+
+        def tokenizer(name, padding_side):
+            assert padding_side == "left"
+
+            def encode(texts, **kwargs):
+                embedded.extend(texts)
+                ids = torch.tensor([[0, 1]] * len(texts))
+                return transformers.BatchEncoding({"input_ids": ids, "attention_mask": ids})
+
+            encode.pad_token = "pad"
+            return encode
+
+        monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", tokenizer)
+        monkeypatch.setattr(transformers.AutoModel, "from_pretrained", lambda *a, **kw: Encoder())
+        for org in ("Qwen", "Other"):
+            embedded.clear()
+            ns2["CONFIG"]["EVAL_EMBED_MODEL"] = f"{org}/Qwen3-Embedding-4B"
+            exec(code_cells[-1], ns2)
+            reuse = org == "Qwen"
+            assert ns2["SUMMARY"]["eval_embed_reused_cache"] is reuse
+            assert embedded == ([] if reuse else ns2["CATALOG_TEXTS"]) + ns2["MIDPOINT_DECODED_TEXTS"]
+            assert np.all(ns2["DECODED_MIDPOINT_EMBS"][:, 0] == 1)
 
     # Same dimensions and file names must not permit resuming on different latents.
     vec_path = (
