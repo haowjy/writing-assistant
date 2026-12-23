@@ -10,13 +10,12 @@ with a SHA-256 manifest.json.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import sys
+import shlex
 import tarfile
 from typing import Any
 
@@ -84,24 +83,20 @@ def collect_bundle_entries(source_dir: Path) -> tuple[list[tuple[str, Path]], di
 
     virtual_entries: dict[str, bytes] = {}
     ids_path = vec_dir / "ids.json"
+    vecs = np.load(vec_dir / "vectors.npy", mmap_mode="r")
+    if vecs.ndim != 2 or np.any(vecs[0]):
+        raise ValueError("Expected vectors.npy with zero padding at row 0")
+    n_items = len(vecs) - 1
     if ids_path.is_file():
-        required_files.append(("tvtropes/20000/l3ae-description-16384-vectors/ids.json", ids_path))
+        tag_ids = json.loads(ids_path.read_text())
     else:
-        # Derive exact row alignment (vectors.npy[i + 1] <-> sample.npz['ids'][i])
-        # so the Colab notebook never guesses vector-to-tag ordering.
-        sample_npz = tv / "sample.npz"
-        if sample_npz.is_file():
-            vecs = np.load(vec_dir / "vectors.npy", mmap_mode="r")
-            n_items = int(vecs.shape[0]) - 1  # row 0 is zero padding
-            with np.load(sample_npz, allow_pickle=True) as npz:
-                tag_ids = [str(x) for x in npz["ids"][:n_items]]
-            if len(tag_ids) != n_items:
-                raise ValueError(
-                    f"sample.npz has {len(tag_ids)} ids, expected {n_items} for vectors.npy {vecs.shape}"
-                )
-            virtual_entries["tvtropes/20000/l3ae-description-16384-vectors/ids.json"] = (
-                json.dumps(tag_ids, ensure_ascii=False) + "\n"
-            ).encode("utf-8")
+        with np.load(tv / "sample.npz") as npz:
+            tag_ids = npz["ids"][:n_items].tolist()
+    if len(tag_ids) != n_items or len(set(tag_ids)) != n_items:
+        raise ValueError(f"Expected {n_items} distinct IDs for vectors.npy")
+    virtual_entries["tvtropes/20000/l3ae-description-16384-vectors/ids.json"] = (
+        json.dumps(tag_ids, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
 
     required_files.sort(key=lambda item: item[0])
     return required_files, virtual_entries
@@ -127,7 +122,6 @@ def build_manifest(
     files.sort(key=lambda entry: entry["path"])
     return {
         "schema_version": 1,
-        "created_at": datetime.now(timezone.utc).isoformat(),
         "total_bytes": sum(f["bytes"] for f in files),
         "file_count": len(files),
         "files": files,
@@ -163,9 +157,9 @@ def pack_bundle(source_dir: Path, out_path: Path, dry_run: bool = False) -> dict
 
 def upload_command(out_path: Path) -> str:
     return (
-        f"gwscli drive create_file --title {out_path.name} "
+        f"gwscli drive create_file --title {shlex.quote(out_path.name)} "
         f"--contentMimeType application/gzip --disableConversionToGoogleType "
-        f"--parentId <DRIVE_BUNDLE_FOLDER_ID> --filePath {out_path}"
+        f"--parentId \"$DRIVE_BUNDLE_FOLDER_ID\" --filePath {shlex.quote(str(out_path))}"
     )
 
 
@@ -193,7 +187,12 @@ def main(argv: list[str] | None = None) -> int:
     source_dir = args.source_dir.expanduser().resolve()
     out_path = (args.out or (source_dir / DEFAULT_ARCHIVE_NAME)).expanduser().resolve()
 
-    manifest = pack_bundle(source_dir, out_path, dry_run=args.dry_run)
+    try:
+        manifest = pack_bundle(source_dir, out_path, dry_run=args.dry_run)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.dry_run:
+        print(json.dumps(manifest, indent=2))
     total_mb = manifest["total_bytes"] / (1024 * 1024)
 
     mode = "DRY RUN" if args.dry_run else "PACKED"
