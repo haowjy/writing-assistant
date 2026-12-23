@@ -84,30 +84,18 @@ def _run_sequential(x: np.ndarray, state_dict: Mapping[str, np.ndarray], prefix:
     return out
 
 
-def _extract_state_dict(checkpoint: Mapping[str, Any]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Extract numpy state dict and optional metadata from a loaded checkpoint mapping."""
-    meta: dict[str, Any] = {}
-    if isinstance(checkpoint, Mapping):
-        for meta_key in ("epoch", "config", "version"):
-            if meta_key in checkpoint:
-                meta[meta_key] = checkpoint[meta_key]
-        raw_sd = None
-        for sd_key in ("model", "model_state_dict", "state_dict"):
-            if sd_key in checkpoint and isinstance(checkpoint[sd_key], Mapping):
-                raw_sd = checkpoint[sd_key]
-                break
-        if raw_sd is None:
-            raw_sd = checkpoint
-    else:
-        raise TypeError(f"Expected mapping checkpoint, got {type(checkpoint).__name__}")
-
-    np_sd: dict[str, np.ndarray] = {}
-    for k, v in raw_sd.items():
-        if hasattr(v, "detach") and hasattr(v, "cpu") and hasattr(v, "numpy"):
-            np_sd[k] = np.asarray(v.detach().cpu().numpy(), dtype=np.float32)
-        elif isinstance(v, np.ndarray):
-            np_sd[k] = np.asarray(v, dtype=np.float32)
-    return np_sd, meta
+def _attention(query: np.ndarray, keys: np.ndarray, sd: Mapping[str, np.ndarray],
+               prefix: str, heads: int) -> np.ndarray:
+    d = query.shape[-1]
+    weights = np.split(sd[f"{prefix}.in_proj_weight"], 3)
+    biases = np.split(sd[f"{prefix}.in_proj_bias"], 3)
+    q, k, v = [
+        (x @ w.T + b).reshape(len(x), heads, d // heads).transpose(1, 0, 2)
+        for x, w, b in zip((query, keys, keys), weights, biases)
+    ]
+    probs = _softmax((q @ k.transpose(0, 2, 1)) / math.sqrt(d // heads))
+    context = (probs @ v).transpose(1, 0, 2).reshape(len(query), d)
+    return context @ sd[f"{prefix}.out_proj.weight"].T + sd[f"{prefix}.out_proj.bias"]
 
 
 def load_descriptions_json(path: Path) -> dict[str, str]:
@@ -126,18 +114,17 @@ def load_idea_panel_labels(labels_path: Path, design_path: Path | None = None) -
         candidate = labels_path.parent / "design.json"
         if candidate.is_file():
             design_path = candidate
-    id_map: dict[str, str] | None = None
-    if design_path is not None and design_path.is_file():
-        design = json.loads(design_path.read_text(encoding="utf-8"))
-        if isinstance(design.get("ids"), dict):
-            id_map = {str(k): str(v) for k, v in design["ids"].items()}
-
+    id_map = json.loads(design_path.read_text())["ids"] if design_path is not None else None
     labels: dict[str, str] = {}
     with labels_path.open("r", encoding="utf-8") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             raw_id = row["id"]
-            tag_id = id_map[raw_id] if (id_map is not None and raw_id in id_map) else raw_id
+            tag_id = id_map[raw_id] if id_map is not None else raw_id
             labels[tag_id] = row["label"]
+    if id_map is not None and set(labels) != set(id_map.values()):
+        raise ValueError("Incomplete idea-panel labels")
+    if not set(labels.values()) <= {"idea", "not-idea", "unclear"}:
+        raise ValueError("Invalid idea-panel labels")
     return labels
 
 
@@ -157,10 +144,12 @@ def load_description_vectors(
     desc_dim = int(raw_vecs.shape[1])
 
     if ids_path is None:
-        cand = vectors_path.parent / "ids.json"
+        cand = vectors_path.with_suffix(".ids.json")
+        if not cand.is_file():
+            cand = vectors_path.parent / "ids.json"
         if cand.is_file():
             ids_path = cand
-    if ids_path is not None and ids_path.is_file():
+    if ids_path is not None:
         vec_tag_ids = [str(x) for x in json.loads(ids_path.read_text(encoding="utf-8"))]
     elif sample_npz_path is not None and sample_npz_path.is_file():
         with np.load(sample_npz_path) as npz:
@@ -181,11 +170,9 @@ def load_description_vectors(
     unit_vecs = vectors / np.maximum(norms[:, None], 1e-8)
     valid = norms > 1e-8
 
-    for row_i, tag_id in enumerate(vec_tag_ids):
-        cat_idx = tag_to_idx_1based.get(tag_id)
-        if cat_idx is not None:
-            desc_matrix[cat_idx] = unit_vecs[row_i]
-            desc_mask[cat_idx] = 1.0 if valid[row_i] else 0.0
+    rows = [tag_to_idx_1based[tag] for tag in vec_tag_ids]
+    desc_matrix[rows] = unit_vecs
+    desc_mask[rows] = valid
     return desc_matrix, desc_mask
 
 
@@ -344,40 +331,21 @@ class JEPACatalog:
         desc_mask: np.ndarray | None,
     ) -> np.ndarray:
         sd = self.state_dict
-        has_id = "tag_emb.id_emb.weight" in sd
-        desc_prefix = None
-        for candidate in ("tag_emb.desc_proj", "tag_emb.desc_encoder"):
-            if any(k.startswith(f"{candidate}.") for k in sd):
-                desc_prefix = candidate
-                break
+        if any(k.startswith("tag_emb.desc_proj.") for k in sd):
+            if desc_matrix is None or desc_mask is None:
+                raise ValueError("This checkpoint requires aligned description vectors and mask")
+            projected = _run_sequential(desc_matrix, sd, "tag_emb.desc_proj")
+            out = projected * desc_mask.reshape(-1, 1) * sd.get("tag_emb.desc_scale", 1.0)
+        else:
+            out = None
 
-        if not has_id and desc_prefix is None:
-            raise KeyError("Checkpoint state dict contains neither tag_emb.id_emb.weight nor tag_emb.desc_proj.*")
-
-        out: np.ndarray | None = None
-        if has_id:
-            id_weight = np.asarray(sd["tag_emb.id_emb.weight"], dtype=np.float32)
-            expected_rows = self.vocab_size + 1
-            if id_weight.shape[0] != expected_rows:
-                raise ValueError(
-                    f"Checkpoint id_emb rows ({id_weight.shape[0]}) != vocab_size + 1 ({expected_rows})"
-                )
-            id_scale = float(sd["tag_emb.id_scale"]) if "tag_emb.id_scale" in sd else 1.0
-            out = (id_weight * id_scale).astype(np.float32, copy=True)
-
-        if desc_prefix is not None and desc_matrix is not None and desc_mask is not None:
-            dm = np.asarray(desc_matrix, dtype=np.float32)
-            mask = np.asarray(desc_mask, dtype=np.float32).reshape(-1, 1)
-            projected = _run_sequential(dm, sd, desc_prefix) * mask
-            default_scale = 0.5 if has_id else 1.0
-            desc_scale = np.asarray(sd.get("tag_emb.desc_scale", default_scale), dtype=np.float32)
-            if out is None:
-                out = (projected * desc_scale).astype(np.float32, copy=False)
-            else:
-                out = out + projected * desc_scale
-        elif out is None:
-            raise ValueError("Inductive checkpoint requires desc_matrix and desc_mask to compute tag embeddings")
-
+        if "tag_emb.id_emb.weight" in sd:
+            ids = sd["tag_emb.id_emb.weight"]
+            out = ids.copy() if out is None else out + ids
+        elif "tag_emb.id_residual.weight" in sd and out is not None:
+            out += sd["tag_emb.residual_scale"] * sd["tag_emb.id_residual.weight"]
+        if out is None or out.shape[0] != self.vocab_size + 1:
+            raise ValueError("Expected one tag embedding per train tag plus padding")
         out[0] = 0.0
         return out
 
@@ -394,47 +362,37 @@ class JEPACatalog:
                 if cat_i_opt is not None:
                     idxs_1based.append(cat_i_opt + 1)
 
-        if idxs_1based:
-            x = self.raw_embeddings[np.asarray(idxs_1based, dtype=np.int64)]  # (L, D)
-            has_valid = True
-        else:
-            x = self.raw_embeddings[0:1]  # (1, D) zeros
-            has_valid = False
-
+        # Drop padding before attention. v3 unmasks a single zero key for empty inputs.
+        x = self.raw_embeddings[idxs_1based or [0]]
         sd = self.state_dict
-        d = self.embed_dim
-        h_count = self.num_heads
-        if d % h_count != 0:
-            raise ValueError(f"embed_dim={d} is not divisible by num_heads={h_count}")
-        d_head = d // h_count
+        heads = self.num_heads
+        if self.embed_dim % heads:
+            raise ValueError(f"embed_dim={self.embed_dim} is not divisible by num_heads={heads}")
 
-        seed_q = sd["context_encoder.seed_query"].reshape(1, d)
-        in_w = sd["context_encoder.attn.in_proj_weight"]  # (3D, D)
-        in_b = sd.get("context_encoder.attn.in_proj_bias", np.zeros(3 * d, dtype=np.float32))
-        w_q, w_k, w_v = in_w[:d], in_w[d : 2 * d], in_w[2 * d :]
-        b_q, b_k, b_v = in_b[:d], in_b[d : 2 * d], in_b[2 * d :]
+        layer = 0
+        while f"context_encoder.blocks.{layer}.norm1.weight" in sd:
+            block = f"context_encoder.blocks.{layer}"
+            y = _layer_norm(x, sd[f"{block}.norm1.weight"], sd[f"{block}.norm1.bias"])
+            x = x + _attention(y, y, sd, f"{block}.self_attn", heads)
+            y = _layer_norm(x, sd[f"{block}.norm2.weight"], sd[f"{block}.norm2.bias"])
+            y = _gelu(y @ sd[f"{block}.linear1.weight"].T + sd[f"{block}.linear1.bias"])
+            x = x + (y @ sd[f"{block}.linear2.weight"].T + sd[f"{block}.linear2.bias"])
+            layer += 1
 
-        q_proj = (seed_q @ w_q.T + b_q).reshape(1, h_count, d_head).transpose(1, 0, 2)  # (H, 1, d_h)
-        k_proj = (x @ w_k.T + b_k).reshape(-1, h_count, d_head).transpose(1, 0, 2)  # (H, L, d_h)
-        v_proj = (x @ w_v.T + b_v).reshape(-1, h_count, d_head).transpose(1, 0, 2)  # (H, L, d_h)
-
-        if has_valid:
-            attn_logits = (q_proj @ k_proj.transpose(0, 2, 1)) / math.sqrt(float(d_head))  # (H, 1, L)
-            attn_weights = _softmax(attn_logits, axis=-1)
-            attn_ctx = (attn_weights @ v_proj).transpose(1, 0, 2).reshape(1, d)
-            attn_out = attn_ctx @ sd["context_encoder.attn.out_proj.weight"].T + sd["context_encoder.attn.out_proj.bias"]
+        seed_q = sd["context_encoder.seed_query"].reshape(1, self.embed_dim)
+        if idxs_1based or "tag_emb.id_residual.weight" in sd:
+            attn_out = _attention(seed_q, x, sd, "context_encoder.attn", heads)
         else:
-            # All keys masked in PyTorch MHA -> softmax over -inf yields NaN unless guarded;
-            # match evaluate_examples fallback cleanly with zero attention output + zero mean pool.
-            attn_out = np.zeros((1, d), dtype=np.float32)
+            # v2 SDPA returns zero before the output projection, not after it.
+            attn_out = sd["context_encoder.attn.out_proj.bias"]
 
         h = _layer_norm(
             seed_q + attn_out,
             sd["context_encoder.norm1.weight"],
             sd["context_encoder.norm1.bias"],
-        ).reshape(d)
+        ).reshape(self.embed_dim)
 
-        mean_pool = x.mean(axis=0) if has_valid else np.zeros(d, dtype=np.float32)
+        mean_pool = x.mean(axis=0) if idxs_1based else 0.0
         ffn_out = _run_sequential(h, sd, "context_encoder.ffn")
         h = _layer_norm(
             h + mean_pool + ffn_out,
@@ -495,8 +453,9 @@ def load_jepa_checkpoint(
             "(e.g. `uv sync --extra train`)."
         ) from exc
 
-    raw_ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    state_dict, meta = _extract_state_dict(raw_ckpt)
+    meta = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    state_dict = {k: v.float().numpy() for k, v in meta["model"].items()
+                  if not k.startswith("target_tag_emb.")}
 
     train_vocab = json.loads(train_vocab_path.read_text(encoding="utf-8"))
     ranked_tags = [
@@ -518,11 +477,11 @@ def load_jepa_checkpoint(
         )
 
     descriptions: dict[str, str] | None = None
-    if descriptions_path is not None and descriptions_path.is_file():
+    if descriptions_path is not None:
         descriptions = load_descriptions_json(descriptions_path)
 
     not_idea_mask = np.zeros(len(ranked_tags), dtype=bool)
-    if idea_panel_labels_path is not None and idea_panel_labels_path.is_file():
+    if idea_panel_labels_path is not None:
         panel_labels = load_idea_panel_labels(idea_panel_labels_path, design_path=idea_panel_design_path)
         for i, tag in enumerate(ranked_tags):
             if panel_labels.get(tag) == "not-idea":
