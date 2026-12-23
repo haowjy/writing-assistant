@@ -19,6 +19,7 @@ from typing import Any
 
 from writing_assistant.priming.tags.concept_baskets import (
     DEFAULT_OPENALEX_API,
+    DEFAULT_OPENALEX_FILTER,
     DEFAULT_WIKIDATA_PROPERTIES,
     build_folklore_motif_baskets,
     build_openalex_topic_baskets,
@@ -151,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Local OpenAlex works JSONL or JSONL.GZ file (repeatable).",
     )
-    p_oa.add_argument("--fetch", action="store_true", help="Fetch works via polite OpenAlex REST API before building.")
+    p_oa.add_argument("--fetch", action="store_true", help="Fetch works before building (set OPENALEX_API_KEY for cursor paging).")
     p_oa.add_argument("--max-works", type=int, default=10_000, help="Maximum works to fetch when --fetch is set.")
     p_oa.add_argument(
         "--raw-out",
@@ -162,8 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     p_oa.add_argument(
         "--filter",
         type=str,
-        default="topics_count:>1",
-        help="OpenAlex works filter expression (default: topics_count:>1).",
+        default=DEFAULT_OPENALEX_FILTER,
+        help="OpenAlex works filter expression (default: %(default)s).",
     )
     p_oa.add_argument("--mailto", type=str, default=None, help="Contact email for OpenAlex polite pool.")
     p_oa.add_argument("--per-page", type=int, default=200, help="OpenAlex API per-page size (default: 200).")
@@ -248,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "openalex":
             inputs = [p.expanduser().resolve() for p in args.input]
+            if args.fetch and args.dry_run:
+                parser.error("Use --input instead of --fetch for a dry run")
             if args.fetch:
                 raw_out = (args.raw_out or (out_dir / "raw_openalex_works.jsonl")).expanduser().resolve()
                 state = fetch_openalex_works(

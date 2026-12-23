@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 import csv
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
 import io
@@ -39,7 +40,8 @@ from .descriptions import DEFAULT_MAX_WORDS, truncate_words
 SCHEMA_VERSION = "concept-baskets-v1"
 LOOP_SPLITS = frozenset({"train", "loop-dev"})
 DEFAULT_OPENALEX_API = "https://api.openalex.org/works"
-DEFAULT_OPENALEX_SELECT = "id,primary_topic,topics,keywords,publication_year"
+DEFAULT_OPENALEX_FILTER = "topics.id:!null"
+DEFAULT_OPENALEX_SELECT = "id,primary_topic,topics"
 DEFAULT_WIKIDATA_PROPERTIES = ("P136", "P921", "P135", "P279")
 
 _WS_RE = re.compile(r"\s+")
@@ -374,7 +376,7 @@ def fetch_openalex_works(
     raw_out_path: Path,
     *,
     max_works: int,
-    filter_expr: str = "topics_count:>1",
+    filter_expr: str = DEFAULT_OPENALEX_FILTER,
     select: str = DEFAULT_OPENALEX_SELECT,
     per_page: int = 200,
     mailto: str | None = None,
@@ -394,16 +396,32 @@ def fetch_openalex_works(
     raw_out_path.parent.mkdir(parents=True, exist_ok=True)
     state_file = Path(state_path) if state_path is not None else raw_out_path.with_suffix(".state.json")
 
-    state = {"cursor": "*", "fetched": 0, "pages": 0, "complete": False}
+    if state_file == raw_out_path or raw_out_path.suffix == ".gz":
+        raise ValueError("Use a plain raw JSONL file distinct from the cursor state")
+    query = {"api_url": api_url, "filter": filter_expr, "select": select}
+    state: dict[str, Any]
     if state_file.is_file():
-        loaded = json.loads(state_file.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            state.update(loaded)
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if state.get("query") != query:
+            raise ValueError(f"Different OpenAlex query or old checkpoint; choose a new raw path: {state_file}")
+    else:
+        with raw_out_path.open("ab") as raw:
+            if raw.tell():
+                raise ValueError(f"Missing cursor state for nonempty {raw_out_path}")
+        state = {"query": query, "cursor": "*", "fetched": 0, "pages": 0, "offset": 0}
+        _atomic_write_json(state_file, state)
 
-    if state.get("complete") or int(state["fetched"]) >= max_works:
-        return state
+    # Only bytes through the last committed cursor belong to the dataset.
+    with raw_out_path.open("r+b") as raw:
+        if raw.seek(0, os.SEEK_END) < state["offset"]:
+            raise ValueError(f"Raw file shorter than checkpoint: {raw_out_path}")
+        raw.truncate(state["offset"])
+    if max_works < state["fetched"]:
+        raise ValueError("Checkpoint already exceeds max_works; choose a new raw path")
 
     def _default_fetch(url: str) -> dict[str, Any]:
+        if api_url == DEFAULT_OPENALEX_API and (key := os.environ.get("OPENALEX_API_KEY")):
+            url += "&" + urllib_parse.urlencode({"api_key": key})
         ua = f"writing-assistant-concept-baskets/0.1 ({f'mailto:{mailto}' if mailto else 'polite'})"
         req = urllib_request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
         delay = max(0.5, sleep_s)
@@ -411,24 +429,27 @@ def fetch_openalex_works(
             try:
                 with urllib_request.urlopen(req, timeout=30) as resp:
                     return json.loads(resp.read().decode("utf-8"))
-            except urllib_error.HTTPError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
-                    time.sleep(delay)
-                    delay = min(delay * 2.0, 30.0)
-                    continue
-                raise
-            except urllib_error.URLError:
-                if attempt + 1 < max_retries:
-                    time.sleep(delay)
-                    delay = min(delay * 2.0, 30.0)
-                    continue
-                raise
-        raise RuntimeError(f"Exhausted retries fetching {url}")
+            except (urllib_error.URLError, TimeoutError) as exc:
+                if isinstance(exc, urllib_error.HTTPError) and exc.code == 401 and api_url == DEFAULT_OPENALEX_API:
+                    raise ValueError("OpenAlex cursor paging requires a valid OPENALEX_API_KEY") from exc
+                if attempt + 1 == max_retries:
+                    raise
+                wait = delay
+                if isinstance(exc, urllib_error.HTTPError):
+                    if exc.code not in (429, 500, 502, 503, 504):
+                        raise
+                    retry = exc.headers.get("Retry-After")
+                    if retry:
+                        seconds = float(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                        wait = max(delay, seconds)
+                time.sleep(wait)
+                delay = min(delay * 2, 30.0)
+        raise RuntimeError("Exhausted OpenAlex retries")
 
     getter = fetch_page or _default_fetch
 
-    while int(state["fetched"]) < max_works and state.get("cursor"):
-        remaining = max_works - int(state["fetched"])
+    while state["fetched"] < max_works and state["cursor"]:
+        remaining = max_works - state["fetched"]
         params = {
             "filter": filter_expr,
             "select": select,
@@ -439,26 +460,19 @@ def fetch_openalex_works(
             params["mailto"] = mailto
         url = f"{api_url}?{urllib_parse.urlencode(params)}"
         payload = getter(url)
-        results = payload.get("results") or []
-        if not results:
-            state["complete"] = True
-            state["cursor"] = None
-            _atomic_write_json(state_file, state, indent=2)
-            break
-
-        batch = results[:remaining]
-        with raw_out_path.open("a", encoding="utf-8") as out_f:
-            for item in batch:
-                out_f.write(json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n")
-
-        next_cursor = (payload.get("meta") or {}).get("next_cursor")
-        state["fetched"] = int(state["fetched"]) + len(batch)
-        state["pages"] = int(state["pages"]) + 1
+        results = payload["results"]
+        if not isinstance(results, list) or len(results) > remaining:
+            raise ValueError("Invalid OpenAlex results page")
+        next_cursor = payload["meta"]["next_cursor"] if results else None
+        with raw_out_path.open("ab") as raw:
+            for item in results:
+                raw.write((json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n").encode())
+            state["offset"] = raw.tell()
+        state["fetched"] += len(results)
+        state["pages"] += bool(results)
         state["cursor"] = next_cursor
-        if int(state["fetched"]) >= max_works or not next_cursor:
-            state["complete"] = True
-        _atomic_write_json(state_file, state, indent=2)
-
+        state["complete"] = state["fetched"] >= max_works or not next_cursor
+        _atomic_write_json(state_file, state)
         if not state["complete"] and sleep_s > 0:
             time.sleep(sleep_s)
 

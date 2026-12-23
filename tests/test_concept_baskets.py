@@ -179,9 +179,8 @@ def test_openalex_parser_and_resumable_fetcher(tmp_path: Path) -> None:
     assert st1["pages"] == 1
     assert len(calls) == 1
 
-    # Simulate resuming to max_works=3 (re-enable complete=False as if previous target was 3 and crashed after page 1)
-    st1["complete"] = False
-    state_file.write_text(json.dumps(st1), encoding="utf-8")
+    with raw_jsonl.open("ab") as f:
+        f.write(b'{"id":"duplicate"}\n{"partial":')
     st2 = fetch_openalex_works(
         raw_jsonl,
         max_works=3,
@@ -194,6 +193,11 @@ def test_openalex_parser_and_resumable_fetcher(tmp_path: Path) -> None:
     assert st2["pages"] == 2
     assert st2["complete"] is True
     assert len(calls) == 2
+    assert [json.loads(line)["id"] for line in raw_jsonl.read_text().splitlines()] == [
+        f"https://openalex.org/W{i}" for i in (1, 2, 3)
+    ]
+    with pytest.raises(ValueError, match="query"):
+        fetch_openalex_works(raw_jsonl, max_works=3, filter_expr="different", fetch_page=fake_fetch)
 
     # 2. Test parser with score threshold + registry gloss join
     reg_path = tmp_path / "terms.jsonl"
@@ -570,3 +574,24 @@ def test_pack_track2_v3_bundle_round_trip_with_concept_baskets(tmp_path: Path) -
     assert "wikidata:Q1" in packed_descs
     assert "openalex:T13_DEV" in packed_descs
     assert "wikidata:Q4_DEV" in packed_descs
+
+
+def test_openalex_retry_after(tmp_path, monkeypatch):
+    from io import BytesIO
+    import time
+    from urllib import request
+    from urllib.error import HTTPError
+
+    waits = []
+
+    def respond(req, timeout):
+        if not waits:
+            raise HTTPError(req.full_url, 429, "busy", {"Retry-After": "12"}, None)
+        return BytesIO(b'{"results":[]}')
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    monkeypatch.setattr(request, "urlopen", respond)
+    raw = tmp_path / "empty.jsonl"
+    fetch_openalex_works(raw, max_works=1)
+    assert waits == [12]
+    assert raw.read_bytes() == b""
