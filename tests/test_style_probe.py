@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -27,6 +28,7 @@ from writing_assistant.evals.judge_audit.style_probe import (
     evaluate_ood_constraint_replay,
     extract_ood_constraint_discrepancies,
     fit_bradley_terry,
+    load_passages_jsonl,
     normalize_passage_formatting,
     run_style_probe,
     validate_dialogue_density,
@@ -500,3 +502,21 @@ def test_ood_full_rows_keep_recorded_winner_separate_from_rescore() -> None:
     report = evaluate_ood_constraint_replay(pairs, [dict(pair, delta_ab=-1) for pair in pairs])
     assert report["overall"]["acc"] == 0
     assert report["source_judge"] == {"n": 2, "win_rate": 1, "mean_p": pytest.approx(0.8)}
+
+
+def test_resume_torn_passage_and_refuse_failed_generation(tmp_path: Path) -> None:
+    class StubGenerator(TinkerFreePassageGenerator):
+        async def initialize(self):
+            pass
+
+        async def _sample_once(self, messages):
+            return "Stub"
+
+    path = tmp_path / "passages.jsonl"
+    path.write_text('{"passage_id":')
+    specs = build_passage_specs()[:1]
+    asyncio.run(StubGenerator().generate_all(specs, path))
+    records = load_passages_jsonl(path)
+    assert not records[specs[0]["passage_id"]]["valid"]
+    with pytest.raises(ValueError, match="Invalid passage"):
+        build_constraint_adherence_pairs(records)

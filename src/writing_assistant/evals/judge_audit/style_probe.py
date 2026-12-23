@@ -739,7 +739,10 @@ def _get_normalized_passage(passages_by_id: dict[str, dict[str, Any]], passage_i
     rec = passages_by_id.get(passage_id)
     if rec is None:
         raise KeyError(f"Missing required passage_id {passage_id!r} in passages store.")
-    return normalize_passage_formatting(str(rec.get("text", "")))
+    text = normalize_passage_formatting(rec.get("text", ""))
+    if not text or not rec.get("valid", True):
+        raise ValueError(f"Invalid passage {passage_id!r}; rerun generate before scoring.")
+    return text
 
 
 def _make_pair_record(
@@ -1138,6 +1141,13 @@ class TinkerFreePassageGenerator:
         pending = [s for s in specs if s["passage_id"] not in existing or not existing[s["passage_id"]].get("valid")]
         if not pending:
             return existing
+
+        # A killed writer may have left an unterminated last record.
+        if path.exists() and path.stat().st_size:
+            with path.open("a+b") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    fh.write(b"\n")
 
         await self.initialize()
         sem = asyncio.Semaphore(self.concurrency)
@@ -2224,9 +2234,9 @@ def main(argv: list[str] | None = None) -> int:
         passages = asyncio.run(
             gen.generate_all(specs, out_dir / "passages.jsonl", max_gen_retries=args.max_gen_retries)
         )
-        n_valid = sum(1 for r in passages.values() if r.get("valid"))
-        print(json.dumps({"total_specs": len(specs), "saved": len(passages), "valid": n_valid}, indent=2))
-        return 0
+        failed = [s["passage_id"] for s in specs if not passages[s["passage_id"]]["valid"]]
+        print(json.dumps({"total_specs": len(specs), "valid": len(specs) - len(failed), "failed": failed}, indent=2))
+        return int(bool(failed))
 
     passages_path = Path(args.passages_path) if args.passages_path else (out_dir / "passages.jsonl")
     passages = load_passages_jsonl(passages_path)
