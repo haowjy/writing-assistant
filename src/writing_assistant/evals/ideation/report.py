@@ -641,9 +641,11 @@ def render_race_readme(report: dict[str, Any]) -> str:
         else f"- **Budget mode:** `{budget_mode}`"
     )
     budget_note = (
-        "This run enforces a matched generation token budget per prompt (up to `samples_per_prompt` "
-        "samples, including Arm B shake rounds and failed generation attempts). End-to-end totals "
-        "include generation, failed attempts, normalization and pruning, but exclude diagnostic scoring."
+        "This run enforces a per-prompt generation token budget (stopping before launching a new "
+        "sample once cumulative per-prompt generation tokens, including Arm B shake rounds and "
+        "failed generation attempts, reach the budget, up to `samples_per_prompt` samples). "
+        "Sample 0 and mandatory shake overhead may overshoot the budget. End-to-end totals include "
+        "generation, failed attempts, normalization and pruning, but exclude diagnostic scoring."
         if budget_mode == "matched_token_budget"
         else "This run fixes samples per prompt, not total tokens. Compare the observed costs before "
         "drawing conclusions about performance at equal budgets. End-to-end totals include generation, "

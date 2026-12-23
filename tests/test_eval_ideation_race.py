@@ -16,7 +16,11 @@ import pytest
 
 from writing_assistant.evals.ideation.__main__ import main as cli_main
 from writing_assistant.evals.ideation.benchmarks import load_phase1_prompts
-from writing_assistant.evals.ideation.client import IdeationLLMClient, MockIdeationClient
+from writing_assistant.evals.ideation.client import (
+    IdeationLLMClient,
+    LLMRequestError,
+    MockIdeationClient,
+)
 from writing_assistant.evals.ideation.race import (
     RACE_ARMS,
     JEPAConcept,
@@ -757,6 +761,352 @@ def test_failed_generation_spend_persists_across_restart(tmp_path: Path) -> None
         assert len(state.chat_calls) == calls_before
         assert resumed["results"]["llm_card_shake"]["token_accounting"]["total_tokens"] == 405
         assert resumed["results"]["llm_card_shake"]["token_accounting"]["failed_generation_calls"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_budget_charges_prior_failed_sample_before_restart(tmp_path: Path) -> None:
+    """Blocker 1: sample 0 (200 tok) + failed sample 1 (206 tok) >= 405 tok budget; restart must not retry s1."""
+    prompts = load_phase1_prompts()[:1]
+    out_dir = tmp_path / "blocker1_out"
+
+    class _FailSample1State(_MockOpenAIState):
+        def __init__(self) -> None:
+            super().__init__()
+            self.slot1_calls = 0
+
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            messages = payload.get("messages") or []
+            sys_text = messages[0].get("content", "") if messages else ""
+            user_text = messages[-1].get("content", "") if messages else ""
+            if "Verbalized Sampling with brief chain-of-thought" in sys_text:
+                if "Sample slot: 1" in user_text:
+                    with self._lock:
+                        self._call_counter += 1
+                        call_num = self._call_counter
+                        self.chat_calls.append(payload)
+                    return {
+                        "id": f"chatcmpl-s0-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json.dumps(
+                                        {
+                                            "tail_candidates": [{"angle": "a", "probability": 0.1}],
+                                            "selected_angle": "a",
+                                            "cot_plan": "plan",
+                                            "premise": "Valid sample 0 premise about harbor customs.",
+                                        }
+                                    ),
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200},
+                    }
+                if "Sample slot: 2" in user_text:
+                    self.slot1_calls += 1
+                    with self._lock:
+                        self._call_counter += 1
+                        call_num = self._call_counter
+                        self.chat_calls.append(payload)
+                    return {
+                        "id": f"chatcmpl-s1-bad-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": json.dumps({"premise": ""})},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 126, "completion_tokens": 80, "total_tokens": 206},
+                    }
+            return super().handle_chat(payload)
+
+    state = _FailSample1State()
+    server, base_url = _start_mock_server(state)
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+        )
+
+        # First run: s0 succeeds (200 tok), s1 fails validation (206 tok) -> total 406 >= 405 budget
+        with pytest.raises(ValueError, match="premise"):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["vs_cot"],
+                samples_per_prompt=2,
+                token_budget_per_prompt=405,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+        assert state.slot1_calls == 1
+
+        # Restart: prior failed s1 (206 tok) + cached s0 (200 tok) = 406 >= 405 -> must NOT call s1 again
+        report = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["vs_cot"],
+            samples_per_prompt=2,
+            token_budget_per_prompt=405,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        assert state.slot1_calls == 1
+        ta = report["results"]["vs_cot"]["token_accounting"]
+        assert ta["n_premises"] == 1
+        assert ta["failed_generation_calls"] == 1
+        assert ta["failed_generation_tokens"] == 206
+        assert ta["total_tokens"] == 406
+        assert ta["mean_budget_utilization"] == pytest.approx(406 / 405)
+
+        _, md_path = write_race_report(report, out_dir)
+        readme = md_path.read_text(encoding="utf-8")
+        assert "Sample 0 and mandatory shake overhead may overshoot" in readme
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_identical_arm_b_cards_keep_distinct_spend_slots(tmp_path: Path) -> None:
+    """Blocker 2: identical Arm B cards failing in distinct slots must not collapse or double-count."""
+    prompts = load_phase1_prompts()[:1]
+    out_dir = tmp_path / "blocker2_out"
+
+    class _IdenticalCardFailState(_MockOpenAIState):
+        def __init__(self) -> None:
+            super().__init__()
+            self.synth_calls = 0
+
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            messages = payload.get("messages") or []
+            sys_text = messages[0].get("content", "") if messages else ""
+            if "compact 3-field story concept cards" in sys_text:
+                with self._lock:
+                    self._call_counter += 1
+                    call_num = self._call_counter
+                    self.chat_calls.append(payload)
+                same_card = {
+                    "mechanism": "Identical mechanism",
+                    "tension": "Identical tension",
+                    "twist": "Identical twist",
+                }
+                return {
+                    "id": f"chatcmpl-shake-{call_num}",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": json.dumps({"cards": [same_card, same_card]})},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 50, "total_tokens": 140},
+                }
+            if "turning a compact 3-field concept card" in sys_text:
+                self.synth_calls += 1
+                with self._lock:
+                    self._call_counter += 1
+                    call_num = self._call_counter
+                    self.chat_calls.append(payload)
+                if self.synth_calls <= 2:
+                    return {
+                        "id": f"chatcmpl-synth-bad-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "   "},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 45, "total_tokens": 125},
+                    }
+                return {
+                    "id": f"chatcmpl-synth-ok-{call_num}",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": f"Valid card premise #{call_num}."},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 45, "total_tokens": 125},
+                }
+            return super().handle_chat(payload)
+
+    state = _IdenticalCardFailState()
+    server, base_url = _start_mock_server(state)
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+            max_retries=1,
+        )
+
+        # Call 1: shake succeeds (140), slot 0 synth fails (125) and records sample_idx=0, attempt=1
+        with pytest.raises(LLMRequestError):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["llm_card_shake"],
+                samples_per_prompt=2,
+                shake_rounds=1,
+                pruner_batch_size=2,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+
+        # Inject a slot-1 failure row sharing the exact same config_hash (identical card)
+        spend_path = out_dir / "race_spend.jsonl"
+        row_s0 = json.loads(spend_path.read_text(encoding="utf-8").splitlines()[0])
+        assert row_s0["sample_idx"] == 0
+        assert row_s0["attempt"] == 1
+        row_s1 = {**row_s0, "sample_idx": 1, "attempt": 1, "prompt_tokens": 70, "completion_tokens": 30}
+        with spend_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row_s1) + "\n")
+
+        # Next run fails slot 0 a second time (attempt=2 for s0, 125 tok)
+        with pytest.raises(LLMRequestError):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["llm_card_shake"],
+                samples_per_prompt=2,
+                shake_rounds=1,
+                pruner_batch_size=2,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+
+        spend_entries = [
+            json.loads(line)
+            for line in spend_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        # 3 distinct ledger rows: (s0, a1), (s1, a1), (s0, a2) -> none collapsed!
+        assert [(r["sample_idx"], r["attempt"]) for r in spend_entries] == [(0, 1), (1, 1), (0, 2)]
+
+        report = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["llm_card_shake"],
+            samples_per_prompt=2,
+            shake_rounds=1,
+            pruner_batch_size=2,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        ta = report["results"]["llm_card_shake"]["token_accounting"]
+        # Failed spend = s0 a1 (125) + s1 a1 (100) + s0 a2 (125) = 350 across 3 calls (no double-count!)
+        assert ta["failed_generation_calls"] == 3
+        assert ta["failed_generation_tokens"] == 125 + 100 + 125
+        # Total = shake (140) + 2 valid synths (250) + failed (350) = 740
+        assert ta["total_tokens"] == 140 + 250 + 350
+
+        calls_before = len(state.chat_calls)
+        resumed = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["llm_card_shake"],
+            samples_per_prompt=2,
+            shake_rounds=1,
+            pruner_batch_size=2,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        assert len(state.chat_calls) == calls_before
+        assert resumed["results"]["llm_card_shake"]["token_accounting"]["failed_generation_calls"] == 3
+        assert resumed["results"]["llm_card_shake"]["token_accounting"]["total_tokens"] == 740
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_exhausted_client_retries_persist_accumulated_usage(tmp_path: Path) -> None:
+    """Blocker 3: 2 malformed JSON responses exhausting retries propagate usage to race_spend.jsonl."""
+    prompts = load_phase1_prompts()[:1]
+    out_dir = tmp_path / "blocker3_out"
+
+    class _MalformedJSONState(_MockOpenAIState):
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            with self._lock:
+                self._call_counter += 1
+                call_num = self._call_counter
+                self.chat_calls.append(payload)
+            p_tok, c_tok = (50, 20) if call_num == 1 else (60, 25)
+            return {
+                "id": f"chatcmpl-malformed-{call_num}",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "<think>oops</think>not valid json {"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok},
+            }
+
+    state = _MalformedJSONState()
+    server, base_url = _start_mock_server(state)
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+            max_retries=2,
+            retry_backoff_s=0.0,
+        )
+
+        with pytest.raises(LLMRequestError) as exc_info:
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["vs_cot"],
+                samples_per_prompt=1,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+
+        err = exc_info.value
+        assert err.usage == {"prompt_tokens": 110, "completion_tokens": 45, "total_tokens": 155}
+        assert err.thinking_chars == 8
+        assert err.latency_s >= 0.0
+
+        spend_path = out_dir / "race_spend.jsonl"
+        assert spend_path.is_file()
+        rows = [
+            json.loads(line)
+            for line in spend_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(rows) == 1
+        assert rows[0]["prompt_tokens"] == 110
+        assert rows[0]["completion_tokens"] == 45
+        assert rows[0]["thinking_chars"] == 8
+        assert rows[0]["stage"] == "race_vs_cot"
+        assert rows[0]["attempt"] == 1
     finally:
         server.shutdown()
         server.server_close()

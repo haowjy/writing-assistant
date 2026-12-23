@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
-from writing_assistant.evals.ideation.client import IdeationClient
+from writing_assistant.evals.ideation.client import IdeationClient, LLMRequestError
 from writing_assistant.evals.ideation.phase1 import _aggregate_usage, score_premises
 from writing_assistant.evals.ideation.phase2 import (
     _build_normalize_substance_messages,
@@ -462,6 +462,30 @@ def _run_race_pruner(
     }
 
 
+def _spend_slot_key(
+    *,
+    fingerprint: str,
+    arm: str,
+    prompt_id: str,
+    stage: str,
+    sample_idx: int,
+) -> tuple[str, str, str, str, int]:
+    return (fingerprint, arm, prompt_id, stage, sample_idx)
+
+
+def _spend_row_key(row: dict[str, Any]) -> tuple[str, str, str, str, int, int]:
+    return (
+        *_spend_slot_key(
+            fingerprint=str(row.get("fingerprint") or row["config_hash"]),
+            arm=str(row["arm"]),
+            prompt_id=str(row.get("prompt_id") or row["id"]),
+            stage=str(row["stage"]),
+            sample_idx=int(row["sample_idx"]),
+        ),
+        int(row["attempt"]),
+    )
+
+
 def _load_spend_ledger(path: Path, *, truncate_corrupt_tail: bool = True) -> list[dict[str, Any]]:
     """Load append-only failed-attempt spend entries without collapsing retries."""
     if not path.exists():
@@ -506,13 +530,7 @@ def _load_spend_ledger(path: Path, *, truncate_corrupt_tail: bool = True) -> lis
                 break
             raise ValueError(f"Missing spend key fields {missing} on line {idx + 1} in {path}")
 
-        dedup_key = (
-            str(row.get("fingerprint") or row["config_hash"]),
-            str(row["arm"]),
-            str(row.get("prompt_id") or row["id"]),
-            str(row["stage"]),
-            int(row["attempt"]),
-        )
+        dedup_key = _spend_row_key(row)
         if dedup_key not in seen:
             seen.add(dedup_key)
             entries.append(row)
@@ -544,18 +562,14 @@ def _record_failed_spend(
     error: Exception,
 ) -> dict[str, Any]:
     """Persist token spend for a response that failed validation before raising."""
-    attempt = (
-        sum(
-            1
-            for r in spend_rows
-            if str(r.get("fingerprint") or r["config_hash"]) == config_hash
-            and str(r["arm"]) == arm
-            and str(r.get("prompt_id") or r["id"]) == prompt_id
-            and str(r["stage"]) == stage
-            and int(r["sample_idx"]) == sample_idx
-        )
-        + 1
+    slot_key = _spend_slot_key(
+        fingerprint=config_hash,
+        arm=arm,
+        prompt_id=prompt_id,
+        stage=stage,
+        sample_idx=sample_idx,
     )
+    attempt = sum(1 for r in spend_rows if _spend_row_key(r)[:5] == slot_key) + 1
     row = {
         "id": prompt_id,
         "prompt_id": prompt_id,
@@ -583,16 +597,17 @@ def _matching_failed_spend(
     prompt_id: str,
     arm: str,
     stage: str,
+    sample_idx: int,
     config_hash: str,
 ) -> list[dict[str, Any]]:
-    return [
-        r
-        for r in spend_rows
-        if str(r.get("fingerprint") or r["config_hash"]) == config_hash
-        and str(r["arm"]) == arm
-        and str(r.get("prompt_id") or r["id"]) == prompt_id
-        and str(r["stage"]) == stage
-    ]
+    slot_key = _spend_slot_key(
+        fingerprint=config_hash,
+        arm=arm,
+        prompt_id=prompt_id,
+        stage=stage,
+        sample_idx=sample_idx,
+    )
+    return [r for r in spend_rows if _spend_row_key(r)[:5] == slot_key]
 
 
 def run_ideation_race(
@@ -700,6 +715,7 @@ def run_ideation_race(
                         prompt_id=prompt.prompt_id,
                         arm=arm,
                         stage="race_card_shake",
+                        sample_idx=round_idx,
                         config_hash=s_cfg_hash,
                     )
                     failed_usage_rows.extend(prior_failed)
@@ -712,10 +728,24 @@ def run_ideation_race(
                     if skey in gen_cache:
                         srow = gen_cache[skey]
                     else:
-                        s_resp = generator_client.complete_json(
-                            s_msgs,
-                            task_tag=f"race_shake:{prompt.prompt_id}:r{round_idx}",
-                        )
+                        try:
+                            s_resp = generator_client.complete_json(
+                                s_msgs,
+                                task_tag=f"race_shake:{prompt.prompt_id}:r{round_idx}",
+                            )
+                        except LLMRequestError as exc:
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage="race_card_shake",
+                                sample_idx=round_idx,
+                                config_hash=s_cfg_hash,
+                                resp=exc,
+                                error=exc,
+                            )
+                            raise
                         try:
                             cards = _parse_card_shake_json(
                                 s_resp.parsed_json or {},
@@ -761,14 +791,10 @@ def run_ideation_race(
                     len(jepa_bundles_by_prompt[prompt.prompt_id]),
                 )
 
+            sample_specs: list[
+                tuple[int, str, list[dict[str, str]], dict[str, Any], str]
+            ] = []
             for s_idx in range(max_samples):
-                if (
-                    token_budget_per_prompt is not None
-                    and s_idx > 0
-                    and prompt_gen_tokens >= token_budget_per_prompt
-                ):
-                    break
-
                 if arm == "vs_cot":
                     messages, meta = build_vs_cot_messages(prompt, s_idx)
                     stage = "race_vs_cot"
@@ -797,6 +823,7 @@ def run_ideation_race(
                     prompt_id=prompt.prompt_id,
                     arm=arm,
                     stage=stage,
+                    sample_idx=s_idx,
                     config_hash=cfg_hash,
                 )
                 failed_usage_rows.extend(prior_failed)
@@ -804,6 +831,15 @@ def run_ideation_race(
                     int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
                     for r in prior_failed
                 )
+                sample_specs.append((s_idx, stage, messages, meta, cfg_hash))
+
+            for s_idx, stage, messages, meta, cfg_hash in sample_specs:
+                if (
+                    token_budget_per_prompt is not None
+                    and s_idx > 0
+                    and prompt_gen_tokens >= token_budget_per_prompt
+                ):
+                    break
 
                 key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
                 if key in gen_cache:
@@ -813,7 +849,21 @@ def run_ideation_race(
                 else:
                     task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
                     if arm == "vs_cot":
-                        resp = generator_client.complete_json(messages, task_tag=task_tag)
+                        try:
+                            resp = generator_client.complete_json(messages, task_tag=task_tag)
+                        except LLMRequestError as exc:
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage=stage,
+                                sample_idx=s_idx,
+                                config_hash=cfg_hash,
+                                resp=exc,
+                                error=exc,
+                            )
+                            raise
                         try:
                             premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
                         except ValueError as exc:
@@ -831,7 +881,21 @@ def run_ideation_race(
                             raise
                         meta.update(extra)
                     else:
-                        resp = generator_client.complete_text(messages, task_tag=task_tag)
+                        try:
+                            resp = generator_client.complete_text(messages, task_tag=task_tag)
+                        except LLMRequestError as exc:
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage=stage,
+                                sample_idx=s_idx,
+                                config_hash=cfg_hash,
+                                resp=exc,
+                                error=exc,
+                            )
+                            raise
                         premise_text = (resp.text or "").strip()
                         if not premise_text:
                             exc = ValueError(f"Empty premise text returned for {task_tag}")

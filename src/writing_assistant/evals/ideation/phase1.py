@@ -255,7 +255,9 @@ def score_premises(
     """Score one complete arm of matched premise samples."""
     candidates = [c for prompt in prompts for c in by_prompt[prompt.prompt_id]]
     arm = candidates[0].arm
-    samples_per_prompt = len(by_prompt[prompts[0].prompt_id])
+    samples_by_prompt = {prompt.prompt_id: len(by_prompt[prompt.prompt_id]) for prompt in prompts}
+    unique_counts = set(samples_by_prompt.values())
+    samples_per_prompt = next(iter(unique_counts)) if len(unique_counts) == 1 else None
     ann_fp = scorer_client.fingerprint()
     tag = {"phase1": "p1", "race": "race"}.get(stage, "prior")
     sg_ckpt_path = out_dir / f"{stage}_sui_generis.jsonl"
@@ -451,6 +453,7 @@ def score_premises(
     return {
         "n_prompts": len(prompts),
         "samples_per_prompt": samples_per_prompt,
+        "samples_per_prompt_by_id": samples_by_prompt,
         "n_candidates": len(candidates),
         "embedding_backend": embedding_backend,
         "generation_usage": _aggregate_usage([c.to_checkpoint_row() for c in candidates]),
