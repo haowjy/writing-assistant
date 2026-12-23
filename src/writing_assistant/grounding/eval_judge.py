@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import math
 import re
 import threading
@@ -23,6 +24,7 @@ from .prompts import (
     swap_debiased_score,
 )
 
+SCORE_VERSION = "v2_exact_ab_logits"
 BASE = "Qwen/Qwen3-14B"
 CLEAN = "clean_human_fp"
 JARGON = re.compile(
@@ -73,11 +75,12 @@ def verdict_logprobs(content, verdict):
     if verdict:
         for row in reversed(content or []):
             if row["token"].strip() == verdict:
-                top = row.get("top_logprobs")
-                if top:
-                    return extract_ab_logprobs(top)
+                for key in ("ab_logprobs", "top_logprobs"):
+                    la, lb = extract_ab_logprobs(row.get(key) or {})
+                    if la is not None and lb is not None:
+                        return la, lb, True
                 break
-    return (float(verdict == "A"), float(verdict == "B"))
+    return None, None, False
 
 
 def completion(choice):
@@ -87,7 +90,7 @@ def completion(choice):
     if reasoning:
         raw = f"<think>{reasoning}</think>\n{raw.lstrip()}"
     tokens = (choice.get("logprobs") or {}).get("content")
-    return raw, tokens
+    return raw, tokens, choice.get("finish_reason")
 
 
 class Local:
@@ -148,11 +151,14 @@ class Local:
         generated = output.sequences[0, ids.shape[1] :].tolist()
         content = []
         if scores:
+            ab = [tok.encode(letter, add_special_tokens=False)[-1] for letter in "AB"]
             for token, step_logits in zip(generated, output.logits):
-                vs, ix = step_logits[0].float().log_softmax(-1).topk(5)
+                lp = step_logits[0].float().log_softmax(-1)
+                vs, ix = lp.topk(5)
                 content.append(
                     {
                         "token": tok.decode([token]),
+                        "ab_logprobs": dict(zip("AB", lp[ab].tolist())),
                         "top_logprobs": [
                             {"token": tok.decode([i]), "logprob": v}
                             for i, v in zip(ix.tolist(), vs.tolist())
@@ -160,9 +166,15 @@ class Local:
                     }
                 )
         del output
-        return tok.decode(generated, skip_special_tokens=False).removesuffix(
+        reason = (
+            "length"
+            if len(generated) >= limit and generated[-1] != tok.eos_token_id
+            else "stop"
+        )
+        raw = tok.decode(generated, skip_special_tokens=False).removesuffix(
             tok.eos_token
-        ), content
+        )
+        return raw, content, reason
 
 
 def endpoint(parser):
@@ -227,7 +239,14 @@ class Requests:
             body.update(logprobs=True, top_logprobs=5)
         key = hashlib.sha256(
             json.dumps(
-                [args.backend, args.base_url, args.adapter, body, sample],
+                [
+                    SCORE_VERSION,
+                    args.backend,
+                    args.base_url,
+                    str(args.adapter),
+                    body,
+                    sample,
+                ],
                 sort_keys=True,
             ).encode()
         ).hexdigest()
@@ -250,15 +269,14 @@ class Requests:
             )
             response.raise_for_status()
             result = completion(response.json()["choices"][0])
-        with self._lock:
-            with self.path.open("ab") as f:
-                self.index[key] = f.tell()
-                f.write(
-                    (
-                        json.dumps({"key": key, "result": result}, ensure_ascii=False)
-                        + "\n"
-                    ).encode()
-                )
+        with self._lock, self.path.open("ab") as f:
+            self.index[key] = f.tell()
+            f.write(
+                (
+                    json.dumps({"key": key, "result": result}, ensure_ascii=False)
+                    + "\n"
+                ).encode()
+            )
         return result
 
 
@@ -285,22 +303,31 @@ def _evaluate_pair(pair, arm, request, max_tokens):
             answer = claims(pair, reverse, request, max_tokens=max_tokens)
         else:
             cot = arm != "arm0_answer_only"
-            raw, tokens = request(
+            raw, tokens, reason = request(
                 prompt(pair, reverse, arm),
                 thinking=cot,
                 limit=max_tokens if cot else 1,
                 scores=True,
             )
             answer = parse_cot_response(raw)
-            if cot and ("<think>" in raw and "</think>" not in raw):
-                answer["verdict"] = None
             if not cot:
                 answer["verdict"] = raw.strip() if raw.strip() in ("A", "B") else None
-            answer["la"], answer["lb"] = verdict_logprobs(tokens, answer["verdict"])
+            answer["finish_reason"] = reason
+            answer["la"], answer["lb"], answer["score_available"] = verdict_logprobs(
+                tokens, answer["verdict"]
+            )
         orders.append(answer)
     f, r = orders
+    if not (f["score_available"] and r["score_available"]):
+        return {
+            "pair": pair,
+            "f": f,
+            "r": r,
+            "score_available": False,
+            "delta_ab": None,
+        }
     score = swap_debiased_score(f["la"], f["lb"], r["la"], r["lb"])
-    return dict(pair=pair, f=f, r=r, **score)
+    return dict(pair=pair, f=f, r=r, score_available=True, **score)
 
 
 def evaluate(pairs, arm, request, *, concurrency=1, max_tokens=1024):
@@ -317,13 +344,27 @@ def evaluate(pairs, arm, request, *, concurrency=1, max_tokens=1024):
 
 
 def probability(row, t):
+    if t is None or not row.get("score_available"):
+        return None
     return sigmoid(row["delta_ab"] / t)
+
+
+def _scores_available(rows):
+    if all(r.get("score_available") is True for r in rows):
+        return True
+    logging.getLogger(__name__).warning(
+        "Missing scores: continuous calibration and veto metrics unavailable"
+    )
+    return False
 
 
 def calibrate(rows):
     labelled = [r for r in rows if r["pair"]["bucket"] != CLEAN]
     if not labelled:
         raise ValueError("Need labelled validation pairs")
+
+    if not _scores_available(rows):
+        return None, None
 
     def nll(t):
         # softplus(-margin/T), without clipping confident errors
@@ -381,11 +422,14 @@ def metrics(rows, t, tau):
         "n": len(rows),
         "labelled": len(labelled),
         "swap_consistency": mean(map(consistent, rows)),
-        "invalid": invalid_rate,
-        "truncation_rate": invalid_rate,
+        "invalid_rate": invalid_rate,
+        "length_truncated_rate": mean(
+            a.get("finish_reason") == "length" for a in answers
+        ),
         "therapy_speak": mean(bool(JARGON.search(a["think"])) for a in answers),
         "span_recall": mean(recall) if recall else None,
     }
+    available = _scores_available(labelled) and t is not None
     if labelled:
         f = mean(r["f"]["verdict"] == "A" for r in labelled)
         b = mean(r["r"]["verdict"] == "B" for r in labelled)
@@ -393,37 +437,49 @@ def metrics(rows, t, tau):
             forward_recall=f,
             reverse_recall=b,
             balanced_accuracy=(f + b) / 2,
-            before=calibration([probability(r, 1) for r in labelled]),
-            after=calibration([probability(r, t) for r in labelled]),
+            before=calibration([probability(r, 1) for r in labelled])
+            if available
+            else None,
+            after=calibration([probability(r, t) for r in labelled])
+            if available
+            else None,
         )
     if clean:
+        ps = (
+            [probability(r, t) for r in clean]
+            if available and _scores_available(clean)
+            else []
+        )
         result.update(
             clean_n=len(clean),
             clean_disagreement=mean(not consistent(r) for r in clean),
-            high_confidence_fp=mean(abs(probability(r, t) - 0.5) > 0.35 for r in clean),
-            veto_fp=mean(
-                min(p, 1 - p) < tau for p in (probability(r, t) for r in clean)
-            ),
+            high_confidence_fp=mean(abs(p - 0.5) > 0.35 for p in ps) if ps else None,
+            veto_fp=mean(min(p, 1 - p) < tau for p in ps)
+            if ps and tau is not None
+            else None,
         )
     return result
 
 
 def claims(pair, reverse, request, *, max_tokens=1600):
+    reason = "stop"
     evidence = []
     counts = []
     for label, key in zip(
         "AB", ("rejected", "chosen") if reverse else ("chosen", "rejected")
     ):
-        extracted, _ = request(
+        extracted, _, extraction = request(
             format_claim_extract_messages(pair[key], label="Passage " + label),
             thinking=False,
             limit=max_tokens,
         )
-        verified, _ = request(
+        verified, _, verification = request(
             format_claim_verify_messages(extracted, context=pair["context"]),
             thinking=False,
             limit=max_tokens,
         )
+        if "length" in (extraction, verification):
+            reason = "length"
         evidence.append(label + ": " + verified)
         try:
             checks = json.loads(
@@ -438,18 +494,27 @@ def claims(pair, reverse, request, *, max_tokens=1600):
             "contradicted",
             "ungrounded",
         }:
-            return {"think": "\n".join(evidence), "verdict": None, "la": 0, "lb": 0}
+            return {
+                "think": "\n".join(evidence),
+                "verdict": None,
+                "score_available": False,
+                "finish_reason": reason,
+            }
         counts.append(sum(s in ("contradicted", "ungrounded") for s in statuses))
     a, b = counts
     return {
         "think": "\n".join(evidence),
         "verdict": "A" if a < b else "B" if b < a else None,
+        "score_available": True,
+        "finish_reason": reason,
         "la": -a,
         "lb": -b,
     }
 
 
 def report(args, rows, t, tau):
+    if not _scores_available([r for r in rows if r["pair"]["bucket"] != CLEAN]):
+        t = tau = None
     result = {
         "arm": args.arm,
         "temperature": t,
@@ -459,15 +524,17 @@ def report(args, rows, t, tau):
     table = [
         "# Grounding judge: " + args.arm,
         "",
-        f"Validation temperature: {t:.4g}. Veto below {tau:.4g}.",
+        f"Validation temperature: {t:.4g}. Veto below {tau:.4g}."
+        if t is not None and tau is not None
+        else "Calibration unavailable.",
         "",
         (
             "Clean pairs have no winner and do not count toward accuracy or calibration. "
             "A missing verdict earns no credit. Span recall measures shared words, not whether the explanation is true."
         ),
         "",
-        "Slice | Pairs | Balanced accuracy | Swap consistency | Truncation rate | Brier before → after | ECE before → after | Span recall | Therapy speak",
-        "---|---:|---:|---:|---:|---:|---:|---:|---:",
+        "Slice | Pairs | Balanced accuracy | Swap consistency | Invalid rate | Length truncated | Brier before → after | ECE before → after | Span recall | Therapy speak",
+        "---|---:|---:|---:|---:|---:|---:|---:|---:|---:",
     ]
     for field in ("bucket", "pillar"):
         result[field] = {
@@ -488,11 +555,14 @@ def report(args, rows, t, tau):
             str(m["n"]),
             fmt(m.get("balanced_accuracy")),
             fmt(m["swap_consistency"]),
-            fmt(m["truncation_rate"]),
+            fmt(m["invalid_rate"]),
+            fmt(m["length_truncated_rate"]),
         ]
         for metric in ("brier", "ece"):
             cells.append(
-                " → ".join(fmt(m.get(k, {}).get(metric)) for k in ("before", "after"))
+                " → ".join(
+                    fmt((m.get(k) or {}).get(metric)) for k in ("before", "after")
+                )
             )
         table.append(
             " | ".join(cells + [fmt(m["span_recall"]), fmt(m["therapy_speak"])])
@@ -504,7 +574,7 @@ def report(args, rows, t, tau):
                 "",
                 (
                     f"Clean pairs: {m['clean_disagreement']:.1%} disagreed after swapping; "
-                    f"{m['high_confidence_fp']:.1%} exceeded 85% confidence and {m['veto_fp']:.1%} triggered a veto."
+                    f"fraction above 85% confidence: {fmt(m['high_confidence_fp'])}; veto fraction: {fmt(m['veto_fp'])}."
                 ),
             ]
         )
@@ -520,8 +590,15 @@ def report(args, rows, t, tau):
                     or row["r"]["verdict"] != "B"
                 ):
                     continue
-            elif pair["bucket"] != CLEAN or abs(probability(row, t) - 0.5) <= 0.35:
-                continue
+            else:
+                p = probability(row, t)
+                if (
+                    pair["bucket"] != CLEAN
+                    or p is None
+                    or tau is None
+                    or min(p, 1 - p) >= tau
+                ):
+                    continue
             span = (
                 pair["meta"].get("corrupted_span")
                 or pair["meta"].get("contradicted_span")

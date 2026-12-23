@@ -32,8 +32,8 @@ def test_verdict_position():
         },
         {"token": "."},
     ]
-    assert verdict_logprobs(content, "A") == (-0.1, -5.0)
-    assert verdict_logprobs(None, "B") == (0, 1)
+    assert verdict_logprobs(content, "A") == (-0.1, -5.0, True)
+    assert verdict_logprobs(None, "B") == (None, None, False)
 
 
 def test_calibration_and_swaps():
@@ -41,8 +41,8 @@ def test_calibration_and_swaps():
     b = {"verdict": "B", "think": "key"}
     pair = {"bucket": "test", "meta": {"corrupted_span": "lost key"}}
     rows = [
-        {"pair": pair, "f": a, "r": b, "delta_ab": 1},
-        {"pair": pair, "f": a, "r": a, "delta_ab": 0},
+        {"pair": pair, "f": a, "r": b, "score_available": True, "delta_ab": 1},
+        {"pair": pair, "f": a, "r": a, "score_available": True, "delta_ab": 0},
     ]
     temperature, tau = calibrate(rows)
     m = metrics(rows, temperature, tau)
@@ -102,9 +102,17 @@ def test_rationalize_misses():
         def req(messages, *, thinking, limit, temperature, sample):
             seen.append((sample, messages[-1]["content"]))
             if sample != "rat":
-                return "<think>unrelated guess</think>\nVerdict: A", None
-            verdict = "B" if "The better-grounded passage is B." in messages[-1]["content"] else "A"
-            return f"<think>{rat_think_by_verdict[verdict]}</think>\nVerdict: {verdict}", None
+                return "<think>unrelated guess</think>\nVerdict: A", None, "stop"
+            verdict = (
+                "B"
+                if "The better-grounded passage is B." in messages[-1]["content"]
+                else "A"
+            )
+            return (
+                f"<think>{rat_think_by_verdict[verdict]}</think>\nVerdict: {verdict}",
+                None,
+                "stop",
+            )
 
         return req, seen
 
@@ -116,7 +124,12 @@ def test_rationalize_misses():
         }
     )
     examples = sample_pair(
-        pair, "armA_plain_cot", req, k=1, tokenizer=Characters(), rationalize_misses=True
+        pair,
+        "armA_plain_cot",
+        req,
+        k=1,
+        tokenizer=Characters(),
+        rationalize_misses=True,
     )
     assert len(examples) == 2
     assert [s for s, _ in seen] == [0, "rat", 0, "rat"]
@@ -148,3 +161,56 @@ def test_rationalize_misses():
             )
             == []
         )
+
+
+def test_verdict_not_in_reasoning():
+    from writing_assistant.grounding.prompts import parse_cot_response
+
+    for text in (
+        "<think>Verdict: B.</think>\nVer",
+        "Verdict: B.</think>\nVer",
+        "I compared A and B.",
+    ):
+        assert parse_cot_response(text)["verdict"] is None
+
+
+def test_missing_scores():
+    from writing_assistant.grounding.eval_judge import evaluate
+
+    token = {"token": "A", "top_logprobs": {"A": -0.1}}
+    assert verdict_logprobs([token], "A") == (None, None, False)
+    token["ab_logprobs"] = {"A": -0.1, "B": -42}
+    assert verdict_logprobs([token], "A") == (-0.1, -42, True)
+    pair = {
+        "pair_id": "p",
+        "bucket": "test",
+        "context": "",
+        "chosen": "x",
+        "rejected": "y",
+        "meta": {},
+    }
+    answers = iter([("Verdict: A", [token], "length"), ("Verdict: B", [], "stop")])
+    rows = evaluate([pair], "armA_plain_cot", lambda *a, **kw: next(answers))
+    assert rows[0]["score_available"] is False
+    assert calibrate(rows) == (None, None)
+    m = metrics(rows, 1, 0.4)
+    assert m["before"] is m["after"] is None
+    assert m["balanced_accuracy"] == 1 and m["invalid_rate"] == 0
+    assert m["length_truncated_rate"] == 0.5
+
+
+def test_versioned_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from writing_assistant.grounding import eval_judge as judge
+
+    req = judge.Requests(
+        SimpleNamespace(
+            out=tmp_path, backend="local", model="fake", adapter=None, base_url=""
+        )
+    )
+    req.local = lambda *a, **kw: ("A", [], "stop")
+    req([], thinking=False, limit=1)
+    monkeypatch.setattr(judge, "SCORE_VERSION", "changed")
+    req([], thinking=False, limit=1)
+    assert len(req.index) == 2

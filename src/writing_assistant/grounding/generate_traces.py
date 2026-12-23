@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .eval_judge import (
     BASE,
+    CLEAN,
     JARGON,
     Requests,
     endpoint,
@@ -114,7 +115,7 @@ def sample_pair(
         expected = "B" if reverse else "A"
         candidates = []
         for sample in range(k):
-            raw, _ = request(
+            raw, _, _ = request(
                 messages,
                 thinking=True,
                 limit=max_tokens,
@@ -123,14 +124,18 @@ def sample_pair(
             )
             raw = _normalize_trace(raw)
             size = trace_length(
-                raw, expected, pair["meta"], tokenizer, max_think_tokens=max_think_tokens
+                raw,
+                expected,
+                pair["meta"],
+                tokenizer,
+                max_think_tokens=max_think_tokens,
             )
             if size is not None:
                 candidates.append((size, raw))
         trace_source = "blind"
         if not candidates and rationalize_misses:
             rat_messages = _rationalization_messages(messages, expected, pair["meta"])
-            raw, _ = request(
+            raw, _, _ = request(
                 rat_messages,
                 thinking=True,
                 limit=max_tokens,
@@ -191,68 +196,45 @@ def main():
     concurrency = 1 if args.backend == "local" else args.concurrency
     tokenizer = load_tokenizer(args.tokenizer)
     request = Requests(args)
-    pairs = read_pairs(args.pairs)
+    pairs = [p for p in read_pairs(args.pairs) if p["bucket"] != CLEAN]
     totals, kept, blind, rationalized = Counter(), Counter(), Counter(), Counter()
     tmp = args.out / "traces.tmp"
-    with tmp.open("w") as f:
-        if concurrency > 1:
-            with ThreadPoolExecutor(max_workers=concurrency) as ex:
-                futs = {
-                    ex.submit(
-                        sample_pair,
-                        pair,
-                        args.arm,
-                        request,
-                        args.samples,
-                        tokenizer,
-                        args.max_tokens,
-                        args.max_think_tokens,
-                        args.rationalize_misses,
-                    ): pair
-                    for pair in pairs
-                }
-                for fut in as_completed(futs):
-                    pair = futs[fut]
-                    examples = fut.result()
-                    bucket = pair["bucket"]
-                    totals[bucket] += 1
-                    if examples:
-                        kept[bucket] += 1
-                        if any(
-                            ex["meta"]["trace_source"] == "rationalized"
-                            for ex in examples
-                        ):
-                            rationalized[bucket] += 1
-                        else:
-                            blind[bucket] += 1
-                    print(pair["pair_id"], len(examples), "examples", flush=True)
-                    for example in examples:
-                        print(json.dumps(example, ensure_ascii=False), file=f)
+
+    def sample(pair):
+        return pair, sample_pair(
+            pair,
+            args.arm,
+            request,
+            args.samples,
+            tokenizer,
+            args.max_tokens,
+            args.max_think_tokens,
+            args.rationalize_misses,
+        )
+
+    def results():
+        if concurrency == 1:
+            yield from map(sample, pairs)
         else:
-            for pair in pairs:
-                examples = sample_pair(
-                    pair,
-                    args.arm,
-                    request,
-                    args.samples,
-                    tokenizer,
-                    args.max_tokens,
-                    args.max_think_tokens,
-                    args.rationalize_misses,
-                )
-                bucket = pair["bucket"]
-                totals[bucket] += 1
-                if examples:
-                    kept[bucket] += 1
-                    if any(
-                        ex["meta"]["trace_source"] == "rationalized" for ex in examples
-                    ):
-                        rationalized[bucket] += 1
-                    else:
-                        blind[bucket] += 1
-                print(pair["pair_id"], len(examples), "examples", flush=True)
-                for example in examples:
-                    print(json.dumps(example, ensure_ascii=False), file=f)
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                for future in as_completed(
+                    [pool.submit(sample, pair) for pair in pairs]
+                ):
+                    yield future.result()
+
+    with tmp.open("w") as f:
+        for pair, examples in results():
+            bucket = pair["bucket"]
+            totals[bucket] += 1
+            if examples:
+                kept[bucket] += 1
+                if any(ex["meta"]["trace_source"] == "rationalized" for ex in examples):
+                    rationalized[bucket] += 1
+                else:
+                    blind[bucket] += 1
+            print(pair["pair_id"], len(examples), "examples", flush=True)
+            for example in examples:
+                print(json.dumps(example, ensure_ascii=False), file=f)
     tmp.replace(args.out / "traces.jsonl")
     summary = {
         b: {

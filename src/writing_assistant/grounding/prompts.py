@@ -4,7 +4,6 @@ Shared contract with Lane 2 evaluation/training (`eval_judge.py`, `generate_trac
 `train_cot_judge.py`) and `cp-ral-judge` (`c23111`/`c23112`):
 - Swap-debiased logit: `delta_ab = 0.5 * ((lA_fwd - lB_fwd) - (lA_rev - lB_rev))`
 - Calibrated probability: `P(A > B) = sigmoid(delta_ab / T)`
-- RLMR binary veto helper: `rlmr_veto_passed(p_grounded, threshold=...)`
 
 All judge prompts use plain observable behaviors only — zero psychology theory names
 or therapy-speak labels.
@@ -208,13 +207,13 @@ def format_claim_verify_messages(
     ]
 
 
-_THINK_CLOSED_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+# Some chat templates supply the opening tag outside the generated tokens.
+_THINK_CLOSED_RE = re.compile(r"(?:<think>|^)(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _THINK_OPEN_RE = re.compile(r"<think>(.*)$", re.DOTALL | re.IGNORECASE)
 _VERDICT_EXPLICIT_RE = re.compile(
     r"(?:verdict|answer|choice)\s*[:\-]\s*(?:passage\s*)?\b([AB])\b",
     re.IGNORECASE,
 )
-_STANDALONE_AB_RE = re.compile(r"(?<![A-Za-z0-9_])([AB])(?![A-Za-z0-9_])")
 _QUOTED_SPAN_RE = re.compile(r'"([^"\n]{6,240})"|\u201c([^\u201d\n]{6,240})\u201d')
 
 
@@ -225,25 +224,8 @@ def _extract_verdict_from_text(text: str) -> Literal["A", "B"] | None:
     if matches:
         return matches[-1].group(1).upper()  # type: ignore[return-value]
 
-    stripped = text.strip()
-    if stripped in ("A", "B"):
-        return stripped  # type: ignore[return-value]
-
-    # Check the last non-empty line for a clean A/B token
-    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-    if lines:
-        last_line = lines[-1]
-        if last_line in ("A", "B", "A.", "B."):
-            return last_line[0]  # type: ignore[return-value]
-        m_last = list(_STANDALONE_AB_RE.finditer(last_line))
-        if m_last:
-            return m_last[-1].group(1).upper()  # type: ignore[return-value]
-
-    # Fallback: last standalone A or B anywhere in the segment
-    m_all = list(_STANDALONE_AB_RE.finditer(stripped))
-    if m_all:
-        return m_all[-1].group(1).upper()  # type: ignore[return-value]
-    return None
+    last = text.strip().splitlines()[-1].strip()
+    return last[0] if last in ("A", "B", "A.", "B.") else None
 
 
 def _extract_cited_spans(think: str) -> list[str]:
@@ -276,14 +258,6 @@ def parse_cot_response(raw_text: str) -> dict[str, Any]:
             after_think = ""
 
     verdict = _extract_verdict_from_text(after_think)
-    if verdict is None and not after_think:
-        # Only fall back to explicit Verdict:/Answer: inside truncated think
-        m_exp = list(_VERDICT_EXPLICIT_RE.finditer(think))
-        if m_exp:
-            verdict = m_exp[-1].group(1).upper()  # type: ignore[assignment]
-    elif verdict is None:
-        verdict = _extract_verdict_from_text(raw)
-
     # Fallback when backend strips <think> tags and emits plain-text reasoning beside Verdict
     if not think and raw.strip():
         stripped_rationale = _VERDICT_EXPLICIT_RE.sub("", raw).strip()
@@ -298,33 +272,16 @@ def parse_cot_response(raw_text: str) -> dict[str, Any]:
     }
 
 
-def extract_ab_logprobs(top_logprobs: list[dict] | dict[str, float]) -> tuple[float, float]:
-    """Extract logprobs for verdict tokens 'A' and 'B' from OpenAI top_logprobs.
-
-    Matches `cp-ral-judge/src/writing_assistant/priming/judge/prompts.py`.
-    Missing token falls back to `min_lp - 10.0` (or `-20.0` if empty).
-    """
-    lp_a: float | None = None
-    lp_b: float | None = None
-    all_lps: list[float] = []
-
-    if isinstance(top_logprobs, dict):
-        items = list(top_logprobs.items())
-    else:
-        items = [(d.get("token", ""), float(d.get("logprob", -20.0))) for d in top_logprobs]
-
-    for tok, lp in items:
-        if not math.isfinite(lp):
-            continue
-        all_lps.append(lp)
-        t = tok.strip()
-        if t == "A" and (lp_a is None or lp > lp_a):
-            lp_a = lp
-        elif t == "B" and (lp_b is None or lp > lp_b):
-            lp_b = lp
-
-    floor = (min(all_lps) - 10.0) if all_lps else -20.0
-    return (lp_a if lp_a is not None else floor, lp_b if lp_b is not None else floor)
+def extract_ab_logprobs(top_logprobs: list[dict] | dict[str, float]) -> tuple[float | None, float | None]:
+    """Keep only observed finite values, including whitespace-prefixed tokens."""
+    items = (top_logprobs.items() if isinstance(top_logprobs, dict) else
+             ((d["token"], d.get("logprob")) for d in top_logprobs))
+    values = {}
+    for token, lp in items:
+        key = token.strip()
+        if key in ("A", "B") and lp is not None and math.isfinite(lp):
+            values[key] = max(lp, values.get(key, -math.inf))
+    return values.get("A"), values.get("B")
 
 
 def sigmoid(x: float) -> float:
@@ -365,8 +322,3 @@ def swap_debiased_score(
         "margin_rev": margin_rev,
         "p_a": p_a,
     }
-
-
-def rlmr_veto_passed(p_grounded: float, *, threshold: float = 0.5) -> bool:
-    """Return True when calibrated grounding probability meets the RLMR veto threshold."""
-    return bool(float(p_grounded) >= float(threshold))

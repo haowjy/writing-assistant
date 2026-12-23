@@ -31,7 +31,6 @@ from writing_assistant.grounding.prompts import (
     format_claim_verify_messages,
     format_grounding_messages,
     parse_cot_response,
-    rlmr_veto_passed,
     sigmoid,
     swap_debiased_score,
 )
@@ -106,15 +105,12 @@ def test_parse_cot_response_edge_cases() -> None:
     assert r4["think"] == ""
 
 
-def test_swap_debiased_score_logprobs_and_veto() -> None:
+def test_swap_debiased_score_logprobs() -> None:
     la, lb = extract_ab_logprobs([{"token": " A", "logprob": -0.2}, {"token": "B", "logprob": -2.0}])
     assert math.isclose(la, -0.2)
     assert math.isclose(lb, -2.0)
 
-    # Missing B falls back to min_lp - 10.0
-    la2, lb2 = extract_ab_logprobs({"A": -0.5})
-    assert math.isclose(la2, -0.5)
-    assert math.isclose(lb2, -10.5)
+    assert extract_ab_logprobs({"A": -0.5}) == (-0.5, None)
 
     # Pure position bias cancels out completely (delta_ab == 0, p_a == 0.5)
     res_bias = swap_debiased_score(-0.1, -1.1, -0.1, -1.1, temperature=1.0)
@@ -127,9 +123,6 @@ def test_swap_debiased_score_logprobs_and_veto() -> None:
     assert math.isclose(res_pref["delta_ab"], 2.0, abs_tol=1e-9)
     assert math.isclose(res_pref["p_a"], sigmoid(1.0), abs_tol=1e-9)
 
-    assert rlmr_veto_passed(0.65, threshold=0.5) is True
-    assert rlmr_veto_passed(0.50, threshold=0.5) is True
-    assert rlmr_veto_passed(0.49, threshold=0.5) is False
 
 
 def test_zero_leakage_catches_intentional_overlap() -> None:
@@ -304,7 +297,6 @@ def test_bundle_export_load_roundtrip_skip_cf(tmp_path: Path, monkeypatch: pytes
             context="Prior wolf pack context.",
             scene="The wolf sniffed the cold wind, claws digging into frozen bark as the pack moved.",
             has_nonhuman=True,
-            alt_clean_scene="The wolf circled the hollow cedar tree and waited for the raven to drop.",
         ),
         SceneWindow(
             group_id="rr:human_1",
@@ -312,7 +304,6 @@ def test_bundle_export_load_roundtrip_skip_cf(tmp_path: Path, monkeypatch: pytes
             context="Prior human tavern context.",
             scene="Elena set the pewter cup beside the candle and watched the doorway across the room.",
             has_nonhuman=False,
-            alt_clean_scene="Elena folded the parchment slip twice and tucked it inside her wool sleeve.",
         ),
     ]
     ms_windows = [
@@ -329,7 +320,6 @@ def test_bundle_export_load_roundtrip_skip_cf(tmp_path: Path, monkeypatch: pytes
             context="Prior station context.",
             scene="DETECTIVE: \"You left the locker unlocked.\" MARA: \"Nobody knew the number.\"",
             has_nonhuman=False,
-            alt_clean_scene="DETECTIVE: \"Train leaves in ten.\" MARA: \"Then stop checking my bag.\"",
         ),
     ]
     monkeypatch.setattr(ds_mod, "_extract_royalroad_windows", lambda *a, **kw: rr_windows)
@@ -482,3 +472,72 @@ def test_cf_length_mode_cache_keys_and_bounds() -> None:
     assert _cf_length_bounds("cf_therapy_speak", "longer") == (1.00, 1.16)
     assert _cf_length_bounds("cf_knowledge_leak", "shorter") == (0.84, 0.995)
     assert _cf_length_bounds("cf_therapy_speak", "shorter") == (0.84, 0.995)
+
+
+def test_story_clusters_and_shingles(tmp_path):
+    import random
+
+    import pyarrow as pa
+
+    from writing_assistant.grounding import dataset as ds
+
+    story = " ".join(f"word{i}" for i in range(120))
+    versions = [story, "An English Folk-Tale by Joseph Jacobs " + story.upper()]
+    path = tmp_path / "stories.parquet"
+    ds.pq.write_table(
+        pa.table(
+            {
+                "story": versions * 2,
+                "example_id": list(range(4)),
+                "cont_error": [0, 0, 1, 1],
+                "cont_error_expl": [""] * 4,
+                "cont_error_lines": [""] * 4,
+                "contradicted_lines": [""] * 4,
+            }
+        ),
+        path,
+    )
+    pairs = ds._load_flawed_fictions_file(
+        path, bucket="ff", max_words=200, rng=random.Random(42)
+    )
+    assert len(pairs) == 2 and pairs[0]["group_id"] == pairs[1]["group_id"]
+    with pytest.raises(RuntimeError, match="train_eval_shingles"):
+        verify_zero_leakage(
+            [{"context": story}],
+            [],
+            [{"rejected": versions[1]}],
+            GroundingExclusionIndex(),
+        )
+
+
+def test_heldout_surface_gate():
+    from writing_assistant.grounding import dataset as ds
+
+    cf = [{"bucket": "cf_length", "chosen": "word " * 60, "rejected": "short"}] * 30
+    audit = ds.run_split_surface_shortcut_audit(cf, [], cf)
+    assert audit["eval_cf_cv"] == audit["train_to_eval_cf"] == 1
+    assert audit["heldout_cf_gate_passed"] is False
+    inverted = [dict(p, chosen=p["rejected"], rejected=p["chosen"]) for p in cf]
+    assert ds.run_split_surface_shortcut_audit(cf, [], inverted)["train_to_eval_cf"] == 0
+    assert audit["eval_per_bucket"]["cf_length"]["n_pairs"] == 30
+    assert (
+        ds.run_split_surface_shortcut_audit(cf, [], cf[:3])["heldout_cf_gate_passed"]
+        is None
+    )
+
+
+def test_standalone_controls():
+    from writing_assistant.grounding import dataset as ds
+
+    windows = [
+        SceneWindow(f"rr:{i}", "rr", "prior", f"story{i} " * 30, False)
+        for i in range(12)
+    ]
+    windows.insert(0, SceneWindow("rr:too_long", "rr", "prior", "long " * 36, False))
+    splits = {"train": [], "val": [], "eval": []}
+    ds._allocate_controls(splits, windows, ds.SMOKE_QUOTAS["clean_human_fp"])
+    controls = splits["eval"] + splits["val"]
+    assert len(splits["val"]) == 2 and len(controls) == 6
+    assert len({g for p in controls for g in p["group_id"].split("__")}) == 12
+    assert all(p["context"] == "" and p["chosen"] != p["rejected"] for p in controls)
+    assert all("too_long" not in p["group_id"] for p in controls)

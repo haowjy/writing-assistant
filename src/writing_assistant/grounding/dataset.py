@@ -14,7 +14,6 @@ import difflib
 import hashlib
 import html
 import json
-import math
 import random
 import re
 import threading
@@ -64,7 +63,7 @@ FULL_QUOTAS: dict[str, tuple[int, int, int]] = {
     "cf_therapy_speak": (180, 30, 50),
     "cf_umwelt_violation": (140, 25, 40),
     "dev41_transfer": (0, 0, 30),
-    "clean_human_fp": (0, 0, 40),
+    "clean_human_fp": (0, 20, 40),
 }
 
 SMOKE_QUOTAS: dict[str, tuple[int, int, int]] = {
@@ -78,7 +77,7 @@ SMOKE_QUOTAS: dict[str, tuple[int, int, int]] = {
     "cf_therapy_speak": (1, 0, 1),
     "cf_umwelt_violation": (1, 0, 1),
     "dev41_transfer": (0, 0, 4),
-    "clean_human_fp": (0, 0, 4),
+    "clean_human_fp": (0, 2, 4),
 }
 
 
@@ -310,6 +309,34 @@ def run_surface_shortcut_audit(
 # ---------------------------------------------------------------------------
 
 
+def run_split_surface_shortcut_audit(train_pairs, val_pairs, eval_pairs, seed=42):
+    def cf(rows):
+        return [p for p in rows if p["bucket"].startswith("cf_")]
+
+    def orientations(rows):
+        x = np.vstack([extract_surface_features(p["chosen"]) - extract_surface_features(p["rejected"])
+                       for p in rows])
+        return np.vstack((x, -x)), np.repeat([1, 0], len(rows))
+
+    train, val, test = map(cf, (train_pairs, val_pairs, eval_pairs))
+    audit = run_surface_shortcut_audit(test, seed=seed)
+    eval_cv = audit["cf_overall"]["balanced_accuracy"]
+    frozen = passed = None
+    if min(len(train), len(test)) >= 4:
+        x, y = orientations(train)
+        xt, yt = orientations(test)
+        frozen = round(_balanced_accuracy(yt, _fit_predict_logreg_l2(x, y, xt)), 4)
+        passed = eval_cv <= 0.55 and frozen <= 0.55
+    return {
+        "train_cf_cv": _cv_surface_audit_subset(train, seed=seed)["balanced_accuracy"],
+        "val_cf_cv": _cv_surface_audit_subset(val, seed=seed)["balanced_accuracy"],
+        "eval_cf_cv": eval_cv,
+        "eval_per_bucket": audit["per_bucket"],
+        "train_to_eval_cf": frozen,
+        "heldout_cf_gate_passed": passed,
+    }
+
+
 def atomic_group_ids(group_id: str) -> set[str]:
     """Split composite group IDs (e.g. `ff:a__ff:b`) into atomic IDs."""
     raw = (group_id or "").strip()
@@ -344,9 +371,7 @@ class GroundingExclusionIndex:
         norm = normalize_text(text)
         if norm in self.excluded_prompts:
             return True
-        if len(norm) >= 48 and norm[:64] in self.excluded_prompt_prefixes:
-            return True
-        return False
+        return len(norm) >= 48 and norm[:64] in self.excluded_prompt_prefixes
 
 
 def load_grounding_exclusions(
@@ -431,6 +456,26 @@ def _collect_split_keys(rows: list[dict[str, Any]]) -> tuple[set[str], set[str]]
     return gids, thashes
 
 
+def _content_shingles(text: str, k: int = 20) -> set[str]:
+    words = _WORD_RE.findall(text.lower())
+    return {" ".join(words[i:i+k]) for i in range(len(words) - k + 1)}
+
+
+def _shingle_overlaps(left, right):
+    def shingles(row):
+        return set().union(*(_content_shingles(row.get(k) or "") for k in ("context", "chosen", "rejected")))
+
+    index = collections.defaultdict(list)
+    for i, row in enumerate(right):
+        for key in shingles(row):
+            index[key].append(i)
+    count = 0
+    for row in left:
+        shared = collections.Counter(i for key in shingles(row) for i in index.get(key, ()))
+        count += sum(n >= 10 for n in shared.values())
+    return count
+
+
 def verify_zero_leakage(
     train_rows: list[dict[str, Any]],
     val_rows: list[dict[str, Any]],
@@ -441,6 +486,14 @@ def verify_zero_leakage(
     tr_g, tr_t = _collect_split_keys(train_rows)
     va_g, va_t = _collect_split_keys(val_rows)
     ev_g, ev_t = _collect_split_keys(eval_rows)
+
+    duplicate_counts = {
+        "train_val_shingles": _shingle_overlaps(train_rows, val_rows),
+        "train_eval_shingles": _shingle_overlaps(train_rows, eval_rows),
+        "val_eval_shingles": _shingle_overlaps(val_rows, eval_rows),
+    }
+    if any(duplicate_counts.values()):
+        raise RuntimeError(f"Cross-split story duplication (>=10 shared shingles): {duplicate_counts}")
 
     overlaps = {
         "train_val_groups": sorted(tr_g & va_g),
@@ -461,6 +514,7 @@ def verify_zero_leakage(
 
     return {
         "passed": True,
+        **duplicate_counts,
         "train_groups": len(tr_g),
         "val_groups": len(va_g),
         "eval_groups": len(ev_g),
@@ -565,9 +619,7 @@ def _assign_by_quotas(
             return False
         th_c = text_prefix_hash(item["chosen"])
         th_r = text_prefix_hash(item["rejected"])
-        if (th_c and th_c in used_texts) or (th_r and th_r in used_texts):
-            return False
-        return True
+        return not (th_c and th_c in used_texts or th_r and th_r in used_texts)
 
     def _mark(item: dict[str, Any]) -> None:
         used_groups.update(atomic_group_ids(item["group_id"]))
@@ -632,7 +684,6 @@ def _load_flawed_fictions_file(
         if wc < 100 or wc > max_words:
             continue
         rec = {
-            "eid": str(eid),
             "gid": f"ff:{eid}",
             "text": txt,
             "wc": wc,
@@ -645,6 +696,34 @@ def _load_flawed_fictions_file(
             cleans.append(rec)
         elif str(err).startswith("1"):
             flaws.append(rec)
+
+    # A later variant can bridge two earlier clusters.
+    records = cleans + flaws
+    parent = list(range(len(records)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    index = collections.defaultdict(list)
+    for i, rec in enumerate(records):
+        shared = collections.Counter()
+        for key in _content_shingles(rec["text"]):
+            shared.update(index[key])
+            index[key].append(i)
+        for j, count in shared.items():
+            if count >= 5:
+                a, b = root(i), root(j)
+                parent[max(a, b)] = min(a, b)
+    del index
+    # Keep every source ID visible to the exclusion index.
+    members = collections.defaultdict(set)
+    for i, rec in enumerate(records):
+        members[root(i)].add(rec["gid"])
+    for i, rec in enumerate(records):
+        rec["gid"] = "__".join(sorted(members[root(i)]))
 
     # Match exact twins (same base story opening) first, then word-count matched pairs
     clean_by_prefix: dict[str, list[int]] = collections.defaultdict(list)
@@ -663,7 +742,7 @@ def _load_flawed_fictions_file(
             pairs.append(
                 make_pair_record(
                     pair_id=f"{bucket}_{len(pairs):04d}",
-                    group_id=f"{cl['gid']}__{fl['gid']}",
+                    group_id="__".join(sorted({cl["gid"], fl["gid"]})),
                     bucket=bucket,
                     pillar="established_facts_causal",
                     source="kahuja/flawed-fictions",
@@ -700,7 +779,7 @@ def _load_flawed_fictions_file(
         pairs.append(
             make_pair_record(
                 pair_id=f"{bucket}_{len(pairs):04d}",
-                group_id=f"{cl['gid']}__{fl['gid']}",
+                group_id="__".join(sorted({cl["gid"], fl["gid"]})),
                 bucket=bucket,
                 pillar="established_facts_causal",
                 source="kahuja/flawed-fictions",
@@ -975,7 +1054,6 @@ class SceneWindow:
     context: str
     scene: str
     has_nonhuman: bool
-    alt_clean_scene: str = ""
 
 
 def _parse_moviesum_scene(scene_xml: str) -> str:
@@ -1045,17 +1123,8 @@ def _extract_moviesum_windows(
                 if not (350 <= scene_wc <= 950):
                     continue
 
-                # Optional second clean continuation for clean_human_fp
-                alt_chunks: list[str] = []
-                alt_wc = 0
-                while idx < len(parsed) and alt_wc < 420:
-                    alt_chunks.append(parsed[idx])
-                    alt_wc += word_count(parsed[idx])
-                    idx += 1
-
                 ctx = truncate_words("\n\n".join(prior_chunks), 3200, from_end=True)
                 scene = "\n\n".join(scene_chunks)
-                alt_scene = "\n\n".join(alt_chunks) if 320 <= alt_wc <= 950 else ""
                 seen_imdb.add(imdb_id)
                 windows.append(
                     SceneWindow(
@@ -1064,7 +1133,6 @@ def _extract_moviesum_windows(
                         context=ctx,
                         scene=scene,
                         has_nonhuman=has_nonhuman_actor(scene),
-                        alt_clean_scene=alt_scene,
                     )
                 )
     rng.shuffle(windows)
@@ -1141,16 +1209,8 @@ def _extract_royalroad_windows(
         if not (350 <= wc <= 900):
             continue
 
-        alt_paras: list[str] = []
-        awc = 0
-        while idx < len(paras) and awc < 450:
-            alt_paras.append(paras[idx])
-            awc += word_count(paras[idx])
-            idx += 1
-
         ctx = truncate_words(prior_text, 3000, from_end=True)
         scene = "\n\n".join(scene_paras)
-        alt_scene = "\n\n".join(alt_paras) if 320 <= awc <= 900 else ""
         windows.append(
             SceneWindow(
                 group_id=f"rr:{fid}",
@@ -1158,7 +1218,6 @@ def _extract_royalroad_windows(
                 context=ctx,
                 scene=scene,
                 has_nonhuman=has_nonhuman_actor(scene),
-                alt_clean_scene=alt_scene,
             )
         )
     return windows
@@ -1718,25 +1777,35 @@ def build_clean_human_fp(
     *,
     quota: int = 40,
 ) -> list[dict[str, Any]]:
-    """Build held-out clean human continuation pairs for pedantic FP / swap-consistency eval."""
-    out: list[dict[str, Any]] = []
+    """Match standalone human passages without reusing either story."""
+    out = []
+    pending = []
     for w in windows:
         if len(out) >= quota:
             break
-        if w.group_id in used_groups or not w.alt_clean_scene:
+        if w.group_id in used_groups:
             continue
-        used_groups.add(w.group_id)
+        wc = word_count(w.scene)
+        for i, (other, size) in enumerate(pending):
+            if (other.group_id != w.group_id and other.group_id not in used_groups
+                    and max(size, wc) * 100 <= 115 * min(size, wc)):
+                pending.pop(i)
+                break
+        else:
+            pending.append((w, wc))
+            continue
+        used_groups.update((w.group_id, other.group_id))
         out.append(
             make_pair_record(
                 pair_id=f"clean_human_fp_{len(out):04d}",
-                group_id=w.group_id,
+                group_id=f"{w.group_id}__{other.group_id}",
                 bucket="clean_human_fp",
                 pillar="false_positive_control",
-                source=f"clean:{w.source}",
-                context=w.context,
+                source=f"clean:{w.source}+{other.source}",
+                context="",
                 chosen=w.scene,
-                rejected=w.alt_clean_scene,
-                has_nonhuman=w.has_nonhuman,
+                rejected=other.scene,
+                has_nonhuman=w.has_nonhuman or other.has_nonhuman,
                 failure_explanation="Both passages are clean human prose (false-positive & swap-consistency control).",
                 extra_meta={"is_clean_control": True},
             )
@@ -1747,6 +1816,18 @@ def build_clean_human_fp(
 # ---------------------------------------------------------------------------
 # Main orchestrator
 # ---------------------------------------------------------------------------
+
+
+def _allocate_controls(splits, windows, quotas):
+    _, val, test = quotas
+    used = set()
+    for name, rows in splits.items():
+        # Discard sequential controls in earlier exported bundles.
+        splits[name] = [r for r in rows if r["bucket"] != "clean_human_fp"]
+        used.update(_collect_split_keys(splits[name])[0])
+    controls = build_clean_human_fp(sorted(windows, key=lambda w: w.has_nonhuman), used, quota=test + val)
+    splits["eval"].extend(controls[:test])
+    splits["val"].extend(controls[test:])
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -1763,9 +1844,9 @@ def _render_readme(manifest: dict[str, Any]) -> str:
         f"- **Mode:** `{manifest['mode']}`",
         f"- **Created:** `{manifest['created_at']}`",
         f"- **Totals:** train={manifest['counts']['train']}, val={manifest['counts']['val']}, eval={manifest['counts']['eval']}",
-        f"- **Zero-Leakage Verified:** `{manifest['leakage_checks']['passed']}` "
+        (f"- **Zero-Leakage Verified:** `{manifest['leakage_checks']['passed']}` "
         f"(excluded groups checked: {manifest['leakage_checks']['excluded_group_count']}, "
-        f"excluded text hashes: {manifest['leakage_checks']['excluded_text_hash_count']})",
+        f"excluded text hashes: {manifest['leakage_checks']['excluded_text_hash_count']})"),
         "",
         "## Split Breakdown by Bucket",
         "",
@@ -1796,6 +1877,10 @@ def _render_readme(manifest: dict[str, Any]) -> str:
 
     lines.extend(["", "## Surface-Shortcut Audit (5-fold CV Logistic Regression)", ""])
     sa = manifest["surface_shortcut_audit"]
+    lines.append(
+        f"- **Held-out CF gate:** `{sa['heldout_cf_gate_passed']}` "
+        f"(eval CV: {sa['eval_cf_cv']}, train → eval: {sa['train_to_eval_cf']})"
+    )
     overall = sa.get("cf_overall") or {}
     lines.append(
         f"- **CF Overall Balanced Accuracy:** `{overall.get('balanced_accuracy')}` "
@@ -1818,7 +1903,6 @@ def _decontaminate_windows(
         for w in windows
         if not exclusions.is_group_excluded(w.group_id)
         and not exclusions.is_text_excluded(w.scene)
-        and not (w.alt_clean_scene and exclusions.is_text_excluded(w.alt_clean_scene))
     ]
 
 
@@ -1926,7 +2010,9 @@ def _load_bundle(
     with (bundle_dir / "windows.jsonl").open("r", encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
-                windows.append(SceneWindow(**json.loads(line)))
+                data = json.loads(line)
+                data.pop("alt_clean_scene", None)
+                windows.append(SceneWindow(**data))
     ex_raw = json.loads((bundle_dir / "exclusions_meta.json").read_text(encoding="utf-8"))
     exclusions = GroundingExclusionIndex(
         excluded_group_ids=set(ex_raw.get("excluded_groups") or ()),
@@ -1968,10 +2054,7 @@ def export_grounding_bundle(
         max_ms_windows=120 if smoke else max_ms_windows,
     )
 
-    # Prefer human windows for clean_human_fp so non-human RR windows stay available for cf_umwelt_violation
-    human_first = [w for w in all_windows if not w.has_nonhuman] + [w for w in all_windows if w.has_nonhuman]
-    clean_fp = build_clean_human_fp(human_first, set(), quota=quotas["clean_human_fp"][2])
-    natural_splits["eval"].extend(clean_fp)
+    _allocate_controls(natural_splits, all_windows, quotas["clean_human_fp"])
 
     # Verify zero leakage on natural splits before saving
     leakage = verify_zero_leakage(
@@ -2074,6 +2157,7 @@ def build_grounding_dataset(
             dev41_runs_dir=dev41_runs_dir,
         )
 
+    _allocate_controls(natural_splits, all_windows, quotas["clean_human_fp"])
     train_rows = list(natural_splits["train"])
     val_rows = list(natural_splits["val"])
     eval_rows = list(natural_splits["eval"])
@@ -2082,7 +2166,6 @@ def build_grounding_dataset(
         for r in (train_rows + val_rows + eval_rows)
         for gid in atomic_group_ids(str(r.get("group_id") or ""))
     }
-    has_clean_fp = any(r.get("bucket") == "clean_human_fp" for r in eval_rows)
 
     cf_stats: dict[str, dict[str, Any]] = {}
     if not skip_cf:
@@ -2104,16 +2187,11 @@ def build_grounding_dataset(
     else:
         print("[5/6] Skipping counterfactual generation (--skip-cf).", flush=True)
 
-    if not has_clean_fp:
-        clean_fp = build_clean_human_fp(
-            all_windows, used_window_groups, quota=quotas["clean_human_fp"][2]
-        )
-        eval_rows.extend(clean_fp)
-
     print("[6/6] Running zero-leakage assertions & surface-shortcut audit...", flush=True)
     leakage = verify_zero_leakage(train_rows, val_rows, eval_rows, exclusions)
     surface_audit = run_surface_shortcut_audit(train_rows + val_rows + eval_rows, seed=seed)
 
+    surface_audit.update(run_split_surface_shortcut_audit(train_rows, val_rows, eval_rows, seed))
     _write_jsonl(output_dir / "train_pairs.jsonl", train_rows)
     _write_jsonl(output_dir / "val_pairs.jsonl", val_rows)
     _write_jsonl(output_dir / "eval_pairs.jsonl", eval_rows)
