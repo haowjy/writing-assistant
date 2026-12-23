@@ -474,9 +474,8 @@ def test_v3_notebook_nbformat_ast_and_config() -> None:
         assert token in config_cell, f"Config cell missing expected token: {token}"
 
 
-def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def run_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     torch = pytest.importorskip("torch")
     matrix_dir, desc_path, panel_dir = _build_synthetic_tvtropes_source(tmp_path / "src")
     bundle_tar = tmp_path / "bundle/track2_v3_bundle.tar.gz"
@@ -505,23 +504,25 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
         text=True,
     )
 
-    run_dir = tmp_path / "drive-run"
     cache_dir = tmp_path / "drive-cache"
     work_dir = tmp_path / "work"
     code_cells = _code_cells(_load_v3_notebook())
 
-    def _run_cells(max_epochs: int) -> dict:
+    def run(run_dir: Path, max_epochs: int = 1, power: str | None = None) -> dict:
         monkeypatch.delenv("LOCAL_DATA_DIR", raising=False)
         monkeypatch.delenv("T2_LOCAL_DATA_DIR", raising=False)
         monkeypatch.setenv("T2_BUNDLE_PATH", str(bundle_tar))
         monkeypatch.setenv("T2_WORK_DIR", str(work_dir))
         monkeypatch.setenv("T2_RUN_DIR", str(run_dir))
         monkeypatch.setenv("T2_CACHE_DIR", str(cache_dir))
-        monkeypatch.setenv("T2_RUN_NAME", "test_jepa_v3_synth")
+        monkeypatch.setenv("T2_RUN_NAME", run_dir.name)
         monkeypatch.setenv("T2_EMBED_MODEL", "hash-test")
         monkeypatch.setenv("T2_TEST_DESC_DIM", "24")
         monkeypatch.setenv("T2_MAX_EPOCHS", str(max_epochs))
-        monkeypatch.delenv("T2_TARGET_SUPPORT_POWER", raising=False)
+        if power is None:
+            monkeypatch.delenv("T2_TARGET_SUPPORT_POWER", raising=False)
+        else:
+            monkeypatch.setenv("T2_TARGET_SUPPORT_POWER", power)
         monkeypatch.setenv("T2_PATIENCE", "5")
         monkeypatch.setenv("T2_BATCH_SIZE", "8")
         monkeypatch.setenv("T2_EMBED_DIM", "32")
@@ -539,8 +540,18 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
             exec(compile(src, f"track2_jepa_v3.ipynb#cell{idx}", "exec"), ns)
         return ns
 
+    return run
+
+
+def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
+    tmp_path: Path, run_v3
+) -> None:
+    torch = pytest.importorskip("torch")
+    run_dir = tmp_path / "drive-run"
+    code_cells = _code_cells(_load_v3_notebook())
+
     # Phase 1: fresh run -> Stage 0 computes & caches embeddings, trains epoch 1
-    ns1 = _run_cells(max_epochs=1)
+    ns1 = run_v3(run_dir, max_epochs=1)
     assert ns1["STAGE0_CACHE_HIT"] is False
     assert ns1["META_TAG_COUNT"] >= 2
     assert (run_dir / "latest.pt").is_file()
@@ -557,7 +568,7 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     (run_dir / "best.pt").unlink()
 
     # Phase 2: resume -> Stage 0 hits Drive cache, resumes epoch 2, writes dual-mode + CSLS report
-    ns2 = _run_cells(max_epochs=2)
+    ns2 = run_v3(run_dir, max_epochs=2)
     assert ns2["STAGE0_CACHE_HIT"] is True
     assert ns2["start_epoch"] == 2
     assert (run_dir / "best.pt").is_file()
@@ -634,66 +645,16 @@ def test_packer_rejects_malformed_or_held_out_input(tmp_path: Path, bad_input: s
 
 
 def test_v31_target_support_weighting_and_v2_baseline_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, run_v3
 ) -> None:
-    torch = pytest.importorskip("torch")
     nb = _load_v3_notebook()
     md_cell = "".join(nb["cells"][0]["source"])
     assert "3,622" in md_cell
     assert "4,461" not in md_cell
 
-    matrix_dir, desc_path, panel_dir = _build_synthetic_tvtropes_source(tmp_path / "src")
-    bundle_tar = tmp_path / "bundle/track2_v3_bundle.tar.gz"
-    subprocess.run(
-        [
-            sys.executable,
-            str(PACKER_V3_SCRIPT),
-            "--tvtropes-matrix",
-            str(matrix_dir),
-            "--descriptions",
-            str(desc_path),
-            "--idea-panel",
-            str(panel_dir),
-            "--out",
-            str(bundle_tar),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    code_cells = _code_cells(nb)
-    cache_dir = tmp_path / "drive-cache"
-    work_dir = tmp_path / "work"
-
     def _run_with_power(run_name: str, power: str) -> tuple[dict, dict, str]:
-        run_dir = tmp_path / "runs" / run_name
-        monkeypatch.delenv("LOCAL_DATA_DIR", raising=False)
-        monkeypatch.delenv("T2_LOCAL_DATA_DIR", raising=False)
-        monkeypatch.setenv("T2_BUNDLE_PATH", str(bundle_tar))
-        monkeypatch.setenv("T2_WORK_DIR", str(work_dir))
-        monkeypatch.setenv("T2_RUN_DIR", str(run_dir))
-        monkeypatch.setenv("T2_CACHE_DIR", str(cache_dir))
-        monkeypatch.setenv("T2_RUN_NAME", run_name)
-        monkeypatch.setenv("T2_EMBED_MODEL", "hash-test")
-        monkeypatch.setenv("T2_TEST_DESC_DIM", "24")
-        monkeypatch.setenv("T2_MAX_EPOCHS", "1")
-        monkeypatch.setenv("T2_PATIENCE", "5")
-        monkeypatch.setenv("T2_BATCH_SIZE", "8")
-        monkeypatch.setenv("T2_EMBED_DIM", "32")
-        monkeypatch.setenv("T2_NUM_LAYERS", "1")
-        monkeypatch.setenv("T2_NUM_HEADS", "4")
-        monkeypatch.setenv("T2_RESIDUAL_DROPOUT", "0.3")
-        monkeypatch.setenv("T2_NOT_IDEA_WEIGHT", "0.25")
-        monkeypatch.setenv("T2_TARGET_SUPPORT_POWER", power)
-        monkeypatch.setenv("T2_CSLS_K", "5")
-        monkeypatch.setenv("T2_NUM_NEGATIVES", "16")
-        monkeypatch.setenv("T2_MAX_WALL_MINUTES", "10")
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-        ns: dict = {}
-        for idx, src in enumerate(code_cells, start=2):
-            exec(compile(src, f"track2_jepa_v3.ipynb#cell{idx}", "exec"), ns)
+        run_dir = tmp_path / run_name
+        ns = run_v3(run_dir, power=power)
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
         readme = (run_dir / "README.md").read_text(encoding="utf-8")
         return ns, summary, readme
@@ -701,14 +662,14 @@ def test_v31_target_support_weighting_and_v2_baseline_row(
     ns0, sum0, _ = _run_with_power("v3_p0", "0.0")
     ns5, sum5, readme5 = _run_with_power("v31_p05", "0.5")
 
-    assert np.allclose(ns0["TAG_SUPPORT_WEIGHT"][1:], 1.0)
-    assert float(ns5["TAG_SUPPORT_WEIGHT"][1:].mean()) == pytest.approx(1.0, abs=1e-5)
-
-    non_meta = [i for i in range(1, ns5["VOCAB_SIZE"] + 1) if ns5["TAG_META_WEIGHT"][i] == 1.0]
-    head_idx = max(non_meta, key=lambda i: int(ns5["TAG_SUPPORT"][i]))
-    rare_idx = min(non_meta, key=lambda i: int(ns5["TAG_SUPPORT"][i]))
-    assert int(ns5["TAG_SUPPORT"][rare_idx]) < int(ns5["TAG_SUPPORT"][head_idx])
-    assert float(ns5["TAG_TRAIN_WEIGHT"][rare_idx]) > float(ns5["TAG_TRAIN_WEIGHT"][head_idx])
+    np.testing.assert_array_equal(ns0["TAG_TRAIN_WEIGHT"], ns0["TAG_META_WEIGHT"])
+    np.testing.assert_array_equal(ns5["NEG_PROBS"], ns0["NEG_PROBS"])
+    expected = ns5["TAG_SUPPORT"][1:] ** -0.5
+    np.testing.assert_allclose(ns5["TAG_SUPPORT_WEIGHT"][1:], expected / expected.mean())
+    np.testing.assert_allclose(
+        ns5["TAG_TRAIN_WEIGHT"][1:], ns5["TAG_META_WEIGHT"][1:] * expected / expected.mean()
+    )
+    assert ns5["TAG_TRAIN_WEIGHT"][0] == 0
 
     assert sum5["config"]["TARGET_SUPPORT_POWER"] == 0.5
     assert "TARGET_SUPPORT_POWER=0.5" in readme5
@@ -723,6 +684,8 @@ def test_v31_target_support_weighting_and_v2_baseline_row(
     # Resuming with a different TARGET_SUPPORT_POWER must fail the config fingerprint check
     with pytest.raises(ValueError, match="Training data or settings changed"):
         _run_with_power("v31_p05", "0.25")
+    with pytest.raises(ValueError, match="underflows"):
+        _run_with_power("too_large", "1000")
 
 
 @pytest.mark.parametrize("power", ["-1", "nan", "inf"])
