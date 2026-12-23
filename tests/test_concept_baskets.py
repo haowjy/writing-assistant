@@ -634,3 +634,13 @@ def test_folklore_matrix_validates_all_cells_and_headers(tmp_path):
         path.write_text(text)
         with pytest.raises(ValueError):
             parse_folklore_table(path)
+
+
+def test_rebuild_does_not_leave_untracked_inputs(tmp_path):
+    group = _find_groups_for_splits("g", {"audit-dev": 1})["audit-dev"][0]
+    write_split_baskets(tmp_path, "source", [BasketRow("x", group, ("a", "b"))], {"a": "hidden"})
+    write_split_baskets(tmp_path, "source", [], {})
+    assert not (tmp_path / "audit-dev/descriptions.json").exists()
+    (tmp_path / "train/old.jsonl").write_text("{}")
+    with pytest.raises(ValueError, match="Unexpected shard"):
+        write_split_baskets(tmp_path, "source", [], {})

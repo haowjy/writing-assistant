@@ -101,10 +101,6 @@ class _Works:
         ]
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def _gzip_bytes(payload: bytes) -> bytes:
     buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
@@ -335,7 +331,18 @@ def write_split_baskets(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    files_manifest: dict[str, dict[str, Any]] = {}
+    if (out_dir / "vocab.json").exists():
+        raise ValueError(f"Unexpected root vocab.json in {out_dir}; use a clean output directory")
+    for split in TAG_EDGES:
+        for pattern in ("*.jsonl", "*.jsonl.gz"):
+            for shard in (out_dir / split).glob(pattern):
+                if shard.name != "00000.jsonl.gz":
+                    raise ValueError(f"Unexpected shard {shard}; use a clean output directory")
+
+    (out_dir / "receipt.json").unlink(missing_ok=True)
+
+    def record(rel: str, data: bytes) -> None:
+        receipt["files"][rel] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
     for split in TAG_EDGES:
         jsonl_bytes = "".join(
@@ -345,38 +352,19 @@ def write_split_baskets(
         gz_bytes = _gzip_bytes(jsonl_bytes)
         rel = f"{split}/00000.jsonl.gz"
         _atomic_write_bytes(out_dir / rel, gz_bytes)
-        files_manifest[rel] = {"bytes": len(gz_bytes), "sha256": _sha256_bytes(gz_bytes)}
+        record(rel, gz_bytes)
 
-    train_vocab_bytes = _atomic_write_json(out_dir / "train/vocab.json", prepared["train_vocab"], indent=None)
-    files_manifest["train/vocab.json"] = {
-        "bytes": len(train_vocab_bytes),
-        "sha256": _sha256_bytes(train_vocab_bytes),
-    }
+    for rel, payload, indent in (
+        ("train/vocab.json", prepared["train_vocab"], None),
+        ("loop-dev/vocab.json", prepared["loop_dev_vocab"], None),
+        ("descriptions.json", prepared["desc_payload"], 2),
+        ("audit-dev/descriptions.json", prepared["audit_desc_payload"], 2),
+    ):
+        if rel.startswith("audit-dev/") and not payload["descriptions"]:
+            (out_dir / rel).unlink(missing_ok=True)
+            continue
+        record(rel, _atomic_write_json(out_dir / rel, payload, indent=indent))
 
-    dev_vocab_bytes = _atomic_write_json(out_dir / "loop-dev/vocab.json", prepared["loop_dev_vocab"], indent=None)
-    files_manifest["loop-dev/vocab.json"] = {
-        "bytes": len(dev_vocab_bytes),
-        "sha256": _sha256_bytes(dev_vocab_bytes),
-    }
-
-    desc_bytes = _atomic_write_json(out_dir / "descriptions.json", prepared["desc_payload"], indent=2)
-    files_manifest["descriptions.json"] = {
-        "bytes": len(desc_bytes),
-        "sha256": _sha256_bytes(desc_bytes),
-    }
-
-    if prepared["audit_desc_payload"]["descriptions"]:
-        audit_desc_bytes = _atomic_write_json(
-            out_dir / "audit-dev/descriptions.json",
-            prepared["audit_desc_payload"],
-            indent=2,
-        )
-        files_manifest["audit-dev/descriptions.json"] = {
-            "bytes": len(audit_desc_bytes),
-            "sha256": _sha256_bytes(audit_desc_bytes),
-        }
-
-    receipt["files"] = dict(sorted(files_manifest.items()))
     _atomic_write_json(out_dir / "receipt.json", receipt, indent=2)
     return receipt
 
