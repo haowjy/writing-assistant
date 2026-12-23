@@ -541,17 +541,22 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     def _forbid_encode(*args, **kwargs):
         raise AssertionError("collate_stage_b_batch should use pre-tokenized tensors, not call TOKENIZER.encode")
     monkeypatch.setattr(ns1["TOKENIZER"], "encode", _forbid_encode)
-    batch_pre = ns1["collate_stage_b_batch"]([ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]])
-    assert batch_pre["flat_targets"].numel() == sum(len(t) for t in batch_pre["target_ids"])
+    records = [ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]]
+    batch = ns1["collate_stage_b_batch"](records)
     monkeypatch.setattr(ns1["TOKENIZER"], "encode", orig_encode)
 
-    # Teacher prefixes differ by record. Both spans must predict exactly the same tokens, including EOS.
-    batch = ns1["collate_stage_b_batch"](
-        [ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]], include_teacher=True
-    )
-    assert batch["teacher_spans"][0][0] != batch["teacher_spans"][1][0]
-    for i, target in enumerate(batch["target_ids"]):
-        for role in ("student", "teacher"):
+    # Compare student and optional teacher spans to the original text, including EOS.
+    roles = ["student"]
+    if test_kl_weight:
+        assert batch["teacher_spans"][0][0] != batch["teacher_spans"][1][0]
+        roles.append("teacher")
+    targets = [
+        orig_encode(rec["target_text"], add_special_tokens=False)[:23] + [ns1["TOKENIZER"].eos_token_id]
+        for rec in records
+    ]
+    assert batch["flat_targets"].tolist() == targets[0] + targets[1]
+    for i, target in enumerate(targets):
+        for role in roles:
             start, length = batch[f"{role}_spans"][i]
             assert batch[f"{role}_ids"][i, start + 1:start + 1 + length].tolist() == target
 
