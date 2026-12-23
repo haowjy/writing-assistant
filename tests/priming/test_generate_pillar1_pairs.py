@@ -24,7 +24,6 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     JUDGE_BACKENDS,
     PACING_CHOICES,
     PROSE_DENSITY_CHOICES,
-    QWEN_MODEL_ID,
     STARVED_GENRES,
     STOCK_NAMES_RE,
     TINKER_FREE_MODEL_ID,
@@ -40,15 +39,16 @@ from writing_assistant.priming.judge.generate_pillar1_pairs import (
     assert_safe_tinker_free_model,
     build_chat_request,
     build_judge_messages_brief_cot,
+    build_local_thinking_judge_request,
     build_prompt_locked_briefs,
+    build_tinker_judge_request,
     call_chat_completion,
     evaluate_four_way_consensus,
     extract_inkling_parsed_response,
     extract_thinking_and_content,
     infer_cws_axes,
+    load_family_judgment_cache,
     load_jsonl_cache,
-    make_local_thinking_judgment_key,
-    make_tinker_judgment_key,
     parse_ab_verdict,
     score_candidates_local_thinking,
     score_candidates_tinker_free,
@@ -148,7 +148,7 @@ def test_prompt_locked_briefs_hygiene_and_stratification():
             assert not overlaps_heldout_ngrams((b.prompt,), ngrams), f"held-out overlap in {b.brief_id}"
 
 
-def test_fail_closed_fireworks_rejection_and_local_qwen_payloads():
+def test_fail_closed_fireworks_rejection_and_retired_cli_flags():
     with pytest.raises(ValueError, match="paid remote endpoint"):
         assert_safe_local_url("https://api.fireworks.ai/inference/v1/chat/completions")
     with pytest.raises(ValueError, match="paid remote endpoint"):
@@ -158,20 +158,31 @@ def test_fail_closed_fireworks_rejection_and_local_qwen_payloads():
     with pytest.raises(SystemExit):
         _parse_args(["--judge-backend", "fireworks_free"])
 
-    msgs = [{"role": "user", "content": "Write a scene."}]
+    # Retired dead rollout-generation CLI flags must be rejected.
+    for retired_argv in (
+        ["--minibox-url", "http://minibox:8400/v1"],
+        ["--minibox-concurrency", "4"],
+        ["--qwen-brief-per-genre", "10"],
+        ["--qwen-samples", "2"],
+        ["--skip-rollout-generation"],
+    ):
+        with pytest.raises(SystemExit):
+            _parse_args(retired_argv)
+
+    msgs = [{"role": "user", "content": "Compare Passage A and Passage B."}]
     with pytest.raises(ValueError, match="paid remote endpoint"):
-        build_chat_request(QWEN_MODEL_ID, msgs, mode="generate", base_url="https://api.fireworks.ai/inference/v1")
+        build_chat_request(
+            DEFAULT_LOCAL_THINKING_MODEL_ID,
+            msgs,
+            base_url="https://api.fireworks.ai/inference/v1",
+        )
 
-    with pytest.raises(ValueError, match="Unsupported local"):
-        build_chat_request("accounts/fireworks/models/glm-5p3-flash", msgs, mode="generate")
-
-    url_14, p_14 = build_chat_request(QWEN_MODEL_ID, msgs, mode="generate")
-    assert "minibox:8400" in url_14
-    assert p_14["temperature"] == 0.7
-    assert p_14["top_p"] == 0.8
-    assert p_14["top_k"] == 20
-    assert p_14["chat_template_kwargs"] == {"enable_thinking": False}
-    assert p_14["max_tokens"] == 2048
+    with pytest.raises(ValueError, match="non-local model_id"):
+        build_chat_request(
+            "accounts/fireworks/models/glm-5p3-flash",
+            msgs,
+            base_url=DEFAULT_LOCAL_JUDGE_URL,
+        )
 
 
 @pytest.mark.parametrize("status_code", [401, 402, 403, 412])
@@ -188,10 +199,10 @@ def test_fail_fast_on_fatal_http_status(status_code: int):
         async with httpx.AsyncClient(transport=transport) as client:
             await call_chat_completion(
                 client,
-                model_id=QWEN_MODEL_ID,
-                messages=[{"role": "user", "content": "Write a scene."}],
-                mode="generate",
+                model_id=DEFAULT_LOCAL_THINKING_MODEL_ID,
+                messages=[{"role": "user", "content": "Compare Passage A and Passage B."}],
                 semaphore=asyncio.Semaphore(2),
+                base_url=DEFAULT_LOCAL_JUDGE_URL,
                 max_retries=5,
             )
 
@@ -326,10 +337,42 @@ def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
 
     cache_path = tmp_path / "judgments_tinker_free.jsonl"
     # Pre-seed 1 ok record and 1 failed record (failed must be retried; ok must be skipped).
-    k_ok = make_tinker_judgment_key("cand_0", TINKER_FREE_MODEL_ID, 0.2, "AB")
-    k_fail = make_tinker_judgment_key("cand_0", TINKER_FREE_MODEL_ID, 0.2, "BA")
-    append_jsonl_record(cache_path, {"judgment_key": k_ok, "ok": True, "verdict": "A", "finish_reason": "stop"})
-    append_jsonl_record(cache_path, {"judgment_key": k_fail, "ok": False, "verdict": None, "finish_reason": "error"})
+    req_ok = build_tinker_judge_request(
+        cands[0], "AB", model_id=TINKER_FREE_MODEL_ID, effort=0.2, max_tokens=4096
+    )
+    req_fail = build_tinker_judge_request(
+        cands[0], "BA", model_id=TINKER_FREE_MODEL_ID, effort=0.2, max_tokens=4096
+    )
+    append_jsonl_record(
+        cache_path,
+        {
+            "request_key": req_ok.request_key,
+            "messages_hash": req_ok.messages_hash,
+            "pair_key": cands[0].pair_key,
+            "backend": req_ok.backend,
+            "judge_model": req_ok.judge_model,
+            "sampling": req_ok.sampling,
+            "order": "AB",
+            "ok": True,
+            "verdict": "A",
+            "finish_reason": "stop",
+        },
+    )
+    append_jsonl_record(
+        cache_path,
+        {
+            "request_key": req_fail.request_key,
+            "messages_hash": req_fail.messages_hash,
+            "pair_key": cands[0].pair_key,
+            "backend": req_fail.backend,
+            "judge_model": req_fail.judge_model,
+            "sampling": req_fail.sampling,
+            "order": "BA",
+            "ok": False,
+            "verdict": None,
+            "finish_reason": "error",
+        },
+    )
 
     calls: list[str] = []
 
@@ -394,6 +437,20 @@ def test_tinker_free_parsing_cache_resume_and_summary(tmp_path: Path):
     )
     assert len(calls) == 8
 
+    # Different max_tokens also uses distinct cache keys -> runs all 8 calls.
+    calls.clear()
+    asyncio.run(
+        score_candidates_tinker_free(
+            cands,
+            cache_path=cache_path,
+            model_id=TINKER_FREE_MODEL_ID,
+            effort=0.2,
+            max_tokens=2048,
+            sampler=_FakeSampler(),
+        )
+    )
+    assert len(calls) == 8
+
     summary = summarize_single_judge_stats(
         cands, cache, judge_model=TINKER_FREE_MODEL_ID, effort=0.2, elapsed_s=10.0
     )
@@ -431,7 +488,6 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
         build_chat_request(
             DEFAULT_LOCAL_THINKING_MODEL_ID,
             brief_msgs,
-            mode="judge_thinking",
             base_url="https://api.fireworks.ai/inference/v1",
         )
     with pytest.raises(ValueError, match="paid remote endpoint"):
@@ -446,7 +502,6 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
     endpoint, payload = build_chat_request(
         DEFAULT_LOCAL_THINKING_MODEL_ID,
         brief_msgs,
-        mode="judge_thinking",
         base_url=DEFAULT_LOCAL_JUDGE_URL,
         max_tokens=2048,
     )
@@ -504,14 +559,21 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
     ]
 
     cache_path = tmp_path / "judgments_qwen3_thinking.jsonl"
-    k_ok = make_local_thinking_judgment_key("lt_cand_0", DEFAULT_LOCAL_THINKING_MODEL_ID, "AB")
-    k_fail = make_local_thinking_judgment_key("lt_cand_0", DEFAULT_LOCAL_THINKING_MODEL_ID, "BA")
+    req_ok = build_local_thinking_judge_request(
+        cands[0], "AB", model_id=DEFAULT_LOCAL_THINKING_MODEL_ID, max_tokens=2048
+    )
+    req_fail = build_local_thinking_judge_request(
+        cands[0], "BA", model_id=DEFAULT_LOCAL_THINKING_MODEL_ID, max_tokens=2048
+    )
     append_jsonl_record(
         cache_path,
         {
-            "judgment_key": k_ok,
+            "request_key": req_ok.request_key,
+            "messages_hash": req_ok.messages_hash,
             "pair_key": "lt_cand_0",
+            "backend": req_ok.backend,
             "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+            "sampling": req_ok.sampling,
             "order": "AB",
             "ok": True,
             "verdict": "A",
@@ -521,9 +583,12 @@ def test_local_thinking_payload_guard_parsing_and_cache_resume(tmp_path: Path):
     append_jsonl_record(
         cache_path,
         {
-            "judgment_key": k_fail,
+            "request_key": req_fail.request_key,
+            "messages_hash": req_fail.messages_hash,
             "pair_key": "lt_cand_0",
+            "backend": req_fail.backend,
             "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+            "sampling": req_fail.sampling,
             "order": "BA",
             "ok": False,
             "verdict": None,
@@ -670,31 +735,43 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
         else:
             f1_ab, f1_ba, f2_ab, f2_ba = ("A", "B", "A", "B") if i % 2 == 0 else ("B", "A", "B", "A")
 
+        cand = cands[-1]
         for order, v in (("AB", f1_ab), ("BA", f1_ba)):
+            req = build_tinker_judge_request(
+                cand, order, model_id=TINKER_FREE_MODEL_ID, effort=0.2, max_tokens=4096
+            )
             append_jsonl_record(
                 f1_cache,
                 {
-                    "judgment_key": make_tinker_judgment_key(pkey, TINKER_FREE_MODEL_ID, 0.2, order),
+                    "request_key": req.request_key,
+                    "messages_hash": req.messages_hash,
                     "pair_key": pkey,
                     "candidate_id": pkey,
+                    "backend": req.backend,
                     "judge_model": TINKER_FREE_MODEL_ID,
                     "effort": 0.2,
+                    "max_tokens": 4096,
+                    "sampling": req.sampling,
                     "order": order,
                     "ok": True,
                     "verdict": v,
                 },
             )
         for order, v in (("AB", f2_ab), ("BA", f2_ba)):
+            req = build_local_thinking_judge_request(
+                cand, order, model_id=DEFAULT_LOCAL_THINKING_MODEL_ID, max_tokens=2048
+            )
             append_jsonl_record(
                 f2_cache,
                 {
-                    "judgment_key": make_local_thinking_judgment_key(
-                        pkey, DEFAULT_LOCAL_THINKING_MODEL_ID, order
-                    ),
+                    "request_key": req.request_key,
+                    "messages_hash": req.messages_hash,
                     "pair_key": pkey,
                     "candidate_id": pkey,
+                    "backend": req.backend,
                     "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
-                    "backend": "local_thinking",
+                    "max_tokens": 2048,
+                    "sampling": req.sampling,
                     "order": order,
                     "ok": v is not None,
                     "verdict": v,
@@ -782,3 +859,154 @@ def test_assemble_two_family_from_caches_and_manifest(tmp_path: Path):
     assert t in TONE_CHOICES
     assert dw in DIALOGUE_WEIGHT_CHOICES
     assert pd in PROSE_DENSITY_CHOICES
+
+
+def test_swapped_orientation_and_legacy_cache_rejected_through_scheduling_and_assembly(tmp_path: Path):
+    """Same pair_key with swapped passages must miss scheduling cache and fail closed at assembly."""
+    orig = _make_candidate(
+        pair_key="ss_42_gpt_claude",
+        prompt="Write a mystery scene in an Antwerp archive.",
+        text_a=_sample_prose(180, token="WINNER_ALPHA"),
+        text_b=_sample_prose(180, token="LOSER_BETA"),
+        model_a="storyscope:gpt",
+        model_b="storyscope:claude",
+    )
+    # Same pair_key, swapped text_a/text_b and model_a/model_b (simulating _orient_and_add swap).
+    swapped = _make_candidate(
+        pair_key="ss_42_gpt_claude",
+        prompt=orig.prompt,
+        text_a=orig.text_b,
+        text_b=orig.text_a,
+        model_a=orig.model_b,
+        model_b=orig.model_a,
+    )
+
+    f1_cache = tmp_path / "judgments_tinker_free.jsonl"
+    f2_cache = tmp_path / "judgments_qwen3_thinking.jsonl"
+
+    def _pick_winner_alpha(user_msg: str) -> str:
+        a_idx = user_msg.index("--- Passage A ---")
+        b_idx = user_msg.index("--- Passage B ---")
+        w_idx = user_msg.index("WINNER_ALPHA")
+        return "A" if a_idx < w_idx < b_idx else "B"
+
+    tinker_calls: list[str] = []
+
+    class _FakeTinker:
+        async def sample_judge(
+            self, messages: list[dict[str, str]], *, max_tokens: int = 4096
+        ) -> dict[str, object]:
+            user_msg = messages[-1]["content"]
+            tinker_calls.append(user_msg)
+            return {
+                "ok": True,
+                "content": _pick_winner_alpha(user_msg),
+                "thinking_chars": 10,
+                "n_tokens": 5,
+                "finish_reason": "stop",
+                "parse_error": "",
+            }
+
+    local_calls: list[str] = []
+
+    def _local_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        local_calls.append(user_msg)
+        v = _pick_winner_alpha(user_msg)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": f"Craft note.\n{v}"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 20},
+            },
+        )
+
+    async def _score_both(cand: CandidatePair) -> None:
+        await score_candidates_tinker_free(
+            [cand],
+            cache_path=f1_cache,
+            model_id=TINKER_FREE_MODEL_ID,
+            effort=0.2,
+            max_tokens=4096,
+            sampler=_FakeTinker(),
+        )
+        transport = httpx.MockTransport(_local_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await score_candidates_local_thinking(
+                [cand],
+                cache_path=f2_cache,
+                base_url=DEFAULT_LOCAL_JUDGE_URL,
+                model_id=DEFAULT_LOCAL_THINKING_MODEL_ID,
+                max_tokens=2048,
+                client=client,
+            )
+
+    # 1. Score original orientation: 2 calls per family, assembly picks WINNER_ALPHA (gpt).
+    asyncio.run(_score_both(orig))
+    assert len(tinker_calls) == 2
+    assert len(local_calls) == 2
+
+    recs_orig, stats_orig = assemble_two_family_from_caches([orig], f1_cache, f2_cache, seed=42)
+    assert len(recs_orig) == 1
+    assert "WINNER_ALPHA" in recs_orig[0]["chosen"]
+    assert recs_orig[0]["chosen_model"] == "storyscope:gpt"
+    assert stats_orig["unverifiable_cache_rows"] == {"family1": 0, "family2": 0}
+
+    # 2. Assemble swapped candidate against original caches BEFORE rescoring:
+    #    MUST reject (0 assembled pairs) rather than reusing stale (pair_key, order) rows!
+    recs_stale, stats_stale = assemble_two_family_from_caches([swapped], f1_cache, f2_cache, seed=42)
+    assert recs_stale == []
+    assert stats_stale["consensus_outcomes"] == {"missing_or_unparseable": 1}
+
+    # 3. Schedule swapped candidate against the same caches:
+    #    MUST be a cache miss on BOTH families (2 new calls each).
+    tinker_calls.clear()
+    local_calls.clear()
+    asyncio.run(_score_both(swapped))
+    assert len(tinker_calls) == 2
+    assert len(local_calls) == 2
+
+    # 4. Assemble swapped candidate AFTER rescoring:
+    #    picks the true winner WINNER_ALPHA (still storyscope:gpt, now in slot B).
+    recs_swapped, _ = assemble_two_family_from_caches([swapped], f1_cache, f2_cache, seed=42)
+    assert len(recs_swapped) == 1
+    assert "WINNER_ALPHA" in recs_swapped[0]["chosen"]
+    assert recs_swapped[0]["chosen_model"] == "storyscope:gpt"
+
+    # 5. Unverifiable legacy cache rows (missing request_key/messages_hash) fail closed at load & assembly.
+    legacy_f1 = tmp_path / "legacy_f1.jsonl"
+    legacy_f2 = tmp_path / "legacy_f2.jsonl"
+    for order, v in (("AB", "A"), ("BA", "B")):
+        append_jsonl_record(
+            legacy_f1,
+            {
+                "judgment_key": f"{orig.pair_key}__{TINKER_FREE_MODEL_ID}__e0.20__{order}",
+                "pair_key": orig.pair_key,
+                "judge_model": TINKER_FREE_MODEL_ID,
+                "order": order,
+                "ok": True,
+                "verdict": v,
+            },
+        )
+        append_jsonl_record(
+            legacy_f2,
+            {
+                "judgment_key": f"{orig.pair_key}__{DEFAULT_LOCAL_THINKING_MODEL_ID}__thinking__{order}",
+                "pair_key": orig.pair_key,
+                "judge_model": DEFAULT_LOCAL_THINKING_MODEL_ID,
+                "order": order,
+                "ok": True,
+                "verdict": v,
+            },
+        )
+
+    loaded_legacy = load_family_judgment_cache(legacy_f1)
+    assert loaded_legacy.verified_rows == 0
+    assert loaded_legacy.unverifiable_rows == 2
+    assert loaded_legacy.judgments == {}
+
+    recs_legacy, stats_legacy = assemble_two_family_from_caches([orig], legacy_f1, legacy_f2, seed=42)
+    assert recs_legacy == []
+    assert stats_legacy["consensus_outcomes"] == {"missing_or_unparseable": 1}
+    assert stats_legacy["unverifiable_cache_rows"] == {"family1": 2, "family2": 2}

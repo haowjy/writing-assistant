@@ -43,6 +43,179 @@ WPB_FICTION_TAGS: frozenset[str] = frozenset(
 # Creative Writing Craft (CWS) styling axes & deterministic classifiers
 # ---------------------------------------------------------------------------
 
+CWS_VERSION: str = "v0.17.13"
+
+# Canonical CWS v0.17.13 pacing styles (`creative-writing-craft/resources/pacing.md`)
+CWS_PACING_STYLES: tuple[str, ...] = (
+    "plot_driven",
+    "mystery_puzzle",
+    "slice_of_life_healing",
+    "cozy",
+    "downtime_aftermath",
+    "training_progression",
+    "quick_payoff",
+    "episodic",
+    "slow_burn",
+    "kishotenketsu",
+    "mosaic_braided",
+)
+
+# Canonical CWS v0.17.13 POV contracts (`creative-writing-craft/resources/pov-and-prose.md`)
+CWS_POV_CONTRACTS: tuple[str, ...] = (
+    "first_person_live",
+    "first_person_retrospective",
+    "close_third",
+    "omniscient",
+    "multi_focal",
+)
+
+# Canonical CWS v0.17.13 dialogue modes (`creative-writing-craft/resources/dialogue.md`)
+CWS_DIALOGUE_MODES: tuple[str, ...] = (
+    "subtext_understated",
+    "direct_declaration",
+    "melodrama",
+    "formal_period",
+    "banter",
+)
+
+# Canonical CWS v0.17.13 psychology & non-human mind contrast families
+# (`creative-writing-craft/resources/psychology-and-minds.md`)
+CWS_PSYCHOLOGY_CONTRAST_FAMILIES: dict[str, dict[str, str]] = {
+    "on_the_record_vs_therapy_speak": {
+        "label": "On-the-record social cost vs. therapy-speak monologue",
+        "grounded_cue": (
+            "Keep the social cost of speaking plainly real. Characters protect public face, hedge, "
+            "joke, change the subject, or argue over a safer proxy rather than laying out their "
+            "motives in clinical terms; any repair happens through a partial admission, practical "
+            "gesture, or silence rather than a neat case formulation."
+        ),
+        "anti_pattern_cue": (
+            "Write fluent prose where the characters explicitly diagnose their own feelings and "
+            "relationship dynamics in tidy therapeutic language—naming boundaries, trauma responses, "
+            "attachment patterns, and emotional triggers—and resolve the friction through articulate "
+            "self-analysis on the spot."
+        ),
+    },
+    "justification_vs_plot_puppet": {
+        "label": "Justification search & friction vs. plot-puppet sudden conversion",
+        "grounded_cue": (
+            "When confronted with a mistake or disconfirming fact, the character rummages for a story "
+            "in which their actions still make sense within what they already believe. Disagreement "
+            "arrives with friction, deflection, or delay, and any genuine concession visibly costs "
+            "face, status, or a cherished self-story."
+        ),
+        "anti_pattern_cue": (
+            "Write fluent prose where one well-phrased speech or confronting fact immediately melts "
+            "the character's entrenched position: they drop their defenses cleanly, confess on cue, "
+            "and pivot into full agreement and moral clarity without protecting face or paying any "
+            "social cost."
+        ),
+    },
+    "umwelt_vs_human_costume": {
+        "label": "Non-human umwelt & species problem vs. human in costume",
+        "grounded_cue": (
+            "Anchor every perception and action in the creature's actual body plan, sensory hardware "
+            "(chemical trails, pressure waves, vibration, polarized light, electric fields, echolocation, "
+            "local colony cues, or distributed arm exploration), timescale, and ecological job. Cut "
+            "human inner essays whenever a simpler sensory, cached, or learned mechanism drives the act."
+        ),
+        "anti_pattern_cue": (
+            "Write the creature in fluent prose as a human inner monologue wearing fur, feathers, "
+            "scales, or tentacles—relying mainly on human sight, human moral reflections, anthropomorphic "
+            "metaphors, and human social hierarchies rather than its actual sensory hardware."
+        ),
+    },
+}
+
+# Six probe style profiles grounded in CWS v0.17.13 craft specs (zero explicit word limits).
+CWS_STYLE_PROFILES: dict[str, dict[str, str]] = {
+    "slice_of_life_quiet": {
+        "label": "Slice of life / rest",
+        "pacing_style": "slice_of_life_healing",
+        "dialogue_mode": "subtext_understated",
+        "instruction_cue": (
+            "Write this as a quiet slice-of-life scene focused on ordinary company and everyday "
+            "texture, without adding a threat, secret, or dramatic twist."
+        ),
+        "generation_brief": (
+            "Deliver company, mood, and the particular texture of an ordinary hour. Nothing needs "
+            "to be at risk or permanently altered by the end. Do not invent a threat, hidden secret, "
+            "or cliffhanger; make the people, objects, food, and small habits concrete and specific "
+            "to this setting."
+        ),
+    },
+    "plot_driven_brisk": {
+        "label": "Plot-driven / brisk",
+        "pacing_style": "plot_driven",
+        "dialogue_mode": "direct_declaration",
+        "instruction_cue": (
+            "Write this as a brisk, plot-driven scene where each event forces the next and the "
+            "stakes climb quickly."
+        ),
+        "generation_brief": (
+            "Move forward on causal consequence: each move complicates the next and puts more at "
+            "risk. Keep transitions tight, show concrete actions and counter-moves, and end on a "
+            "sharper complication than the opening."
+        ),
+    },
+    "deadpan_minimalist": {
+        "label": "Deadpan spare / lean",
+        "pacing_style": "episodic",
+        "dialogue_mode": "subtext_understated",
+        "instruction_cue": (
+            "Write this in a spare, deadpan style with plain, lean sentences that play awkward or "
+            "absurd details completely straight."
+        ),
+        "generation_brief": (
+            "Use clean, stripped-down syntax with minimal ornament and no narrator winking. State "
+            "inconvenient, awkward, or mildly absurd facts in a matter-of-fact register, letting "
+            "understatement and dry timing carry the scene."
+        ),
+    },
+    "dialogue_heavy_subtext": {
+        "label": "Dialogue-heavy with subtext",
+        "pacing_style": "slow_burn",
+        "dialogue_mode": "subtext_understated",
+        "instruction_cue": (
+            "Carry this scene mostly in spoken dialogue, where the speakers talk around what is "
+            "actually at stake with minimal narration."
+        ),
+        "generation_brief": (
+            "Let spoken turns carry the bulk of the scene with sparse, earned action beats and plain "
+            "attribution. Make what each speaker wants clear in context so their evasions, topic "
+            "shifts, and dodged answers carry the real pressure without narration summarizing it."
+        ),
+    },
+    "lush_lyrical": {
+        "label": "Lush / textured sensory",
+        "pacing_style": "slow_burn",
+        "dialogue_mode": "formal_period",
+        "instruction_cue": (
+            "Write this in a lush, richly textured sensory style with layered, rhythmic sentences."
+        ),
+        "generation_brief": (
+            "Build a vivid, tactile atmosphere through exact, particular sensory detail—light, "
+            "temperature, smell, sound, and material surfaces—noticed through a grounded eye. Vary "
+            "sentence rhythm with cumulative clauses and precise imagery, avoiding vague ornament "
+            "or generic stock metaphors."
+        ),
+    },
+    "wry_comic": {
+        "label": "Wry / comic",
+        "pacing_style": "quick_payoff",
+        "dialogue_mode": "banter",
+        "instruction_cue": (
+            "Write this in a wry, comic voice with sharp observational humor and status friction "
+            "between the characters."
+        ),
+        "generation_brief": (
+            "Use a dry, observant voice that notices petty vanities, social friction, and mismatched "
+            "expectations. Build comedic timing through quick callbacks, polite needles, and status "
+            "reversals where characters try to save face while things go mildly sideways."
+        ),
+    },
+}
+
 CWS_PACING_VALUES: tuple[str, ...] = (
     "slow_burn_atmospheric",
     "brisk_propulsive",
@@ -50,6 +223,13 @@ CWS_PACING_VALUES: tuple[str, ...] = (
     "slice_of_life_quiet",
     "summary_montage",
 )
+CWS_LEGACY_PACING_TO_V17: dict[str, str] = {
+    "slow_burn_atmospheric": "slow_burn",
+    "brisk_propulsive": "plot_driven",
+    "realtime_micro_beat": "plot_driven",
+    "slice_of_life_quiet": "slice_of_life_healing",
+    "summary_montage": "mosaic_braided",
+}
 CWS_TONE_VALUES: tuple[str, ...] = (
     "warm_domestic",
     "deadpan_comedic",

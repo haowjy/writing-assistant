@@ -5,13 +5,12 @@ Generates consensus-verified fiction prose preference pairs across the 8 starved
 combining 8 model families:
 - Source A (cached, $0): 5-family `storyscope_train` cross-family pairs (`gpt`, `deepseek`,
   `kimi`, `gemini`, `claude`) filtered to starved genres, 120-1,400 words, ratio <= 1.6.
-- Source B (cached + local $0): 160 deterministic prompt-locked briefs stratified across
+- Source B (cached, $0): 160 deterministic prompt-locked briefs stratified across
   4 Creative Writing Craft (CWS) styling axes (`pacing`, `tone`, `dialogue_weight`,
-  `prose_density`), zero word limits, zero Elias-11 or stock names. Reuses cached
+  `prose_density`), zero word limits, zero Elias-11 or stock names. Reads cached
   multi-family rollouts (`glm-5p3-flash`, `inkling-2-small`, `qwen3-14b`) from
-  `rollouts_cache.jsonl` and generates any missing local `qwen3-14b` rollouts on
-  `minibox:8400`. Paid remote endpoints (including `api.fireworks.ai`) are rejected
-  fail-closed.
+  `<cache-dir>/rollouts_cache.jsonl` (required input cache; no live rollout generation).
+  Paid remote endpoints (including `api.fireworks.ai`) are rejected fail-closed.
 - Labeling ($0): supports `tinker_free` (Judge Family 1, Inkling-2-Mini `:free` via SDK),
   `local_thinking` (Judge Family 2, local OpenAI-compatible vLLM Qwen3 with
   `enable_thinking=True` and Brief-CoT prompt), and `assemble_two_family` /
@@ -25,15 +24,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import ipaddress
 import json
-import os
 import random
 import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -52,6 +52,12 @@ from writing_assistant.judges.fiction_taxonomy import (
     classify_pacing,
     classify_prose_density,
     classify_tone,
+)
+from writing_assistant.judges.tinker_free import (
+    TINKER_FREE_MODEL_ID,
+    InklingClient,
+    assert_safe_tinker_free_model,
+    extract_inkling_parsed_response,
 )
 from writing_assistant.priming.judge.build_deconfounded_prose import (
     DEFAULT_HELDOUT_PROMPT_PATHS,
@@ -172,12 +178,6 @@ DEFAULT_MANIFEST_JSON = DEFAULT_CP_ROOT / "judge" / "pillar1_manifest.json"
 DEFAULT_README_MD = DEFAULT_CP_ROOT / "judge" / "pillar1_README.md"
 DEFAULT_GEN_CACHE_DIR = DEFAULT_CP_ROOT / "judge" / "cache" / "pillar1_gen"
 
-MINIBOX_BASE_URL = "http://minibox:8400/v1"
-
-QWEN_MODEL_ID = "qwen3-14b"
-
-TINKER_FREE_MODEL_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
-DEFAULT_TINKER_ENV_PATH = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
 DEFAULT_TINKER_JUDGE_CACHE_NAME = "judgments_tinker_free.jsonl"
 
 DEFAULT_LOCAL_JUDGE_URL = "http://127.0.0.1:8000/v1"
@@ -190,12 +190,8 @@ JUDGE_BACKENDS: tuple[str, ...] = (
     "assemble_two_family",
 )
 
-# Cached rollout model short names supported from `rollouts_cache.jsonl` (read-only for non-local models).
+# Cached rollout model short names supported from `rollouts_cache.jsonl` (read-only).
 CACHED_ROLLOUT_MODELS: tuple[str, ...] = ("glm-5p3-flash", "inkling-2-small", "qwen3-14b")
-
-MODEL_SHORT_NAME: dict[str, str] = {
-    QWEN_MODEL_ID: "qwen3-14b",
-}
 
 FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({401, 402, 403, 412})
 # Fireworks FiretitanSamplingClient is also billed (`GLM 5.3 Flash RL Sampler`) even under
@@ -1152,48 +1148,28 @@ def build_chat_request(
     model_id: str,
     messages: list[dict[str, str]],
     *,
-    mode: str,  # "generate" | "judge_thinking"
-    base_url: str = MINIBOX_BASE_URL,
+    base_url: str = DEFAULT_LOCAL_JUDGE_URL,
     max_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Build (endpoint_url, payload) adhering strictly to official Qwen3 sampling guidance."""
+    """Build (endpoint_url, payload) adhering strictly to official Qwen3 thinking-mode guidance."""
     endpoint = assert_safe_local_url(f"{base_url.rstrip('/')}/chat/completions")
-    if mode == "judge_thinking":
-        cleaned_model = (model_id or "").strip()
-        if not cleaned_model:
-            raise ValueError("local_thinking requires a non-empty --local-judge-model.")
-        if "accounts/fireworks/" in cleaned_model.lower() or "://" in cleaned_model:
-            raise ValueError(f"Refusing non-local model_id for local_thinking: {model_id!r}")
-        # Official Qwen3 thinking-mode rec (model-sampling-guidance.md):
-        # T=0.6, top_p=0.95, top_k=20, enable_thinking=True (greedy is forbidden; no /no_think).
-        payload: dict[str, Any] = {
-            "model": cleaned_model,
-            "messages": messages,
-            "temperature": 0.6,
-            "top_p": 0.95,
-            "top_k": 20,
-            "chat_template_kwargs": {"enable_thinking": True},
-            "max_tokens": int(max_tokens) if max_tokens is not None else 2048,
-        }
-        return endpoint, payload
-
-    if mode == "generate":
-        if model_id != QWEN_MODEL_ID:
-            raise ValueError(f"Unsupported local $0 model_id: {model_id!r}")
-        # Official Qwen3 non-thinking rec (model-sampling-guidance.md):
-        # T=0.7, top_p=0.8, top_k=20, enable_thinking=False (greedy is forbidden/not recommended).
-        payload = {
-            "model": model_id,
-            "messages": messages,
-            "temperature": 0.7,
-            "top_p": 0.8,
-            "top_k": 20,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "max_tokens": int(max_tokens) if max_tokens is not None else 2048,
-        }
-        return endpoint, payload
-
-    raise ValueError(f"Unsupported mode: {mode!r} (expected 'generate' or 'judge_thinking')")
+    cleaned_model = (model_id or "").strip()
+    if not cleaned_model:
+        raise ValueError("local_thinking requires a non-empty --local-judge-model.")
+    if "accounts/fireworks/" in cleaned_model.lower() or "://" in cleaned_model:
+        raise ValueError(f"Refusing non-local model_id for local_thinking: {model_id!r}")
+    # Official Qwen3 thinking-mode rec (model-sampling-guidance.md):
+    # T=0.6, top_p=0.95, top_k=20, enable_thinking=True (greedy is forbidden; no /no_think).
+    payload: dict[str, Any] = {
+        "model": cleaned_model,
+        "messages": messages,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "max_tokens": int(max_tokens) if max_tokens is not None else 2048,
+    }
+    return endpoint, payload
 
 
 async def call_chat_completion(
@@ -1201,9 +1177,8 @@ async def call_chat_completion(
     *,
     model_id: str,
     messages: list[dict[str, str]],
-    mode: str,
     semaphore: asyncio.Semaphore,
-    base_url: str = MINIBOX_BASE_URL,
+    base_url: str = DEFAULT_LOCAL_JUDGE_URL,
     max_tokens: int | None = None,
     max_retries: int = 5,
     timeout_s: float = 180.0,
@@ -1212,7 +1187,6 @@ async def call_chat_completion(
     url, payload = build_chat_request(
         model_id,
         messages,
-        mode=mode,
         base_url=base_url,
         max_tokens=max_tokens,
     )
@@ -1266,7 +1240,7 @@ async def call_chat_completion(
 
 
 # ---------------------------------------------------------------------------
-# Rollout validation & live Source B generation
+# Rollout validation & cached Source B candidate assembly
 # ---------------------------------------------------------------------------
 
 
@@ -1278,7 +1252,7 @@ def validate_rollout(
     max_words: int = 1400,
     heldout_ngrams: set[tuple[str, ...]] = frozenset(),
 ) -> tuple[str | None, str]:
-    """Canonicalize and validate a generated rollout; returns (clean_text, reason)."""
+    """Canonicalize and validate a cached rollout; returns (clean_text, reason)."""
     if finish_reason == "length":
         return None, "truncated_finish_length"
     if not raw_text or not raw_text.strip():
@@ -1301,104 +1275,6 @@ def validate_rollout(
     if cleaned[-1] not in '.!?"*\'':
         return None, "unterminated_ending"
     return cleaned, "ok"
-
-
-async def generate_local_qwen_rollouts(
-    briefs: Sequence[BriefSpec],
-    *,
-    cache_path: Path,
-    base_url: str = MINIBOX_BASE_URL,
-    qwen_brief_per_genre: int = 10,
-    qwen_samples: int = 2,
-    minibox_concurrency: int = 4,
-) -> dict[str, dict[str, Any]]:
-    """Generate (or resume from cache) local `qwen3-14b` rollouts on `minibox:8400` ($0).
-
-    Preserves all already-cached rollouts (including cached `glm-5p3-flash` and
-    `inkling-2-small` entries) without ever making remote API calls.
-    """
-    assert_safe_local_url(base_url)
-    cache = load_jsonl_cache(cache_path, "rollout_key")
-
-    qwen_brief_ids: set[str] = set()
-    by_genre_seen: Counter[str] = Counter()
-    for b in briefs:
-        if by_genre_seen[b.genre] < qwen_brief_per_genre:
-            qwen_brief_ids.add(b.brief_id)
-            by_genre_seen[b.genre] += 1
-
-    jobs: list[tuple[str, BriefSpec, str, int]] = []
-    for b in briefs:
-        if b.brief_id in qwen_brief_ids:
-            for s_idx in range(qwen_samples):
-                rkey = f"{b.brief_id}__{MODEL_SHORT_NAME[QWEN_MODEL_ID]}__s{s_idx}"
-                if rkey not in cache or not cache[rkey].get("ok"):
-                    jobs.append((rkey, b, QWEN_MODEL_ID, s_idx))
-
-    print(
-        f"[rollouts] cached={len(cache)} pending_local_qwen={len(jobs)} "
-        f"(qwen_briefs={len(qwen_brief_ids)}x{qwen_samples})",
-        flush=True,
-    )
-    if not jobs:
-        return cache
-
-    mb_sem = asyncio.Semaphore(minibox_concurrency)
-    write_lock = asyncio.Lock()
-    done_count = 0
-    t0 = time.monotonic()
-
-    async with httpx.AsyncClient() as client:
-        async def _run_one(rkey: str, brief: BriefSpec, m_id: str, s_idx: int) -> None:
-            nonlocal done_count
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a literary fiction writer. Write vivid, character-driven prose "
-                        "that follows the scene brief faithfully. Output only the scene prose "
-                        "with no title, heading, or author commentary."
-                    ),
-                },
-                {"role": "user", "content": brief.prompt},
-            ]
-            res = await call_chat_completion(
-                client,
-                model_id=m_id,
-                messages=messages,
-                mode="generate",
-                semaphore=mb_sem,
-                base_url=base_url,
-            )
-            record = {
-                "rollout_key": rkey,
-                "brief_id": brief.brief_id,
-                "genre": brief.genre,
-                "pov": brief.pov,
-                "tense": brief.tense,
-                "pacing": brief.pacing,
-                "tone": brief.tone,
-                "dialogue_weight": brief.dialogue_weight,
-                "prose_density": brief.prose_density,
-                "model_id": m_id,
-                "model_short": MODEL_SHORT_NAME[m_id],
-                "sample_idx": s_idx,
-                "ok": bool(res.get("ok")),
-                "finish_reason": res.get("finish_reason", ""),
-                "content": res.get("content", ""),
-                "error": res.get("error", ""),
-            }
-            async with write_lock:
-                append_jsonl_record(cache_path, record)
-                cache[rkey] = record
-                done_count += 1
-                if done_count % 40 == 0 or done_count == len(jobs):
-                    dt = time.monotonic() - t0
-                    print(f"[rollouts] {done_count}/{len(jobs)} done ({dt:.1f}s)", flush=True)
-
-        await asyncio.gather(*(_run_one(rk, b, m, s) for rk, b, m, s in jobs))
-
-    return cache
 
 
 def build_source_b_candidates(
@@ -1712,27 +1588,126 @@ def build_judge_messages_brief_cot(
     ]
 
 
+@dataclass(frozen=True)
+class OrderedJudgeRequest:
+    """Canonical rendered judge request with content-addressed identity."""
+
+    request_key: str
+    messages_hash: str
+    messages: list[dict[str, str]]
+    backend: str
+    judge_model: str
+    order: str
+    sampling: dict[str, Any]
+
+
+def hash_judge_messages(messages: Sequence[dict[str, str]]) -> str:
+    """Return canonical SHA-256 hex digest of rendered judge chat messages."""
+    canonical = json.dumps(list(messages), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def make_judge_request_key(
+    *,
+    backend: str,
+    judge_model: str,
+    order: str,
+    messages: Sequence[dict[str, str]],
+    sampling: dict[str, Any],
+) -> tuple[str, str]:
+    """Compute canonical `(request_key, messages_hash)` over rendered messages and sampling params."""
+    messages_hash = hash_judge_messages(messages)
+    canonical_payload = {
+        "backend": backend,
+        "judge_model": judge_model,
+        "order": order,
+        "messages": list(messages),
+        "sampling": sampling,
+    }
+    canonical = json.dumps(canonical_payload, sort_keys=True, ensure_ascii=False)
+    request_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return request_key, messages_hash
+
+
+def _build_request_from_spec(
+    cand: CandidatePair,
+    order: str,
+    *,
+    backend: str,
+    judge_model: str,
+    sampling: dict[str, Any],
+) -> OrderedJudgeRequest:
+    if order not in ("AB", "BA"):
+        raise ValueError(f"Unsupported judge order: {order!r}")
+    pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
+    if backend == "tinker_free":
+        messages = build_judge_messages(cand.prompt, pa, pb)
+    elif backend == "local_thinking":
+        messages = build_judge_messages_brief_cot(cand.prompt, pa, pb)
+    else:
+        raise ValueError(f"Unsupported judge backend: {backend!r}")
+    sampling_copy = dict(sampling)
+    request_key, messages_hash = make_judge_request_key(
+        backend=backend,
+        judge_model=judge_model,
+        order=order,
+        messages=messages,
+        sampling=sampling_copy,
+    )
+    return OrderedJudgeRequest(
+        request_key=request_key,
+        messages_hash=messages_hash,
+        messages=messages,
+        backend=backend,
+        judge_model=judge_model,
+        order=order,
+        sampling=sampling_copy,
+    )
+
+
+def _verified_row(
+    judgments: dict[str, dict[str, Any]],
+    expected: OrderedJudgeRequest,
+) -> dict[str, Any] | None:
+    """Return cached row iff its stored request identity matches `expected`."""
+    row = judgments.get(expected.request_key)
+    if not row:
+        return None
+    if row.get("request_key") != expected.request_key:
+        return None
+    if row.get("messages_hash") != expected.messages_hash:
+        return None
+    if row.get("order") != expected.order:
+        return None
+    if row.get("judge_model") != expected.judge_model:
+        return None
+    if row.get("backend") != expected.backend or row.get("sampling") != expected.sampling:
+        return None
+    return row
+
+
 async def _run_resumable_judge_jobs(
     candidates: Sequence[CandidatePair],
     *,
     cache_path: Path,
-    key_fn: Callable[[str, str], str],
-    call_one: Callable[[str, CandidatePair, str, asyncio.Semaphore], Awaitable[dict[str, Any]]],
+    request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest],
+    call_one: Callable[[OrderedJudgeRequest, CandidatePair, asyncio.Semaphore], Awaitable[dict[str, Any]]],
     concurrency: int,
     log_tag: str,
     log_every: int,
     banner: str,
     on_before_run: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], float]:
-    """Run (or resume from cache) concurrent AB/BA judge calls with crash-safe JSONL persistence."""
-    cache = load_jsonl_cache(cache_path, "judgment_key")
+    """Run (or resume from cache) concurrent AB/BA judge calls keyed by canonical `request_key`."""
+    cache = load_jsonl_cache(cache_path, "request_key")
 
-    jobs: list[tuple[str, CandidatePair, str]] = []
+    jobs: list[tuple[OrderedJudgeRequest, CandidatePair]] = []
     for cand in candidates:
         for order in ("AB", "BA"):
-            jkey = key_fn(cand.pair_key, order)
-            if jkey not in cache or not cache[jkey].get("ok"):
-                jobs.append((jkey, cand, order))
+            req = request_fn(cand, order)
+            existing = _verified_row(cache, req)
+            if not existing or not existing.get("ok"):
+                jobs.append((req, cand))
 
     print(
         f"[{log_tag}] {banner} candidates={len(candidates)} "
@@ -1750,12 +1725,12 @@ async def _run_resumable_judge_jobs(
     write_lock = asyncio.Lock()
     done_count = 0
 
-    async def _run_one(jkey: str, cand: CandidatePair, order: str) -> None:
+    async def _run_one(req: OrderedJudgeRequest, cand: CandidatePair) -> None:
         nonlocal done_count
-        record = await call_one(jkey, cand, order, sem)
+        record = await call_one(req, cand, sem)
         async with write_lock:
             append_jsonl_record(cache_path, record)
-            cache[jkey] = record
+            cache[req.request_key] = record
             done_count += 1
             if done_count % log_every == 0 or done_count == len(jobs):
                 dt = max(1e-6, time.monotonic() - t0)
@@ -1766,7 +1741,7 @@ async def _run_resumable_judge_jobs(
                     flush=True,
                 )
 
-    await asyncio.gather(*(_run_one(jk, c, o) for jk, c, o in jobs))
+    await asyncio.gather(*(_run_one(req, c) for req, c in jobs))
     return cache, time.monotonic() - t0
 
 
@@ -1775,72 +1750,26 @@ async def _run_resumable_judge_jobs(
 # ---------------------------------------------------------------------------
 
 
-def assert_safe_tinker_free_model(model_id: str) -> str:
-    """Fail-closed guard: allow ONLY ':free' Tinker SDK base_model IDs ($0).
-
-    Never allows paid Tinker model IDs, Tinker Serving URLs, or Fireworks endpoints.
-    """
-    cleaned = (model_id or "").strip()
-    lowered = cleaned.lower()
-    if not cleaned:
-        raise ValueError("Refusing empty Tinker model_id: tinker_free requires a ':free' model ID.")
-    if "://" in cleaned or "api.fireworks.ai" in lowered or "/v1" in lowered:
-        raise ValueError(
-            f"Refusing remote HTTP/serving endpoint {model_id!r}: tinker_free uses Tinker SDK sample() only."
-        )
-    if not cleaned.endswith(":free"):
-        raise ValueError(
-            f"Refusing non-free Tinker model {model_id!r}: tinker_free strictly requires a ':free' model ID."
-        )
-    return cleaned
-
-
-def resolve_tinker_api_key(env_path: Path | None = None) -> str:
-    """Resolve TINKER_API_KEY from environment, falling back to repo .env."""
-    existing = os.environ.get("TINKER_API_KEY", "").strip()
-    if existing:
-        return existing
-
-    candidates = [env_path] if env_path is not None else [Path.cwd() / ".env", DEFAULT_TINKER_ENV_PATH]
-    for path in candidates:
-        if path is None or not path.is_file():
-            continue
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or not line.startswith("TINKER_API_KEY="):
-                continue
-            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-            if val:
-                os.environ["TINKER_API_KEY"] = val
-                return val
-
-    raise RuntimeError(
-        f"TINKER_API_KEY not found in environment or {env_path or DEFAULT_TINKER_ENV_PATH}."
+def build_tinker_judge_request(
+    cand: CandidatePair,
+    order: str,
+    *,
+    model_id: str = TINKER_FREE_MODEL_ID,
+    effort: float = 0.2,
+    max_tokens: int = 4096,
+) -> OrderedJudgeRequest:
+    """Build ordered Tinker Free judge messages and canonical content-addressed request key."""
+    return _build_request_from_spec(
+        cand,
+        order,
+        backend="tinker_free",
+        judge_model=model_id,
+        sampling={
+            "effort": float(effort),
+            "temperature": 1.0,
+            "max_tokens": int(max_tokens),
+        },
     )
-
-
-def make_tinker_judgment_key(pair_key: str, judge_model: str, effort: float, order: str) -> str:
-    """Deterministic cache key for (candidate_id, order, judge_model, effort)."""
-    return f"{pair_key}__{judge_model}__e{effort:.2f}__{order}"
-
-
-def extract_inkling_parsed_response(parsed_result: Any) -> tuple[str, str]:
-    """Extract (final_text, thinking_text) from a tml_renderers ParseResult."""
-    text_parts: list[str] = []
-    thinking_parts: list[str] = []
-    for msg in getattr(parsed_result, "messages", ()) or ():
-        content = getattr(msg, "content", None)
-        if content is None:
-            continue
-        cls_name = type(content).__name__
-        text_val = getattr(content, "text", None)
-        if not isinstance(text_val, str):
-            continue
-        if cls_name == "Text":
-            text_parts.append(text_val)
-        elif cls_name == "Thinking":
-            thinking_parts.append(text_val)
-    return "\n".join(text_parts).strip(), "\n".join(thinking_parts).strip()
 
 
 def select_stratified_candidates(
@@ -1889,31 +1818,13 @@ def select_stratified_candidates(
     return selected
 
 
-class TinkerFreeSampler:
+class TinkerFreeSampler(InklingClient):
     """Async wrapper around Tinker SDK SamplingClient + Inkling2 renderer ($0 ':free' only)."""
 
+    env_fallback = Path("/home/jimyao/gitrepos/research/writing-assistant/.env")
+
     def __init__(self, *, model_id: str = TINKER_FREE_MODEL_ID, effort: float = 0.2) -> None:
-        self.model_id = assert_safe_tinker_free_model(model_id)
-        self.effort = float(effort)
-        self._service_client: Any = None
-        self._sampling_client: Any = None
-        self._renderer: Any = None
-        self._stop: Any = None
-
-    async def initialize(self) -> None:
-        """Lazily import tinker/tml_renderers and create a ':free' SamplingClient."""
-        model_id = assert_safe_tinker_free_model(self.model_id)
-        resolve_tinker_api_key()
-
-        import tinker
-        import tml_renderers.renderers as tr_renderers
-
-        self._renderer = tr_renderers.Inkling2(effort=self.effort)
-        self._stop = self._renderer.stop()
-        self._service_client = tinker.ServiceClient()
-        self._sampling_client = await self._service_client.create_sampling_client(
-            base_model=model_id
-        )
+        super().__init__(model_id=model_id, effort=effort)
 
     async def sample_judge(
         self,
@@ -1923,32 +1834,9 @@ class TinkerFreeSampler:
         max_retries: int = 6,
     ) -> dict[str, Any]:
         """Run one Inkling-2-Mini sample call at T=1.0 with renderer.stop() and parse response."""
-        if self._sampling_client is None or self._renderer is None:
-            await self.initialize()
-
+        model_input, parser, params = await self._prepare_sample(messages, max_tokens)
         import tinker
-        import tml_renderers.chat as tr_chat
         import tml_renderers.parse_errors as tr_parse_errors
-        import tml_renderers.tinker as tr_tinker
-
-        tml_msgs: list[Any] = []
-        for m in messages:
-            role = m["role"]
-            if role == "system":
-                author = tr_chat.Author(tr_chat.AuthorKind.System)
-            elif role == "user":
-                author = tr_chat.Author(tr_chat.AuthorKind.User)
-            else:
-                raise ValueError(f"Unsupported role for TinkerFreeSampler (no assistant prefill): {role!r}")
-            tml_msgs.append(tr_chat.Message(tr_chat.Text(m["content"]), author))
-
-        spans, parser = self._renderer.render_for_completion(tml_msgs)
-        model_input = tr_tinker.token_spans_to_tinker_model_input(spans)
-        params = tinker.types.SamplingParams(
-            max_tokens=max_tokens,
-            temperature=1.0,
-            stop=self._stop,
-        )
 
         fatal_types = tuple(
             cls
@@ -2039,23 +1927,24 @@ async def score_candidates_tinker_free(
             await active_sampler.initialize()
 
     async def _call_one(
-        jkey: str, cand: CandidatePair, order: str, sem: asyncio.Semaphore
+        req: OrderedJudgeRequest, cand: CandidatePair, sem: asyncio.Semaphore
     ) -> dict[str, Any]:
-        pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
-        messages = build_judge_messages(cand.prompt, pa, pb)
         async with sem:
-            res = await active_sampler.sample_judge(messages, max_tokens=max_tokens)
+            res = await active_sampler.sample_judge(req.messages, max_tokens=max_tokens)
 
         final_text = str(res.get("content") or "")
         verdict = parse_ab_verdict(final_text) if res.get("ok") else None
         return {
-            "judgment_key": jkey,
+            "request_key": req.request_key,
+            "messages_hash": req.messages_hash,
             "pair_key": cand.pair_key,
             "candidate_id": cand.pair_key,
-            "judge_model": model_id,
+            "backend": req.backend,
+            "judge_model": req.judge_model,
             "effort": float(effort),
             "max_tokens": int(max_tokens),
-            "order": order,
+            "sampling": dict(req.sampling),
+            "order": req.order,
             "ok": bool(res.get("ok")),
             "finish_reason": str(res.get("finish_reason") or ""),
             "n_tokens": int(res.get("n_tokens") or 0),
@@ -2069,7 +1958,13 @@ async def score_candidates_tinker_free(
     return await _run_resumable_judge_jobs(
         candidates,
         cache_path=cache_path,
-        key_fn=lambda pkey, order: make_tinker_judgment_key(pkey, model_id, effort, order),
+        request_fn=lambda cand, order: build_tinker_judge_request(
+            cand,
+            order,
+            model_id=model_id,
+            effort=effort,
+            max_tokens=max_tokens,
+        ),
         call_one=_call_one,
         concurrency=concurrency,
         log_tag="tinker_free",
@@ -2084,9 +1979,27 @@ async def score_candidates_tinker_free(
 # ---------------------------------------------------------------------------
 
 
-def make_local_thinking_judgment_key(pair_key: str, judge_model: str, order: str) -> str:
-    """Deterministic cache key for local thinking-mode AB/BA judge calls."""
-    return f"{pair_key}__{judge_model}__thinking__{order}"
+def build_local_thinking_judge_request(
+    cand: CandidatePair,
+    order: str,
+    *,
+    model_id: str = DEFAULT_LOCAL_THINKING_MODEL_ID,
+    max_tokens: int = 2048,
+) -> OrderedJudgeRequest:
+    """Build ordered local thinking-mode judge messages and canonical content-addressed request key."""
+    return _build_request_from_spec(
+        cand,
+        order,
+        backend="local_thinking",
+        judge_model=model_id,
+        sampling={
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "enable_thinking": True,
+            "max_tokens": int(max_tokens),
+        },
+    )
 
 
 async def score_candidates_local_thinking(
@@ -2105,22 +2018,18 @@ async def score_candidates_local_thinking(
     build_chat_request(
         model_id,
         [{"role": "user", "content": "ping"}],
-        mode="judge_thinking",
         base_url=base_url,
         max_tokens=max_tokens,
     )
 
     async def _run_with_client(active_client: httpx.AsyncClient) -> tuple[dict[str, dict[str, Any]], float]:
         async def _call_one(
-            jkey: str, cand: CandidatePair, order: str, sem: asyncio.Semaphore
+            req: OrderedJudgeRequest, cand: CandidatePair, sem: asyncio.Semaphore
         ) -> dict[str, Any]:
-            pa, pb = (cand.text_a, cand.text_b) if order == "AB" else (cand.text_b, cand.text_a)
-            messages = build_judge_messages_brief_cot(cand.prompt, pa, pb)
             res = await call_chat_completion(
                 active_client,
                 model_id=model_id,
-                messages=messages,
-                mode="judge_thinking",
+                messages=req.messages,
                 semaphore=sem,
                 base_url=base_url,
                 max_tokens=max_tokens,
@@ -2133,13 +2042,15 @@ async def score_candidates_local_thinking(
             verdict = parse_ab_verdict(final_text) if res.get("ok") else None
             usage = res.get("usage") or {}
             return {
-                "judgment_key": jkey,
+                "request_key": req.request_key,
+                "messages_hash": req.messages_hash,
                 "pair_key": cand.pair_key,
                 "candidate_id": cand.pair_key,
-                "judge_model": model_id,
-                "backend": "local_thinking",
+                "backend": req.backend,
+                "judge_model": req.judge_model,
                 "max_tokens": int(max_tokens),
-                "order": order,
+                "sampling": dict(req.sampling),
+                "order": req.order,
                 "ok": bool(res.get("ok")),
                 "finish_reason": str(res.get("finish_reason") or ""),
                 "n_tokens": int(usage.get("completion_tokens") or 0),
@@ -2152,7 +2063,12 @@ async def score_candidates_local_thinking(
         return await _run_resumable_judge_jobs(
             candidates,
             cache_path=cache_path,
-            key_fn=lambda pkey, order: make_local_thinking_judgment_key(pkey, model_id, order),
+            request_fn=lambda cand, order: build_local_thinking_judge_request(
+                cand,
+                order,
+                model_id=model_id,
+                max_tokens=max_tokens,
+            ),
             call_one=_call_one,
             concurrency=concurrency,
             log_tag="local_thinking",
@@ -2172,8 +2088,9 @@ def summarize_single_judge_stats(
     *,
     judge_model: str,
     effort: float | None = None,
+    max_tokens: int | None = None,
     elapsed_s: float | None = None,
-    key_fn: Callable[[str, str], str] | None = None,
+    request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None = None,
 ) -> dict[str, Any]:
     """Compute parse rate, swap-consistency, A/B bias, and preliminary model win rates for 1 judge."""
     calls_total = len(candidates) * 2
@@ -2192,16 +2109,27 @@ def summarize_single_judge_stats(
     consistent_cross_records: list[dict[str, Any]] = []
     consistent_all_records: list[dict[str, Any]] = []
 
-    def _lookup_key(pair_key: str, order: str) -> str:
-        if key_fn is not None:
-            return key_fn(pair_key, order)
+    def _lookup_request(cand: CandidatePair, order: str) -> OrderedJudgeRequest:
+        if request_fn is not None:
+            return request_fn(cand, order)
         if effort is not None:
-            return make_tinker_judgment_key(pair_key, judge_model, effort, order)
-        return make_local_thinking_judgment_key(pair_key, judge_model, order)
+            return build_tinker_judge_request(
+                cand,
+                order,
+                model_id=judge_model,
+                effort=effort,
+                max_tokens=max_tokens if max_tokens is not None else 4096,
+            )
+        return build_local_thinking_judge_request(
+            cand,
+            order,
+            model_id=judge_model,
+            max_tokens=max_tokens if max_tokens is not None else 2048,
+        )
 
     for cand in candidates:
-        r_ab = judgment_cache.get(_lookup_key(cand.pair_key, "AB"))
-        r_ba = judgment_cache.get(_lookup_key(cand.pair_key, "BA"))
+        r_ab = _verified_row(judgment_cache, _lookup_request(cand, "AB"))
+        r_ba = _verified_row(judgment_cache, _lookup_request(cand, "BA"))
         sub_counts[cand.subsource]["total"] += 1
         genre_counts[cand.genre]["total"] += 1
 
@@ -2394,21 +2322,43 @@ def _stratified_subsample(
     return out
 
 
-def load_family_judgment_cache(
-    cache_path: Path,
-    *,
-    judge_model_filter: str | None = None,
-) -> tuple[dict[tuple[str, str], dict[str, Any]], str]:
-    """Load a single-family AB/BA judgment JSONL cache indexed by `(pair_key, order)`.
+@dataclass(frozen=True)
+class FamilyJudgmentCache:
+    """Loaded single-family judgment cache indexed by canonical `request_key`."""
 
-    Later rows win for the same `(pair_key, order)`. Infers the judge family label from
-    the cache's `judge_model`/`judge_id`/`judge_short` field (falling back to filename stem).
+    judgments: dict[str, dict[str, Any]]
+    judge_label: str
+    request_fn: Callable[[CandidatePair, str], OrderedJudgeRequest] | None
+    total_rows: int
+    verified_rows: int
+    unverifiable_rows: int
+
+    def verdict(self, cand: CandidatePair, order: str) -> str | None:
+        if self.request_fn is None:
+            return None
+        row = _verified_row(self.judgments, self.request_fn(cand, order))
+        if not row or not row.get("ok"):
+            return None
+        verdict = row.get("verdict")
+        return verdict if verdict in ("A", "B") else None
+
+
+def load_family_judgment_cache(cache_path: Path) -> FamilyJudgmentCache:
+    """Load a single-family AB/BA judgment JSONL cache indexed by canonical `request_key`.
+
+    Later rows win for the same `request_key`. Rejects unverifiable legacy rows lacking
+    `request_key`, `messages_hash`, `backend`, `judge_model`, `order`, or `sampling`
+    and records how many rows were skipped.
     """
     if not cache_path.is_file():
         raise FileNotFoundError(f"Judgment cache not found: {cache_path}")
 
-    by_pair_order: dict[tuple[str, str], dict[str, Any]] = {}
-    model_counts: Counter[str] = Counter()
+    by_request_key: dict[str, dict[str, Any]] = {}
+    total_rows = 0
+    verified_rows = 0
+    unverifiable_rows = 0
+    spec: tuple[str, str, dict[str, Any]] | None = None
+
     with cache_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -2418,32 +2368,51 @@ def load_family_judgment_cache(
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            pair_key = row.get("pair_key") or row.get("candidate_id")
+            total_rows += 1
+            row_model = row.get("judge_model")
+            request_key = row.get("request_key")
+            messages_hash = row.get("messages_hash")
+            backend = row.get("backend")
+            sampling = row.get("sampling")
             order = row.get("order")
-            if not isinstance(pair_key, str) or not pair_key or order not in ("AB", "BA"):
+            if (
+                not isinstance(request_key, str)
+                or not request_key
+                or not isinstance(messages_hash, str)
+                or not messages_hash
+                or backend not in ("tinker_free", "local_thinking")
+                or not isinstance(sampling, dict)
+                or order not in ("AB", "BA")
+                or not isinstance(row_model, str)
+                or not row_model.strip()
+            ):
+                unverifiable_rows += 1
                 continue
-            row_model = str(
-                row.get("judge_model") or row.get("judge_id") or row.get("judge_short") or ""
-            ).strip()
-            if judge_model_filter is not None and row_model != judge_model_filter:
-                continue
-            by_pair_order[(pair_key, order)] = row
-            if row_model:
-                model_counts[row_model] += 1
 
-    inferred_label = (
-        judge_model_filter
-        if judge_model_filter is not None
-        else (model_counts.most_common(1)[0][0] if model_counts else cache_path.stem)
+            verified_rows += 1
+            by_request_key[request_key] = row
+            row_spec = (backend, row_model, sampling)
+            if spec is not None and spec != row_spec:
+                raise ValueError(
+                    f"Mixed judge models, backends or sampling settings in {cache_path}; "
+                    "use a separate cache per configuration (--judge-cache-name)."
+                )
+            spec = row_spec
+
+    request_fn = None
+    label = cache_path.stem
+    if spec is not None:
+        backend, label, sampling = spec
+        request_fn = partial(_build_request_from_spec, backend=backend, judge_model=label, sampling=sampling)
+
+    return FamilyJudgmentCache(
+        judgments=by_request_key,
+        judge_label=label,
+        request_fn=request_fn,
+        total_rows=total_rows,
+        verified_rows=verified_rows,
+        unverifiable_rows=unverifiable_rows,
     )
-    return by_pair_order, inferred_label
-
-
-def _extract_valid_verdict(row: dict[str, Any] | None) -> str | None:
-    if not row or not row.get("ok", True):
-        return None
-    v = row.get("verdict")
-    return v if v in ("A", "B") else None
 
 
 def _swap_consistent_winner(v_ab: str | None, v_ba: str | None) -> str | None:
@@ -2456,17 +2425,18 @@ def _swap_consistent_winner(v_ab: str | None, v_ba: str | None) -> str | None:
 
 def assemble_two_family_pairs(
     candidates: Sequence[CandidatePair],
-    family1_judgments: dict[tuple[str, str], dict[str, Any]],
-    family2_judgments: dict[tuple[str, str], dict[str, Any]],
+    family1: FamilyJudgmentCache,
+    family2: FamilyJudgmentCache,
     *,
-    family1_label: str,
-    family2_label: str,
     target_same_model_min: float = 0.35,
     target_same_model_max: float = 0.45,
     target_max_pairs: int = 1100,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter candidates to 100% 4-way consensus across two families, then balance & stratify."""
+    """Filter candidates to 100% 4-way consensus across two request-verified families, then balance & stratify."""
+    if (family1.verified_rows and family2.verified_rows
+            and family1.judge_label.strip() == family2.judge_label.strip()):
+        raise ValueError("Two-family consensus requires distinct judge models.")
     outcome_counts: Counter[str] = Counter()
     same_verified: list[dict[str, Any]] = []
     cross_verified: list[dict[str, Any]] = []
@@ -2481,10 +2451,10 @@ def assemble_two_family_pairs(
     cross_family_disagreed = 0
 
     for idx, cand in enumerate(candidates):
-        v1_ab = _extract_valid_verdict(family1_judgments.get((cand.pair_key, "AB")))
-        v1_ba = _extract_valid_verdict(family1_judgments.get((cand.pair_key, "BA")))
-        v2_ab = _extract_valid_verdict(family2_judgments.get((cand.pair_key, "AB")))
-        v2_ba = _extract_valid_verdict(family2_judgments.get((cand.pair_key, "BA")))
+        v1_ab = family1.verdict(cand, "AB")
+        v1_ba = family1.verdict(cand, "BA")
+        v2_ab = family2.verdict(cand, "AB")
+        v2_ba = family2.verdict(cand, "BA")
 
         f1_parsed = v1_ab is not None and v1_ba is not None
         f2_parsed = v2_ab is not None and v2_ba is not None
@@ -2550,7 +2520,7 @@ def assemble_two_family_pairs(
             "dialogue_weight": cand.dialogue_weight,
             "prose_density": cand.prose_density,
             "same_model": c_model == r_model,
-            "consensus_judges": [family1_label, family2_label],
+            "consensus_judges": [family1.judge_label, family2.judge_label],
             "chosen_words": c_words,
             "rejected_words": r_words,
             "delta_words": c_words - r_words,
@@ -2616,7 +2586,7 @@ def assemble_two_family_pairs(
     n_cands = len(candidates)
     judge_agreement = {
         "family1": {
-            "judge_model": family1_label,
+            "judge_model": family1.judge_label,
             "pairs_both_parsed": f1_both_parsed,
             "pairs_swap_consistent": f1_swap_consistent,
             "swap_consistency_over_parsed": (
@@ -2627,7 +2597,7 @@ def assemble_two_family_pairs(
             ),
         },
         "family2": {
-            "judge_model": family2_label,
+            "judge_model": family2.judge_label,
             "pairs_both_parsed": f2_both_parsed,
             "pairs_swap_consistent": f2_swap_consistent,
             "swap_consistency_over_parsed": (
@@ -2657,6 +2627,10 @@ def assemble_two_family_pairs(
     stats = {
         "total_candidates": n_cands,
         "consensus_outcomes": dict(outcome_counts),
+        "unverifiable_cache_rows": {
+            "family1": family1.unverifiable_rows,
+            "family2": family2.unverifiable_rows,
+        },
         "judge_agreement": judge_agreement,
         "same_model_verified": len(same_verified),
         "cross_model_verified": len(cross_verified),
@@ -2698,14 +2672,19 @@ def assemble_two_family_from_caches(
     """Load two distinct family judgment JSONL caches and assemble 4-way consensus pairs."""
     _validate_two_family_cache_paths(family1_cache_path, family2_cache_path)
 
-    f1_map, f1_label = load_family_judgment_cache(family1_cache_path)
-    f2_map, f2_label = load_family_judgment_cache(family2_cache_path)
+    f1_cache = load_family_judgment_cache(family1_cache_path)
+    f2_cache = load_family_judgment_cache(family2_cache_path)
+    if f1_cache.unverifiable_rows or f2_cache.unverifiable_rows:
+        print(
+            f"[assemble_two_family] skipped unverifiable legacy cache rows: "
+            f"f1={f1_cache.unverifiable_rows}/{f1_cache.total_rows} "
+            f"f2={f2_cache.unverifiable_rows}/{f2_cache.total_rows}",
+            flush=True,
+        )
     return assemble_two_family_pairs(
         candidates,
-        f1_map,
-        f2_map,
-        family1_label=f1_label,
-        family2_label=f2_label,
+        f1_cache,
+        f2_cache,
         target_same_model_min=target_same_model_min,
         target_same_model_max=target_same_model_max,
         target_max_pairs=target_max_pairs,
@@ -2965,7 +2944,6 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         build_chat_request(
             args.local_judge_model,
             [{"role": "user", "content": "ping"}],
-            mode="judge_thinking",
             base_url=args.local_judge_url,
             max_tokens=args.local_judge_max_tokens,
         )
@@ -3046,6 +3024,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             judgment_cache,
             judge_model=args.tinker_model,
             effort=args.tinker_effort,
+            max_tokens=args.tinker_max_tokens,
             elapsed_s=elapsed_s,
         )
         summary["judge_cache_path"] = str(tinker_cache_path)
@@ -3069,6 +3048,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             judgment_cache,
             judge_model=args.local_judge_model,
             effort=None,
+            max_tokens=args.local_judge_max_tokens,
             elapsed_s=elapsed_s,
         )
         summary["judge_cache_path"] = str(local_thinking_cache_path)
@@ -3121,25 +3101,29 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate 100% local $0 consensus-verified Pillar 1 multi-model & same-model fiction prose pairs."
+        description=(
+            "Score and assemble $0 consensus-verified Pillar 1 multi-model & same-model fiction prose pairs "
+            "from cached StoryScope parquet and <cache-dir>/rollouts_cache.jsonl."
+        )
     )
     parser.add_argument("--storyscope-parquet", type=Path, default=DEFAULT_STORYSCOPE_PARQUET)
     parser.add_argument("--output-jsonl", type=Path, default=DEFAULT_OUTPUT_JSONL)
     parser.add_argument("--manifest-json", type=Path, default=DEFAULT_MANIFEST_JSON)
     parser.add_argument("--readme-md", type=Path, default=DEFAULT_README_MD)
-    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_GEN_CACHE_DIR)
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_GEN_CACHE_DIR,
+        help="Directory containing required input rollouts_cache.jsonl and per-family judgment caches",
+    )
     parser.add_argument(
         "--judge-cache-name",
         type=str,
         default=None,
         help="Override judgment cache filename under --cache-dir (defaults per backend)",
     )
-    parser.add_argument("--minibox-url", type=str, default=MINIBOX_BASE_URL)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--storyscope-candidates", type=int, default=620)
-    parser.add_argument("--qwen-brief-per-genre", type=int, default=10)
-    parser.add_argument("--qwen-samples", type=int, default=2)
-    parser.add_argument("--minibox-concurrency", type=int, default=4)
     parser.add_argument("--max-output-pairs", type=int, default=1100)
     parser.add_argument(
         "--judge-backend",
@@ -3193,7 +3177,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         metavar=("FAMILY1_CACHE", "FAMILY2_CACHE"),
         help=(
             "Assemble 4-way consensus pairs from two family judgment JSONL caches "
-            "(implies --judge-backend assemble_two_family and --skip-rollout-generation)"
+            "(implies --judge-backend assemble_two_family)"
         ),
     )
     parser.add_argument(
@@ -3207,11 +3191,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help=f"Family 2 cache for assemble_two_family (default: <cache-dir>/{DEFAULT_LOCAL_THINKING_CACHE_NAME})",
-    )
-    parser.add_argument(
-        "--skip-rollout-generation",
-        action="store_true",
-        help="Reuse existing rollouts_cache.jsonl without calling local rollout endpoints",
     )
     return parser.parse_args(argv)
 
