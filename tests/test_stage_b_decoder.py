@@ -301,7 +301,8 @@ def test_stage_b_notebook_nbformat_ast_and_config() -> None:
     assert nb["cells"][0]["cell_type"] == "markdown"
 
     code_cells = _code_cells(nb)
-    assert len(code_cells) == 7
+    module = REPO_ROOT / "src/writing_assistant/priming/tags/decoder_eval.py"
+    assert code_cells[1].split("\n", 1)[1] == module.read_text(), "Run scripts/priming/sync_decoder_eval.py"
     for idx, src in enumerate(code_cells, start=2):
         ast.parse(src, filename=f"stage_b_jepa_decoder.ipynb#cell{idx}")
 
@@ -449,7 +450,7 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
         llm_before: dict[str, torch.Tensor] = {}
         for idx, src in enumerate(code_cells, start=2):
             exec(compile(src, f"stage_b_jepa_decoder.ipynb#cell{idx}", "exec"), ns)
-            if idx == 5:
+            if "Cell 5:" in src:
                 llm_before = {k: v.detach().clone() for k, v in ns["LLM"].state_dict().items()}
         return ns, llm_before
 
