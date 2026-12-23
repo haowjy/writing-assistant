@@ -1073,6 +1073,8 @@ class TinkerFreePassageGenerator:
 
     async def initialize(self) -> None:
         model_id = assert_safe_tinker_free_model(self.model_id)
+        if os.environ.get("TINKER_BASE_URL"):
+            raise ValueError("Unset TINKER_BASE_URL: free generation requires the default Tinker endpoint.")
         resolve_tinker_api_key()
         import tinker
         import tml_renderers.renderers as tr_renderers

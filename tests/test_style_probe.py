@@ -565,3 +565,9 @@ def test_sparse_narration_is_not_evidence_of_the_opposite_pov_or_tense() -> None
         "cand_prose": 'She waited. "I am here."',
     }
     assert not extract_ood_constraint_discrepancies([row])
+
+
+def test_generator_rejects_sdk_endpoint_override_before_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TINKER_BASE_URL", "https://example.invalid")
+    with pytest.raises(ValueError, match="TINKER_BASE_URL"):
+        asyncio.run(TinkerFreePassageGenerator().initialize())
