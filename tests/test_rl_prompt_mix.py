@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
@@ -251,7 +253,7 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
             "data-split": "train",
             "type": "Literary Fiction",
             "instruction": f"Describe a tense family dinner #{i} where nobody mentions the sold orchard.",
-            "preedit": f"Original rough draft {i}: Marta sat by the window watching the gravel drive while the kettle cooled.",
+            "preedit": f"Original rough draft {i}: Silas sat by the window watching the crimson flames flicker.",
             "postedit": f"GOLD_POSTEDIT_SENTINEL_{i} must never appear in any writer prompt.",
             "fine_grained_edits": [{"categorization": "Unnecessary Exposition"}],
         }
@@ -309,6 +311,11 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         encoding="utf-8",
     )
 
+    with closing(sqlite3.connect(tmp_path / "w_0.db")) as db:
+        db.execute("CREATE TABLE canon (text TEXT)")
+        db.execute("INSERT INTO canon VALUES ('Voss was here.')")
+        db.commit()
+
     for i in range(1, 6):
         (tmp_path / f"heldout{i}.jsonl").touch()
     out1 = tmp_path / "out1"
@@ -320,6 +327,7 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         cache_dir=cache_dir,
         train_pairs_path=tp_path,
         cascade_dir=cascade_dir,
+        worlds_dir=tmp_path,
         heldout_prose=tmp_path / "heldout1.jsonl",
         heldout_cowriter=tmp_path / "heldout2.jsonl",
         heldout_longform=tmp_path / "heldout3.jsonl",
@@ -332,6 +340,7 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
         cache_dir=cache_dir,
         train_pairs_path=tp_path,
         cascade_dir=cascade_dir,
+        worlds_dir=tmp_path,
         heldout_prose=tmp_path / "heldout1.jsonl",
         heldout_cowriter=tmp_path / "heldout2.jsonl",
         heldout_longform=tmp_path / "heldout3.jsonl",
@@ -342,6 +351,8 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
     assert manifest1["gates"]["all_passed"] is True
     assert (out1 / "rl_mix_v1.jsonl").read_text(encoding="utf-8") == (out2 / "rl_mix_v1.jsonl").read_text(encoding="utf-8")
     assert manifest1 == manifest2
+    assert manifest1["cowrite_world_scrub"]["dropped_world_db"] >= 1
+    assert manifest1["cowrite_world_scrub"]["kept"] == 6
     assert (out1 / "README.md").is_file()
 
     # Exact 40/25/20/15 task mix
@@ -360,6 +371,8 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
     cws_axes = ("pacing", "tone", "dialogue_weight", "prose_density")
     for r in rows1:
         assert "GOLD_POSTEDIT_SENTINEL" not in r["prompt"]
+        if r["task_type"] == "edit_draft":
+            assert "Silas sat by the window watching the crimson flames flicker." in r["prompt"]
         assert isinstance(r["has_workspace_files"], bool)
         assert isinstance(r["requires_workspace"], bool)
         for axis in cws_axes:
@@ -375,6 +388,46 @@ def test_build_rl_mix_end_to_end_deterministic_and_template_variety(tmp_path: Pa
 # ---------------------------------------------------------------------------
 # Workspace flags, files preservation, and notes-only filtering
 # ---------------------------------------------------------------------------
+
+
+def test_cowrite_scrubs_prompts_story_files_and_world_databases(tmp_path: Path) -> None:
+    for world, text in [("cast", "Ysolde"), ("phrase", "A TESTAMENT  to"), ("clean", "ash and ember")]:
+        with closing(sqlite3.connect(tmp_path / f"{world}.db")) as db:
+            db.execute("CREATE TABLE notes (path TEXT, text TEXT)")
+            db.execute("INSERT INTO notes VALUES ('research/article.md', 'The crimson tapestry.')")
+            db.execute("CREATE TABLE canon (id INTEGER, detail TEXT)")
+            db.execute("INSERT INTO canon VALUES (1, ?)", (text,))
+            db.commit()
+
+    candidates = [
+        ("prompt_name", "Cassian", {}),
+        ("prompt_phrase", "UNSPOKEN", {}),
+        ("file_name", "", {"manuscript/01.md": "Maya spoke."}),
+        ("file_phrase", "", {"notes.md": "Lights flickered."}),
+        ("file_elias", "", {"kb/home.md": "The lighthouse."}),
+        ("cast", "", {}),
+        ("phrase", "", {}),
+        ("clean", "Emberly", {"research/web.md": "Mara in crimson.", "kb/home.md": "An ember."}),
+    ]
+    rows = [
+        {
+            "source_id": world,
+            "source_file": "cascade.jsonl",
+            "kind": "advance_scene",
+            "world": world,
+            "prompt": f"Write the next scene after the train arrives at station {i}. {extra}",
+            "files": files,
+        }
+        for i, (world, extra, files) in enumerate(candidates)
+    ]
+    idx = HeldoutIndex.from_texts([])
+    pool, stats = _build_cowrite_turn_pool(rows, 10, idx, random.Random(0), worlds_dir=tmp_path)
+    assert [r["source_id"] for r in pool] == ["clean"]
+    assert stats == {"target": 10, "dropped_prompt": 2, "dropped_files": 3, "dropped_world_db": 2, "kept": 1}
+    assert not (tmp_path / "file_name.db").exists()
+    dirty = [{**pool[0], "metadata": {"world": "cast"}}]
+    with pytest.raises(GateViolationError, match="no_cowrite_slop"):
+        run_all_gates(dirty, idx, worlds_dir=tmp_path)
 
 
 def test_cowrite_turn_filters_notes_only_and_orphan_file_refs() -> None:
@@ -425,7 +478,7 @@ def test_cowrite_turn_filters_notes_only_and_orphan_file_refs() -> None:
         },
     ]
 
-    out = _build_cowrite_turn_pool(cascade_rows, target=10, heldout_index=empty_idx, rng=random.Random(0))
+    out, _ = _build_cowrite_turn_pool(cascade_rows, 10, empty_idx, random.Random(0), worlds_dir=None)
     by_id = {r["source_id"]: r for r in out}
     assert set(by_id.keys()) == {"mounted_1", "rp_1"}
 
@@ -463,5 +516,7 @@ def test_cascade_uses_task_tags_and_split_before_wrapping(tmp_path: Path) -> Non
     ]
     for name in ("cascade_repair_story", "specialist_prose_v3_train"):
         (tmp_path / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    pool = _build_cowrite_turn_pool(_load_cascade_rows(tmp_path), 10, HeldoutIndex.from_texts([]), random.Random(0))
+    pool, _ = _build_cowrite_turn_pool(
+        _load_cascade_rows(tmp_path), 10, HeldoutIndex.from_texts([]), random.Random(0), worlds_dir=tmp_path
+    )
     assert [r["source_id"] for r in pool] == ["draft"]

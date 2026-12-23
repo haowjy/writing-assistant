@@ -1,9 +1,9 @@
 """Build the Balanced OOD-Transfer RL Prompt Mix (`rl_mix_v1`).
 
 Curates a stratified, leak-free, word-limit-free RL prompt pool across four
-writing surfaces (40% fresh_draft, 25% continue_scene, 20% edit_draft,
+writing surfaces (target: 40% fresh_draft, 25% continue_scene, 20% edit_draft,
 15% cowrite_turn) with balanced POV, register, length band, and >=3 surface
-templates per task type.
+templates per task type. Co-writing uses only the available clean turns.
 
 Run:
     uv run python -m writing_assistant.evals.prompts_v2.build_rl_mix
@@ -17,7 +17,9 @@ import html
 import json
 import random
 import re
+import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from writing_assistant.judges.fiction_taxonomy import (
     CWS_PROSE_DENSITY_VALUES,
     CWS_TONE_VALUES,
     ELIAS_11_RE,
+    STOCK_CAST_NAMES,
     WPB_FICTION_TAGS,
     classify_pacing,
     classify_prose_density,
@@ -48,12 +51,13 @@ DEFAULT_CACHE_DIR = DATA_ROOT / "creative-priming" / "v0" / "judge" / "cache"
 JUDGE_DIR = DEFAULT_CACHE_DIR.parent
 DEFAULT_TRAIN_PAIRS = JUDGE_DIR / "data-v3-deconfounded" / "train_pairs.jsonl"
 DEFAULT_CASCADE_DIR = DATA_ROOT / "fireworks-cascade"
+DEFAULT_WORLDS_DIR = Path("/cold/writing-assistant/library/worlds")
 DEFAULT_HELDOUT_PROSE = Path(__file__).resolve().parent / "prose.jsonl"
 DEFAULT_HELDOUT_COWRITER = DATA_ROOT / "prompts-v2" / "cowriter.jsonl"
 DEFAULT_HELDOUT_LONGFORM = Path(__file__).resolve().parents[1] / "longform_structural" / "prompts_3k_5k.jsonl"
 DEFAULT_HELDOUT_PAIRS = tuple(
     JUDGE_DIR / dataset / f"{split}_pairs.jsonl"
-    for dataset in ("data-v3", "data-v3-deconfounded")
+    for dataset in ("data-v3", "data-v3-deconfounded", "data-v3.1-deconfounded")
     for split in ("val", "calib")
 )
 
@@ -220,6 +224,67 @@ def truncate_excerpt(text: str, min_words: int = 160, max_words: int = 340) -> s
 # ---------------------------------------------------------------------------
 # Workspace & notes-only filtering helpers
 # ---------------------------------------------------------------------------
+
+_COWRITE_STOCK_NAME_RE = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, STOCK_CAST_NAMES))
+    + r"|Cassian|Silas|Voss|Aldric|Liora|Ember|Maya|Thorne|Aurelia|Lyra|Seraphina|Alistair|Soren|Vael)\b"
+)
+_COWRITE_AI_CLICHE_RE = re.compile(
+    r"\b(?:unspoken|crimson|flicker(?:ed|ing|s)?|delve(?:d|s|ing)?|delving|tapestry|testament\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _cowrite_flags(text: str) -> tuple[bool, bool]:
+    return (
+        bool(_COWRITE_STOCK_NAME_RE.search(text) or ELIAS_11_RE.search(text)),
+        bool(_COWRITE_AI_CLICHE_RE.search(text)),
+    )
+
+
+def _scan_world_db(
+    world_name: str, worlds_dir: Path | None, cache: dict[str, tuple[bool, bool]]
+) -> tuple[bool, bool]:
+    if not worlds_dir or not world_name:
+        return False, False
+    if world_name in cache:
+        return cache[world_name]
+
+    db = worlds_dir / f"{world_name}.db"
+    stock = cliche = False
+    if db.is_file():
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                quoted = table.replace('"', '""')
+                for row in conn.execute(f'SELECT * FROM "{quoted}"'):
+                    if "path" in row.keys() and str(row["path"]).startswith("research/"):
+                        continue
+                    for value in row:
+                        if isinstance(value, str):
+                            name_hit, phrase_hit = _cowrite_flags(value)
+                            stock |= name_hit
+                            cliche |= phrase_hit
+    cache[world_name] = stock, cliche
+    return cache[world_name]
+
+
+def _cowrite_scrub_reason(
+    prompt: str,
+    files: dict[str, str] | None,
+    world: str,
+    worlds_dir: Path | None,
+    cache: dict[str, tuple[bool, bool]],
+) -> str | None:
+    if any(_cowrite_flags(prompt)):
+        return "dropped_prompt"
+    for path, text in (files or {}).items():
+        if not path.startswith("research/") and any(_cowrite_flags(text)):
+            return "dropped_files"
+    if any(_scan_world_db(world, worlds_dir, cache)):
+        return "dropped_world_db"
+    return None
+
 
 _NON_PROSE_CASCADE_KINDS = frozenset(
     {
@@ -541,7 +606,7 @@ def _sample_cws_axes(idx: int, *, force_dialogue_weight: str | None = None) -> d
 
 
 # ---------------------------------------------------------------------------
-# Held-out index & 5 Hard Build-Time Gates
+# Held-out index & Hard Build-Time Gates
 # ---------------------------------------------------------------------------
 
 
@@ -691,11 +756,31 @@ def check_no_duplicates(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"gate": "no_duplicates", "passed": not violations, "violation_count": len(violations), "sample_violations": violations[:5]}
 
 
+def check_no_cowrite_slop(rows: list[dict[str, Any]], worlds_dir: Path | None) -> dict[str, Any]:
+    violations = []
+    cache: dict[str, tuple[bool, bool]] = {}
+    for r in rows:
+        if r.get("task_type") != "cowrite_turn":
+            continue
+        reason = _cowrite_scrub_reason(
+            r["prompt"], r.get("files"), r.get("metadata", {}).get("world", ""), worlds_dir, cache
+        )
+        if reason:
+            violations.append({"prompt_id": r.get("prompt_id"), "reason": reason})
+    return {
+        "gate": "no_cowrite_slop",
+        "passed": not violations,
+        "violation_count": len(violations),
+        "sample_violations": violations[:5],
+    }
+
+
 def run_all_gates(
     rows: list[dict[str, Any]],
     heldout_index: HeldoutIndex,
     *,
     strict: bool = True,
+    worlds_dir: Path | None = DEFAULT_WORLDS_DIR,
 ) -> dict[str, Any]:
     results = [
         check_no_word_limits(rows),
@@ -703,6 +788,7 @@ def run_all_gates(
         check_no_heldout_leakage(rows, heldout_index),
         check_no_taxonomy_tags(rows),
         check_no_duplicates(rows),
+        check_no_cowrite_slop(rows, worlds_dir),
     ]
     all_passed = all(g["passed"] for g in results)
     report = {"all_passed": all_passed, "gates": {g["gate"]: g for g in results}}
@@ -1388,7 +1474,9 @@ def _build_cowrite_turn_pool(
     target: int,
     heldout_index: HeldoutIndex,
     rng: random.Random,
-) -> list[dict[str, Any]]:
+    *,
+    worlds_dir: Path | None = DEFAULT_WORLDS_DIR,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Build cleaned `cowrite_turn` rows from fireworks-cascade, preserving persona_rp."""
     rp_items = [r for r in cascade_rows if r["kind"] == "roleplay"]
     other_items = [r for r in cascade_rows if r["kind"] != "roleplay"]
@@ -1400,6 +1488,8 @@ def _build_cowrite_turn_pool(
     rows: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
+    cache: dict[str, tuple[bool, bool]] = {}
+    scrub = {"target": target, "dropped_prompt": 0, "dropped_files": 0, "dropped_world_db": 0}
     seen_ids: set[str] = set()
     for idx, item in enumerate(ordered):
         if len(rows) >= target:
@@ -1407,14 +1497,19 @@ def _build_cowrite_turn_pool(
         if item["source_id"] in seen_ids:
             continue
         cleaned = clean_cascade_prompt(item["prompt"])
-        if not _is_clean_text(cleaned, heldout_index):
-            continue
         if _is_notes_only_cowrite_prompt(cleaned, item["kind"]):
             continue
         files = item.get("files")
         has_files = bool(files)
         refs_files = _references_local_files(cleaned)
         if refs_files and not has_files:
+            continue
+        world = item.get("world", "")
+        reason = _cowrite_scrub_reason(cleaned, files, world, worlds_dir, cache)
+        if reason:
+            scrub[reason] += 1
+            continue
+        if not _is_clean_text(cleaned, heldout_index):
             continue
         prompt, template_id = _render_cowrite_turn(cleaned, item["kind"], idx)
         if not _is_clean_text(prompt, heldout_index):
@@ -1443,12 +1538,13 @@ def _build_cowrite_turn_pool(
             "prompt": prompt,
             "has_workspace_files": has_files,
             "requires_workspace": has_files,
-            "metadata": {"cascade_kind": item["kind"], "world": item["world"], "source_file": item["source_file"]},
+            "metadata": {"cascade_kind": item["kind"], "world": world, "source_file": item["source_file"]},
         }
         if has_files:
             row["files"] = files
         rows.append(row)
-    return rows
+    scrub["kept"] = len(rows)
+    return rows, scrub
 
 
 # ---------------------------------------------------------------------------
@@ -1534,7 +1630,9 @@ def _cws_axis_distribution(rows: list[dict[str, Any]], axis: str) -> dict[str, d
     return out
 
 
-def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed: int, target_total: int) -> dict[str, Any]:
+def build_manifest(
+    rows: list[dict[str, Any]], gate_report: dict[str, Any], seed: int, target_total: int, scrub: dict[str, int]
+) -> dict[str, Any]:
     templates_per_task = {
         t: sorted({r["template_id"] for r in rows if r["task_type"] == t})
         for t in TASK_RATIOS
@@ -1545,6 +1643,7 @@ def build_manifest(rows: list[dict[str, Any]], gate_report: dict[str, Any], seed
         "target_total": target_total,
         "actual_total": len(rows),
         "task_ratios_target": TASK_RATIOS,
+        "cowrite_world_scrub": scrub,
         "cws_styling_axes": {axis: _cws_axis_distribution(rows, axis) for axis in CWS_AXES},
         "distributions": {
             axis: _distribution(rows, axis)
@@ -1576,6 +1675,7 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
             lines.append(f"| `{k}` | {v['count']} | {v['pct']:.2f}% |")
         return "\n".join(lines)
 
+    scrub = manifest["cowrite_world_scrub"]
     gate_lines = ["| Gate | Status | Violations |", "|---|---|---:|"]
     for name, g in manifest["gates"]["gates"].items():
         status = "PASS" if g["passed"] else "FAIL"
@@ -1598,14 +1698,14 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
         [
             "# Balanced OOD-Transfer RL Prompt Mix (`rl_mix_v1`)",
             (
-                f"Generated deterministically (`seed={manifest['seed']}`) with **{manifest['actual_total']}** "
-                "stratified fiction and co-writing prompts for Fireworks / local GRPO without replacement. "
+                f"Generated **{manifest['actual_total']}** prompts (target **{manifest['target_total']}**, "
+                f"`seed={manifest['seed']}`) for Fireworks / local GRPO without replacement. "
                 "Every prompt is built strictly from training splits, uses natural task shapes instead of explicit "
                 "word limits, and varies surface wrappers across at least 3 templates per task type so the policy "
                 "cannot overfit a single harness prompt."
             ),
             "## Why each axis is balanced\n\n"
-            "- **Task type (40 / 25 / 20 / 15):** Majority fresh single-turn fiction (`fresh_draft`) to cover the "
+            "- **Target task mix (40 / 25 / 20 / 15):** Majority fresh single-turn fiction (`fresh_draft`) to cover the "
             "held-out OOD prose eval, mixed in every batch with scene continuation (`continue_scene`), prose craft "
             "revision (`edit_draft`), and multi-turn / workspace co-writing (`cowrite_turn`).\n"
             "- **POV:** Balanced across `first_person`, `third_limited`, `third_omniscient`, and `unconstrained` "
@@ -1614,6 +1714,15 @@ def build_readme(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
             "with explicit `persona_rp` tagging so downstream RL can condition on register or route to a specialist adapter.\n"
             "- **Length band:** Inferred from task shape (`beat`, `scene`, `short_story`, `chapter_opening`) with "
             "**zero** explicit word counts in any writer prompt.",
+            "## Co-writing world scrub\n\n"
+            f"Kept **{scrub['kept']}** clean `cowrite_turn` prompts (target **{scrub['target']}**). "
+            "We do not pad this pool when clean turns run out. Each rejected candidate counts at its first "
+            f"stock name, Elias-11 token or cliché match: {scrub['dropped_prompt']} in the prompt, "
+            f"{scrub['dropped_files']} in mounted files (excluding `research/` web clippings), "
+            f"{scrub['dropped_world_db']} in available world database text. "
+            "LAMP `edit_draft` prompts keep rough prose for the writer to fix.\n\n"
+            "Default held-out checks cover prompts_v2, longform and the validation and calibration pairs from "
+            "data-v3, data-v3-deconfounded and data-v3.1-deconfounded.",
             "## Build-Time Gate Results\n\n" + "\n".join(gate_lines),
             "## Distributions\n\n### Task Type\n\n"
             + _table(manifest["distributions"]["task_type"])
@@ -1657,6 +1766,7 @@ def build_rl_mix(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     train_pairs_path: Path = DEFAULT_TRAIN_PAIRS,
     cascade_dir: Path = DEFAULT_CASCADE_DIR,
+    worlds_dir: Path | None = DEFAULT_WORLDS_DIR,
     heldout_prose: Path = DEFAULT_HELDOUT_PROSE,
     heldout_cowriter: Path = DEFAULT_HELDOUT_COWRITER,
     heldout_longform: Path = DEFAULT_HELDOUT_LONGFORM,
@@ -1690,7 +1800,9 @@ def build_rl_mix(
     continue_rows = _build_continue_scene_pool(
         train_pairs, litbench_stories, quotas["continue_scene"], heldout_index, rng
     )
-    cowrite_rows = _build_cowrite_turn_pool(cascade_rows, quotas["cowrite_turn"], heldout_index, rng)
+    cowrite_rows, scrub = _build_cowrite_turn_pool(
+        cascade_rows, quotas["cowrite_turn"], heldout_index, rng, worlds_dir=worlds_dir
+    )
 
     combined = fresh_rows + continue_rows + edit_rows + cowrite_rows
     # Final global deduplication across pools before shuffling and assigning prompt_ids
@@ -1703,6 +1815,8 @@ def build_rl_mix(
             deduped.append(r)
 
     actual = Counter(r["task_type"] for r in deduped)
+    if worlds_dir is not None and cowrite_rows:
+        quotas["cowrite_turn"] = scrub["kept"]
     for task_type, quota in quotas.items():
         if actual[task_type] != quota:
             raise GateViolationError(
@@ -1713,8 +1827,8 @@ def build_rl_mix(
     for i, r in enumerate(deduped, 1):
         r["prompt_id"] = f"rlm_v1_{i:04d}"
 
-    gate_report = run_all_gates(deduped, heldout_index, strict=True)
-    manifest = build_manifest(deduped, gate_report, seed=seed, target_total=target_total)
+    gate_report = run_all_gates(deduped, heldout_index, worlds_dir=worlds_dir)
+    manifest = build_manifest(deduped, gate_report, seed=seed, target_total=target_total, scrub=scrub)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = output_dir / "rl_mix_v1.jsonl"
@@ -1734,6 +1848,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     p.add_argument("--train-pairs", type=Path, default=DEFAULT_TRAIN_PAIRS)
     p.add_argument("--cascade-dir", type=Path, default=DEFAULT_CASCADE_DIR)
+    p.add_argument("--worlds-dir", type=Path, default=DEFAULT_WORLDS_DIR)
     p.add_argument(
         "--batch-sampler",
         type=int,
@@ -1753,9 +1868,11 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir=args.cache_dir,
         train_pairs_path=args.train_pairs,
         cascade_dir=args.cascade_dir,
+        worlds_dir=args.worlds_dir,
     )
     print(f"Wrote {len(rows)} prompts to {args.output_dir}")
     print("task_type:", manifest["distributions"]["task_type"])
+    print("cowrite_world_scrub:", manifest["cowrite_world_scrub"])
     print("pov:", manifest["distributions"]["pov"])
     print("register:", manifest["distributions"]["register"])
     print("gates all_passed:", manifest["gates"]["all_passed"])
