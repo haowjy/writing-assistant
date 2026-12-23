@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -49,12 +50,19 @@ async def score_pairs_tinker_crossfamily(
             except (json.JSONDecodeError, KeyError):
                 continue
 
+    def messages_for(p: dict[str, Any], order: str) -> list[dict[str, str]]:
+        a, b = p["cand_prose"], p["base_prose"]
+        return build_judge_messages(p["prompt"], a, b) if order == "AB" else build_judge_messages(p["prompt"], b, a)
+
+    def cache_key(p: dict[str, Any], order: str) -> str:
+        request = [p["prompt_id"], model_id, effort, max_tokens, order, messages_for(p, order)]
+        return hashlib.sha256(json.dumps(request).encode()).hexdigest()
+
     missing: list[tuple[str, dict[str, Any], str]] = []
     for p in pairs:
-        pid = str(p["prompt_id"])
         for order in ("AB", "BA"):
-            key = f"{pid}__{model_id}__e{effort:.2f}__{order}"
-            if key not in cached or not cached[key].get("ok"):
+            key = cache_key(p, order)
+            if key not in cached or cached[key].get("verdict") not in ("A", "B"):
                 missing.append((key, p, order))
 
     if missing:
@@ -64,8 +72,7 @@ async def score_pairs_tinker_crossfamily(
         lock = asyncio.Lock()
 
         async def _run_one(key: str, p: dict[str, Any], order: str) -> None:
-            pa, pb = (p["cand_prose"], p["base_prose"]) if order == "AB" else (p["base_prose"], p["cand_prose"])
-            msgs = build_judge_messages(str(p["prompt"]), str(pa), str(pb))
+            msgs = messages_for(p, order)
             async with sem:
                 res = await sampler.sample_judge(msgs, max_tokens=max_tokens)
             verdict = parse_ab_verdict(str(res.get("content") or "")) if res.get("ok") else None
@@ -94,8 +101,8 @@ async def score_pairs_tinker_crossfamily(
 
     for p in pairs:
         pid = str(p["prompt_id"])
-        k_ab = f"{pid}__{model_id}__e{effort:.2f}__AB"
-        k_ba = f"{pid}__{model_id}__e{effort:.2f}__BA"
+        k_ab = cache_key(p, "AB")
+        k_ba = cache_key(p, "BA")
         v_ab = (cached.get(k_ab) or {}).get("verdict")
         v_ba = (cached.get(k_ba) or {}).get("verdict")
 

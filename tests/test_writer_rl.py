@@ -171,3 +171,43 @@ def test_check_stop_rules_triggers_on_kl_veto_and_length(tmp_path: Path) -> None
 def test_distinct_n_basic() -> None:
     assert distinct_n(["the cat sat on the mat"], 2) == 1.0
     assert distinct_n(["the cat the cat the cat"], 2) < 0.5
+
+
+def test_eval_rejects_unverified_cache_and_missing_adapter(tmp_path: Path) -> None:
+    import pytest
+    from writing_assistant.priming.ral.eval_ood import generate_arm_rollouts, score_head_to_head
+
+    path = tmp_path / "cached.jsonl"
+    path.write_text('{"prompt_id":"wrong"}\n')
+    prompts = [{"prompt_id": "new", "prompt": "New"}]
+    with pytest.raises(ValueError, match="generation cache"):
+        generate_arm_rollouts(prompts, out_path=path)
+    with pytest.raises(FileNotFoundError):
+        generate_arm_rollouts(prompts, out_path=path, lora_dir=tmp_path)
+    with pytest.raises(ValueError, match="matching"):
+        score_head_to_head(prompts, [dict(prompts[0], prompt="Changed")])
+
+
+async def test_tinker_rejudges_changed_prose(tmp_path, monkeypatch):
+    from writing_assistant.priming.ral import eval_tinker_crossfamily as cross
+
+    calls = []
+
+    class FakeSampler:
+        def __init__(self, **kwargs):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def sample_judge(self, messages, **kwargs):
+            calls.append(messages)
+            return {"ok": True, "content": "A"}
+
+    monkeypatch.setattr(cross, "TinkerFreeSampler", FakeSampler)
+    pair = dict(prompt_id="p", prompt="Write", base_prose="Base")
+    for text in ("First", "First", "Changed"):
+        await cross.score_pairs_tinker_crossfamily(
+            [dict(pair, cand_prose=text)], cache_path=tmp_path / "cache.jsonl"
+        )
+    assert len(calls) == 4

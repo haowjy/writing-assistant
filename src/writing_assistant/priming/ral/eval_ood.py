@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import statistics
 import time
@@ -72,11 +73,20 @@ def generate_arm_rollouts(
     seed: int = 1234,
 ) -> list[dict[str, Any]]:
     """Generate (or reload cached) rollouts for one model arm on `prompts`."""
+    identity = [prompts, writer_model, enable_thinking, temperature, top_p, top_k,
+                max_seq_len, max_new_tokens, batch_size, seed]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+    if lora_dir is not None:
+        for name in ("adapter_config.json", "adapter_model.safetensors"):
+            with (lora_dir / name).open("rb") as f:
+                digest.update(hashlib.file_digest(f, "sha256").digest())
+    generation_id = digest.hexdigest()
     if out_path.exists():
         existing = _read_jsonl(out_path)
-        if len(existing) == len(prompts):
-            print(f"[EvalOOD] Reusing {len(existing)} cached rollouts from {out_path}", flush=True)
-            return existing
+        if len(existing) != len(prompts) or any(r.get("generation_id") != generation_id for r in existing):
+            raise ValueError(f"Unverified or mismatched generation cache: {out_path}; use a fresh path")
+        print(f"[EvalOOD] Reusing {len(existing)} cached rollouts from {out_path}", flush=True)
+        return existing
 
     import torch
     import unsloth  # noqa: F401
@@ -95,7 +105,7 @@ def generate_arm_rollouts(
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
 
-    if lora_dir is not None and (lora_dir / "adapter_config.json").exists():
+    if lora_dir is not None:
         model = PeftModel.from_pretrained(model, str(lora_dir), is_trainable=False)
 
     FastLanguageModel.for_inference(model)
@@ -167,6 +177,7 @@ def generate_arm_rollouts(
                 rows.append(
                     {
                         "prompt_id": str(p["prompt_id"]),
+                        "generation_id": generation_id,
                         "sample_idx": 0,
                         "task_type": str(p.get("task_type", "prose")),
                         "genre": str(p.get("genre", "")),
@@ -207,7 +218,11 @@ def score_head_to_head(
     """Score candidate (A) vs base (B) head-to-head with swap debiasing and Layer-0 stats."""
     base_by_id = {str(r["prompt_id"]): r for r in base_rows}
     cand_by_id = {str(r["prompt_id"]): r for r in cand_rows}
-    shared_ids = [str(r["prompt_id"]) for r in base_rows if str(r["prompt_id"]) in cand_by_id]
+    if (not base_rows or len(base_by_id) != len(base_rows) or len(cand_by_id) != len(cand_rows)
+            or base_by_id.keys() != cand_by_id.keys()
+            or any(b["prompt"] != cand_by_id[k]["prompt"] for k, b in base_by_id.items())):
+        raise ValueError("Expected matching, unique, nonempty prompt sets")
+    shared_ids = list(base_by_id)
 
     pairs = [
         {
@@ -280,6 +295,9 @@ def score_head_to_head(
                 "judge_verdict": verdict,
             }
         )
+
+    if not p_vals:
+        raise ValueError("No valid judge pairs")
 
     base_words = [base_by_id[pid]["word_count"] for pid in shared_ids]
     cand_words = [cand_by_id[pid]["word_count"] for pid in shared_ids]
