@@ -274,6 +274,7 @@ _NON_NAME_CAPS: frozenset[str] = frozenset(
         "Enough", "Really", "Well", "Right", "Left", "Fine", "Sure", "True", "False", "Okay",
         "Please", "Sorry", "Thank", "Thanks", "Hello", "Hey", "Actually", "Anyway", "However",
         "Therefore", "Meanwhile", "Instead", "Otherwise", "Suddenly", "Finally", "Eventually",
+        "Sometimes", "Honestly", "Clearly", "Probably", "Certainly", "Often", "Rarely",
         # Common sentence-start verbs / dialogue openers
         "See", "Say", "Said", "Look", "Watch", "Listen", "Hear", "Wait", "Stop", "Come",
         "Leave", "Stay", "Run", "Walk", "Turn", "Take", "Give", "Get", "Make", "Keep",
@@ -285,7 +286,7 @@ _NON_NAME_CAPS: frozenset[str] = frozenset(
         "Good", "Bad", "Evil", "Life", "Death", "Order", "Chaos", "Fate", "Destiny",
         "Time", "Truth", "Light", "Dark", "Shadow", "Power", "Hope", "Fear", "Love",
         "Hate", "War", "Peace", "Justice", "Honor", "Grace", "Nature", "World",
-        "Heaven", "Hell", "Soul", "Spirit", "Heart", "Mind", "Night", "Day", "Morning",
+        "Heaven", "Hell", "Earth", "Sun", "Moon", "Soul", "Spirit", "Heart", "Mind", "Night", "Day", "Morning",
         "Evening", "Dawn", "Dusk", "Winter", "Summer", "Spring", "Autumn", "Fall",
         # Auxiliaries & contraction stems
         "Was", "Were", "Are", "Has", "Have", "Had", "Will", "Would", "Could", "Should",
@@ -296,6 +297,10 @@ _NON_NAME_CAPS: frozenset[str] = frozenset(
         "September", "October", "November", "December",
         "Mr", "Mrs", "Ms", "Dr", "St", "Prof", "Capt", "Sgt", "Lt", "Gen", "Rev", "Col", "Sr", "Jr",
         "Chapter", "Part", "Book", "North", "South", "East", "West", "God", "Lord", "King", "Queen",
+        "President", "Chief", "Staff", "Doctor", "Captain", "General", "Officer", "Agent",
+        "Lady", "Prince", "Princess", "Father", "Mother", "Brother", "Sister", "Uncle", "Aunt",
+        "Dad", "Mom", "Granny", "Sir", "Madam", "Mister", "Professor", "Inspector", "Detective",
+        "Mayor", "Senator", "Judge", "Master", "Mistress", "Pope", "Admiral", "Commander", "Highness",
     }
 )
 NON_NAME_CAPS: frozenset[str] = _NON_NAME_CAPS

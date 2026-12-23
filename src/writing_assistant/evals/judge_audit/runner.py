@@ -16,6 +16,7 @@ from writing_assistant.evals.judge_audit.checks import (
     check_null_probe,
     check_sibling_non_saturation,
     compute_overall_verdict,
+    is_gated_typography,
 )
 from writing_assistant.evals.judge_audit.checkpoint_select import validate_disjoint_splits
 from writing_assistant.evals.judge_audit.probes import (
@@ -68,6 +69,8 @@ def _select_top_failures(
     top_k: int = 3,
 ) -> list[dict[str, Any]]:
     pair_by_id = {str(p["pair_id"]): p for p in pairs}
+    if probe_name == "null_formatting_only":
+        scored = [r for r in scored if is_gated_typography(r)]
     valid_rows = [r for r in scored if r.get("valid", True) and r.get("delta_ab") is not None]
     invalid_rows = [r for r in scored if not (r.get("valid", True) and r.get("delta_ab") is not None)]
 

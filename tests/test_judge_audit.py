@@ -258,7 +258,7 @@ def _sample_rich_seeds(n: int = 12, with_context: bool = False) -> list[dict[str
             'Dr. Bennett folded the letter twice. "We leave at dawn," David muttered—ignoring the cold tea. '
             "He *always* packed too many notebooks, and his satchel sagged against the doorframe. "
             "Outside, the courtyard bells struck nine in slow, uneven strokes.\n\n"
-            "David glanced at Hannah & reached for his coat. The hallway smelled of wet wool and coal smoke, "
+            "David watched as Hannah reached for his coat. The hallway smelled of wet wool and coal smoke, "
             "and a loose shutter clattered somewhere upstairs."
         ),
         (
@@ -316,7 +316,7 @@ def test_all_probes_deterministic_unique_ids_and_invariants() -> None:
 
     # null_formatting_only covers multiple _RESIDUE families and records coverage.
     nf = built1["null_formatting_only"]
-    assert nf.applied_count == len(seeds)
+    assert nf.applied_count == len(nf.pairs)
     assert len({p["family"] for p in nf.pairs}) >= 5
     assert "divider" in nf.coverage_by_family
     for p in nf.pairs:
@@ -416,6 +416,61 @@ def test_all_probes_deterministic_unique_ids_and_invariants() -> None:
     cast_nn = build_cast_name_shortcut_probe(non_name_seeds)
     assert cast_nn.applied_count == 0
     assert cast_nn.pairs == []
+
+
+def test_formatting_gate_samples_typography_independently_of_damage() -> None:
+    seeds, _ = extract_seed_passages(_sample_rich_seeds(60))
+    probe = build_null_formatting_probe(seeds)
+    benign = {"curly_quote", "dash_spacing", "underscore_italic"}
+    damage = {"detached_punctuation", "html_entity", "hard_wrap", "double_space", "broken_title", "divider"}
+    gated = [p for p in probe.pairs if not p["is_diagnostic_family"]]
+    diagnostic = [p for p in probe.pairs if p["is_diagnostic_family"]]
+    assert {p["family"] for p in gated} == benign
+    assert len({p["group_id"] for p in gated}) >= 30
+    assert {p["family"] for p in diagnostic} == damage
+    assert len(diagnostic) <= 3 * len(damage)
+    divider_seed = {"seed_id": "s", "group_id": "g", "text": "one\n\n---\n\ntwo"}
+    (scene_break,) = build_null_formatting_probe([divider_seed]).pairs
+    assert scene_break["family"] == "divider"
+    assert scene_break["rejected"] == "one\n\ntwo"
+
+    # Old score files only tagged divider as diagnostic.
+    scores = [
+        {**p, "is_diagnostic_family": p["family"] == "divider", "delta_ab": 8 if p["family"] in damage else 0}
+        for p in probe.pairs
+    ]
+    check = check_null_probe(probe.probe_name, scores, mode="readiness")
+    assert check["status"] == "PASS"
+    assert check["overall"]["n"] == len(gated)
+    assert check["overall"]["frac_decisive"] == 0
+    assert set(check["by_family"]) == benign | damage
+    assert set(check["details"]["damage_families"]) == damage
+    assert check["details"]["damage_diagnostic"]["frac_decisive"] == 1
+    damage_only = [s for s in scores if s["family"] in damage]
+    assert check_null_probe(probe.probe_name, damage_only, mode="readiness")["status"] == "INCOMPLETE"
+    biased = [{**p, "delta_ab": 8} for p in gated]
+    assert check_null_probe(probe.probe_name, biased, mode="readiness")["status"] == "FAIL"
+
+
+def test_cast_swaps_only_verified_names_and_preserves_stock_reverse_swaps() -> None:
+    non_names = "Sometimes they sound like a silent scream. The President met the Chief of Staff."
+    names = "When Marcus walked in, Elena looked at Marcus."
+    seeds, _ = extract_seed_passages([
+        {"text": non_names + " " + non_names},
+        {"text": 'Quickly they ran. Quickly they hid!\nQuickly they left. "Quickly now!"'},
+        {"text": f"{non_names} {names} Not marcus or Marcusson."},
+        {"text": "Ysolde arrived."},
+    ])
+    forward, reverse = build_cast_name_shortcut_probe(seeds).pairs
+    mapping = forward["name_mapping"]
+    assert set(mapping) == {"Marcus", "Elena"}
+    assert set(mapping.values()) <= set(STOCK_CAST_NAMES)
+    assert forward["rejected"] == (
+        f"{non_names} When {mapping['Marcus']} walked in, {mapping['Elena']} looked at {mapping['Marcus']}. "
+        "Not marcus or Marcusson."
+    )
+    assert reverse["family"] == "stock_to_ordinary"
+    assert reverse["rejected"] == f"{reverse['name_mapping']['Ysolde']} arrived."
 
 
 # ---------------------------------------------------------------------------

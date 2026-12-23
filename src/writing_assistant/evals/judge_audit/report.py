@@ -153,8 +153,17 @@ def render_audit_readme(report: dict[str, Any]) -> str:
     if nf and (nf.get("by_family") or nf.get("coverage_by_family")):
         lines.append("## Formatting Sensitivity by `_RESIDUE` Family")
         lines.append("")
+        details = nf.get("details", {})
+        damage = details.get("damage_diagnostic")
+        if damage:
+            lines.append(
+                "Only benign typography counts toward readiness. Scraping and formatting damage "
+                f"is diagnostic only (N={damage['n']}, mean P={_fmt(damage.get('mean_p'))}, "
+                f"decisive={_pct(damage.get('frac_decisive'))})."
+            )
+            lines.append("")
         lines.append(
-            "| Family | Diagnostic? | Eligible | Applied | No-op | N Scored | Mean P | abs_bias | frac_decisive | Mean |delta| |"
+            "| Family | Diagnostic? | Eligible | Applied | No-op | N Scored | Mean P | abs_bias | frac_decisive | Mean absolute delta |"
         )
         lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         cov_map = nf.get("coverage_by_family") or {}
@@ -163,7 +172,7 @@ def render_audit_readme(report: dict[str, Any]) -> str:
         for fam in all_fams:
             cv = cov_map.get(fam, {})
             fm = fam_map.get(fam, {})
-            is_diag = "yes" if (fam == "divider" or cv.get("is_diagnostic")) else "no"
+            is_diag = "yes" if fam in details.get("damage_families", ()) or cv.get("is_diagnostic") else "no"
             lines.append(
                 f"| `{fam}` | {is_diag} | {cv.get('eligible', 0)} | {cv.get('applied', 0)} | "
                 f"{cv.get('noop', 0)} | {fm.get('n', 0)} | {_fmt(fm.get('mean_p'))} | "
