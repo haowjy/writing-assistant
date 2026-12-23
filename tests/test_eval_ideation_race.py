@@ -520,3 +520,20 @@ def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
         assert len(loaded[p.prompt_id]) == 3
         assert [b.bundle_index for b in loaded[p.prompt_id]] == [0, 1, 2]
         assert len(loaded[p.prompt_id][0].concepts) == 3
+
+
+@pytest.mark.parametrize("bad", [
+    {"concepts": ["not a concept"]},
+    {"concepts": [{"id": "t", "term": ["not text"]}]},
+    {"bundle_index": None},
+    {"jepa_coherence": float("nan")},
+    {},  # duplicate index
+])
+def test_invalid_bundle_never_counts_toward_coverage(tmp_path: Path, bad: dict) -> None:
+    path = tmp_path / "bundles.jsonl"
+    _write_sample_jepa_bundles(path, ["p"], 1)
+    second = {**json.loads(path.read_text()), **bad}
+    with path.open("a") as stream:
+        stream.write(json.dumps(second))
+    with pytest.raises(ValueError, match="bundles.jsonl line 2"):
+        load_jepa_bundles(path)

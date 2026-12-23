@@ -29,7 +29,7 @@ from writing_assistant.evals.ideation.priors import (
     load_eval_priors,
     run_prior_ablation,
 )
-from writing_assistant.evals.ideation.race import RACE_ARMS, run_ideation_race
+from writing_assistant.evals.ideation.race import RACE_ARMS, BundleError, run_ideation_race
 from writing_assistant.evals.ideation.report import (
     write_phase1_report,
     write_phase2_report,
@@ -422,11 +422,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "race":
-        if "jepa_bundle_evo" in args.arms and args.jepa_bundles is None:
-            parser.error(
-                "--jepa-bundles PATH is required when 'jepa_bundle_evo' is included in --arms"
-            )
-
         prompts = load_phase1_prompts(args.prompts_path)
         if args.limit_prompts is not None:
             prompts = prompts[: args.limit_prompts]
@@ -461,23 +456,26 @@ def main(argv: list[str] | None = None) -> int:
                 max_tokens=args.max_tokens,
             )
 
-        report = run_ideation_race(
-            prompts,
-            generator_client=gen_client,
-            pruner_client=pruner_client,
-            normalizer_client=pruner_client,
-            annotator_client=ann_client,
-            arms=args.arms,
-            samples_per_prompt=args.samples_per_prompt,
-            shake_rounds=args.shake_rounds,
-            pruner_batch_size=args.pruner_batch_size,
-            normalize_substance=args.normalize_substance,
-            jepa_bundles_path=args.jepa_bundles,
-            out_dir=args.out_dir,
-            use_tfidf_fallback=args.use_tfidf_fallback,
-            skip_sui_generis=args.skip_sui_generis,
-            skip_guardrails=args.skip_guardrails,
-        )
+        try:
+            report = run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                pruner_client=pruner_client,
+                normalizer_client=pruner_client,
+                annotator_client=ann_client,
+                arms=args.arms,
+                samples_per_prompt=args.samples_per_prompt,
+                shake_rounds=args.shake_rounds,
+                pruner_batch_size=args.pruner_batch_size,
+                normalize_substance=args.normalize_substance,
+                jepa_bundles_path=args.jepa_bundles,
+                out_dir=args.out_dir,
+                use_tfidf_fallback=args.use_tfidf_fallback,
+                skip_sui_generis=args.skip_sui_generis,
+                skip_guardrails=args.skip_guardrails,
+            )
+        except BundleError as exc:
+            parser.error(str(exc))
         json_path, md_path = write_race_report(report, args.out_dir)
         print(f"Wrote ideation race report: {json_path} and {md_path}")
         return 0

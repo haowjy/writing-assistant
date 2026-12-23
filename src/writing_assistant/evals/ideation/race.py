@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -34,6 +35,24 @@ RACE_ARMS: tuple[str, ...] = (
 CARD_FIELDS: tuple[str, ...] = ("mechanism", "tension", "twist")
 
 
+class BundleError(ValueError):
+    """Invalid Arm C input, before starting any model calls."""
+
+
+def _required_text(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Expected non-empty string for {key!r}")
+    return value.strip()
+
+
+def _bundle_metric(data: dict[str, Any], key: str) -> float:
+    value = data.get(key, 0.0)
+    if type(value) not in (float, int) or not math.isfinite(value):
+        raise ValueError(f"Expected finite number for {key!r}")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class JEPAConcept:
     """One concept inside an exported JEPA bundle."""
@@ -47,14 +66,12 @@ class JEPAConcept:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> JEPAConcept:
-        term = str(data.get("term") or "").strip()
-        cid = str(data.get("id") or term).strip()
-        if not cid or not term:
-            raise ValueError(f"JEPA concept requires non-empty id and term: {data!r}")
+        if not isinstance(data, dict) or not isinstance(data.get("gloss", ""), str):
+            raise ValueError("Expected JEPA concept object with optional string gloss")
         return cls(
-            id=cid,
-            term=term,
-            gloss=str(data.get("gloss") or "").strip(),
+            id=_required_text(data, "id"),
+            term=_required_text(data, "term"),
+            gloss=data.get("gloss", "").strip(),
         )
 
 
@@ -81,40 +98,47 @@ class JEPAConceptBundle:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> JEPAConceptBundle:
-        prompt_id = str(data.get("prompt_id") or "").strip()
-        if not prompt_id:
-            raise ValueError(f"JEPA bundle missing prompt_id: {data!r}")
+        prompt_id = _required_text(data, "prompt_id")
+        index = data.get("bundle_index")
+        if type(index) is not int or index < 0:
+            raise ValueError("Expected nonnegative integer bundle_index")
         raw_concepts = data.get("concepts")
         if not isinstance(raw_concepts, list) or not raw_concepts:
             raise ValueError(f"JEPA bundle for {prompt_id!r} missing non-empty concepts list")
         concepts = tuple(JEPAConcept.from_dict(c) for c in raw_concepts)
         return cls(
             prompt_id=prompt_id,
-            bundle_index=int(data["bundle_index"]),
+            bundle_index=index,
             concepts=concepts,
-            jepa_coherence=float(data.get("jepa_coherence", 0.0)),
-            raw_cooccurrence_rate=float(data.get("raw_cooccurrence_rate", 0.0)),
-            mean_r_k=float(data.get("mean_r_k", 0.0)),
+            jepa_coherence=_bundle_metric(data, "jepa_coherence"),
+            raw_cooccurrence_rate=_bundle_metric(data, "raw_cooccurrence_rate"),
+            mean_r_k=_bundle_metric(data, "mean_r_k"),
         )
 
 
 def load_jepa_bundles(path: Path) -> dict[str, list[JEPAConceptBundle]]:
     """Load plain-JSONL evolved JEPA bundles grouped by prompt_id and sorted by bundle_index."""
-    if not path.is_file():
-        raise FileNotFoundError(f"JEPA bundles JSONL not found: {path}")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise BundleError(f"Cannot read JEPA bundles {path}: {exc}") from exc
 
     grouped: dict[str, list[JEPAConceptBundle]] = defaultdict(list)
-    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = raw.strip()
-        if not stripped:
+    seen: set[tuple[str, int]] = set()
+    for line_no, raw in enumerate(lines, start=1):
+        if not raw.strip():
             continue
         try:
-            row = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON on line {line_no} of {path}: {exc}") from exc
-        if not isinstance(row, dict):
-            raise ValueError(f"Expected JSON object on line {line_no} of {path}")
-        bundle = JEPAConceptBundle.from_dict(row)
+            row = json.loads(raw)
+            if not isinstance(row, dict):
+                raise ValueError("Expected JSON object")
+            bundle = JEPAConceptBundle.from_dict(row)
+            key = bundle.prompt_id, bundle.bundle_index
+            if key in seen:
+                raise ValueError(f"Duplicate bundle {key}")
+            seen.add(key)
+        except ValueError as exc:
+            raise BundleError(f"{path} line {line_no}: {exc}") from exc
         grouped[bundle.prompt_id].append(bundle)
 
     for pid in grouped:
@@ -255,9 +279,7 @@ def build_jepa_bundle_synthesis_messages(
 
 
 def _parse_vs_cot_json(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    premise = str(parsed.get("premise") or "").strip()
-    if not premise:
-        raise ValueError(f"VS-CoT JSON missing non-empty 'premise': {parsed!r}")
+    premise = _required_text(parsed, "premise")
     extra = {
         "selected_angle": str(parsed.get("selected_angle") or "").strip(),
         "cot_plan": str(parsed.get("cot_plan") or "").strip(),
@@ -278,13 +300,7 @@ def _parse_card_shake_json(parsed: dict[str, Any], expected_n: int) -> list[dict
     for item in raw_cards[:expected_n]:
         if not isinstance(item, dict):
             raise ValueError(f"Card shake item is not a dict: {item!r}")
-        card: dict[str, str] = {}
-        for field_name in CARD_FIELDS:
-            val = str(item.get(field_name) or "").strip()
-            if not val:
-                raise ValueError(f"Card shake item missing non-empty {field_name!r}: {item!r}")
-            card[field_name] = val
-        cards.append(card)
+        cards.append({name: _required_text(item, name) for name in CARD_FIELDS})
     return cards
 
 
@@ -487,7 +503,7 @@ def run_ideation_race(
     jepa_bundles_by_prompt: dict[str, list[JEPAConceptBundle]] = {}
     if "jepa_bundle_evo" in arms:
         if jepa_bundles_path is None:
-            raise ValueError(
+            raise BundleError(
                 "Arm 'jepa_bundle_evo' requires --jepa-bundles PATH "
                 "(generate one via scripts/priming/export_jepa_bundles.py)."
             )
@@ -495,7 +511,7 @@ def run_ideation_race(
         for prompt in prompts:
             avail = jepa_bundles_by_prompt.get(prompt.prompt_id, [])
             if len(avail) < samples_per_prompt:
-                raise ValueError(
+                raise BundleError(
                     f"JEPA bundles file {jepa_bundles_path} has {len(avail)} bundle(s) for "
                     f"prompt {prompt.prompt_id!r}, need at least {samples_per_prompt}"
                 )
