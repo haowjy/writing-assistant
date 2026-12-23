@@ -549,3 +549,10 @@ def test_atlas_keeps_verbatim_prose_inside_markdown_script() -> None:
     assert "&lt;/ScRiPt &gt;" in page
     assert "&#96;Look&#96;" in page
     assert "\n> ::: tabs" in page
+
+
+def test_perfect_contractions_count_one_finite_auxiliary() -> None:
+    for text, target in (("I’ve waited. ", "present"), ("I'd waited. ", "past")):
+        result = validate_tense(text * 6, target)
+        assert result["ok"]
+        assert result["total_verbs"] == 6

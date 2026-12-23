@@ -488,7 +488,7 @@ _PRESENT_3SG_VERBS = frozenset(
     }
 )
 _PRESENT_1SG_AFTER_I_RE = re.compile(
-    r"\bI\s+(?:am|have|do|say|ask|tell|look|watch|turn|walk|step|stand|sit|reach|pull|push|"
+    r"\bI\s+(?:say|ask|tell|look|watch|turn|walk|step|stand|sit|reach|pull|push|"
     r"open|close|hold|keep|take|give|make|get|go|come|know|think|feel|see|hear|find|leave|"
     r"stay|wait|nod|shake|shrug|smile|frown|sigh|laugh|grab|drop|set|put|lift|lean|move|stop|"
     r"start|try|want|need|check|pour|wipe|fold|tap|blink|breathe|pause|glance|stare|run|write|"
@@ -559,6 +559,12 @@ def validate_tense(text: str, target_tense: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported target_tense: {target_tense!r}")
     narration = _strip_dialogue(text)
 
+    # Expand perfect auxiliaries before counting verbs, so "I've waited"
+    # counts as present, not a standalone simple past. Leave modal "I'd" alone.
+    narration = re.sub(r"\b(I|we|you|they)'ve\b", r"\1 have", narration, flags=re.IGNORECASE)
+    narration = re.sub(
+        r"\b(I|we|you|they|he|she|it)'d(?=\s+\w+ed\b)", r"\1 had", narration, flags=re.IGNORECASE
+    )
     past_count = len(_PAST_IRREGULAR_RE.findall(narration))
     present_count = len(_PRESENT_CONTRACTIONS_RE.findall(narration))
     present_count += len(_PRESENT_1SG_AFTER_I_RE.findall(narration))
