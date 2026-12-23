@@ -551,3 +551,10 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     assert "4. Bridge Check" in readme
     assert "Before vs. After: Nearest Tag Snap vs. Decoded Midpoint Explanation" in readme
     assert "Concept Arithmetic Steering" in readme
+
+    # Same dimensions and file names must not permit resuming on different latents.
+    vectors = np.load(data_dir / "vectors.npy")
+    vectors[1] *= -1
+    np.save(data_dir / "vectors.npy", vectors)
+    with pytest.raises(ValueError, match="Training data or settings changed"):
+        _run_notebook(max_epochs=3)
