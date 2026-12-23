@@ -558,3 +558,205 @@ def test_resume_updates_bundle_metadata_without_rebilling_synthesis(tmp_path: Pa
         assert result["token_accounting"]["tokens_per_surviving_premise"] is None
     assert len(client.text_calls) == 2  # synthesis and normalization
     assert len(client.json_calls) == 1
+
+
+def test_token_budget_per_prompt_matches_spend_across_arms(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:2]
+    bundles_path = tmp_path / "jepa_bundles.jsonl"
+    # Fewer bundles than samples_per_prompt=6 is allowed under matched_token_budget (>=1 required)
+    _write_sample_jepa_bundles(bundles_path, [p.prompt_id for p in prompts], n_per_prompt=4)
+
+    state = _MockOpenAIState()
+    server, base_url = _start_mock_server(state)
+    out_dir = tmp_path / "budget_out"
+
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+        )
+        with pytest.raises(ValueError, match="positive integer"):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["vs_cot"],
+                samples_per_prompt=4,
+                token_budget_per_prompt=0,
+                out_dir=tmp_path / "bad_budget",
+            )
+
+        rc = cli_main(
+            [
+                "race",
+                "--base-url",
+                base_url,
+                "--arms",
+                "llm_card_shake",
+                "jepa_bundle_evo",
+                "--limit-prompts",
+                "2",
+                "--samples-per-prompt",
+                "6",
+                "--token-budget-per-prompt",
+                "500",
+                "--shake-rounds",
+                "2",
+                "--pruner-batch-size",
+                "4",
+                "--jepa-bundles",
+                str(bundles_path),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0
+
+        report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        readme = (out_dir / "README.md").read_text(encoding="utf-8")
+
+        assert report["budget_mode"] == "matched_token_budget"
+        assert report["token_budget_per_prompt"] == 500
+
+        # Arm B per prompt: 2 shake rounds (280) + s0 (125) = 405 < 500, + s1 (125) = 530 >= 500 -> stop at 2 samples
+        ta_b = report["results"]["llm_card_shake"]["token_accounting"]
+        assert ta_b["budget_mode"] == "matched_token_budget"
+        assert ta_b["n_premises"] == 4
+        assert ta_b["total_tokens"] == 2 * 530
+        assert ta_b["mean_budget_utilization"] == pytest.approx(530 / 500)
+
+        # Arm C per prompt: 4 * 127 = 508 >= 500 -> stop at 4 samples (more samples than Arm B!)
+        ta_c = report["results"]["jepa_bundle_evo"]["token_accounting"]
+        assert ta_c["budget_mode"] == "matched_token_budget"
+        assert ta_c["n_premises"] == 8
+        assert ta_c["total_tokens"] == 2 * 508
+        assert ta_c["mean_budget_utilization"] == pytest.approx(508 / 500)
+        assert ta_b["n_premises"] < ta_c["n_premises"]
+
+        assert "matched_token_budget" in readme
+        assert "Budget Util" in readme
+        assert "`500`" in readme
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_failed_generation_spend_persists_across_restart(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    out_dir = tmp_path / "failed_spend_out"
+
+    class _FailFirstShakeState(_MockOpenAIState):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shake_attempts = 0
+
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            messages = payload.get("messages") or []
+            sys_text = messages[0].get("content", "") if messages else ""
+            if "compact 3-field story concept cards" in sys_text and "Current concept cards" not in user_content(messages):
+                self.shake_attempts += 1
+                if self.shake_attempts == 1:
+                    with self._lock:
+                        self._call_counter += 1
+                        call_num = self._call_counter
+                        self.chat_calls.append(payload)
+                    return {
+                        "id": f"chatcmpl-bad-{call_num}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": json.dumps({"cards": []})},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 50, "total_tokens": 140},
+                    }
+            return super().handle_chat(payload)
+
+    def user_content(messages: list[dict[str, Any]]) -> str:
+        return messages[-1].get("content", "") if messages else ""
+
+    state = _FailFirstShakeState()
+    server, base_url = _start_mock_server(state)
+    try:
+        gen_client = IdeationLLMClient(
+            base_url=base_url,
+            model="qwen3-14b",
+            embedding_model="qwen3-embed-0.6b",
+            thinking=False,
+        )
+
+        # Call 1 returns invalid shake round (0 cards) spending 90 + 50 = 140 tokens
+        with pytest.raises(ValueError, match="expected at least 1 cards"):
+            run_ideation_race(
+                prompts,
+                generator_client=gen_client,
+                arms=["llm_card_shake"],
+                samples_per_prompt=1,
+                shake_rounds=1,
+                pruner_batch_size=1,
+                out_dir=out_dir,
+                skip_sui_generis=True,
+                skip_guardrails=True,
+            )
+
+        spend_path = out_dir / "race_spend.jsonl"
+        assert spend_path.is_file()
+        spend_entries = [json.loads(line) for line in spend_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(spend_entries) == 1
+        assert spend_entries[0]["prompt_tokens"] == 90
+        assert spend_entries[0]["completion_tokens"] == 50
+        assert spend_entries[0]["stage"] == "race_card_shake"
+        assert spend_entries[0]["attempt"] == 1
+
+        # Restart: call 2 succeeds (shake 90+50=140, synth 80+45=125)
+        report = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["llm_card_shake"],
+            samples_per_prompt=1,
+            shake_rounds=1,
+            pruner_batch_size=1,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        _, md_path = write_race_report(report, out_dir)
+        ta = report["results"]["llm_card_shake"]["token_accounting"]
+
+        # Total gen spend = failed shake (140) + valid shake (140) + synth (125) = 405
+        assert ta["failed_generation_calls"] == 1
+        assert ta["failed_generation_tokens"] == 140
+        assert ta["prompt_tokens"] == 90 + 90 + 80
+        assert ta["completion_tokens"] == 50 + 50 + 45
+        assert ta["total_tokens"] == 405
+        assert ta["tokens_per_premise"] == pytest.approx(405.0)
+        assert ta["tokens_per_surviving_premise"] == pytest.approx(405.0)
+        assert ta["end_to_end_total_tokens"] == 405 + ta["pruner_total_tokens"]
+        assert ta["n_premises"] == 1
+
+        readme = md_path.read_text(encoding="utf-8")
+        assert "Failed Calls (Tok)" in readme
+        assert "1 (140)" in readme
+
+        # 3rd resume: zero new calls, identical totals (no double-counting)
+        calls_before = len(state.chat_calls)
+        resumed = run_ideation_race(
+            prompts,
+            generator_client=gen_client,
+            arms=["llm_card_shake"],
+            samples_per_prompt=1,
+            shake_rounds=1,
+            pruner_batch_size=1,
+            out_dir=out_dir,
+            skip_sui_generis=True,
+            skip_guardrails=True,
+        )
+        assert len(state.chat_calls) == calls_before
+        assert resumed["results"]["llm_card_shake"]["token_accounting"]["total_tokens"] == 405
+        assert resumed["results"]["llm_card_shake"]["token_accounting"]["failed_generation_calls"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()

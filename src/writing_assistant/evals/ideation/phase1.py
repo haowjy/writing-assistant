@@ -296,10 +296,12 @@ def score_premises(
     # 3. Local Sui Generis plot-uniqueness scorer (resumable)
     sg_rows: list[dict[str, Any]] = []
     sg_summary: dict[str, Any] | None = None
-    if not skip_sui_generis and samples_per_prompt >= 2:
+    if not skip_sui_generis and any(len(by_prompt[p.prompt_id]) >= 2 for p in prompts):
         per_prompt_sg: dict[str, dict[str, Any]] = {}
         for prompt in prompts:
             pool = by_prompt[prompt.prompt_id]
+            if len(pool) < 2:
+                continue
             pool_texts = [c.premise_text for c in pool]
             prompt_echoes = 0
             for s_idx in range(len(pool)):

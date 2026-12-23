@@ -633,6 +633,23 @@ def render_race_readme(report: dict[str, Any]) -> str:
     pruner_model = (report.get("pruner") or {}).get("model", "unknown")
     ann_model = (report.get("annotator") or {}).get("model", "unknown")
 
+    budget_mode = report.get("budget_mode") or "matched_sample_count"
+    token_budget = report.get("token_budget_per_prompt")
+    budget_line = (
+        f"- **Budget mode:** `{budget_mode}` (cap: `{token_budget}` gen tokens/prompt)"
+        if token_budget is not None
+        else f"- **Budget mode:** `{budget_mode}`"
+    )
+    budget_note = (
+        "This run enforces a matched generation token budget per prompt (up to `samples_per_prompt` "
+        "samples, including Arm B shake rounds and failed generation attempts). End-to-end totals "
+        "include generation, failed attempts, normalization and pruning, but exclude diagnostic scoring."
+        if budget_mode == "matched_token_budget"
+        else "This run fixes samples per prompt, not total tokens. Compare the observed costs before "
+        "drawing conclusions about performance at equal budgets. End-to-end totals include generation, "
+        "failed attempts, normalization and pruning, but exclude diagnostic scoring."
+    )
+
     lines: list[str] = [
         "# Matched-Token Ideation Race Report",
         "",
@@ -640,7 +657,8 @@ def render_race_readme(report: dict[str, Any]) -> str:
         f"- **Pruner model:** `{pruner_model}` (substance normalization: `{report.get('normalize_substance', True)}`, batch size: `{report.get('pruner_batch_size', 4)}`)",
         f"- **Annotator model:** `{ann_model}`",
         f"- **Prompts evaluated:** {report.get('n_prompts', 0)} prompts × "
-        f"{report.get('samples_per_prompt', 0)} samples per prompt",
+        f"up to {report.get('samples_per_prompt', 0)} samples per prompt",
+        budget_line,
         f"- **Arm B shake rounds:** `{report.get('shake_rounds', 2)}`",
         f"- **Arm C JEPA bundles:** `{report.get('jepa_bundles_path') or 'not used'}`",
         f"- **Arms compared:** {', '.join(f'`{a}`' for a in arms)}",
@@ -664,12 +682,10 @@ def render_race_readme(report: dict[str, Any]) -> str:
         "",
         "## Observed Token Costs & Pruner Survival",
         "",
-        "This run fixes samples per prompt, not total tokens. Compare the observed costs before "
-        "drawing conclusions about performance at equal budgets. End-to-end totals include generation, "
-        "normalization and pruning, but exclude diagnostic scoring.",
+        budget_note,
         "",
-        "| Arm | Prompt Tok | Compl Tok | Think Chars | Total Gen Tok | Tok / Premise | Surviving / Batches | Tok / Surviving (↓) | Pruner Accept (↑) | Pruner Reject-All |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Prompt Tok | Compl Tok | Think Chars | Total Gen Tok | Failed Calls (Tok) | Budget Util | Tok / Premise | Surviving / Batches | Tok / Surviving (↓) | Pruner Accept (↑) | Pruner Reject-All |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for arm in arms:
@@ -677,6 +693,8 @@ def render_race_readme(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{arm}` | {ta['prompt_tokens']} | {ta['completion_tokens']} | "
             f"{ta['thinking_chars']} | {ta['total_tokens']} | "
+            f"{ta.get('failed_generation_calls', 0)} ({ta.get('failed_generation_tokens', 0)}) | "
+            f"{_fmt_pct(ta.get('mean_budget_utilization'))} | "
             f"{_fmt_float(ta['tokens_per_premise'], 1)} | "
             f"{ta['n_surviving_premises']}/{ta['n_pruner_batches']} | "
             f"{_fmt_float(ta['tokens_per_surviving_premise'], 1)} | "

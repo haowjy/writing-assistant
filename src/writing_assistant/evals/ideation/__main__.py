@@ -207,6 +207,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--limit-prompts", type=int, default=None)
     rc.add_argument("--prompts-path", type=Path, default=None)
     rc.add_argument("--samples-per-prompt", type=int, default=8)
+    rc.add_argument(
+        "--token-budget-per-prompt",
+        type=int,
+        default=None,
+        help="Optional per-prompt generation token budget cap (enables matched_token_budget mode).",
+    )
     rc.add_argument("--shake-rounds", type=int, default=2)
     rc.add_argument("--pruner-batch-size", type=int, default=4)
     rc.add_argument("--jepa-bundles", type=Path, default=None)
@@ -467,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
                 samples_per_prompt=args.samples_per_prompt,
                 shake_rounds=args.shake_rounds,
                 pruner_batch_size=args.pruner_batch_size,
+                token_budget_per_prompt=args.token_budget_per_prompt,
                 normalize_substance=args.normalize_substance,
                 jepa_bundles_path=args.jepa_bundles,
                 out_dir=args.out_dir,

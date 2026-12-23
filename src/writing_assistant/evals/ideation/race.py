@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -461,6 +462,139 @@ def _run_race_pruner(
     }
 
 
+def _load_spend_ledger(path: Path, *, truncate_corrupt_tail: bool = True) -> list[dict[str, Any]]:
+    """Load append-only failed-attempt spend entries without collapsing retries."""
+    if not path.exists():
+        return []
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        return []
+
+    lines = raw_bytes.splitlines(keepends=True)
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, int]] = set()
+    valid_end_offset = 0
+    cursor = 0
+    had_corrupt_tail = False
+
+    for idx, line_bytes in enumerate(lines):
+        is_last = idx == len(lines) - 1
+        stripped = line_bytes.strip()
+        if not stripped:
+            cursor += len(line_bytes)
+            valid_end_offset = cursor
+            continue
+        try:
+            row = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if is_last:
+                had_corrupt_tail = True
+                break
+            raise ValueError(f"Corrupt JSONL line {idx + 1} in {path}: {exc}") from exc
+
+        if not isinstance(row, dict):
+            if is_last:
+                had_corrupt_tail = True
+                break
+            raise ValueError(f"Expected JSON object on line {idx + 1} in {path}")
+
+        required = ("id", "arm", "sample_idx", "config_hash", "stage", "attempt")
+        missing = [k for k in required if k not in row]
+        if missing:
+            if is_last:
+                had_corrupt_tail = True
+                break
+            raise ValueError(f"Missing spend key fields {missing} on line {idx + 1} in {path}")
+
+        dedup_key = (
+            str(row.get("fingerprint") or row["config_hash"]),
+            str(row["arm"]),
+            str(row.get("prompt_id") or row["id"]),
+            str(row["stage"]),
+            int(row["attempt"]),
+        )
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            entries.append(row)
+        cursor += len(line_bytes)
+        valid_end_offset = cursor
+
+    if had_corrupt_tail and truncate_corrupt_tail:
+        with path.open("r+b") as fh:
+            fh.truncate(valid_end_offset)
+            fh.flush()
+            os.fsync(fh.fileno())
+    elif truncate_corrupt_tail and not raw_bytes.endswith(b"\n"):
+        with path.open("ab") as fh:
+            fh.write(b"\n")
+
+    return entries
+
+
+def _record_failed_spend(
+    spend_path: Path,
+    spend_rows: list[dict[str, Any]],
+    *,
+    prompt_id: str,
+    arm: str,
+    stage: str,
+    sample_idx: int,
+    config_hash: str,
+    resp: Any,
+    error: Exception,
+) -> dict[str, Any]:
+    """Persist token spend for a response that failed validation before raising."""
+    attempt = (
+        sum(
+            1
+            for r in spend_rows
+            if str(r.get("fingerprint") or r["config_hash"]) == config_hash
+            and str(r["arm"]) == arm
+            and str(r.get("prompt_id") or r["id"]) == prompt_id
+            and str(r["stage"]) == stage
+            and int(r["sample_idx"]) == sample_idx
+        )
+        + 1
+    )
+    row = {
+        "id": prompt_id,
+        "prompt_id": prompt_id,
+        "arm": arm,
+        "sample_idx": sample_idx,
+        "stage": stage,
+        "attempt": attempt,
+        "config_hash": config_hash,
+        "fingerprint": config_hash,
+        "status": "failed",
+        "error": str(error),
+        "prompt_tokens": int(resp.prompt_tokens),
+        "completion_tokens": int(resp.completion_tokens),
+        "thinking_chars": int(resp.thinking_chars),
+        "latency_s": float(resp.latency_s),
+    }
+    append_jsonl_checkpoint(spend_path, row)
+    spend_rows.append(row)
+    return row
+
+
+def _matching_failed_spend(
+    spend_rows: list[dict[str, Any]],
+    *,
+    prompt_id: str,
+    arm: str,
+    stage: str,
+    config_hash: str,
+) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in spend_rows
+        if str(r.get("fingerprint") or r["config_hash"]) == config_hash
+        and str(r["arm"]) == arm
+        and str(r.get("prompt_id") or r["id"]) == prompt_id
+        and str(r["stage"]) == stage
+    ]
+
+
 def run_ideation_race(
     prompts: list[IdeationPrompt],
     *,
@@ -472,6 +606,7 @@ def run_ideation_race(
     samples_per_prompt: int = 8,
     shake_rounds: int = 2,
     pruner_batch_size: int = 4,
+    token_budget_per_prompt: int | None = None,
     normalize_substance: bool = True,
     jepa_bundles_path: Path | None = None,
     out_dir: Path,
@@ -488,10 +623,18 @@ def run_ideation_race(
         raise ValueError("shake_rounds must be >= 1")
     if pruner_batch_size < 1:
         raise ValueError("pruner_batch_size must be >= 1")
+    if token_budget_per_prompt is not None and (
+        type(token_budget_per_prompt) is not int or token_budget_per_prompt <= 0
+    ):
+        raise ValueError("token_budget_per_prompt must be a positive integer")
     pruner_batch_size = min(pruner_batch_size, 8)
     for arm in arms:
         if arm not in RACE_ARMS:
             raise ValueError(f"Unknown race arm {arm!r}; expected one of {RACE_ARMS}")
+
+    budget_mode = (
+        "matched_token_budget" if token_budget_per_prompt is not None else "matched_sample_count"
+    )
 
     validate_benchmarks(prompts, [], strict_counts=False)
 
@@ -504,12 +647,13 @@ def run_ideation_race(
                 "(generate one via scripts/priming/export_jepa_bundles.py)."
             )
         jepa_bundles_by_prompt = load_jepa_bundles(jepa_bundles_path)
+        min_bundles = 1 if token_budget_per_prompt is not None else samples_per_prompt
         for prompt in prompts:
             avail = jepa_bundles_by_prompt.get(prompt.prompt_id, [])
-            if len(avail) < samples_per_prompt:
+            if len(avail) < min_bundles:
                 raise BundleError(
                     f"JEPA bundles file {jepa_bundles_path} has {len(avail)} bundle(s) for "
-                    f"prompt {prompt.prompt_id!r}, need at least {samples_per_prompt}"
+                    f"prompt {prompt.prompt_id!r}, need at least {min_bundles}"
                 )
 
     eff_pruner = pruner_client or generator_client
@@ -518,7 +662,9 @@ def run_ideation_race(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     gen_ckpt_path = out_dir / "race_generations.jsonl"
+    spend_ckpt_path = out_dir / "race_spend.jsonl"
     gen_cache = load_jsonl_checkpoint(gen_ckpt_path)
+    spend_rows = _load_spend_ledger(spend_ckpt_path)
     gen_fp = generator_client.fingerprint()
 
     arm_reports: dict[str, Any] = {}
@@ -526,8 +672,10 @@ def run_ideation_race(
     for arm in arms:
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
         shake_usage_rows: list[dict[str, Any]] = []
+        failed_usage_rows: list[dict[str, Any]] = []
 
         for prompt in prompts:
+            prompt_gen_tokens = 0
             current_cards: list[dict[str, str]] | None = None
             if arm == "llm_card_shake":
                 # Multi-round compact 3-field concept-card evolution
@@ -543,9 +691,23 @@ def run_ideation_race(
                             "stage": "race_card_shake",
                             "generator": gen_fp,
                             "round_idx": round_idx,
+                            "token_budget_per_prompt": token_budget_per_prompt,
                             "messages": s_msgs,
                         }
                     )
+                    prior_failed = _matching_failed_spend(
+                        spend_rows,
+                        prompt_id=prompt.prompt_id,
+                        arm=arm,
+                        stage="race_card_shake",
+                        config_hash=s_cfg_hash,
+                    )
+                    failed_usage_rows.extend(prior_failed)
+                    prompt_gen_tokens += sum(
+                        int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
+                        for r in prior_failed
+                    )
+
                     skey = checkpoint_key(prompt.prompt_id, f"{arm}:shake", round_idx, s_cfg_hash)
                     if skey in gen_cache:
                         srow = gen_cache[skey]
@@ -554,10 +716,24 @@ def run_ideation_race(
                             s_msgs,
                             task_tag=f"race_shake:{prompt.prompt_id}:r{round_idx}",
                         )
-                        cards = _parse_card_shake_json(
-                            s_resp.parsed_json or {},
-                            expected_n=samples_per_prompt,
-                        )
+                        try:
+                            cards = _parse_card_shake_json(
+                                s_resp.parsed_json or {},
+                                expected_n=samples_per_prompt,
+                            )
+                        except ValueError as exc:
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage="race_card_shake",
+                                sample_idx=round_idx,
+                                config_hash=s_cfg_hash,
+                                resp=s_resp,
+                                error=exc,
+                            )
+                            raise
                         srow = {
                             "id": prompt.prompt_id,
                             "prompt_id": prompt.prompt_id,
@@ -573,10 +749,26 @@ def run_ideation_race(
                         append_jsonl_checkpoint(gen_ckpt_path, srow)
                         gen_cache[skey] = srow
                     shake_usage_rows.append(srow)
+                    prompt_gen_tokens += int(srow.get("prompt_tokens", 0)) + int(
+                        srow.get("completion_tokens", 0)
+                    )
                     current_cards = [dict(c) for c in srow["cards"]]
 
+            max_samples = samples_per_prompt
+            if arm == "jepa_bundle_evo":
+                max_samples = min(
+                    samples_per_prompt,
+                    len(jepa_bundles_by_prompt[prompt.prompt_id]),
+                )
 
-            for s_idx in range(samples_per_prompt):
+            for s_idx in range(max_samples):
+                if (
+                    token_budget_per_prompt is not None
+                    and s_idx > 0
+                    and prompt_gen_tokens >= token_budget_per_prompt
+                ):
+                    break
+
                 if arm == "vs_cot":
                     messages, meta = build_vs_cot_messages(prompt, s_idx)
                     stage = "race_vs_cot"
@@ -593,8 +785,26 @@ def run_ideation_race(
                     stage = "race_jepa_synth"
 
                 cfg_hash = compute_config_hash(
-                    {"stage": stage, "generator": gen_fp, "messages": messages}
+                    {
+                        "stage": stage,
+                        "generator": gen_fp,
+                        "token_budget_per_prompt": token_budget_per_prompt,
+                        "messages": messages,
+                    }
                 )
+                prior_failed = _matching_failed_spend(
+                    spend_rows,
+                    prompt_id=prompt.prompt_id,
+                    arm=arm,
+                    stage=stage,
+                    config_hash=cfg_hash,
+                )
+                failed_usage_rows.extend(prior_failed)
+                prompt_gen_tokens += sum(
+                    int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
+                    for r in prior_failed
+                )
+
                 key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
                 if key in gen_cache:
                     cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
@@ -604,11 +814,39 @@ def run_ideation_race(
                     task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
                     if arm == "vs_cot":
                         resp = generator_client.complete_json(messages, task_tag=task_tag)
-                        premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
+                        try:
+                            premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
+                        except ValueError as exc:
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage=stage,
+                                sample_idx=s_idx,
+                                config_hash=cfg_hash,
+                                resp=resp,
+                                error=exc,
+                            )
+                            raise
                         meta.update(extra)
                     else:
                         resp = generator_client.complete_text(messages, task_tag=task_tag)
-                        premise_text = resp.text
+                        premise_text = (resp.text or "").strip()
+                        if not premise_text:
+                            exc = ValueError(f"Empty premise text returned for {task_tag}")
+                            _record_failed_spend(
+                                spend_ckpt_path,
+                                spend_rows,
+                                prompt_id=prompt.prompt_id,
+                                arm=arm,
+                                stage=stage,
+                                sample_idx=s_idx,
+                                config_hash=cfg_hash,
+                                resp=resp,
+                                error=exc,
+                            )
+                            raise exc
                     cand = PremiseCandidate(
                         prompt_id=prompt.prompt_id,
                         arm=arm,
@@ -625,6 +863,7 @@ def run_ideation_race(
                     append_jsonl_checkpoint(gen_ckpt_path, row)
                     gen_cache[key] = row
                 by_prompt[prompt.prompt_id].append(cand)
+                prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
 
         # Phase 1 diversity, anti-slop, Sui Generis, and optional guardrails (reused)
         scored = score_premises(
@@ -651,26 +890,37 @@ def run_ideation_race(
             pruner_batch_size=pruner_batch_size,
         )
 
-        # Exact matched-token accounting (including shake rounds in Arm B!)
+        # Exact matched-token accounting (including shake rounds and failed attempts!)
         all_candidates = [c for prompt in prompts for c in by_prompt[prompt.prompt_id]]
         synthesis_rows = [c.to_checkpoint_row() for c in all_candidates]
-        all_gen_rows = shake_usage_rows + synthesis_rows
+        all_gen_rows = shake_usage_rows + synthesis_rows + failed_usage_rows
 
         gen_total_usage = _aggregate_usage(all_gen_rows)
         shake_usage = _aggregate_usage(shake_usage_rows) if shake_usage_rows else None
         synth_usage = _aggregate_usage(synthesis_rows)
+        failed_usage = _aggregate_usage(failed_usage_rows)
         pruner_combined = pruner_res["combined_usage"]
 
         n_premises = len(all_candidates)
         n_surviving = pruner_res["n_surviving_premises"]
         gen_total_tokens = gen_total_usage["total_tokens"]
         end_to_end_tokens = gen_total_tokens + pruner_combined["total_tokens"]
+        mean_budget_utilization = (
+            gen_total_tokens / (len(prompts) * token_budget_per_prompt)
+            if token_budget_per_prompt is not None
+            else None
+        )
 
         token_accounting = {
+            "budget_mode": budget_mode,
+            "token_budget_per_prompt": token_budget_per_prompt,
+            "mean_budget_utilization": mean_budget_utilization,
             "prompt_tokens": gen_total_usage["prompt_tokens"],
             "completion_tokens": gen_total_usage["completion_tokens"],
             "thinking_chars": gen_total_usage["thinking_chars"],
             "total_tokens": gen_total_tokens,
+            "failed_generation_calls": failed_usage["n_calls"],
+            "failed_generation_tokens": failed_usage["total_tokens"],
             "latency_s": gen_total_usage["latency_s"],
             "n_gen_calls": gen_total_usage["n_calls"],
             "n_premises": n_premises,
@@ -713,6 +963,7 @@ def run_ideation_race(
         scored["stage_usage"] = {
             "shake": shake_usage,
             "synthesis": synth_usage,
+            "failed_attempts": failed_usage if failed_usage_rows else None,
             "pruner": pruner_res["pruner_only_usage"],
             "normalizer": pruner_res["normalizer_usage"],
         }
@@ -740,6 +991,8 @@ def run_ideation_race(
         "normalize_substance": bool(normalize_substance),
         "n_prompts": len(prompts),
         "samples_per_prompt": samples_per_prompt,
+        "token_budget_per_prompt": token_budget_per_prompt,
+        "budget_mode": budget_mode,
         "shake_rounds": shake_rounds,
         "pruner_batch_size": pruner_batch_size,
         "jepa_bundles_path": str(jepa_bundles_path) if jepa_bundles_path is not None else None,
