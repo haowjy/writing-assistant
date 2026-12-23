@@ -308,10 +308,10 @@ class IdeationLLMClient:
                     f"Embedding call failed after {self.max_retries} attempts: {last_err}"
                 ) from last_err
 
-            items = sorted(data["data"], key=lambda item: int(item["index"]))
-            if len(items) != len(batch):
+            items = sorted(data["data"], key=lambda item: item["index"])
+            if [item["index"] for item in items] != list(range(len(batch))):
                 raise ValueError(
-                    f"Embedding response count ({len(items)}) != batch size ({len(batch)})"
+                    f"Invalid embedding indices for batch of size {len(batch)}"
                 )
             for item in items:
                 all_vecs.append(item["embedding"])

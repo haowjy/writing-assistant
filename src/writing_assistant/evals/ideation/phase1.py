@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
+from random import Random
 from typing import Any
 
 import numpy as np
@@ -140,6 +141,7 @@ def _build_sui_generis_messages(
         for idx, text in enumerate(pool_texts)
         if idx != target_idx
     ]
+    Random(f"{prompt.prompt_id}:{target_idx}").shuffle(others_lines)
     others_block = "\n\n".join(others_lines)
     system = (
         "You are a strict story-premise analyst checking plot-mechanism uniqueness within a "
@@ -191,20 +193,8 @@ def _build_guardrail_messages(
 
 
 def _coerce_score_012(value: Any, field_name: str) -> int:
-    if isinstance(value, bool):
-        return 2 if value else 0
-    if isinstance(value, (int, float)):
-        ival = int(round(value))
-        if ival in (0, 1, 2):
-            return ival
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in ("0", "fail", "false"):
-            return 0
-        if low in ("1", "partial", "mixed"):
-            return 1
-        if low in ("2", "pass", "true"):
-            return 2
+    if type(value) is int and value in (0, 1, 2):
+        return value
     raise ValueError(f"Invalid 0/1/2 guardrail score for {field_name}: {value!r}")
 
 
@@ -262,6 +252,8 @@ def run_phase1_eval(
     skip_guardrails: bool = False,
 ) -> dict[str, Any]:
     """Run Phase 1 generation, CPU diversity scoring, Sui Generis, and 4 guardrails."""
+    if not prompts or not arms:
+        raise ValueError("Phase 1 requires prompts and arms")
     if samples_per_prompt < 1:
         raise ValueError("samples_per_prompt must be >= 1")
     for arm in arms:
@@ -374,17 +366,20 @@ def run_phase1_eval(
                             task_tag=f"p1_sg:{arm}:{prompt.prompt_id}:s{s_idx}",
                         )
                         parsed = resp.parsed_json or {}
-                        echoed = bool(parsed.get("echoed", False))
-                        raw_by = parsed.get("echoed_by") or []
-                        echoed_by = [
-                            int(x)
-                            for x in raw_by
-                            if isinstance(x, (int, float))
-                            and 0 <= int(x) < len(pool)
-                            and int(x) != s_idx
-                        ]
-                        if echoed_by and not echoed:
-                            echoed = True
+                        echoed = parsed.get("echoed")
+                        echoed_by = parsed.get("echoed_by")
+                        if (
+                            not isinstance(echoed, bool)
+                            or not isinstance(echoed_by, list)
+                            or echoed != bool(echoed_by)
+                            or any(
+                                type(i) is not int or not 0 <= i < len(pool) or i == s_idx
+                                for i in echoed_by
+                            )
+                        ):
+                            raise ValueError(
+                                f"Invalid echo verdict for {prompt.prompt_id}/{arm}/{s_idx}: {parsed}"
+                            )
                         row = {
                             "id": prompt.prompt_id,
                             "prompt_id": prompt.prompt_id,

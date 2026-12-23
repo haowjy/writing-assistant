@@ -208,7 +208,7 @@ def render_phase2_readme(report: dict[str, Any]) -> str:
         "Tracked separately so abstention does not silently inflate precision or recall.",
         "- **Order-Swap Flip Rate (`order_swap_flip_rate`)**: When `--order-swap` is enabled, "
         "fraction of batches whose `(action, selected_candidate_id)` changed when candidate order was "
-        "reversed. Measures position bias. **Lower is better (`0.0%` is perfectly order-invariant).**",
+        "reversed. Includes sampling noise as well as position effects. **Lower is better (`0.0%` is perfectly order-invariant).**",
         "- **Swap-Consistent Precision (`swap_consistent_precision`)**: On `mixed_with_gold`, fraction "
         "where BOTH forward and reversed orders selected the exact gold candidate. **Higher is better.**",
         "",

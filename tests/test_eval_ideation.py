@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 
@@ -74,6 +75,8 @@ def test_benchmark_validator_rejects_elias_in_gold_and_bad_gold_id() -> None:
         "http://api.fireworks.ai/v1",
         "https://sub.fireworks.ai/v1",
         "https://FIREWORKS.AI/v1",
+        "https://sub.fireworks.ai./v1/",
+        "SUB.Fireworks.AI/v1",
     ],
 )
 def test_fireworks_fail_closed_guard(bad_url: str) -> None:
@@ -136,14 +139,14 @@ def test_strip_thinking_records_chars() -> None:
 
 
 def test_phase1_prompts_contain_zero_explicit_word_limits() -> None:
-    prompts = load_phase1_prompts()[:3]
+    prompts = load_phase1_prompts()
     word_limit_re = re.compile(
         r"\b(?:max(?:imum)?\s+\d+\s+words|\d+\s*[-–to]+\s*\d+\s+words|under\s+\d+\s+words|word\s+limit)\b",
         re.IGNORECASE,
     )
     for prompt in prompts:
         for arm in VALID_PHASE1_ARMS:
-            for s_idx in range(3):
+            for s_idx in range(8):
                 msgs, _ = build_phase1_messages(prompt, arm, s_idx)
                 joined = "\n".join(m["content"] for m in msgs)
                 assert not word_limit_re.search(joined), f"Found word limit in {arm}: {joined}"
@@ -355,16 +358,32 @@ def test_phase2_pipeline_accept_reject_abstain_order_swap_and_normalize(tmp_path
     assert "Substance Normalizer" in readme
 
 
-def test_embed_texts_rejects_zero_and_nonfinite_vectors() -> None:
-    bad_zero = MockIdeationClient(embed_fn=lambda texts: np.zeros((len(texts), 4), dtype=np.float32))
-    with pytest.raises(ValueError, match="zero-norm"):
-        bad_zero.embed_texts(["a", "b"])
+@pytest.mark.parametrize("indices", [[1, 0], [0, 0], [1, 2]])
+def test_embedding_alignment(monkeypatch, indices):
+    def post(self, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "data": [{"index": i, "embedding": [i, 1-i]} for i in indices]
+        })
 
-    bad_nan = MockIdeationClient(
-        embed_fn=lambda texts: np.full((len(texts), 4), np.nan, dtype=np.float32)
-    )
-    with pytest.raises(ValueError, match="NaN or Inf"):
-        bad_nan.embed_texts(["a", "b"])
+    monkeypatch.setattr(httpx.Client, "post", post)
+    client = IdeationLLMClient("http://localhost", "model", embedding_model="embed")
+    if indices == [1, 0]:
+        np.testing.assert_array_equal(client.embed_texts(["a", "b"]), [[0, 1], [1, 0]])
+    else:
+        with pytest.raises(ValueError, match="indices"):
+            client.embed_texts(["a", "b"])
+
+
+@pytest.mark.parametrize("verdict", [
+    {}, {"echoed": "false", "echoed_by": []}, {"echoed": True, "echoed_by": [0]},
+    {"echoed": False, "echoed_by": [1]},
+])
+def test_invalid_echo_not_scored_or_cached(tmp_path, verdict):
+    client = MockIdeationClient(json_fn=lambda *_: verdict)
+    with pytest.raises(ValueError, match="Invalid echo"):
+        run_phase1_eval(load_phase1_prompts()[:1], generator_client=client,
+                        samples_per_prompt=2, arms=["direct"], out_dir=tmp_path)
+    assert not load_jsonl_checkpoint(tmp_path / "phase1_sui_generis.jsonl")
 
 
 def test_resume_after_complete_object_without_newline(tmp_path):

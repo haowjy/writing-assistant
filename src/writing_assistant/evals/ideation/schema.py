@@ -15,8 +15,8 @@ def assert_not_fireworks(base_url: str) -> None:
     """Fail-closed guard refusing any Fireworks API endpoint."""
     raw = (base_url or "").strip()
     lowered = raw.lower()
-    parsed = urlparse(raw)
-    host = (parsed.hostname or "").lower()
+    parsed = urlparse(raw if "://" in raw else "//" + raw)
+    host = (parsed.hostname or "").lower().rstrip(".")
     if (
         host == "api.fireworks.ai"
         or host.endswith(".fireworks.ai")
