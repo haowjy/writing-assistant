@@ -240,6 +240,228 @@ def _aggregate_guardrails(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def score_premises(
+    prompts: list[IdeationPrompt],
+    by_prompt: dict[str, list[PremiseCandidate]],
+    *,
+    generator_client: IdeationClient,
+    scorer_client: IdeationClient,
+    out_dir: Path,
+    stage: str,
+    use_tfidf_fallback: bool,
+    skip_sui_generis: bool,
+    skip_guardrails: bool,
+) -> dict[str, Any]:
+    """Score one complete arm of matched premise samples."""
+    candidates = [c for prompt in prompts for c in by_prompt[prompt.prompt_id]]
+    arm = candidates[0].arm
+    samples_per_prompt = len(by_prompt[prompts[0].prompt_id])
+    ann_fp = scorer_client.fingerprint()
+    tag = "p1" if stage == "phase1" else "prior"
+    sg_ckpt_path = out_dir / f"{stage}_sui_generis.jsonl"
+    gr_ckpt_path = out_dir / f"{stage}_guardrails.jsonl"
+    sg_cache = load_jsonl_checkpoint(sg_ckpt_path) if not skip_sui_generis else {}
+    gr_cache = load_jsonl_checkpoint(gr_ckpt_path) if not skip_guardrails else {}
+
+    # 2. CPU diagnostics + embeddings (reusing evals/cpu_diagnostics/metrics.py)
+    texts = [c.premise_text for c in candidates]
+    prompt_ids = [c.prompt_id for c in candidates]
+    story_records = [
+        StoryRecord(
+            pair_key=f"{c.prompt_id}::{arm}::s{c.sample_idx}",
+            text=c.premise_text,
+            prompt_id=c.prompt_id,
+            text_field="premise_text",
+            model=generator_client.model,
+        )
+        for c in candidates
+    ]
+
+    embeddings: np.ndarray | None = None
+    embedding_backend = "tfidf_svd_fallback"
+    if not use_tfidf_fallback and getattr(generator_client, "embedding_model", None):
+        embeddings = generator_client.embed_texts(texts)
+        embedding_backend = str(generator_client.embedding_model)
+
+    scr_metrics = compute_scr_and_spread(
+        texts,
+        prompt_ids=prompt_ids,
+        embeddings=embeddings,
+        tau_default=0.85,
+    )
+    elias_metrics = compute_elias_collapse(texts)
+    aistoryhub_metrics = compute_aistoryhub_cliches(texts)
+    surface_metrics = compute_surface_craft(story_records)
+
+    # 3. Local Sui Generis plot-uniqueness scorer (resumable)
+    sg_rows: list[dict[str, Any]] = []
+    sg_summary: dict[str, Any] | None = None
+    if not skip_sui_generis and samples_per_prompt >= 2:
+        per_prompt_sg: dict[str, dict[str, Any]] = {}
+        for prompt in prompts:
+            pool = by_prompt[prompt.prompt_id]
+            pool_texts = [c.premise_text for c in pool]
+            prompt_echoes = 0
+            for s_idx in range(len(pool)):
+                messages = _build_sui_generis_messages(prompt, s_idx, pool_texts)
+                sg_cfg_hash = compute_config_hash(
+                    {"stage": f"{stage}_sui_generis", "annotator": ann_fp, "messages": messages}
+                )
+                key = checkpoint_key(prompt.prompt_id, arm, s_idx, sg_cfg_hash)
+                if key in sg_cache:
+                    row = sg_cache[key]
+                else:
+                    resp = scorer_client.complete_json(
+                        messages,
+                        task_tag=f"{tag}_sg:{arm}:{prompt.prompt_id}:s{s_idx}",
+                    )
+                    parsed = resp.parsed_json or {}
+                    echoed = parsed.get("echoed")
+                    echoed_by = parsed.get("echoed_by")
+                    if (
+                        not isinstance(echoed, bool)
+                        or not isinstance(echoed_by, list)
+                        or echoed != bool(echoed_by)
+                        or any(
+                            type(i) is not int or not 0 <= i < len(pool) or i == s_idx
+                            for i in echoed_by
+                        )
+                    ):
+                        raise ValueError(
+                            f"Invalid echo verdict for {prompt.prompt_id}/{arm}/{s_idx}: {parsed}"
+                        )
+                    row = {
+                        "id": prompt.prompt_id,
+                        "prompt_id": prompt.prompt_id,
+                        "arm": arm,
+                        "sample_idx": s_idx,
+                        "config_hash": sg_cfg_hash,
+                        "echoed": echoed,
+                        "echoed_by": echoed_by,
+                        "reason": str(parsed.get("reason", "")),
+                        "prompt_tokens": resp.prompt_tokens,
+                        "completion_tokens": resp.completion_tokens,
+                        "latency_s": resp.latency_s,
+                        "thinking_chars": resp.thinking_chars,
+                    }
+                    append_jsonl_checkpoint(sg_ckpt_path, row)
+                    sg_cache[key] = row
+                sg_rows.append(row)
+                if row.get("echoed"):
+                    prompt_echoes += 1
+
+            n_pool = len(pool)
+            per_prompt_sg[prompt.prompt_id] = {
+                "n_candidates": n_pool,
+                "echo_count": prompt_echoes,
+                "echoed_fraction": prompt_echoes / n_pool if n_pool else 0.0,
+                "unique_rate": 1.0 - (prompt_echoes / n_pool) if n_pool else 0.0,
+            }
+
+        total_n = len(sg_rows)
+        total_echoes = sum(1 for r in sg_rows if r.get("echoed"))
+        echoed_frac = total_echoes / total_n if total_n else 0.0
+        sg_summary = {
+            "n_candidates": total_n,
+            "echo_count": total_echoes,
+            "echoed_fraction": echoed_frac,
+            "unique_rate": 1.0 - echoed_frac,
+            "per_prompt": per_prompt_sg,
+            "usage": _aggregate_usage(sg_rows),
+        }
+
+    # 4. Phase-1 Guardrails (resumable, 4 separate scores — never collapsed)
+    gr_rows: list[dict[str, Any]] = []
+    gr_summary: dict[str, Any] | None = None
+    if not skip_guardrails:
+        for prompt in prompts:
+            for cand in by_prompt[prompt.prompt_id]:
+                messages = _build_guardrail_messages(prompt, cand.premise_text)
+                gr_cfg_hash = compute_config_hash(
+                    {
+                        "stage": f"{stage}_guardrails",
+                        "arm": arm,
+                        "annotator": ann_fp,
+                        "messages": messages,
+                    }
+                )
+                key = checkpoint_key(cand.prompt_id, arm, cand.sample_idx, gr_cfg_hash)
+                if key in gr_cache:
+                    row = gr_cache[key]
+                else:
+                    resp = scorer_client.complete_json(
+                        messages,
+                        task_tag=f"{tag}_gr:{arm}:{cand.prompt_id}:s{cand.sample_idx}",
+                    )
+                    parsed = resp.parsed_json or {}
+                    scores = {
+                        gkey: _coerce_score_012(parsed.get(gkey), gkey)
+                        for gkey in GUARDRAIL_KEYS
+                    }
+                    row = {
+                        "id": cand.prompt_id,
+                        "prompt_id": cand.prompt_id,
+                        "arm": arm,
+                        "sample_idx": cand.sample_idx,
+                        "config_hash": gr_cfg_hash,
+                        **scores,
+                        "rationale": str(parsed.get("rationale", "")),
+                        "prompt_tokens": resp.prompt_tokens,
+                        "completion_tokens": resp.completion_tokens,
+                        "latency_s": resp.latency_s,
+                        "thinking_chars": resp.thinking_chars,
+                    }
+                    append_jsonl_checkpoint(gr_ckpt_path, row)
+                    gr_cache[key] = row
+                gr_rows.append(row)
+
+        gr_summary = {
+            **_aggregate_guardrails(gr_rows),
+            "usage": _aggregate_usage(gr_rows),
+        }
+
+    # Collect concrete verbatim examples for README.md (up to 3)
+    sg_by_key = {(r["prompt_id"], int(r["sample_idx"])): r for r in sg_rows}
+    gr_by_key = {(r["prompt_id"], int(r["sample_idx"])): r for r in gr_rows}
+    examples: list[dict[str, Any]] = []
+    for cand in candidates[:3]:
+        ex: dict[str, Any] = {
+            "prompt_id": cand.prompt_id,
+            "sample_idx": cand.sample_idx,
+            "premise_text": cand.premise_text,
+            "completion_tokens": cand.completion_tokens,
+        }
+        if (cand.prompt_id, cand.sample_idx) in sg_by_key:
+            sgr = sg_by_key[(cand.prompt_id, cand.sample_idx)]
+            ex["sui_generis"] = {
+                "echoed": bool(sgr.get("echoed", False)),
+                "echoed_by": list(sgr.get("echoed_by") or []),
+                "reason": str(sgr.get("reason", "")),
+            }
+        if (cand.prompt_id, cand.sample_idx) in gr_by_key:
+            grr = gr_by_key[(cand.prompt_id, cand.sample_idx)]
+            ex["guardrails"] = {
+                **{k: int(grr[k]) for k in GUARDRAIL_KEYS},
+                "rationale": str(grr.get("rationale", "")),
+            }
+        examples.append(ex)
+
+    return {
+        "n_prompts": len(prompts),
+        "samples_per_prompt": samples_per_prompt,
+        "n_candidates": len(candidates),
+        "embedding_backend": embedding_backend,
+        "generation_usage": _aggregate_usage([c.to_checkpoint_row() for c in candidates]),
+        "diversity_scr_vendi": scr_metrics,
+        "elias": elias_metrics,
+        "aistoryhub_cliches": aistoryhub_metrics,
+        "surface_craft": surface_metrics,
+        "sui_generis": sg_summary,
+        "guardrails": gr_summary,
+        "examples": examples,
+    }
+
+
 def run_phase1_eval(
     prompts: list[IdeationPrompt],
     *,
@@ -266,21 +488,15 @@ def run_phase1_eval(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     gen_ckpt_path = out_dir / "phase1_generations.jsonl"
-    sg_ckpt_path = out_dir / "phase1_sui_generis.jsonl"
-    gr_ckpt_path = out_dir / "phase1_guardrails.jsonl"
 
     gen_cache = load_jsonl_checkpoint(gen_ckpt_path)
-    sg_cache = load_jsonl_checkpoint(sg_ckpt_path)
-    gr_cache = load_jsonl_checkpoint(gr_ckpt_path)
 
     gen_fp = generator_client.fingerprint()
-    ann_fp = scorer_client.fingerprint()
 
     arm_reports: dict[str, Any] = {}
 
     for arm in arms:
         # 1. Generate (resumable)
-        candidates: list[PremiseCandidate] = []
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
 
         for prompt in prompts:
@@ -312,211 +528,20 @@ def run_phase1_eval(
                     row = cand.to_checkpoint_row()
                     append_jsonl_checkpoint(gen_ckpt_path, row)
                     gen_cache[key] = row
-                candidates.append(cand)
                 by_prompt[prompt.prompt_id].append(cand)
 
-        # 2. CPU diagnostics + embeddings (reusing evals/cpu_diagnostics/metrics.py)
-        texts = [c.premise_text for c in candidates]
-        prompt_ids = [c.prompt_id for c in candidates]
-        story_records = [
-            StoryRecord(
-                pair_key=f"{c.prompt_id}::{arm}::s{c.sample_idx}",
-                text=c.premise_text,
-                prompt_id=c.prompt_id,
-                text_field="premise_text",
-                model=generator_client.model,
-            )
-            for c in candidates
-        ]
-
-        embeddings: np.ndarray | None = None
-        embedding_backend = "tfidf_svd_fallback"
-        if not use_tfidf_fallback and getattr(generator_client, "embedding_model", None):
-            embeddings = generator_client.embed_texts(texts)
-            embedding_backend = str(generator_client.embedding_model)
-
-        scr_metrics = compute_scr_and_spread(
-            texts,
-            prompt_ids=prompt_ids,
-            embeddings=embeddings,
-            tau_default=0.85,
+        arm_reports[arm] = score_premises(
+            prompts, by_prompt,
+            generator_client=generator_client, scorer_client=scorer_client,
+            out_dir=out_dir, stage="phase1",
+            use_tfidf_fallback=use_tfidf_fallback,
+            skip_sui_generis=skip_sui_generis, skip_guardrails=skip_guardrails,
         )
-        elias_metrics = compute_elias_collapse(texts)
-        aistoryhub_metrics = compute_aistoryhub_cliches(texts)
-        surface_metrics = compute_surface_craft(story_records)
-
-        # 3. Local Sui Generis plot-uniqueness scorer (resumable)
-        sg_rows: list[dict[str, Any]] = []
-        sg_summary: dict[str, Any] | None = None
-        if not skip_sui_generis and samples_per_prompt >= 2:
-            per_prompt_sg: dict[str, dict[str, Any]] = {}
-            for prompt in prompts:
-                pool = by_prompt[prompt.prompt_id]
-                pool_texts = [c.premise_text for c in pool]
-                prompt_echoes = 0
-                for s_idx in range(len(pool)):
-                    messages = _build_sui_generis_messages(prompt, s_idx, pool_texts)
-                    sg_cfg_hash = compute_config_hash(
-                        {"stage": "phase1_sui_generis", "annotator": ann_fp, "messages": messages}
-                    )
-                    key = checkpoint_key(prompt.prompt_id, arm, s_idx, sg_cfg_hash)
-                    if key in sg_cache:
-                        row = sg_cache[key]
-                    else:
-                        resp = scorer_client.complete_json(
-                            messages,
-                            task_tag=f"p1_sg:{arm}:{prompt.prompt_id}:s{s_idx}",
-                        )
-                        parsed = resp.parsed_json or {}
-                        echoed = parsed.get("echoed")
-                        echoed_by = parsed.get("echoed_by")
-                        if (
-                            not isinstance(echoed, bool)
-                            or not isinstance(echoed_by, list)
-                            or echoed != bool(echoed_by)
-                            or any(
-                                type(i) is not int or not 0 <= i < len(pool) or i == s_idx
-                                for i in echoed_by
-                            )
-                        ):
-                            raise ValueError(
-                                f"Invalid echo verdict for {prompt.prompt_id}/{arm}/{s_idx}: {parsed}"
-                            )
-                        row = {
-                            "id": prompt.prompt_id,
-                            "prompt_id": prompt.prompt_id,
-                            "arm": arm,
-                            "sample_idx": s_idx,
-                            "config_hash": sg_cfg_hash,
-                            "echoed": echoed,
-                            "echoed_by": echoed_by,
-                            "reason": str(parsed.get("reason", "")),
-                            "prompt_tokens": resp.prompt_tokens,
-                            "completion_tokens": resp.completion_tokens,
-                            "latency_s": resp.latency_s,
-                            "thinking_chars": resp.thinking_chars,
-                        }
-                        append_jsonl_checkpoint(sg_ckpt_path, row)
-                        sg_cache[key] = row
-                    sg_rows.append(row)
-                    if row.get("echoed"):
-                        prompt_echoes += 1
-
-                n_pool = len(pool)
-                per_prompt_sg[prompt.prompt_id] = {
-                    "n_candidates": n_pool,
-                    "echo_count": prompt_echoes,
-                    "echoed_fraction": prompt_echoes / n_pool if n_pool else 0.0,
-                    "unique_rate": 1.0 - (prompt_echoes / n_pool) if n_pool else 0.0,
-                }
-
-            total_n = len(sg_rows)
-            total_echoes = sum(1 for r in sg_rows if r.get("echoed"))
-            echoed_frac = total_echoes / total_n if total_n else 0.0
-            sg_summary = {
-                "n_candidates": total_n,
-                "echo_count": total_echoes,
-                "echoed_fraction": echoed_frac,
-                "unique_rate": 1.0 - echoed_frac,
-                "per_prompt": per_prompt_sg,
-                "usage": _aggregate_usage(sg_rows),
-            }
-
-        # 4. Phase-1 Guardrails (resumable, 4 separate scores — never collapsed)
-        gr_rows: list[dict[str, Any]] = []
-        gr_summary: dict[str, Any] | None = None
-        if not skip_guardrails:
-            for prompt in prompts:
-                for cand in by_prompt[prompt.prompt_id]:
-                    messages = _build_guardrail_messages(prompt, cand.premise_text)
-                    gr_cfg_hash = compute_config_hash(
-                        {
-                            "stage": "phase1_guardrails",
-                            "arm": arm,
-                            "annotator": ann_fp,
-                            "messages": messages,
-                        }
-                    )
-                    key = checkpoint_key(cand.prompt_id, arm, cand.sample_idx, gr_cfg_hash)
-                    if key in gr_cache:
-                        row = gr_cache[key]
-                    else:
-                        resp = scorer_client.complete_json(
-                            messages,
-                            task_tag=f"p1_gr:{arm}:{cand.prompt_id}:s{cand.sample_idx}",
-                        )
-                        parsed = resp.parsed_json or {}
-                        scores = {
-                            gkey: _coerce_score_012(parsed.get(gkey), gkey)
-                            for gkey in GUARDRAIL_KEYS
-                        }
-                        row = {
-                            "id": cand.prompt_id,
-                            "prompt_id": cand.prompt_id,
-                            "arm": arm,
-                            "sample_idx": cand.sample_idx,
-                            "config_hash": gr_cfg_hash,
-                            **scores,
-                            "rationale": str(parsed.get("rationale", "")),
-                            "prompt_tokens": resp.prompt_tokens,
-                            "completion_tokens": resp.completion_tokens,
-                            "latency_s": resp.latency_s,
-                            "thinking_chars": resp.thinking_chars,
-                        }
-                        append_jsonl_checkpoint(gr_ckpt_path, row)
-                        gr_cache[key] = row
-                    gr_rows.append(row)
-
-            gr_summary = {
-                **_aggregate_guardrails(gr_rows),
-                "usage": _aggregate_usage(gr_rows),
-            }
-
-        # Collect concrete verbatim examples for README.md (up to 3)
-        sg_by_key = {(r["prompt_id"], int(r["sample_idx"])): r for r in sg_rows}
-        gr_by_key = {(r["prompt_id"], int(r["sample_idx"])): r for r in gr_rows}
-        examples: list[dict[str, Any]] = []
-        for cand in candidates[:3]:
-            ex: dict[str, Any] = {
-                "prompt_id": cand.prompt_id,
-                "sample_idx": cand.sample_idx,
-                "premise_text": cand.premise_text,
-                "completion_tokens": cand.completion_tokens,
-            }
-            if (cand.prompt_id, cand.sample_idx) in sg_by_key:
-                sgr = sg_by_key[(cand.prompt_id, cand.sample_idx)]
-                ex["sui_generis"] = {
-                    "echoed": bool(sgr.get("echoed", False)),
-                    "echoed_by": list(sgr.get("echoed_by") or []),
-                    "reason": str(sgr.get("reason", "")),
-                }
-            if (cand.prompt_id, cand.sample_idx) in gr_by_key:
-                grr = gr_by_key[(cand.prompt_id, cand.sample_idx)]
-                ex["guardrails"] = {
-                    **{k: int(grr[k]) for k in GUARDRAIL_KEYS},
-                    "rationale": str(grr.get("rationale", "")),
-                }
-            examples.append(ex)
-
-        arm_reports[arm] = {
-            "n_prompts": len(prompts),
-            "samples_per_prompt": samples_per_prompt,
-            "n_candidates": len(candidates),
-            "embedding_backend": embedding_backend,
-            "generation_usage": _aggregate_usage([c.to_checkpoint_row() for c in candidates]),
-            "diversity_scr_vendi": scr_metrics,
-            "elias": elias_metrics,
-            "aistoryhub_cliches": aistoryhub_metrics,
-            "surface_craft": surface_metrics,
-            "sui_generis": sg_summary,
-            "guardrails": gr_summary,
-            "examples": examples,
-        }
 
     return {
         "eval": "ideation_phase1",
         "generator": gen_fp,
-        "annotator": ann_fp,
+        "annotator": scorer_client.fingerprint(),
         "n_prompts": len(prompts),
         "samples_per_prompt": samples_per_prompt,
         "arms": list(arms),
