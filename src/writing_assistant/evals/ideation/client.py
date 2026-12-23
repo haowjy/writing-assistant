@@ -7,6 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -103,6 +104,8 @@ class IdeationLLMClient:
         embedding_model: str | None = None,
         api_key: str | None = None,
         api_key_env: str = "IDEATION_API_KEY",
+        embedding_api_key: str | None = None,
+        embedding_api_key_env: str = "IDEATION_EMBEDDING_API_KEY",
         thinking: bool = False,
         temperature: float | None = None,
         top_p: float | None = None,
@@ -120,6 +123,14 @@ class IdeationLLMClient:
         assert_not_fireworks(self.embedding_base_url)
         self.embedding_model = embedding_model
         self.api_key = resolve_api_key(api_key, base_url=self.base_url, env_var=api_key_env)
+        if self._same_origin(self.base_url, self.embedding_base_url) and embedding_api_key is None:
+            self.embedding_api_key = self.api_key
+        else:
+            self.embedding_api_key = resolve_api_key(
+                embedding_api_key,
+                base_url=self.embedding_base_url,
+                env_var=embedding_api_key_env,
+            )
         self.thinking = bool(thinking)
 
         defaults = qwen3_sampling_defaults(self.thinking)
@@ -139,6 +150,23 @@ class IdeationLLMClient:
         self.timeout_s = float(timeout_s)
         self.max_retries = int(max_retries)
         self.retry_backoff_s = float(retry_backoff_s)
+
+    @staticmethod
+    def _same_origin(url_a: str, url_b: str) -> bool:
+        a = urlsplit(url_a)
+        b = urlsplit(url_b)
+        return (
+            a.scheme.lower() == b.scheme.lower()
+            and (a.hostname or "").lower() == (b.hostname or "").lower()
+            and a.port == b.port
+        )
+
+    @staticmethod
+    def _headers_for_key(key: str) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if key and key != "EMPTY":
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
 
     def fingerprint(self) -> dict[str, Any]:
         return {
@@ -262,10 +290,7 @@ class IdeationLLMClient:
             return np.zeros((0, 0), dtype=np.float32)
 
         url = f"{self.embedding_base_url}/embeddings"
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
+        headers = self._headers_for_key(self.embedding_api_key)
 
         all_vecs: list[list[float]] = []
         for start in range(0, len(texts), batch_size):
