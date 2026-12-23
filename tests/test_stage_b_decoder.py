@@ -309,14 +309,23 @@ def test_stage_b_notebook_nbformat_ast_and_config() -> None:
     config_cell = code_cells[0]
     for token in (
         "RUN_NAME",
+        "stage_b_jepa_decoder_v3_qwen3_4b",
         "JEPA_CHECKPOINT_PATH",
+        "t2_jepa_v3_tvtropes_inductive/best.pt",
         "BUNDLE_PATH",
+        "track2_tvtropes_v3_bundle.tar.gz",
         "BASE_LLM",
         "Qwen/Qwen3-4B",
+        "EVAL_EMBED_MODEL",
+        "Qwen/Qwen3-Embedding-4B",
         "NUM_SOFT_TOKENS",
         "INJECT_LAYER",
         "KL_WEIGHT",
         "MIXUP_FRAC",
+        "REPETITION_PENALTY",
+        "NO_REPEAT_NGRAM_SIZE",
+        "MAX_VAL_SAMPLES",
+        "LOG_EVERY_STEPS",
         "RESUMABLE_DRIVE_DIR",
         "MAX_WALL_MINUTES",
         "1.94",
@@ -415,28 +424,49 @@ def _build_synthetic_stage_b_fixture(root: Path, *, ckpt_style: str = "v3") -> t
 def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     inject_layer: int,
 ) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     ckpt_style = "v3" if inject_layer == 0 else "v2"
     data_dir, jepa_ckpt = _build_synthetic_stage_b_fixture(tmp_path / f"fix_{inject_layer}", ckpt_style=ckpt_style)
+    drive_root = tmp_path / f"drive_{inject_layer}"
+    if ckpt_style == "v3":
+        # Exercise v3 Stage 0 cache auto-discovery when vectors.npy is not in DATA_ROOT
+        cache_dir = drive_root / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_npy = cache_dir / "desc_embeddings_Qwen_Qwen3-Embedding-4B_synth.npy"
+        (data_dir / "vectors.npy").rename(cache_npy)
+        cache_npy.with_suffix(".ids.json").write_text(
+            (data_dir / "ids.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
     run_dir = tmp_path / f"run_{inject_layer}"
     code_cells = _code_cells(_load_notebook())
+    # Test default KL_WEIGHT=0.0 on v3 (inject_layer=0) and explicit KL_WEIGHT=0.2 on v2 (inject_layer=1)
+    test_kl_weight: float | None = None if inject_layer == 0 else 0.2
 
-    def _run_notebook(max_epochs: int, kl_weight: float = 0.2) -> tuple[dict, dict[str, torch.Tensor]]:
+    def _run_notebook(max_epochs: int, kl_weight: float | None = test_kl_weight) -> tuple[dict, dict[str, torch.Tensor]]:
+        monkeypatch.setenv("SB_DRIVE_ROOT", str(drive_root))
         monkeypatch.setenv("SB_LOCAL_DATA_DIR", str(data_dir))
         monkeypatch.setenv("SB_JEPA_CHECKPOINT_PATH", str(jepa_ckpt))
+        monkeypatch.delenv("SB_JEPA_DESC_VECTORS_PATH", raising=False)
+        monkeypatch.delenv("SB_EVAL_EMBED_MODEL", raising=False)
         monkeypatch.setenv("SB_RESUMABLE_DRIVE_DIR", str(run_dir))
         monkeypatch.setenv("SB_RUN_NAME", f"test_stage_b_l{inject_layer}")
         monkeypatch.setenv("SB_BASE_LLM", "tiny-test")
         monkeypatch.setenv("SB_NUM_SOFT_TOKENS", "4")
         monkeypatch.setenv("SB_INJECT_LAYER", str(inject_layer))
         monkeypatch.setenv("SB_PROJECTOR_HIDDEN_DIM", "32")
-        monkeypatch.setenv("SB_KL_WEIGHT", str(kl_weight))
+        if kl_weight is None:
+            monkeypatch.delenv("SB_KL_WEIGHT", raising=False)
+        else:
+            monkeypatch.setenv("SB_KL_WEIGHT", str(kl_weight))
         monkeypatch.setenv("SB_MIXUP_FRAC", "0.25")
         monkeypatch.setenv("SB_MAX_TARGET_TOKENS", "24")
         monkeypatch.setenv("SB_DECODE_MAX_NEW_TOKENS", "16")
+        monkeypatch.setenv("SB_MAX_VAL_SAMPLES", "3")
+        monkeypatch.setenv("SB_LOG_EVERY_STEPS", "2")
         monkeypatch.setenv("SB_NUM_VAL_MIDPOINTS", "4")
         monkeypatch.setenv("SB_NUM_STEER_EXAMPLES", "2")
         monkeypatch.setenv("SB_BATCH_SIZE", "8")
@@ -454,37 +484,67 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
                 llm_before = {k: v.detach().clone() for k, v in ns["LLM"].state_dict().items()}
         return ns, llm_before
 
-    # Phase 1: fresh run (epoch 1) with KL self-distillation enabled
-    ns1, llm_before_1 = _run_notebook(max_epochs=1, kl_weight=0.2)
+    # Phase 1: fresh run (epoch 1)
+    ns1, llm_before_1 = _run_notebook(max_epochs=1)
+    out1 = capsys.readouterr().out
+    assert "ep 001 | step 2/" in out1 and "eta=" in out1
     np.testing.assert_allclose(ns1["Z_TAGS"], np.load(jepa_ckpt.parent / "expected.npy"), atol=1e-6)
     trained = {tag for rec in ns1["TRAIN_RECORDS"] for tag in rec["tag"].split("+")}
     for mp in ns1["HELD_OUT_MIDPOINTS"]:
         assert trained.isdisjoint({mp["tag_a"], mp["tag_b"], mp["bridge_tag"]})
     assert ns1["JEPA_CKPT_VERSION"] == ("v3-inductive" if ckpt_style == "v3" else "v2-transductive")
+    if ckpt_style == "v3":
+        assert ns1["RESOLVED_DESC_VECTORS_PATH"].name.startswith("desc_embeddings_Qwen_Qwen3-Embedding-4B_")
+    assert ns1["CONFIG"]["EVAL_EMBED_MODEL"] == "llm-centered"
+    assert len(ns1["VAL_NLL_RECORDS"]) == min(3, len(ns1["VAL_SINGLE_RECORDS"]))
     assert (run_dir / "latest.pt").is_file()
     assert (run_dir / "best.pt").is_file()
     assert (run_dir / "metrics.jsonl").is_file()
+
+    # Mixup targets must never use the old boilerplate prefix and must vary sentence starters
+    assert len(ns1["TRAIN_MIXUP_RECORDS"]) > 0
+    for rec in ns1["TRAIN_MIXUP_RECORDS"]:
+        assert "a dramatic situation where" not in rec["target_text"].casefold()
+    if len(ns1["TRAIN_MIXUP_RECORDS"]) >= 3:
+        starters = {" ".join(rec["target_text"].split()[:3]).casefold() for rec in ns1["TRAIN_MIXUP_RECORDS"]}
+        assert len(starters) > 1, "Mixup targets collapsed to a single 3-word starter"
 
     # Frozen LLM weights MUST be bitwise unchanged after training
     for k, before_t in llm_before_1.items():
         after_t = ns1["LLM"].state_dict()[k]
         assert torch.allclose(before_t, after_t), f"Frozen LLM param {k} changed during training!"
 
-    # KL self-distillation ran and produced a finite non-negative KL loss
+    # Check KL loss behavior (0.0 by default on v3; > 0.0 when explicitly enabled on v2)
     m1 = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [m["epoch"] for m in m1] == [1]
-    assert m1[0]["train_kl"] > 0.0
     assert np.isfinite(m1[0]["train_nll"])
+    if test_kl_weight is None:
+        assert ns1["CONFIG"]["KL_WEIGHT"] == pytest.approx(0.0)
+        assert m1[0]["train_kl"] == pytest.approx(0.0)
+    else:
+        assert m1[0]["train_kl"] > 0.0
+
+    # Pre-tokenized collation must not re-run TOKENIZER.encode
+    assert all("s_tensor" in rec and "tgt_tensor" in rec for rec in ns1["TRAIN_RECORDS"])
+    orig_encode = ns1["TOKENIZER"].encode
+    def _forbid_encode(*args, **kwargs):
+        raise AssertionError("collate_stage_b_batch should use pre-tokenized tensors, not call TOKENIZER.encode")
+    monkeypatch.setattr(ns1["TOKENIZER"], "encode", _forbid_encode)
+    batch_pre = ns1["collate_stage_b_batch"]([ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]])
+    assert batch_pre["flat_targets"].numel() == sum(len(t) for t in batch_pre["target_ids"])
+    monkeypatch.setattr(ns1["TOKENIZER"], "encode", orig_encode)
 
     # Teacher prefixes differ by record. Both spans must predict exactly the same tokens, including EOS.
-    batch = ns1["collate_stage_b_batch"]([ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]])
+    batch = ns1["collate_stage_b_batch"](
+        [ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]], include_teacher=True
+    )
     assert batch["teacher_spans"][0][0] != batch["teacher_spans"][1][0]
     for i, target in enumerate(batch["target_ids"]):
         for role in ("student", "teacher"):
             start, length = batch[f"{role}_spans"][i]
             assert batch[f"{role}_ids"][i, start + 1:start + 1 + length].tolist() == target
 
-    # Compare cached Qwen generation against greedy full-prefix recomputation.
+    # Compare cached Qwen generation (without penalties) against greedy full-prefix recomputation.
     model, projector = ns1["LLM"], ns1["PROJECTOR"]
     z = ns1["TRAIN_RECORDS"][0]["z"]
     ids = torch.tensor([ns1["MASKED_PROMPT_IDS"]])
@@ -500,7 +560,39 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
                 break
     assert ids.size(1) > prompt_len + 1
     expected = ns1["TOKENIZER"].decode(ids[0, prompt_len:].tolist())
-    assert ns1["decode_jepa_vector"](model, projector, z, max_new_tokens=4) == expected
+    assert (
+        ns1["decode_jepa_vector"](
+            model, projector, z, max_new_tokens=4, repetition_penalty=1.0, no_repeat_ngram_size=0
+        )
+        == expected
+    )
+
+    # Verify repetition_penalty > 1.0 and no_repeat_ngram_size prevent repeating n-gram loops
+    tok_a, tok_b = 5, 6
+    orig_lm_head = model.lm_head.weight.detach().clone()
+    with torch.no_grad():
+        # Bias two normal word tokens to loop while keeping special tokens below normal vocab
+        model.lm_head.weight.zero_()
+        model.lm_head.weight[:4] = -10.0
+        for idx_t in range(4, min(14, model.lm_head.weight.shape[0])):
+            model.lm_head.weight[idx_t] = 0.5 - 0.01 * idx_t
+        model.lm_head.weight[tok_a] = 1.0
+        model.lm_head.weight[tok_b] = 0.99
+    try:
+        unpenalized = ns1["decode_jepa_vector"](
+            model, projector, z, max_new_tokens=8, repetition_penalty=1.0, no_repeat_ngram_size=0
+        )
+        penalized = ns1["decode_jepa_vector"](
+            model, projector, z, max_new_tokens=8, repetition_penalty=1.25, no_repeat_ngram_size=2
+        )
+    finally:
+        with torch.no_grad():
+            model.lm_head.weight.copy_(orig_lm_head)
+    unpen_toks = unpenalized.split()
+    pen_toks = penalized.split()
+    assert len(set(unpen_toks)) <= 2, f"Expected looping without penalties, got: {unpenalized!r}"
+    pen_bigrams = list(zip(pen_toks, pen_toks[1:]))
+    assert len(pen_bigrams) == len(set(pen_bigrams)), f"Repeated bigram leaked despite no_repeat_ngram_size=2: {penalized!r}"
 
     proj_after_ep1 = {k: v.detach().clone() for k, v in ns1["PROJECTOR"].state_dict().items()}
 
@@ -510,7 +602,7 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     (run_dir / "best.pt").unlink()
 
     # Phase 2: resume cleanly for epoch 2
-    ns2, llm_before_2 = _run_notebook(max_epochs=2, kl_weight=0.2)
+    ns2, llm_before_2 = _run_notebook(max_epochs=2)
     assert ns2["start_epoch"] == 2
     assert (run_dir / "best.pt").is_file()
 
@@ -528,11 +620,15 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     m2 = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [m["epoch"] for m in m2] == [1, 2]
 
-    # Verify summary.json and README.md emit all 4 midpoint gates & before/after tables
+    # Verify summary.json and README.md emit all 4 midpoint gates, eval embedding metadata & before/after tables
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["schema_version"] == "stage-b-decoder-v1"
     assert summary["inject_layer"] == inject_layer
-    assert summary["kl_weight"] == pytest.approx(0.2)
+    assert summary["kl_weight"] == pytest.approx(0.0 if test_kl_weight is None else test_kl_weight)
+    assert summary["eval_embed_model"] == "llm-centered"
+    assert np.isfinite(summary["catalog_mean_pairwise_cos"])
+    assert summary["catalog_mean_pairwise_cos"] < 0.5
+    assert summary["counts"]["val_nll_samples"] == min(3, summary["counts"]["val_single"])
     gates = summary["midpoint_eval"]["gates"]
     assert set(gates.keys()) == {
         "gate1_not_parroting",
@@ -545,6 +641,8 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     assert len(summary["steering_examples"]) > 0
 
     readme = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "llm-centered" in readme
+    assert "catalog_mean_pairwise_cos" in readme
     assert "1. Not Parroting" in readme
     assert "2. Not Snapping" in readme
     assert "3. Not Mush" in readme
@@ -553,8 +651,13 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     assert "Concept Arithmetic Steering" in readme
 
     # Same dimensions and file names must not permit resuming on different latents.
-    vectors = np.load(data_dir / "vectors.npy")
+    vec_path = (
+        drive_root / "cache/desc_embeddings_Qwen_Qwen3-Embedding-4B_synth.npy"
+        if ckpt_style == "v3"
+        else data_dir / "vectors.npy"
+    )
+    vectors = np.load(vec_path)
     vectors[1] *= -1
-    np.save(data_dir / "vectors.npy", vectors)
+    np.save(vec_path, vectors)
     with pytest.raises(ValueError, match="Training data or settings changed"):
         _run_notebook(max_epochs=3)
