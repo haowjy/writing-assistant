@@ -16,6 +16,7 @@ from writing_assistant.evals.cpu_diagnostics.metrics import (
     compute_scr_and_spread,
     compute_surface_craft,
 )
+from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import IdeationClient
 from writing_assistant.evals.ideation.schema import (
     IdeationPrompt,
@@ -260,6 +261,7 @@ def run_phase1_eval(
         if arm not in VALID_PHASE1_ARMS:
             raise ValueError(f"Unknown arm {arm!r}; expected one of {VALID_PHASE1_ARMS}")
 
+    validate_benchmarks(prompts, [], strict_counts=False)
     scorer_client = annotator_client or generator_client
     out_dir.mkdir(parents=True, exist_ok=True)
 

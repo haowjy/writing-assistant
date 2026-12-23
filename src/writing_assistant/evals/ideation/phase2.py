@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import IdeationClient
 from writing_assistant.evals.ideation.schema import (
     Phase2Batch,
@@ -25,7 +26,7 @@ def _build_normalize_substance_messages(candidate_text: str) -> list[dict[str, s
     system = (
         "You are a neutral story-editor assistant stripping away stylistic polish, imagery, "
         "and poetic phrasing to expose only the underlying plot substance. "
-        "Return plain, dry, literal prose stating who acts, what concrete conflict or rule "
+        "Return two plain, literal sentences stating who acts, what concrete conflict or rule "
         "mechanism occurs, and what changes—without decorative language or commentary."
     )
     user = (
@@ -154,6 +155,7 @@ def run_phase2_eval(
     arm: str | None = None,
 ) -> dict[str, Any]:
     """Run fresh-context Phase 2 pruning on batches with optional normalization & order-swap."""
+    validate_benchmarks([], batches, strict_counts=False)
     out_dir.mkdir(parents=True, exist_ok=True)
     norm_client = normalizer_client or pruner_client
     arm_name = arm or ("normalized" if normalize_substance else "raw")

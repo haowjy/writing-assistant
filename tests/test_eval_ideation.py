@@ -405,3 +405,50 @@ def test_resume_checks_rendered_inputs(tmp_path):
     for b in [batch, replace(batch, constraints=["New constraint"])]:
         run_phase2_eval([b], pruner_client=client, out_dir=tmp_path)
     assert len(client.text_calls) == len(client.json_calls) == 2
+
+
+def test_bundled_gold_not_identified_by_length():
+    batches = [b for b in load_phase2_batches() if b.gold_candidate_id]
+    for measure in (lambda c: len(c.text), lambda c: len(c.text.split())):
+        for pick in (min, max):
+            hits = sum(
+                pick(b.candidates, key=measure).candidate_id == b.gold_candidate_id
+                for b in batches
+            )
+            assert hits < len(batches) / 2
+
+
+def test_duplicate_batch_ids_rejected_before_pruning(tmp_path):
+    batch = load_phase2_batches()[0]
+    with pytest.raises(ValueError, match="Duplicate batch_id"):
+        run_phase2_eval([batch, batch], pruner_client=MockIdeationClient(), out_dir=tmp_path)
+
+
+def test_normalization_isolated_and_reused_in_reverse(tmp_path):
+    batch = load_phase2_batches()[0]
+    client = MockIdeationClient(
+        text_fn=lambda messages, tag: messages[-1]["content"].split("\n\n")[-1],
+        json_fn=lambda *_: {"action": "ABSTAIN"},
+    )
+    run_phase2_eval([batch], pruner_client=client, normalize_substance=True,
+                    order_swap=True, out_dir=tmp_path)
+    for call, candidate in zip(client.text_calls, batch.candidates, strict=True):
+        content = "\n".join(m["content"] for m in call["messages"])
+        assert [c for c in batch.candidates if c.text in content] == [candidate]
+        assert batch.prompt_text not in content
+    for call, order in zip(client.json_calls, (batch.candidates, reversed(batch.candidates)), strict=True):
+        for slot, candidate in zip("ABCD", order, strict=True):
+            assert f"[{slot}]\n{candidate.text}" in call["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("bad, reason", [(0, "zero-norm"), (np.nan, "NaN or Inf")])
+def test_embedding_vector_validation(monkeypatch, bad, reason):
+    def post(self, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), content=json.dumps({
+            "data": [{"index": 0, "embedding": [bad, bad]}]
+        }))
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    client = IdeationLLMClient("http://localhost", "model", embedding_model="embed")
+    with pytest.raises(ValueError, match=reason):
+        client.embed_texts(["a"])

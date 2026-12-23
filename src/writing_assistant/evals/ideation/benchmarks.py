@@ -142,6 +142,23 @@ def validate_benchmarks(
         if len(set(cids)) != len(cids):
             errors.append(f"{b.batch_id}: duplicate candidate_ids {cids}")
 
+        if b.batch_type == "mixed_with_gold" and b.ground_truth_action != "ACCEPT":
+            errors.append(f"{b.batch_id}: mixed_with_gold requires ACCEPT")
+        expected_gold = (
+            "clean_abandon_and_widen" if b.batch_type == "sunk_cost_unrequested"
+            else "strong_original"
+        )
+        context = [b.prompt_text, *b.constraints, b.prior_context or ""]
+        for candidate in b.candidates:
+            if not candidate.text.strip():
+                errors.append(f"{b.batch_id}: empty candidate {candidate.candidate_id}")
+            if candidate.role in GOLD_ROLES:
+                if candidate.candidate_id != b.gold_candidate_id or candidate.role != expected_gold:
+                    errors.append(f"{b.batch_id}: inconsistent gold role for {candidate.candidate_id}")
+            elif candidate.role != "ai_cliche_dead_end":
+                context.append(candidate.text)
+        if compute_elias_collapse(context)["total_hits"]:
+            errors.append(f"{b.batch_id}: Elias core tokens outside cliché distractors")
         if b.ground_truth_action == "ACCEPT":
             if not b.gold_candidate_id or b.gold_candidate_id not in cids:
                 errors.append(
