@@ -102,7 +102,9 @@ def main() -> None:
     print("\n=== Build Complete ===")
     print(json.dumps(manifest["counts"], indent=2))
     print("Leakage passed:", manifest["leakage_checks"]["passed"])
-    print("Surface audit (CF overall):", manifest["surface_shortcut_audit"]["cf_overall"])
+    audit = manifest["surface_shortcut_audit"]
+    print("Surface audit (CF overall):", audit["cf_overall"])
+    print("heldout_cf_gate_passed:", audit["heldout_cf_gate_passed"])
 
 
 if __name__ == "__main__":

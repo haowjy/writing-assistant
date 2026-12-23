@@ -214,3 +214,32 @@ def test_versioned_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(judge, "SCORE_VERSION", "changed")
     req([], thinking=False, limit=1)
     assert len(req.index) == 2
+
+
+def test_strict_post_think():
+    from writing_assistant.grounding.prompts import parse_cot_response
+
+    for suffix in ("Verdict: A or B?", "Verdict: B\nVerdict: A", "Verdict: B\nVer"):
+        assert parse_cot_response("<think>x</think>" + suffix)["verdict"] is None
+
+
+def test_claim_tie_and_invalid():
+    from writing_assistant.grounding.eval_judge import evaluate
+
+    pair = {"pair_id": "x", "bucket": "test", "context": "", "chosen": "x", "rejected": "y", "meta": {}}
+    replies = iter(['[{"status":"neutral"}]'] * 4 + ["[]", "[]"])
+    rows = evaluate([pair], "armC_claim_verify", lambda *a, **kw: (next(replies), [], "stop"))
+    result = metrics(rows, None, None)
+    assert result["invalid_rate"] == result["tie_rate"] == 0.5
+
+
+def test_local_verdict_token_ids():
+    from writing_assistant.grounding.eval_judge import _verdict_token_ids
+
+    class Tokenizer:
+        def encode(self, text, *, add_special_tokens):
+            return [{"A": 32, "B": 33, " A": 362, " B": 425}[text]]
+
+    select = _verdict_token_ids(Tokenizer())
+    assert select("A") == select("B") == [32, 33]
+    assert select(" A") == select(" B") == [362, 425]

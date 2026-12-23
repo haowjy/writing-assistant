@@ -257,7 +257,11 @@ def parse_cot_response(raw_text: str) -> dict[str, Any]:
             think = m_open.group(1).strip()
             after_think = ""
 
-    verdict = _extract_verdict_from_text(after_think)
+    if m_closed:
+        match = re.fullmatch(r"Verdict:\s*([AB])\.?", after_think, re.IGNORECASE)
+        verdict = match.group(1).upper() if match else None
+    else:
+        verdict = _extract_verdict_from_text(after_think)
     # Fallback when backend strips <think> tags and emits plain-text reasoning beside Verdict
     if not think and raw.strip():
         stripped_rationale = _VERDICT_EXPLICIT_RE.sub("", raw).strip()

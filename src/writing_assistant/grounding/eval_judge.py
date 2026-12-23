@@ -24,7 +24,7 @@ from .prompts import (
     swap_debiased_score,
 )
 
-SCORE_VERSION = "v2_exact_ab_logits"
+SCORE_VERSION = "v3_exact_ab_logits"
 BASE = "Qwen/Qwen3-14B"
 CLEAN = "clean_human_fp"
 JARGON = re.compile(
@@ -93,6 +93,18 @@ def completion(choice):
     return raw, tokens, choice.get("finish_reason")
 
 
+def _verdict_token_ids(tok):
+    families = {
+        prefix: [tok.encode(prefix + letter, add_special_tokens=False)[-1] for letter in "AB"]
+        for prefix in ("", " ")
+    }
+
+    def select(decoded):
+        return families[" " if decoded[:1].isspace() else ""]
+
+    return select
+
+
 class Local:
     def __init__(self, model, adapter):
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -151,13 +163,15 @@ class Local:
         generated = output.sequences[0, ids.shape[1] :].tolist()
         content = []
         if scores:
-            ab = [tok.encode(letter, add_special_tokens=False)[-1] for letter in "AB"]
+            select_ids = _verdict_token_ids(tok)
             for token, step_logits in zip(generated, output.logits):
                 lp = step_logits[0].float().log_softmax(-1)
                 vs, ix = lp.topk(5)
+                decoded = tok.decode([token])
+                ab = select_ids(decoded)
                 content.append(
                     {
-                        "token": tok.decode([token]),
+                        "token": decoded,
                         "ab_logprobs": dict(zip("AB", lp[ab].tolist())),
                         "top_logprobs": [
                             {"token": tok.decode([i]), "logprob": v}
@@ -423,6 +437,7 @@ def metrics(rows, t, tau):
         "labelled": len(labelled),
         "swap_consistency": mean(map(consistent, rows)),
         "invalid_rate": invalid_rate,
+        "tie_rate": mean(a["verdict"] == "tie" for a in answers),
         "length_truncated_rate": mean(
             a.get("finish_reason") == "length" for a in answers
         ),
@@ -504,7 +519,7 @@ def claims(pair, reverse, request, *, max_tokens=1600):
     a, b = counts
     return {
         "think": "\n".join(evidence),
-        "verdict": "A" if a < b else "B" if b < a else None,
+        "verdict": "A" if a < b else "B" if b < a else "tie",
         "score_available": True,
         "finish_reason": reason,
         "la": -a,
@@ -533,8 +548,8 @@ def report(args, rows, t, tau):
             "A missing verdict earns no credit. Span recall measures shared words, not whether the explanation is true."
         ),
         "",
-        "Slice | Pairs | Balanced accuracy | Swap consistency | Invalid rate | Length truncated | Brier before → after | ECE before → after | Span recall | Therapy speak",
-        "---|---:|---:|---:|---:|---:|---:|---:|---:|---:",
+        "Slice | Pairs | Balanced accuracy | Swap consistency | Invalid rate | Tie rate | Length truncated | Brier before → after | ECE before → after | Span recall | Therapy speak",
+        "---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:",
     ]
     for field in ("bucket", "pillar"):
         result[field] = {
@@ -556,6 +571,7 @@ def report(args, rows, t, tau):
             fmt(m.get("balanced_accuracy")),
             fmt(m["swap_consistency"]),
             fmt(m["invalid_rate"]),
+            fmt(m["tie_rate"]),
             fmt(m["length_truncated_rate"]),
         ]
         for metric in ("brier", "ece"):

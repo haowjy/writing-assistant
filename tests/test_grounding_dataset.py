@@ -90,9 +90,9 @@ def test_parse_cot_response_edge_cases() -> None:
     assert "grey eyes of her mother" in r1["cited_spans"]
     assert "bright green eyes" in r1["cited_spans"]
 
-    # Fallback standalone A after </think>
+    # Bare answers are not CoT verdicts.
     r2 = parse_cot_response("<think>Passage B leaks the secret key.</think>\nA")
-    assert r2["verdict"] == "A"
+    assert r2["verdict"] is None
 
     # Truncated <think> with no verdict
     r3 = parse_cot_response('<think>Looking at "the locked vault" in Passage A...')

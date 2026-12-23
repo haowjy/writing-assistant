@@ -461,17 +461,50 @@ def _content_shingles(text: str, k: int = 20) -> set[str]:
     return {" ".join(words[i:i+k]) for i in range(len(words) - k + 1)}
 
 
-def _shingle_overlaps(left, right):
-    def shingles(row):
-        return set().union(*(_content_shingles(row.get(k) or "") for k in ("context", "chosen", "rejected")))
+_PAIR_FIELDS = ("context", "chosen", "rejected")
+
+
+def _record_shingles(row, fields=_PAIR_FIELDS):
+    return set().union(*(_content_shingles(row.get(k) or "") for k in fields))
+
+
+def _cluster_shingles(records, group_key, fields, threshold):
+    # A later variant can bridge two earlier clusters.
+    parent = list(range(len(records)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
 
     index = collections.defaultdict(list)
+    for i, rec in enumerate(records):
+        shared = collections.Counter()
+        for key in _record_shingles(rec, fields):
+            shared.update(index[key])
+            index[key].append(i)
+        for j, count in shared.items():
+            if count >= threshold:
+                a, b = root(i), root(j)
+                parent[max(a, b)] = min(a, b)
+    del index
+    # Keep every source ID visible to the exclusion index.
+    members = collections.defaultdict(set)
+    for i, rec in enumerate(records):
+        members[root(i)].add(rec[group_key])
+    for i, rec in enumerate(records):
+        rec[group_key] = "__".join(sorted(members[root(i)]))
+
+
+def _shingle_overlaps(left, right):
+    index = collections.defaultdict(list)
     for i, row in enumerate(right):
-        for key in shingles(row):
+        for key in _record_shingles(row):
             index[key].append(i)
     count = 0
     for row in left:
-        shared = collections.Counter(i for key in shingles(row) for i in index.get(key, ()))
+        shared = collections.Counter(i for key in _record_shingles(row) for i in index.get(key, ()))
         count += sum(n >= 10 for n in shared.values())
     return count
 
@@ -605,7 +638,8 @@ def _assign_by_quotas(
 ) -> dict[str, list[dict[str, Any]]]:
     """Assign group-disjoint items into eval/val/train (eval-first) respecting exclusions."""
     q_tr, q_va, q_ev = quotas
-    ordered = list(items)
+    ordered = [item.copy() for item in items]
+    _cluster_shingles(ordered, "group_id", _PAIR_FIELDS, 10)
     if shuffle:
         rng.shuffle(ordered)
 
@@ -697,33 +731,7 @@ def _load_flawed_fictions_file(
         elif str(err).startswith("1"):
             flaws.append(rec)
 
-    # A later variant can bridge two earlier clusters.
-    records = cleans + flaws
-    parent = list(range(len(records)))
-
-    def root(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    index = collections.defaultdict(list)
-    for i, rec in enumerate(records):
-        shared = collections.Counter()
-        for key in _content_shingles(rec["text"]):
-            shared.update(index[key])
-            index[key].append(i)
-        for j, count in shared.items():
-            if count >= 5:
-                a, b = root(i), root(j)
-                parent[max(a, b)] = min(a, b)
-    del index
-    # Keep every source ID visible to the exclusion index.
-    members = collections.defaultdict(set)
-    for i, rec in enumerate(records):
-        members[root(i)].add(rec["gid"])
-    for i, rec in enumerate(records):
-        rec["gid"] = "__".join(sorted(members[root(i)]))
+    _cluster_shingles(cleans + flaws, "gid", ("text",), 5)
 
     # Match exact twins (same base story opening) first, then word-count matched pairs
     clean_by_prefix: dict[str, list[int]] = collections.defaultdict(list)
@@ -1753,7 +1761,7 @@ def generate_counterfactual_buckets(
         )
         for sp in ("train", "val", "eval"):
             for r in split_recs[sp]:
-                used_window_groups.add(r["group_id"])
+                used_window_groups.update(atomic_group_ids(r["group_id"]))
             out[sp].extend(split_recs[sp])
 
         attempted = sum(status_counts.values())
