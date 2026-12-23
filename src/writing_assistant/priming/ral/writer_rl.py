@@ -445,7 +445,8 @@ def _generate_prompt_group(
 
 def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> tuple[Any, Any]:
     import unsloth  # noqa: F401
-    from peft import PeftModel
+    from peft import set_peft_model_state_dict
+    from safetensors.torch import load_file
     from unsloth import FastLanguageModel
 
     model_path = resolve_model_path(cfg.writer_model)
@@ -459,19 +460,23 @@ def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> 
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
 
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=cfg.lora_r,
+        lora_alpha=cfg.lora_alpha,
+        random_state=cfg.seed,
+        target_modules=LORA_TARGET_MODULES,
+        lora_dropout=0.0,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+    )
     if resume_lora_dir is not None:
-        model = PeftModel.from_pretrained(model, str(resume_lora_dir), is_trainable=True)
-    else:
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=cfg.lora_r,
-            lora_alpha=cfg.lora_alpha,
-            random_state=cfg.seed,
-            target_modules=LORA_TARGET_MODULES,
-            lora_dropout=0.0,
-            bias="none",
-            use_gradient_checkpointing="unsloth",
-        )
+        weights_path = resume_lora_dir / "adapter_model.safetensors"
+        if not weights_path.is_file():
+            raise FileNotFoundError(f"Missing recovery adapter weights: {weights_path}")
+        incompatible = set_peft_model_state_dict(model, load_file(str(weights_path)))
+        if getattr(incompatible, "missing_keys", None) or getattr(incompatible, "unexpected_keys", None):
+            raise RuntimeError(f"Adapter state mismatch on resume: {incompatible}")
     return model, tok
 
 
@@ -589,7 +594,7 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
 
             # --- Phase 3: Dr. GRPO Update ---
             t_upd0 = time.monotonic()
-            FastLanguageModel.for_training(model)
+            FastLanguageModel.for_training(model, use_gradient_checkpointing="unsloth")
             optimizer.zero_grad()
 
             active = [r for r in rollouts if r.completion_token_ids and (cfg.kl_beta > 0 or r.advantage != 0.0)]
