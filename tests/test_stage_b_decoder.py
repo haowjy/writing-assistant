@@ -406,6 +406,7 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     inject_layer: int,
 ) -> None:
     torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     ckpt_style = "v3" if inject_layer == 0 else "v2"
     data_dir, jepa_ckpt = _build_synthetic_stage_b_fixture(tmp_path / f"fix_{inject_layer}", ckpt_style=ckpt_style)
     run_dir = tmp_path / f"run_{inject_layer}"
@@ -462,6 +463,32 @@ def test_stage_b_notebook_end_to_end_cpu_resume_and_gates(
     assert [m["epoch"] for m in m1] == [1]
     assert m1[0]["train_kl"] > 0.0
     assert np.isfinite(m1[0]["train_nll"])
+
+    # Teacher prefixes differ by record. Both spans must predict exactly the same tokens, including EOS.
+    batch = ns1["collate_stage_b_batch"]([ns1["TRAIN_RECORDS"][0], ns1["TRAIN_RECORDS"][-1]])
+    assert batch["teacher_spans"][0][0] != batch["teacher_spans"][1][0]
+    for i, target in enumerate(batch["target_ids"]):
+        for role in ("student", "teacher"):
+            start, length = batch[f"{role}_spans"][i]
+            assert batch[f"{role}_ids"][i, start + 1:start + 1 + length].tolist() == target
+
+    # Compare cached Qwen generation against greedy full-prefix recomputation.
+    model, projector = ns1["LLM"], ns1["PROJECTOR"]
+    z = ns1["TRAIN_RECORDS"][0]["z"]
+    ids = torch.tensor([ns1["MASKED_PROMPT_IDS"]])
+    prompt_len = ids.size(1)
+    # A random tiny model may emit EOS immediately. Force four steps for this comparison.
+    monkeypatch.setattr(ns1["TOKENIZER"], "eos_token_id", model.config.vocab_size)
+    with torch.no_grad():
+        for _ in range(4):
+            with ns1["soft_prompt_inputs"](model, projector, torch.from_numpy(_unit(z))[None], ids) as inputs:
+                token = model(**inputs, use_cache=False).logits[:, -1].argmax(-1, keepdim=True)
+            ids = torch.cat([ids, token], dim=1)
+            if token.item() == ns1["TOKENIZER"].eos_token_id:
+                break
+    assert ids.size(1) > prompt_len + 1
+    expected = ns1["TOKENIZER"].decode(ids[0, prompt_len:].tolist())
+    assert ns1["decode_jepa_vector"](model, projector, z, max_new_tokens=4) == expected
 
     proj_after_ep1 = {k: v.detach().clone() for k, v in ns1["PROJECTOR"].state_dict().items()}
 
