@@ -423,7 +423,7 @@ def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> 
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
 
-    if resume_lora_dir is not None and (resume_lora_dir / "adapter_config.json").exists():
+    if resume_lora_dir is not None:
         model = PeftModel.from_pretrained(model, str(resume_lora_dir), is_trainable=True)
     else:
         model = FastLanguageModel.get_peft_model(
@@ -445,7 +445,16 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     from unsloth import FastLanguageModel
 
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(cfg.out_dir / "config.json", {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()})
+    config_path = cfg.out_dir / "config.json"
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}
+    if config_path.exists():
+        previous = json.loads(config_path.read_text())
+        changed = [k for k in config if k != "num_steps" and previous.get(k) != config[k]]
+        if changed or previous["num_steps"] > cfg.num_steps:
+            raise ValueError(f"Only extending num_steps is supported on resume; changed: {changed}")
+
+    if not config_path.exists():
+        atomic_write_json(config_path, config)
 
     val_path = cfg.out_dir / "val_prompts.jsonl"
     train_path = cfg.out_dir / "train_schedule.jsonl"
@@ -464,11 +473,13 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
         raise ValueError(f"train_schedule has {len(train_schedule)} prompts, need {needed}")
 
     state_path = cfg.out_dir / "state.json"
-    latest_lora_dir = cfg.out_dir / "latest_lora"
-    if state_path.exists() and latest_lora_dir.exists():
+    metrics_jsonl = cfg.out_dir / "metrics.jsonl"
+    if state_path.exists():
         state = WriterRLState.load(state_path)
         start_step = state.step + 1
-        resume_lora: Path | None = latest_lora_dir
+        resume_lora = cfg.out_dir / f"recovery_{state.step % 2}"
+        opt_state_path = resume_lora / "optimizer.pt"
+        _write_jsonl(metrics_jsonl, state.history)
         print(f"[WriterRL] Resuming from step {state.step} -> starting step {start_step}", flush=True)
     else:
         state = WriterRLState()
@@ -498,17 +509,18 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
         temperature=cfg.judge_temperature,
     )
 
+    if resume_lora is not None and not (resume_lora / "adapter_config.json").is_file():
+        raise FileNotFoundError(f"Missing recovery checkpoint: {resume_lora}")
     model, tok = _load_resident_writer(cfg, resume_lora)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
-    opt_state_path = cfg.out_dir / "optimizer.pt"
-    if resume_lora is not None and opt_state_path.exists():
+    if resume_lora is not None:
         optimizer.load_state_dict(torch.load(opt_state_path, map_location="cpu", weights_only=True))
 
-    metrics_jsonl = cfg.out_dir / "metrics.jsonl"
-
+    atomic_write_json(config_path, config)
     try:
         for step in range(start_step, cfg.num_steps):
+            torch.manual_seed(cfg.seed + step)
             t0 = time.monotonic()
             step_dir = cfg.out_dir / f"step_{step:04d}"
             step_dir.mkdir(parents=True, exist_ok=True)
@@ -565,13 +577,15 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                     norm_len=norm_len,
                     denom_batch=denom_batch,
                 )
+                if not math.isfinite(kl_val) or not math.isfinite(pg_val):
+                    raise FloatingPointError(f"Nonfinite writer loss at step {step}")
                 loss.backward()
                 pg_losses.append(pg_val)
                 kl_vals.append(kl_val)
 
             grad_norm = 0.0
             if active:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True).item())
                 optimizer.step()
                 optimizer.zero_grad()
             upd_s = time.monotonic() - t_upd0
@@ -637,13 +651,11 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                 ],
             )
             atomic_write_json(step_dir / "metrics.json", step_summary)
-            with metrics_jsonl.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(step_summary, ensure_ascii=False) + "\n")
-
-            # Save latest LoRA + optimizer for crash recovery
-            latest_lora_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(latest_lora_dir))
-            torch.save(optimizer.state_dict(), opt_state_path)
+            # state.json commits the slot only after both files are complete.
+            recovery = cfg.out_dir / f"recovery_{step % 2}"
+            recovery.mkdir(exist_ok=True)
+            model.save_pretrained(str(recovery))
+            torch.save(optimizer.state_dict(), recovery / "optimizer.pt")
 
             # Save numbered checkpoint at save_every intervals (1-indexed step count: 10, 20, 30...)
             completed = step + 1
@@ -664,6 +676,7 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 model.save_pretrained(str(ckpt_dir))
             state.save(state_path)
+            _write_jsonl(metrics_jsonl, state.history)
 
             print(
                 f"[step {completed:02d}/{cfg.num_steps}] "
