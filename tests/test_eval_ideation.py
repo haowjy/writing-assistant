@@ -365,3 +365,24 @@ def test_embed_texts_rejects_zero_and_nonfinite_vectors() -> None:
     )
     with pytest.raises(ValueError, match="NaN or Inf"):
         bad_nan.embed_texts(["a", "b"])
+
+
+def test_resume_after_complete_object_without_newline(tmp_path):
+    path = tmp_path / "rows"
+    row = dict(id="one", arm="raw", sample_idx=0, config_hash="cfg")
+    path.write_text(json.dumps(row))
+    assert len(load_jsonl_checkpoint(path)) == 1
+    append_jsonl_checkpoint(path, dict(row, id="two"))
+    assert len(load_jsonl_checkpoint(path)) == 2
+
+
+def test_resume_checks_rendered_inputs(tmp_path):
+    prompt = load_phase1_prompts()[0]
+    batch = load_phase2_batches()[0]
+    client = MockIdeationClient(json_fn=lambda *_: {"action": "ABSTAIN"})
+    for p in [prompt, replace(prompt, seed_text="Another seed")]:
+        run_phase1_eval([p], generator_client=client, arms=["direct"],
+                        samples_per_prompt=1, skip_guardrails=True, out_dir=tmp_path)
+    for b in [batch, replace(batch, constraints=["New constraint"])]:
+        run_phase2_eval([b], pruner_client=client, out_dir=tmp_path)
+    assert len(client.text_calls) == len(client.json_calls) == 2

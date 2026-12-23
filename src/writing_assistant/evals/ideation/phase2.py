@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +18,6 @@ from writing_assistant.evals.ideation.schema import (
 
 DISPLAY_LABELS: tuple[str, ...] = ("A", "B", "C", "D")
 VALID_VERDICT_ACTIONS: frozenset[str] = frozenset({"ACCEPT", "REJECT_ALL", "ABSTAIN"})
-
-
-def _text_digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _build_normalize_substance_messages(candidate_text: str) -> list[dict[str, str]]:
@@ -187,11 +182,12 @@ def run_phase2_eval(
         if normalize_substance:
             normalized_cards = {}
             for cand in batch.candidates:
+                n_msgs = _build_normalize_substance_messages(cand.text)
                 norm_cfg_hash = compute_config_hash(
                     {
                         "stage": "phase2_normalize",
                         "normalizer": norm_fp,
-                        "text_digest": _text_digest(cand.text),
+                        "messages": n_msgs,
                     }
                 )
                 rec_id = f"{batch.batch_id}::{cand.candidate_id}"
@@ -199,7 +195,6 @@ def run_phase2_eval(
                 if nkey in norm_cache:
                     nrow = norm_cache[nkey]
                 else:
-                    n_msgs = _build_normalize_substance_messages(cand.text)
                     n_resp = norm_client.complete_text(
                         n_msgs,
                         task_tag=f"p2_norm:{batch.batch_id}:{cand.candidate_id}",
@@ -227,10 +222,17 @@ def run_phase2_eval(
                 display_texts[cand.candidate_id] = cand.text
 
         # 2. Fresh-context pruner call(s)
-        cards_digest = _text_digest(
-            "\n---\n".join(display_texts[c.candidate_id] for c in batch.candidates)
-        )
         for sample_idx, order_name in orders:
+            ordered = (
+                list(batch.candidates)
+                if order_name == "forward"
+                else list(reversed(batch.candidates))
+            )
+            label_to_cid = {
+                label: cand.candidate_id
+                for label, cand in zip(DISPLAY_LABELS, ordered)
+            }
+            msgs = _build_pruner_messages(batch, ordered, display_texts)
             verdict_cfg_hash = compute_config_hash(
                 {
                     "stage": "phase2_prune",
@@ -238,23 +240,14 @@ def run_phase2_eval(
                     "order": order_name,
                     "normalize_substance": normalize_substance,
                     "pruner": pruner_fp,
-                    "cards_digest": cards_digest,
+                    "messages": msgs,
+                    "label_map": label_to_cid,
                 }
             )
             vkey = checkpoint_key(batch.batch_id, arm_name, sample_idx, verdict_cfg_hash)
             if vkey in verdict_cache:
                 verdict = Phase2Verdict.from_checkpoint_row(verdict_cache[vkey])
             else:
-                ordered = (
-                    list(batch.candidates)
-                    if order_name == "forward"
-                    else list(reversed(batch.candidates))
-                )
-                label_to_cid = {
-                    label: cand.candidate_id
-                    for label, cand in zip(DISPLAY_LABELS, ordered)
-                }
-                msgs = _build_pruner_messages(batch, ordered, display_texts)
                 resp = pruner_client.complete_json(
                     msgs,
                     task_tag=f"p2:{arm_name}:{order_name}:{batch.batch_id}",

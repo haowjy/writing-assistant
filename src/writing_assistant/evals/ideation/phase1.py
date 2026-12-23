@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -73,10 +72,6 @@ GUARDRAIL_KEYS: tuple[str, ...] = (
     "proportionate_invention",
     "beat_umphf",
 )
-
-
-def _text_digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def build_phase1_messages(
@@ -290,21 +285,20 @@ def run_phase1_eval(
     arm_reports: dict[str, Any] = {}
 
     for arm in arms:
-        gen_cfg_hash = compute_config_hash(
-            {"stage": "phase1_gen", "arm": arm, "generator": gen_fp}
-        )
-
         # 1. Generate (resumable)
         candidates: list[PremiseCandidate] = []
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
 
         for prompt in prompts:
             for s_idx in range(samples_per_prompt):
+                messages, meta = build_phase1_messages(prompt, arm, s_idx)
+                gen_cfg_hash = compute_config_hash(
+                    {"stage": "phase1_gen", "generator": gen_fp, "messages": messages}
+                )
                 key = checkpoint_key(prompt.prompt_id, arm, s_idx, gen_cfg_hash)
                 if key in gen_cache:
                     cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
                 else:
-                    messages, meta = build_phase1_messages(prompt, arm, s_idx)
                     resp = generator_client.complete_text(
                         messages,
                         task_tag=f"p1:{arm}:{prompt.prompt_id}:s{s_idx}",
@@ -365,22 +359,16 @@ def run_phase1_eval(
             for prompt in prompts:
                 pool = by_prompt[prompt.prompt_id]
                 pool_texts = [c.premise_text for c in pool]
-                pool_digest = _text_digest("\n---\n".join(pool_texts))
-                sg_cfg_hash = compute_config_hash(
-                    {
-                        "stage": "phase1_sui_generis",
-                        "arm": arm,
-                        "annotator": ann_fp,
-                        "pool_digest": pool_digest,
-                    }
-                )
                 prompt_echoes = 0
                 for s_idx in range(len(pool)):
+                    messages = _build_sui_generis_messages(prompt, s_idx, pool_texts)
+                    sg_cfg_hash = compute_config_hash(
+                        {"stage": "phase1_sui_generis", "annotator": ann_fp, "messages": messages}
+                    )
                     key = checkpoint_key(prompt.prompt_id, arm, s_idx, sg_cfg_hash)
                     if key in sg_cache:
                         row = sg_cache[key]
                     else:
-                        messages = _build_sui_generis_messages(prompt, s_idx, pool_texts)
                         resp = scorer_client.complete_json(
                             messages,
                             task_tag=f"p1_sg:{arm}:{prompt.prompt_id}:s{s_idx}",
@@ -443,19 +431,19 @@ def run_phase1_eval(
         if not skip_guardrails:
             for prompt in prompts:
                 for cand in by_prompt[prompt.prompt_id]:
+                    messages = _build_guardrail_messages(prompt, cand.premise_text)
                     gr_cfg_hash = compute_config_hash(
                         {
                             "stage": "phase1_guardrails",
                             "arm": arm,
                             "annotator": ann_fp,
-                            "text_digest": _text_digest(cand.premise_text),
+                            "messages": messages,
                         }
                     )
                     key = checkpoint_key(cand.prompt_id, arm, cand.sample_idx, gr_cfg_hash)
                     if key in gr_cache:
                         row = gr_cache[key]
                     else:
-                        messages = _build_guardrail_messages(prompt, cand.premise_text)
                         resp = scorer_client.complete_json(
                             messages,
                             task_tag=f"p1_gr:{arm}:{cand.prompt_id}:s{cand.sample_idx}",

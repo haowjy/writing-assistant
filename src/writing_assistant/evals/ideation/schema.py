@@ -112,6 +112,11 @@ def load_jsonl_checkpoint(
             fh.flush()
             os.fsync(fh.fileno())
 
+    elif truncate_corrupt_tail and not raw_bytes.endswith(b"\n"):
+        # A crash can leave a complete object without its record separator.
+        with path.open("ab") as fh:
+            fh.write(b"\n")
+
     return records
 
 
