@@ -503,7 +503,7 @@ def render_stage_a_readme(report: dict[str, Any]) -> str:
         "- **`two_model_bridge`**: Model 1 (Unconstrained Primer) generates `K` prior-conditioned rough premise notes → "
         "Fresh-Context Phase 2 Pruner selects 1 winner (allowing at most 1 widened regeneration batch on `REJECT_ALL`) → "
         "Model 2 (Disciplined Writer, `thinking=False`) writes the scene conditioned ONLY on the prompt + winning note "
-        "(never seeing rejected notes).",
+        "(never seeing rejected notes). On abstention or a second rejection it drafts directly.",
         "- **Equal-Budget Token Accounting**: Tracks exact `primer_tokens`, `pruner_tokens`, `writer_tokens`, and `total_tokens` "
         "(prompt + completion) per scene and per arm so any diversity or prose-craft gain can be judged directly against token cost.",
         "- **Layer-0 Hard Veto Pass Rate (`layer0_veto.pass_rate`)**: Deterministic zero-latency gate checking script leaks, "

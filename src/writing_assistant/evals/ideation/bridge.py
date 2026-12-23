@@ -499,17 +499,17 @@ def _run_two_model_bridge_sample(
             winning_priors_trace = cand_priors_map[selected_cid]
             break
 
-        if attempt == 0:
+        if action == "REJECT_ALL" and attempt == 0:
             reject_all_retries = 1
-        else:
-            # Clean fallback after 1 retry so Model 2 still drafts and the run stays recoverable.
-            fallback_used = True
-            fallback_cand = batch_candidates[0]
-            winning_note = fallback_cand.text
-            winning_priors_trace = cand_priors_map[fallback_cand.candidate_id]
+            continue
+        fallback_used = True
+        break
 
-    # Step 3: Model 2 Disciplined Writer sees ONLY prompt + winning_note (never rejected notes).
-    writer_msgs = build_bridge_writer_messages(prompt, winning_note)
+    writer_msgs = (
+        build_direct_writer_messages(prompt)
+        if fallback_used
+        else build_bridge_writer_messages(prompt, winning_note)
+    )
     w_resp = writer_client.complete_text(
         writer_msgs,
         task_tag=f"bridge_writer:{prompt.prompt_id}:s{sample_idx}",
@@ -582,6 +582,13 @@ def run_stage_a_bridge(
     if "two_model_bridge" in arms and not priors:
         raise ValueError("two_model_bridge arm requires non-empty eval priors")
 
+    if len(set(arms)) != len(arms):
+        raise ValueError("Stage A arms must be distinct")
+    if "one_model_thinking" in arms and thinking_writer_client is None:
+        raise ValueError("one_model_thinking requires a thinking_writer_client")
+    if "two_model_bridge" in arms and not 2 <= k_candidates <= 8:
+        raise ValueError("Bridge pruner requires 2 <= k_candidates <= 8")
+
     validate_benchmarks(prompts, [], strict_counts=False)
 
     # Fail-closed Fireworks check on judge URL before doing any work when judge is enabled.
@@ -613,6 +620,7 @@ def run_stage_a_bridge(
     primer_fp = m1_client.fingerprint()
     pruner_fp = m_pruner_client.fingerprint()
 
+    pool_hash = compute_config_hash({"priors": [vars(p) for p in priors]})
     prompt_by_id = {p.prompt_id: p for p in prompts}
     scenes_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     scene_lookup: dict[tuple[str, str, int], dict[str, Any]] = {}
@@ -621,55 +629,15 @@ def run_stage_a_bridge(
     for arm in arms:
         for prompt in prompts:
             for s_idx in range(samples_per_prompt):
-                if arm == "one_model_direct":
-                    msgs = build_direct_writer_messages(prompt)
-                    cfg_hash = compute_config_hash(
-                        {"stage": "stage_a_scene", "arm": arm, "writer": direct_fp, "messages": msgs}
-                    )
-                    key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
-                    if key in scene_cache:
-                        row = scene_cache[key]
-                    else:
-                        resp = direct_writer_client.complete_text(
-                            msgs,
-                            task_tag=f"stage_a:{arm}:{prompt.prompt_id}:s{s_idx}",
-                        )
-                        w_tok = resp.prompt_tokens + resp.completion_tokens
-                        row = {
-                            "id": prompt.prompt_id,
-                            "prompt_id": prompt.prompt_id,
-                            "arm": arm,
-                            "sample_idx": s_idx,
-                            "config_hash": cfg_hash,
-                            "scene_text": resp.text,
-                            "primer_prompt_tokens": 0,
-                            "primer_completion_tokens": 0,
-                            "primer_tokens": 0,
-                            "pruner_prompt_tokens": 0,
-                            "pruner_completion_tokens": 0,
-                            "pruner_tokens": 0,
-                            "writer_prompt_tokens": resp.prompt_tokens,
-                            "writer_completion_tokens": resp.completion_tokens,
-                            "writer_tokens": w_tok,
-                            "total_tokens": w_tok,
-                            "primer_latency_s": 0.0,
-                            "pruner_latency_s": 0.0,
-                            "writer_latency_s": resp.latency_s,
-                            "total_latency_s": resp.latency_s,
-                            "thinking_chars": resp.thinking_chars,
-                            "reject_all_retries": 0,
-                            "fallback_used": False,
-                        }
-                        append_jsonl_checkpoint(scene_ckpt_path, row)
-                        scene_cache[key] = row
-
-                elif arm == "one_model_thinking":
+                if arm != "two_model_bridge":
+                    thinking = arm == "one_model_thinking"
+                    writer = thinking_client if thinking else direct_writer_client
                     msgs = build_direct_writer_messages(prompt)
                     cfg_hash = compute_config_hash(
                         {
                             "stage": "stage_a_scene",
                             "arm": arm,
-                            "writer": thinking_fp,
+                            "writer": thinking_fp if thinking else direct_fp,
                             "messages": msgs,
                         }
                     )
@@ -677,7 +645,7 @@ def run_stage_a_bridge(
                     if key in scene_cache:
                         row = scene_cache[key]
                     else:
-                        resp = thinking_client.complete_text(
+                        resp = writer.complete_text(
                             msgs,
                             task_tag=f"stage_a:{arm}:{prompt.prompt_id}:s{s_idx}",
                         )
@@ -720,7 +688,7 @@ def run_stage_a_bridge(
                             "k_candidates": k_candidates,
                             "priors_per_candidate": priors_per_candidate,
                             "seed": seed,
-                            "n_prior_pool": len(priors),
+                            "prior_pool": pool_hash,
                             "primer": primer_fp,
                             "pruner": pruner_fp,
                             "writer": direct_fp,

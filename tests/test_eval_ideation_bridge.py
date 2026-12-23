@@ -497,9 +497,8 @@ def test_stage_a_bridge_three_arms_reject_all_retry_layer0_and_craft_judge(tmp_p
     assert f"bridge_primer:{prompts[0].prompt_id}:s0:a1:k1" in writer_inputs_seen[0]
     assert f"bridge_primer:{prompts[0].prompt_id}:s0:a0:k0" not in writer_inputs_seen[0]
     assert f"bridge_primer:{prompts[0].prompt_id}:s0:a1:k0" not in writer_inputs_seen[0]
-    # For prompt 1: fallback to attempt 1 candidate k0
-    assert f"bridge_primer:{prompts[1].prompt_id}:s0:a1:k0" in writer_inputs_seen[1]
-    assert f"bridge_primer:{prompts[1].prompt_id}:s0:a1:k1" not in writer_inputs_seen[1]
+    assert writer_inputs_seen[1] == build_direct_writer_messages(prompts[1])[-1]["content"]
+    assert "Candidate B is grounded" not in writer_inputs_seen[0]
 
     # 3. Verify direct & thinking arms have 0 primer/pruner tokens and thinking tracked thinking_chars
     direct_ta = report["results"]["one_model_direct"]["token_accounting"]
@@ -605,3 +604,17 @@ def test_cli_parser_supports_prior_ablation_and_stage_a(tmp_path: Path) -> None:
     assert sa_args.arms == list(STAGE_A_ARMS)
     assert sa_args.prior_form == "causal_question"
     assert sa_args.skip_craft_judge is True
+
+def test_abstention_drafts_directly_and_pool_change_invalidates_scene(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    priors = load_eval_priors(*_write_tiny_prior_fixtures(tmp_path))
+    client = MockIdeationClient(json_fn=lambda *_: {"action": "ABSTAIN"})
+    for pool in (priors[:2], priors[2:4]):
+        result = run_stage_a_bridge(
+            prompts, pool, direct_writer_client=client, arms=["two_model_bridge"],
+            samples_per_prompt=1, out_dir=tmp_path, skip_craft_judge=True,
+        )["results"]["two_model_bridge"]
+        assert result["token_accounting"]["reject_all_retries"] == 0
+        assert not result["examples"][0]["winning_priors"]
+        assert client.text_calls[-1]["messages"] == build_direct_writer_messages(prompts[0])
+    assert len(client.json_calls) == 2
