@@ -240,6 +240,50 @@ def load_eval_priors(
     return priors
 
 
+def draw_distinct_priors(
+    priors: Sequence[PriorSeed],
+    *,
+    count: int,
+    seed_key: str,
+    exclude_term_ids: set[str] | None = None,
+) -> list[PriorSeed]:
+    """Deterministically draw `count` distinct priors for one candidate."""
+    if count < 1:
+        raise ValueError("count must be >= 1")
+    excluded = exclude_term_ids or set()
+    eligible = [p for p in priors if p.term_id not in excluded]
+    if len(eligible) < count:
+        eligible = list(priors)
+    if len(eligible) < count:
+        raise ValueError(
+            f"Need at least {count} priors, found {len(priors)}"
+        )
+
+    rng = Random(seed_key)
+    indices = list(range(len(eligible)))
+    rng.shuffle(indices)
+
+    chosen: list[PriorSeed] = []
+    used_terms: set[str] = set()
+    for idx in indices:
+        cand = eligible[idx]
+        nk = normalize_prior_key(cand.term, strip_namespace=True)
+        if nk in used_terms:
+            continue
+        chosen.append(cand)
+        used_terms.add(nk)
+        if len(chosen) == count:
+            break
+    if len(chosen) < count:
+        for idx in indices:
+            cand = eligible[idx]
+            if cand.term_id not in {c.term_id for c in chosen}:
+                chosen.append(cand)
+                if len(chosen) == count:
+                    break
+    return chosen
+
+
 def draw_prior_sets(
     prompts: Sequence[IdeationPrompt],
     priors: Sequence[PriorSeed],
@@ -261,30 +305,9 @@ def draw_prior_sets(
     draws: dict[tuple[str, int], list[PriorSeed]] = {}
     for prompt in prompts:
         for s_idx in range(samples_per_prompt):
-            rng = Random(f"draw:{seed}:{prompt.prompt_id}:{s_idx}")
-            chosen: list[PriorSeed] = []
-            used_keys: set[str] = set()
-            # Sample without replacement by normalized term name when possible.
-            indices = list(range(len(priors)))
-            rng.shuffle(indices)
-            for idx in indices:
-                cand = priors[idx]
-                nk = normalize_prior_key(cand.term)
-                if nk in used_keys:
-                    continue
-                chosen.append(cand)
-                used_keys.add(nk)
-                if len(chosen) == priors_per_sample:
-                    break
-            if len(chosen) < priors_per_sample:
-                # Fallback if pool has duplicate normalized terms
-                for idx in indices:
-                    cand = priors[idx]
-                    if cand.term_id not in {c.term_id for c in chosen}:
-                        chosen.append(cand)
-                        if len(chosen) == priors_per_sample:
-                            break
-            draws[(prompt.prompt_id, s_idx)] = chosen
+            draws[(prompt.prompt_id, s_idx)] = draw_distinct_priors(
+                priors, count=priors_per_sample, seed_key=f"draw:{seed}:{prompt.prompt_id}:{s_idx}",
+            )
     return draws
 
 

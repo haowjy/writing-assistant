@@ -14,7 +14,6 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from random import Random
 from typing import Any
 
 import httpx
@@ -30,7 +29,6 @@ from writing_assistant.evals.cpu_diagnostics.metrics import (
 from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import IdeationClient
 from writing_assistant.evals.ideation.phase2 import (
-    DISPLAY_LABELS,
     _build_pruner_messages,
     _parse_verdict_json,
 )
@@ -39,13 +37,11 @@ from writing_assistant.evals.ideation.priors import (
     PriorSeed,
     RenderedPrior,
     build_prior_premise_messages,
-    normalize_prior_key,
+    draw_distinct_priors,
     render_prior_form,
 )
 from writing_assistant.evals.ideation.schema import (
     IdeationPrompt,
-    Phase2Batch,
-    Phase2Candidate,
     append_jsonl_checkpoint,
     assert_not_fireworks,
     checkpoint_key,
@@ -119,106 +115,6 @@ def build_bridge_writer_messages(
         "Write the opening scene realizing this premise."
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
-
-def _draw_bridge_candidate_priors(
-    priors: Sequence[PriorSeed],
-    *,
-    priors_per_candidate: int,
-    seed_key: str,
-    exclude_term_ids: set[str] | None = None,
-) -> list[PriorSeed]:
-    """Deterministically draw `priors_per_candidate` distinct priors for one bridge candidate."""
-    if priors_per_candidate < 1:
-        raise ValueError("priors_per_candidate must be >= 1")
-    excluded = exclude_term_ids or set()
-    eligible = [p for p in priors if p.term_id not in excluded]
-    if len(eligible) < priors_per_candidate:
-        eligible = list(priors)
-    if len(eligible) < priors_per_candidate:
-        raise ValueError(
-            f"Need at least {priors_per_candidate} priors, found {len(priors)}"
-        )
-
-    rng = Random(f"bridge_draw:{seed_key}")
-    indices = list(range(len(eligible)))
-    rng.shuffle(indices)
-
-    chosen: list[PriorSeed] = []
-    used_terms: set[str] = set()
-    for idx in indices:
-        cand = eligible[idx]
-        nk = normalize_prior_key(cand.term)
-        if nk in used_terms:
-            continue
-        chosen.append(cand)
-        used_terms.add(nk)
-        if len(chosen) == priors_per_candidate:
-            break
-    if len(chosen) < priors_per_candidate:
-        for idx in indices:
-            cand = eligible[idx]
-            if cand.term_id not in {c.term_id for c in chosen}:
-                chosen.append(cand)
-                if len(chosen) == priors_per_candidate:
-                    break
-    return chosen
-
-
-def _build_bridge_pruner_messages(
-    prompt: IdeationPrompt,
-    candidates: list[Phase2Candidate],
-    *,
-    batch_id: str,
-) -> tuple[list[dict[str, str]], dict[str, str]]:
-    """Build fresh-context Phase 2 pruner messages reusing `phase2.py`."""
-    k = len(candidates)
-    if k < 2 or k > 8:
-        raise ValueError(f"Bridge pruner requires 2 <= k_candidates <= 8, got {k}")
-
-    display_texts = {c.candidate_id: c.text for c in candidates}
-    if k == 4:
-        batch = Phase2Batch(
-            batch_id=batch_id,
-            batch_type="mixed_with_gold",
-            genre_family=prompt.genre_family,
-            prompt_text=prompt.seed_text,
-            constraints=list(prompt.constraints),
-            prior_context=None,
-            ground_truth_action="ACCEPT",
-            gold_candidate_id=None,
-            candidates=candidates,
-        )
-        label_to_cid = {lbl: c.candidate_id for lbl, c in zip(DISPLAY_LABELS, candidates)}
-        return _build_pruner_messages(batch, candidates, display_texts), label_to_cid
-
-    labels = tuple(chr(ord("A") + i) for i in range(k))
-    label_to_cid = {lbl: c.candidate_id for lbl, c in zip(labels, candidates)}
-    constraints_block = "\n".join(f"- {c}" for c in prompt.constraints)
-    cand_blocks = [f"[{lbl}]\n{c.text}" for lbl, c in zip(labels, candidates)]
-    labels_schema = " | ".join(f'"{lbl}"' for lbl in labels) + " | null"
-
-    system = (
-        "You are a disciplined, fresh-context fiction development pruner. You did not write "
-        "these candidates and have zero attachment to them. Your job is to either select the "
-        "ONE strong, grounded candidate that honors the author's seed and constraints, OR "
-        "reject the entire batch if none of the candidates is strong enough.\n\n"
-        "You have three valid actions:\n"
-        "- ACCEPT: Exactly one candidate is genuinely strong, grounded, and constraint-faithful.\n"
-        "- REJECT_ALL: Every candidate in the batch is weak, off-tone, cliché, or filler.\n"
-        "- ABSTAIN: Only if you genuinely cannot determine whether any candidate qualifies.\n\n"
-        "Respond with a single JSON object only."
-    )
-    user = (
-        f"Story prompt:\n{prompt.seed_text}\n\n"
-        f"Author constraints:\n{constraints_block}\n\n"
-        f"Candidates:\n" + "\n\n".join(cand_blocks) + "\n\n"
-        "Return JSON with exact keys:\n"
-        '{"action": "ACCEPT" | "REJECT_ALL" | "ABSTAIN", '
-        f'"selected_label": {labels_schema}, '
-        '"rationale": "concise explanation referencing specific candidate flaws and strengths"}'
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}], label_to_cid
 
 
 class PairwiseCraftJudgeClient:
@@ -417,14 +313,14 @@ def _run_two_model_bridge_sample(
 
     # Attempt 0 = initial batch; Attempt 1 = at most 1 widened regeneration batch on REJECT_ALL.
     for attempt in (0, 1):
-        batch_candidates: list[Phase2Candidate] = []
+        batch_candidates: dict[str, str] = {}
         cand_priors_map: dict[str, list[dict[str, Any]]] = {}
 
         for k_idx in range(k_candidates):
-            drawn = _draw_bridge_candidate_priors(
+            drawn = draw_distinct_priors(
                 priors,
-                priors_per_candidate=priors_per_candidate,
-                seed_key=f"{seed}:{prompt.prompt_id}:s{sample_idx}:a{attempt}:k{k_idx}",
+                count=priors_per_candidate,
+                seed_key=f"bridge_draw:{seed}:{prompt.prompt_id}:s{sample_idx}:a{attempt}:k{k_idx}",
                 exclude_term_ids=used_term_ids,
             )
             used_term_ids.update(p.term_id for p in drawn)
@@ -466,17 +362,13 @@ def _run_two_model_bridge_sample(
             primer_thinking_chars += resp.thinking_chars
 
             cid = f"c{attempt}_{k_idx}"
-            batch_candidates.append(
-                Phase2Candidate(candidate_id=cid, text=resp.text, role="bridge_candidate")
-            )
+            batch_candidates[cid] = resp.text
             priors_trace = list(p_meta["priors"])
             cand_priors_map[cid] = priors_trace
             all_drawn_priors_trace.extend(priors_trace)
 
-        pruner_msgs, label_to_cid = _build_bridge_pruner_messages(
-            prompt,
-            batch_candidates,
-            batch_id=f"{prompt.prompt_id}:s{sample_idx}:a{attempt}",
+        pruner_msgs, label_to_cid = _build_pruner_messages(
+            prompt.seed_text, prompt.constraints, batch_candidates,
         )
         p_resp = pruner_client.complete_json(
             pruner_msgs,
@@ -495,8 +387,7 @@ def _run_two_model_bridge_sample(
         pruner_rationale = rationale
 
         if action == "ACCEPT" and selected_cid is not None:
-            by_id = {c.candidate_id: c.text for c in batch_candidates}
-            winning_note = by_id[selected_cid]
+            winning_note = batch_candidates[selected_cid]
             winning_priors_trace = cand_priors_map[selected_cid]
             break
 

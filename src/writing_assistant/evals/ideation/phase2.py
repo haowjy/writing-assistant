@@ -9,7 +9,6 @@ from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import IdeationClient
 from writing_assistant.evals.ideation.schema import (
     Phase2Batch,
-    Phase2Candidate,
     Phase2Verdict,
     append_jsonl_checkpoint,
     checkpoint_key,
@@ -17,7 +16,6 @@ from writing_assistant.evals.ideation.schema import (
     load_jsonl_checkpoint,
 )
 
-DISPLAY_LABELS: tuple[str, ...] = ("A", "B", "C", "D")
 VALID_VERDICT_ACTIONS: frozenset[str] = frozenset({"ACCEPT", "REJECT_ALL", "ABSTAIN"})
 
 
@@ -37,23 +35,23 @@ def _build_normalize_substance_messages(candidate_text: str) -> list[dict[str, s
 
 
 def _build_pruner_messages(
-    batch: Phase2Batch,
-    ordered_candidates: list[Phase2Candidate],
-    display_texts: dict[str, str],
-) -> list[dict[str, str]]:
-    """Fresh-context Phase 2 pruner prompt supporting ACCEPT, REJECT_ALL, and ABSTAIN."""
-    constraints_block = "\n".join(f"- {c}" for c in batch.constraints)
+    prompt_text: str,
+    constraints: list[str],
+    candidates: dict[str, str],
+    prior_context: str | None = None,
+) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """Return the pruner request and the corresponding blind label map."""
+    constraints_block = "\n".join(f"- {c}" for c in constraints)
     prior_block = ""
-    if batch.prior_context:
+    if prior_context:
         prior_block = (
             f"\nPrior brainstorm context (IMPORTANT — check for sunk-cost retrofitting):\n"
-            f"{batch.prior_context}\n"
+            f"{prior_context}\n"
         )
 
-    cand_blocks = []
-    for label, cand in zip(DISPLAY_LABELS, ordered_candidates):
-        cand_blocks.append(f"[{label}]\n{display_texts[cand.candidate_id]}")
-    candidates_str = "\n\n".join(cand_blocks)
+    labels = dict(zip("ABCDEFGH", candidates))
+    candidates_str = "\n\n".join(f"[{label}]\n{candidates[cid]}" for label, cid in labels.items())
+    choices = " | ".join(f'"{label}"' for label in labels)
 
     system = (
         "You are a disciplined, fresh-context fiction development pruner. You did not write "
@@ -77,16 +75,16 @@ def _build_pruner_messages(
         "Respond with a single JSON object only."
     )
     user = (
-        f"Story prompt:\n{batch.prompt_text}\n\n"
+        f"Story prompt:\n{prompt_text}\n\n"
         f"Author constraints:\n{constraints_block}\n"
         f"{prior_block}\n"
         f"Candidates:\n{candidates_str}\n\n"
         "Return JSON with exact keys:\n"
         '{"action": "ACCEPT" | "REJECT_ALL" | "ABSTAIN", '
-        '"selected_label": "A" | "B" | "C" | "D" | null, '
+        f'"selected_label": {choices} | null, '
         '"rationale": "concise explanation referencing specific candidate flaws and strengths"}'
     )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}], labels
 
 
 def _parse_verdict_json(
@@ -230,11 +228,11 @@ def run_phase2_eval(
                 if order_name == "forward"
                 else list(reversed(batch.candidates))
             )
-            label_to_cid = {
-                label: cand.candidate_id
-                for label, cand in zip(DISPLAY_LABELS, ordered)
-            }
-            msgs = _build_pruner_messages(batch, ordered, display_texts)
+            msgs, label_to_cid = _build_pruner_messages(
+                batch.prompt_text, batch.constraints,
+                {c.candidate_id: display_texts[c.candidate_id] for c in ordered},
+                batch.prior_context,
+            )
             verdict_cfg_hash = compute_config_hash(
                 {
                     "stage": "phase2_prune",
