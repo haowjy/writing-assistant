@@ -11,9 +11,6 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
-import gzip
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -25,14 +22,19 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from ..contract import TAG_EDGES, split_by_edges
 from ..dedup import Components
-from .descriptions import DEFAULT_MAX_WORDS, truncate_words
+from .concept_baskets import (
+    SCHEMA_VERSION,
+    BasketRow,
+    format_tag_description,
+    prepare_split_baskets,
+    publish_split_baskets,
+)
+from .descriptions import DEFAULT_MAX_WORDS
 
 QLEVER_WIKIDATA_ENDPOINT = "https://qlever.dev/api/wikidata"
 DEFAULT_USER_AGENT = "writing-assistant-research/0.1 (creative-priming; CC0 Wikidata)"
 SOURCE_NAME = "wikidata_pop"
-SCHEMA_VERSION = "concept-baskets-v1"
 RECENT_YEAR_MIN = 2024
 RECENT_YEAR_MAX = 2026
 
@@ -375,52 +377,6 @@ def fetch_cached_query(
     return cache_path
 
 
-def format_tag_description(
-    label: str,
-    description: str,
-    *,
-    max_words: int = DEFAULT_MAX_WORDS,
-) -> str:
-    """Format a Wikidata tag's English label and description as ``Label: description``."""
-    lbl = label.strip()
-    desc = description.strip()
-    if lbl and desc:
-        return truncate_words(f"{lbl}: {desc}", max_words=max_words)
-    if lbl:
-        return truncate_words(lbl, max_words=max_words)
-    if desc:
-        return truncate_words(desc, max_words=max_words)
-    return ""
-
-
-def _sha256_file(path: Path) -> dict[str, Any]:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return {"bytes": path.stat().st_size, "sha256": h.hexdigest()}
-
-
-def _write_json_atomic(path: Path, payload: Any, *, indent: int | None = 2) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    text = json.dumps(payload, indent=indent, ensure_ascii=False, sort_keys=True) + "\n"
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def _write_jsonl_gz_atomic(path: Path, rows: Sequence[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
-        for row in rows:
-            line = (json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-            gz.write(line)
-    tmp.write_bytes(buf.getvalue())
-    os.replace(tmp, path)
-
-
 def build_popculture_dataset(
     out_dir: Path,
     *,
@@ -510,17 +466,13 @@ def build_popculture_dataset(
 
     # 5. Filter works, assign deterministic groups & splits.
     skipped: Counter[str] = Counter()
-    split_rows: dict[str, list[dict[str, Any]]] = {s: [] for s in TAG_EDGES}
-    split_groups: dict[str, set[str]] = {s: set() for s in TAG_EDGES}
-    split_tags: dict[str, set[str]] = {s: set() for s in TAG_EDGES}
-    train_support: Counter[str] = Counter()
+    baskets: list[BasketRow] = []
     media_work_counts: Counter[str] = Counter()
     media_recent_counts: Counter[str] = Counter()
     works_with_year = 0
     recent_2024_2026_works = 0
 
-    for work in sorted(work_tags):
-        tags = sorted(work_tags[work])
+    for work, tags in work_tags.items():
         year = work_year.get(work)
         if min_year is not None:
             if year is None:
@@ -536,110 +488,33 @@ def build_popculture_dataset(
             if year > max_year:
                 skipped["after_max_year"] += 1
                 continue
-        if len(tags) < min_tags:
-            skipped["too_few_tags"] += 1
-            continue
+        baskets.append(BasketRow(work, f"{source_name}:{cc.find(work)}", tuple(tags)))
 
-        group_root = cc.find(work)
-        group_id = f"{source_name}:{group_root}"
-        split = split_by_edges(group_id, TAG_EDGES)
-        media_list = sorted(work_media[work])
-
-        meta: dict[str, Any] = {"media": media_list}
-        if year is not None:
-            meta["year"] = year
-            works_with_year += 1
-            if RECENT_YEAR_MIN <= year <= RECENT_YEAR_MAX:
-                recent_2024_2026_works += 1
-                for m in media_list:
-                    media_recent_counts[m] += 1
-
-        for m in media_list:
-            media_work_counts[m] += 1
-
-        split_rows[split].append({
-            "work": work,
-            "group": group_id,
-            "split": split,
-            "tags": tags,
-            "work_meta": meta,
-        })
-        split_groups[split].add(group_id)
-        split_tags[split].update(tags)
-        if split == "train":
-            train_support.update(tags)
-
-    # 6. Build leak-safe vocabs and descriptions (train ∪ loop-dev ONLY).
-    train_tag_set = set(train_support.keys())
-    loop_visible_tags = train_tag_set | split_tags["loop-dev"]
-    loop_dev_only_tags = split_tags["loop-dev"] - train_tag_set
-    audit_only_tags = split_tags["audit-dev"] - loop_visible_tags
-
-    train_vocab = {
-        tag: {
-            "term": tag_labels.get(tag, tag),
-            "train_support": int(train_support[tag]),
-            "rarity": "rare" if train_support[tag] < 5 else "common",
-        }
-        for tag in sorted(train_tag_set)
+    descriptions = {
+        tag: format_tag_description(tag_labels.get(tag, ""), tag_descs.get(tag, ""), max_words=max_words)
+        for tag in tag_labels.keys() | tag_descs.keys()
     }
-    loop_dev_vocab = dict(train_vocab)
-    for tag in sorted(loop_dev_only_tags):
-        loop_dev_vocab[tag] = {
-            "term": tag_labels.get(tag, tag),
-            "train_support": 0,
-            "rarity": "unseen",
-        }
+    prepared = prepare_split_baskets(
+        baskets, descriptions, labels=tag_labels, min_tags=min_tags, max_words=max_words,
+    )
+    counts = prepared["counts"]
+    skipped.update(counts["skipped"])
+    for rows in prepared["split_rows"].values():
+        for row in rows:
+            work = row["work"]
+            media_list = sorted(work_media[work])
+            media_work_counts.update(media_list)
+            row["work_meta"] = {"media": media_list}
+            if (year := work_year.get(work)) is not None:
+                row["work_meta"]["year"] = year
+                works_with_year += 1
+                if RECENT_YEAR_MIN <= year <= RECENT_YEAR_MAX:
+                    recent_2024_2026_works += 1
+                    media_recent_counts.update(media_list)
 
-    descriptions: dict[str, str] = {}
-    for tag in sorted(loop_visible_tags):
-        formatted = format_tag_description(
-            tag_labels.get(tag, ""),
-            tag_descs.get(tag, ""),
-            max_words=max_words,
-        )
-        if formatted:
-            descriptions[tag] = formatted
-
-    train_with_desc = sum(1 for t in train_tag_set if t in descriptions)
-    word_counts = [len(v.split()) for v in descriptions.values()]
-    desc_payload = {
-        "max_words": max_words,
-        "counts": {
-            "loop_visible_tags": len(loop_visible_tags),
-            "loop_dev_only_tags": len(loop_dev_only_tags),
-            "train_tags": len(train_tag_set),
-            "train_with_description": train_with_desc,
-            "train_coverage": round(train_with_desc / len(train_tag_set), 6) if train_tag_set else 0.0,
-            "descriptions": len(descriptions),
-            "median_description_words": float(statistics.median(word_counts)) if word_counts else 0.0,
-        },
-        "descriptions": descriptions,
-    }
-
-    # 7. Write split shards, split vocabs, descriptions.json, and receipt.json.
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written_files: list[Path] = []
-    for split in ("train", "loop-dev", "audit-dev"):
-        shard_path = out_dir / split / "00000.jsonl.gz"
-        _write_jsonl_gz_atomic(shard_path, split_rows[split])
-        written_files.append(shard_path)
-
-    train_vocab_path = out_dir / "train" / "vocab.json"
-    loop_vocab_path = out_dir / "loop-dev" / "vocab.json"
-    desc_path = out_dir / "descriptions.json"
-    _write_json_atomic(train_vocab_path, train_vocab, indent=None)
-    _write_json_atomic(loop_vocab_path, loop_dev_vocab, indent=None)
-    _write_json_atomic(desc_path, desc_payload, indent=2)
-    written_files.extend([train_vocab_path, loop_vocab_path, desc_path])
-
-    file_hashes = {
-        str(p.relative_to(out_dir)): _sha256_file(p)
-        for p in sorted(written_files)
-    }
-
-    accepted_works = sum(len(rows) for rows in split_rows.values())
-    total_groups = sum(len(gs) for gs in split_groups.values())
+    desc_payload = prepared["desc_payload"]
+    word_counts = [len(v.split()) for v in desc_payload["descriptions"].values()]
+    desc_payload["counts"]["median_description_words"] = statistics.median(word_counts) if word_counts else 0.0
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "source_name": source_name,
@@ -659,33 +534,15 @@ def build_popculture_dataset(
             "series_pairs": series_pairs,
             "invalid_series_rows": invalid_series,
             "candidate_works": len(work_tags),
-            "accepted_works": accepted_works,
-            "total_groups": total_groups,
+            **counts,
+            "total_groups": sum(split["groups"] for split in counts["splits"].values()),
             "works_with_year": works_with_year,
             "recent_2024_2026_works": recent_2024_2026_works,
             "per_media_works": dict(sorted(media_work_counts.items())),
             "per_media_recent_2024_2026_works": dict(sorted(media_recent_counts.items())),
             "per_property_edges": dict(sorted(prop_counts.items())),
             "skipped": dict(sorted(skipped.items())),
-            "splits": {
-                split: {
-                    "works": len(split_rows[split]),
-                    "groups": len(split_groups[split]),
-                    "unique_tags": len(split_tags[split]),
-                }
-                for split in ("train", "loop-dev", "audit-dev")
-            },
-            "train_tags": len(train_tag_set),
-            "loop_dev_only_tags": len(loop_dev_only_tags),
-            "loop_visible_tags": len(loop_visible_tags),
-            "audit_only_tags": len(audit_only_tags),
-            "loop_descriptions": len(descriptions),
-            "train_with_description": train_with_desc,
-            "train_description_coverage": (
-                round(train_with_desc / len(train_tag_set), 6) if train_tag_set else 0.0
-            ),
         },
-        "files": file_hashes,
+        "files": {},
     }
-    _write_json_atomic(out_dir / "receipt.json", receipt, indent=2)
-    return receipt
+    return publish_split_baskets(out_dir, prepared, receipt)
