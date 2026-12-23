@@ -372,3 +372,19 @@ def test_series_is_itself_a_work_across_media(tmp_path: Path):
     )
     assert receipt["counts"]["accepted_works"] == 2
     assert receipt["counts"]["total_groups"] == 1
+
+
+def test_decode_literals_once_at_wire_boundary():
+    tsv = r'?label' + '\n' + r'"called "Crystal Palace" in \u00c9ire"@en'
+    assert parse_sparql_response(tsv) == [{"label": 'called "Crystal Palace" in Éire'}]
+    quoted = '"quoted"'
+    payload = {"head": {"vars": ["label"]}, "results": {"bindings": [{"label": {"value": quoted}}]}}
+    assert parse_sparql_response(json.dumps(payload)) == [{"label": quoted}]
+
+
+def test_only_wikidata_ids_enter_queries():
+    assert extract_qid("https://example.com/Q1") is None
+    assert extract_pid("P０") is None
+    for query in (build_edges_query, build_tag_meta_query):
+        with pytest.raises(ValueError):
+            query(("Q1",), properties=("oops",))

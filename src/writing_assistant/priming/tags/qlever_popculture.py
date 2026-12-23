@@ -52,12 +52,13 @@ CONCEPT_PROPERTIES: tuple[str, ...] = ("P136", "P921", "P840", "P135")
 SERIES_PROPERTY = "P179"
 PUBLICATION_DATE_PROPERTY = "P577"
 
-_QID_RE = re.compile(r"^Q\d+$")
-_PID_RE = re.compile(r"^P\d+$")
+_QID_RE = re.compile(r"(?:wd:|https?://www\.wikidata\.org/entity/)?(Q[1-9][0-9]*)")
+_PID_RE = re.compile(r"(?:wdt:|https?://www\.wikidata\.org/prop/direct/)?(P[1-9][0-9]*)")
 _YEAR_RE = re.compile(r"^(-?\d{1,4})(?:[-T]|$)")
-_RDF_LITERAL_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"(?:@[A-Za-z0-9-]+|\^\^<[^>]+>)?$', re.S)
-_UNESCAPE_RE = re.compile(r'\\(["\\ntr])')
-_UNESCAPE_MAP = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+# QLever also emits unescaped interior quotes, e.g. "called "Crystal Palace" in English"@en.
+_RDF_LITERAL_RE = re.compile(r'^"(.*)"(?:@[A-Za-z0-9-]+|\^\^<[^>]+>)?$', re.S)
+_UNESCAPE_RE = re.compile(r"""\\(["'\\ntrbf]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})""")
+_UNESCAPE_MAP = {'"': '"', "'": "'", "\\": "\\", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -78,32 +79,25 @@ def parse_media_arg(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _extract_id(value: str | None, pattern: re.Pattern[str]) -> str | None:
+    text = (value or "").strip()
+    if text.startswith("<") and text.endswith(">"):
+        text = text[1:-1]
+    match = pattern.fullmatch(text)
+    return match[1] if match else None
+
+
 def extract_qid(value: str | None) -> str | None:
-    """Extract a validated Wikidata QID (e.g. ``Q11424``) from an IRI or bare ID."""
-    if not value:
-        return None
-    s = value.strip()
-    if s.startswith("<") and s.endswith(">"):
-        s = s[1:-1].strip()
-    if "/" in s:
-        s = s.rsplit("/", 1)[-1]
-    if s.startswith("wd:"):
-        s = s[3:]
-    return s if _QID_RE.match(s) else None
+    return _extract_id(value, _QID_RE)
 
 
 def extract_pid(value: str | None) -> str | None:
-    """Extract a validated Wikidata property ID (e.g. ``P136``) from an IRI or bare ID."""
-    if not value:
-        return None
-    s = value.strip()
-    if s.startswith("<") and s.endswith(">"):
-        s = s[1:-1].strip()
-    if "/" in s:
-        s = s.rsplit("/", 1)[-1]
-    if s.startswith("wdt:"):
-        s = s[4:]
-    return s if _PID_RE.match(s) else None
+    return _extract_id(value, _PID_RE)
+
+
+def _unescape(hit: re.Match[str]) -> str:
+    code = hit[1]
+    return _UNESCAPE_MAP[code] if len(code) == 1 else chr(int(code[1:], 16))
 
 
 def parse_sparql_literal(raw: str | None) -> str:
@@ -115,7 +109,7 @@ def parse_sparql_literal(raw: str | None) -> str:
         return ""
     m = _RDF_LITERAL_RE.match(s)
     if m:
-        return _UNESCAPE_RE.sub(lambda hit: _UNESCAPE_MAP[hit.group(1)], m.group(1)).strip()
+        return _UNESCAPE_RE.sub(_unescape, m.group(1)).strip()
     return s
 
 
@@ -135,7 +129,7 @@ def parse_year(raw: str | None) -> int | None:
 
 def parse_sparql_tsv(text: str) -> list[dict[str, str]]:
     """Parse W3C/QLever ``text/tab-separated-values`` into row dicts keyed without ``?``."""
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").split("\n")
     if not lines:
         return []
     header = [col.strip().lstrip("?") for col in lines[0].split("\t")]
@@ -147,9 +141,13 @@ def parse_sparql_tsv(text: str) -> list[dict[str, str]]:
         if not line:
             continue
         parts = line.split("\t")
-        if len(parts) < n_cols:
-            parts.extend([""] * (n_cols - len(parts)))
-        rows.append({header[i]: parts[i] for i in range(n_cols)})
+        if len(parts) != n_cols:
+            raise ValueError(f"Expected {n_cols} TSV fields, got {len(parts)}")
+        row = dict(zip(header, parts, strict=True))
+        for key in ("label", "desc"):
+            if key in row:
+                row[key] = parse_sparql_literal(row[key])
+        rows.append(row)
     return rows
 
 
@@ -188,13 +186,13 @@ def _pagination_clause(limit: int | None, offset: int | None) -> str:
     return ("\n" + " ".join(clauses)) if clauses else ""
 
 
-def _values_wd(qids: Sequence[str]) -> str:
+def _values(ids: Sequence[str], prefix: str, pattern: re.Pattern[str]) -> str:
     validated = []
-    for q in qids:
-        qid = extract_qid(q)
-        if qid is None:
-            raise ValueError(f"Invalid Wikidata QID in query builder: {q!r}")
-        validated.append(f"wd:{qid}")
+    for value in ids:
+        identifier = _extract_id(value, pattern)
+        if identifier is None:
+            raise ValueError(f"Invalid Wikidata {prefix} identifier: {value!r}")
+        validated.append(f"{prefix}:{identifier}")
     return " ".join(validated)
 
 
@@ -206,12 +204,12 @@ def build_edges_query(
     offset: int | None = None,
 ) -> str:
     """Build a SPARQL query fetching distinct (work, prop, tag) edges for one media type."""
-    props = " ".join(f"wdt:{extract_pid(p) or p}" for p in properties)
+    props = _values(properties, "wdt", _PID_RE)
     return (
         "PREFIX wd: <http://www.wikidata.org/entity/>\n"
         "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\n"
         "SELECT DISTINCT ?work ?prop ?tag WHERE {\n"
-        f"  VALUES ?media {{ {_values_wd(media_qids)} }}\n"
+        f"  VALUES ?media {{ {_values(media_qids, 'wd', _QID_RE)} }}\n"
         "  ?work wdt:P31 ?media .\n"
         f"  VALUES ?prop {{ {props} }}\n"
         "  ?work ?prop ?tag .\n"
@@ -232,7 +230,7 @@ def build_series_query(
         "PREFIX wd: <http://www.wikidata.org/entity/>\n"
         "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\n"
         "SELECT DISTINCT ?work ?series WHERE {\n"
-        f"  VALUES ?media {{ {_values_wd(media_qids)} }}\n"
+        f"  VALUES ?media {{ {_values(media_qids, 'wd', _QID_RE)} }}\n"
         "  ?work wdt:P31 ?media .\n"
         f"  ?work wdt:{SERIES_PROPERTY} ?series .\n"
         "  FILTER(isIRI(?series))\n"
@@ -252,7 +250,7 @@ def build_years_query(
         "PREFIX wd: <http://www.wikidata.org/entity/>\n"
         "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\n"
         "SELECT ?work (MIN(YEAR(?date)) AS ?year) WHERE {\n"
-        f"  VALUES ?media {{ {_values_wd(media_qids)} }}\n"
+        f"  VALUES ?media {{ {_values(media_qids, 'wd', _QID_RE)} }}\n"
         "  ?work wdt:P31 ?media .\n"
         f"  ?work wdt:{PUBLICATION_DATE_PROPERTY} ?date .\n"
         "} GROUP BY ?work"
@@ -268,7 +266,7 @@ def build_tag_meta_query(
     offset: int | None = None,
 ) -> str:
     """Build a SPARQL query fetching English labels & descriptions for all tags of one media type."""
-    props = " ".join(f"wdt:{extract_pid(p) or p}" for p in properties)
+    props = _values(properties, "wdt", _PID_RE)
     return (
         "PREFIX wd: <http://www.wikidata.org/entity/>\n"
         "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\n"
@@ -277,7 +275,7 @@ def build_tag_meta_query(
         "SELECT ?tag ?label ?desc WHERE {\n"
         "  {\n"
         "    SELECT DISTINCT ?tag WHERE {\n"
-        f"      VALUES ?media {{ {_values_wd(media_qids)} }}\n"
+        f"      VALUES ?media {{ {_values(media_qids, 'wd', _QID_RE)} }}\n"
         "      ?work wdt:P31 ?media .\n"
         f"      VALUES ?prop {{ {props} }}\n"
         "      ?work ?prop ?tag .\n"
@@ -441,14 +439,13 @@ def build_popculture_dataset(
             raw_edge_rows += 1
             work = extract_qid(row.get("work"))
             tag = extract_qid(row.get("tag"))
-            if work is None or tag is None:
+            prop = extract_pid(row.get("prop"))
+            if work is None or tag is None or prop not in CONCEPT_PROPERTIES:
                 invalid_edge_rows += 1
                 continue
             work_tags[work].add(tag)
             work_media[work].add(media_name)
-            prop = extract_pid(row.get("prop"))
-            if prop is not None:
-                prop_counts[prop] += 1
+            prop_counts[prop] += 1
 
     # 4. Tag English labels & descriptions (first non-empty wins, deterministic order).
     tag_labels: dict[str, str] = {}
@@ -457,8 +454,8 @@ def build_popculture_dataset(
         tag = extract_qid(row.get("tag"))
         if tag is None:
             continue
-        lbl = parse_sparql_literal(row.get("label"))
-        desc = parse_sparql_literal(row.get("desc"))
+        lbl = row.get("label", "")
+        desc = row.get("desc", "")
         if lbl and tag not in tag_labels:
             tag_labels[tag] = lbl
         if desc and tag not in tag_descs:
