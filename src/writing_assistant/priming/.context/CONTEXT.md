@@ -41,6 +41,10 @@ and source importers (`sources/`). Harness and trainer notes live in
   `python -m writing_assistant.priming.judge.build_deconfounded_prose` (3 provenance-balanced pillars:
   `wpb_multi_model`, symmetric-`delta_len` `litbench_hvh` + `lamp_mfa_edit`, and train-only `rrm_noncontextual`;
   optional `--include-nonprose-from` merges `data-v3` non-prose buckets).
+- For `data-v3.1-deconfounded`, use a separate `--output-dir` and `--antihack-contrast-count 240`.
+  The builder appends corrupted copies of clean train winners only after splitting and shuffling.
+  Keep the training tokens and phrases disjoint from `evals/judge_audit/probes.py` so the audit
+  measures transfer to unseen wording.
 - `python scripts/priming/build_judge_data.py --recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
   calls the summarizer endpoint.
 - The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks)
