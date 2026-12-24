@@ -363,7 +363,11 @@ def build_base_model_fewshot_prompt(
 
 
 def _parse_base_model_premise(text: str, task_tag: str) -> str:
-    premise = text.strip()
+    # The newline before a leading separator may belong to the prompt.
+    premise = "\n" + text.strip()
+    for marker in BASE_MODEL_STOP:
+        premise = premise.partition(marker)[0]
+    premise = premise.strip()
     if len(premise) < MIN_BASE_PREMISE_CHARS:
         raise ValueError(f"Degenerate base-model premise for {task_tag}: {premise!r}")
     return premise

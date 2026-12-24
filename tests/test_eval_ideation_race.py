@@ -1389,9 +1389,10 @@ def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
     assert len(set(texts)) == 3
 
 
-def test_base_model_fewshot_budget_failed_spend_and_pruning(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_reply", ["too short", "---\nStory seed:\nA different example."])
+def test_base_model_fewshot_budget_failed_spend_and_pruning(tmp_path: Path, bad_reply: str) -> None:
     prompts = load_phase1_prompts()[:1]
-    replies = ["First base premise about a tram conductor's umbrella.", "too short"]
+    replies = ["First base premise about a tram conductor's umbrella.", bad_reply]
     base = MockIdeationClient(model="mock-base", raw_fn=lambda *_: replies.pop(0))
     chat = MockIdeationClient(
         json_fn=lambda *_: {"action": "ACCEPT", "selected_label": "A", "rationale": "Concrete."}
