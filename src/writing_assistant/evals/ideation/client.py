@@ -1,4 +1,4 @@
-"""OpenAI-compatible chat and embeddings client for the $0 ideation eval suite."""
+"""OpenAI-compatible chat, text-completion and embeddings client for the $0 ideation eval suite."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
-from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -38,6 +37,12 @@ def qwen3_sampling_defaults(thinking: bool) -> dict[str, Any]:
     return {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0}
 
 
+def same_origin(url_a: str, url_b: str) -> bool:
+    """Return True if both URLs share scheme, host and port, so one API key may serve both."""
+    a, b = httpx.URL(url_a), httpx.URL(url_b)
+    return (a.scheme, a.raw_host, a.port) == (b.scheme, b.raw_host, b.port)
+
+
 def strip_thinking(
     raw_text: str,
     *,
@@ -52,7 +57,7 @@ def strip_thinking(
 
 
 class LLMRequestError(RuntimeError):
-    """Raised when chat completion retries are exhausted, carrying accumulated usage."""
+    """Raised when completion retries are exhausted, carrying accumulated usage."""
 
     def __init__(
         self,
@@ -112,12 +117,21 @@ class IdeationClient(Protocol):
     ) -> LLMResponse:
         ...
 
+    def complete_raw(
+        self,
+        prompt: str,
+        *,
+        stop: list[str] | None = None,
+        task_tag: str = "",
+    ) -> LLMResponse:
+        ...
+
     def embed_texts(self, texts: list[str]) -> np.ndarray:
         ...
 
 
 class IdeationLLMClient:
-    """OpenAI-compatible `/chat/completions` + `/embeddings` client with Qwen3 defaults."""
+    """OpenAI-compatible `/chat/completions`, `/completions` and `/embeddings` client."""
 
     def __init__(
         self,
@@ -147,7 +161,7 @@ class IdeationLLMClient:
         assert_not_fireworks(self.embedding_base_url)
         self.embedding_model = embedding_model
         self.api_key = resolve_api_key(api_key, base_url=self.base_url, env_var=api_key_env)
-        if self._same_origin(self.base_url, self.embedding_base_url) and embedding_api_key is None:
+        if same_origin(self.base_url, self.embedding_base_url) and embedding_api_key is None:
             self.embedding_api_key = self.api_key
         else:
             self.embedding_api_key = resolve_api_key(
@@ -176,16 +190,6 @@ class IdeationLLMClient:
         self.retry_backoff_s = float(retry_backoff_s)
 
     @staticmethod
-    def _same_origin(url_a: str, url_b: str) -> bool:
-        a = urlsplit(url_a)
-        b = urlsplit(url_b)
-        return (
-            a.scheme.lower() == b.scheme.lower()
-            and (a.hostname or "").lower() == (b.hostname or "").lower()
-            and a.port == b.port
-        )
-
-    @staticmethod
     def _headers_for_key(key: str) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if key and key != "EMPTY":
@@ -205,39 +209,35 @@ class IdeationLLMClient:
             "max_tokens": self.max_tokens,
         }
 
-    def _build_chat_payload(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        json_mode: bool,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def _sampling_payload(self) -> dict[str, Any]:
+        return {
             "model": self.model,
-            "messages": messages,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
             "min_p": self.min_p,
             "max_tokens": self.max_tokens,
         }
+
+    def _build_chat_payload(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_mode: bool,
+    ) -> dict[str, Any]:
+        payload = {**self._sampling_payload(), "messages": messages}
         if is_qwen3_model(self.model):
             payload["chat_template_kwargs"] = {"enable_thinking": self.thinking}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    def _post_chat_once(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        json_mode: bool,
-    ) -> dict[str, Any]:
-        url = f"{self.base_url}/chat/completions"
+    def _post_once(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
-        payload = self._build_chat_payload(messages, json_mode=json_mode)
 
         with httpx.Client(timeout=self.timeout_s) as client:
             resp = client.post(url, json=payload, headers=headers)
@@ -249,14 +249,14 @@ class IdeationLLMClient:
             return resp.json()
 
     def _complete(
-        self, messages: list[dict[str, str]], *, json_mode: bool, task_tag: str
+        self, path: str, payload: dict[str, Any], *, json_mode: bool = False, task_tag: str
     ) -> LLMResponse:
         start = time.monotonic()
         prompt_tokens = completion_tokens = thinking_chars = 0
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                data = self._post_chat_once(messages, json_mode=json_mode)
+                data = self._post_once(path, payload)
             except httpx.HTTPError as exc:
                 last_err = exc
             else:
@@ -264,8 +264,10 @@ class IdeationLLMClient:
                 usage = data["usage"]
                 prompt_tokens += int(usage["prompt_tokens"])
                 completion_tokens += int(usage["completion_tokens"])
-                choice = data["choices"][0]
-                msg = choice.get("message") or {}
+                choices = data["choices"]
+                choice = choices[0] if choices else {}
+                # `/completions` choices carry `text` where chat choices carry `message`.
+                msg = choice.get("message") or {"content": choice.get("text")}
                 reasoning = msg.get("reasoning_content")
                 cleaned, chars = strip_thinking(
                     msg.get("content") or "",
@@ -305,12 +307,23 @@ class IdeationLLMClient:
     def complete_text(
         self, messages: list[dict[str, str]], *, task_tag: str = ""
     ) -> LLMResponse:
-        return self._complete(messages, json_mode=False, task_tag=task_tag)
+        payload = self._build_chat_payload(messages, json_mode=False)
+        return self._complete("/chat/completions", payload, task_tag=task_tag)
 
     def complete_json(
         self, messages: list[dict[str, str]], *, task_tag: str = ""
     ) -> LLMResponse:
-        return self._complete(messages, json_mode=True, task_tag=task_tag)
+        payload = self._build_chat_payload(messages, json_mode=True)
+        return self._complete("/chat/completions", payload, json_mode=True, task_tag=task_tag)
+
+    def complete_raw(
+        self, prompt: str, *, stop: list[str] | None = None, task_tag: str = ""
+    ) -> LLMResponse:
+        """Continue a raw text prompt with no chat template (for pre-RLHF base models)."""
+        payload = {**self._sampling_payload(), "prompt": prompt}
+        if stop:
+            payload["stop"] = stop
+        return self._complete("/completions", payload, task_tag=task_tag)
 
     def embed_texts(self, texts: list[str], *, batch_size: int = 32) -> np.ndarray:
         """Fetch unit L2-normalized embeddings; raises on zero or non-finite vectors."""
@@ -377,6 +390,7 @@ class MockIdeationClient:
         embedding_model: str | None = "mock-embed",
         text_fn: Callable[[list[dict[str, str]], str], str] | None = None,
         json_fn: Callable[[list[dict[str, str]], str], dict[str, Any]] | None = None,
+        raw_fn: Callable[[str, str], str] | None = None,
         embed_fn: Callable[[list[str]], np.ndarray] | None = None,
         embed_dim: int = 16,
     ) -> None:
@@ -384,10 +398,12 @@ class MockIdeationClient:
         self.embedding_model = embedding_model
         self._text_fn = text_fn
         self._json_fn = json_fn
+        self._raw_fn = raw_fn
         self._embed_fn = embed_fn
         self._embed_dim = embed_dim
         self.text_calls: list[dict[str, Any]] = []
         self.json_calls: list[dict[str, Any]] = []
+        self.raw_calls: list[dict[str, Any]] = []
         self.embed_calls: list[list[str]] = []
 
     def fingerprint(self) -> dict[str, Any]:
@@ -438,6 +454,27 @@ class MockIdeationClient:
             latency_s=0.01,
             thinking_chars=0,
             parsed_json=parsed,
+        )
+
+    def complete_raw(
+        self,
+        prompt: str,
+        *,
+        stop: list[str] | None = None,
+        task_tag: str = "",
+    ) -> LLMResponse:
+        self.raw_calls.append({"prompt": prompt, "stop": stop, "task_tag": task_tag})
+        if self._raw_fn is not None:
+            raw = self._raw_fn(prompt, task_tag)
+        else:
+            raw = f"Premise continued for {task_tag or 'task'}: a concrete dramatic turn."
+        cleaned, thinking_chars = strip_thinking(raw)
+        return LLMResponse(
+            text=cleaned,
+            prompt_tokens=len(prompt.split()),
+            completion_tokens=max(1, len(cleaned.split())),
+            latency_s=0.01,
+            thinking_chars=thinking_chars,
         )
 
     def embed_texts(self, texts: list[str]) -> np.ndarray:

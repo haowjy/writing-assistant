@@ -1,4 +1,4 @@
-"""Matched-Token Ideation Race comparing VS-CoT, LLM Card Shake, and JEPA Bundle Evolution."""
+"""Matched-Token Ideation Race comparing chat, card, JEPA-bundle and base-model ideation arms."""
 
 from __future__ import annotations
 
@@ -6,12 +6,17 @@ import json
 import math
 import os
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
-from writing_assistant.evals.ideation.client import IdeationClient, LLMRequestError
+from writing_assistant.evals.ideation.client import (
+    IdeationClient,
+    LLMRequestError,
+    LLMResponse,
+)
 from writing_assistant.evals.ideation.phase1 import _aggregate_usage, score_premises
 from writing_assistant.evals.ideation.phase2 import (
     _build_normalize_substance_messages,
@@ -27,13 +32,66 @@ from writing_assistant.evals.ideation.schema import (
     load_jsonl_checkpoint,
 )
 
-RACE_ARMS: tuple[str, ...] = (
+DEFAULT_RACE_ARMS: tuple[str, ...] = (
     "vs_cot",
     "llm_card_shake",
     "jepa_bundle_evo",
 )
+# Arm D is opt-in: it needs a second, pre-RLHF model behind a `/completions` endpoint.
+RACE_ARMS: tuple[str, ...] = (*DEFAULT_RACE_ARMS, "base_model_fewshot")
 
 CARD_FIELDS: tuple[str, ...] = ("mechanism", "tension", "twist")
+
+
+MIN_BASE_PREMISE_CHARS = 20
+BASE_MODEL_STOP: tuple[str, ...] = ("\n---", "\nStory seed:", "\n\nStory seed:")
+
+# (seed, constraints, premise) examples; their seeds must stay unlike every benchmark seed.
+BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    (
+        "In 1911, the cashier of a slate quarry's company store is told to stop all credit "
+        "the week before the strike vote.",
+        (
+            "Setting: North Wales quarry village, a wet spring",
+            "Tone: wry and domestic, with politics kept at kitchen scale",
+            "Anchor: the cashier's cottage belongs to the quarry",
+        ),
+        "Nesta Pugh obeys the order to the letter and begins selling on deposit instead, taking "
+        "wedding boots, a harmonium, and finally the union's own banner as security for flour. By "
+        "polling day her back room holds something from every house in the village, and both the "
+        "manager and the strike committee want to see her list. She votes with the men, then learns "
+        "that the only way to feed them through the strike is to pawn the banner to the manager's wife.",
+    ),
+    (
+        "In a hill parish where the church bell will not sound for anyone who has lied that day, "
+        "it stays silent on the morning of a wedding.",
+        (
+            "Setting: isolated sheep-farming parish, early summer",
+            "Tone: comic at first, then tender",
+            "Anchor: the bell's habit is well known and nobody is trying to explain it",
+        ),
+        "The ringer, a widower who has not missed a wedding in his life, insists the rope is "
+        "frayed, because the lie he told at breakfast was to the bride: he said he was glad she was "
+        "leaving. While the guests take turns at the rope and fail one after another, each has to "
+        "account for a small untruth, and the queue becomes livelier than the feast. When the bride "
+        "tries it herself and gets no sound, the groom sits down beside her and asks what she said "
+        "yesterday that she would like to take back.",
+    ),
+    (
+        "A school bus driver finds a child's hearing aid under a seat, and every family on the "
+        "route says it isn't theirs.",
+        (
+            "Setting: present-day prairie county, the last weeks of term",
+            "Tone: plain, patient, quietly angry",
+            "Anchor: the driver has no authority to ask questions",
+        ),
+        "Dolores starts talking to her passengers with her face turned from the mirror, and works "
+        "out which boy has stopped answering. His parents know: the aid is on loan from a clinic "
+        "that bills for losses, and they would rather deny it than admit he hides it to avoid being "
+        "teased. She can return it and expose them, or keep it in her glove box and hand it to him "
+        "each morning for the length of the ride, which works until a substitute takes her route.",
+    ),
+)
 
 
 class BundleError(ValueError):
@@ -147,7 +205,7 @@ def load_jepa_bundles(path: Path) -> dict[str, list[JEPAConceptBundle]]:
     return dict(grouped)
 
 
-def _format_constraints(constraints: list[str]) -> str:
+def _format_constraints(constraints: Sequence[str]) -> str:
     return "\n".join(f"- {c}" for c in constraints)
 
 
@@ -277,6 +335,42 @@ def build_jepa_bundle_synthesis_messages(
         "motives, and a clear dramatic turning point that enacts this concept bundle."
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _base_model_block(seed: str, constraints: Sequence[str], premise: str = "") -> str:
+    return (
+        f"Story seed:\n{seed}\n\n"
+        f"Author constraints:\n{_format_constraints(constraints)}\n\n"
+        f"Premise:\n{premise}"
+    )
+
+
+def build_base_model_fewshot_prompt(
+    prompt: IdeationPrompt,
+    sample_idx: int,
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Build Arm D's few-shot document for a base model to continue (zero word limits).
+
+    Returns (prompt text, stop sequences, meta). The example order rotates with the sample
+    slot so that one example is not always the nearest to the target.
+    """
+    shift = sample_idx % len(BASE_MODEL_EXAMPLES)
+    examples = BASE_MODEL_EXAMPLES[shift:] + BASE_MODEL_EXAMPLES[:shift]
+    blocks = [_base_model_block(*example) for example in examples]
+    blocks.append(_base_model_block(prompt.seed_text, prompt.constraints))
+    meta = {"arm": "base_model_fewshot", "sample_idx": sample_idx}
+    return "\n---\n".join(blocks), list(BASE_MODEL_STOP), meta
+
+
+def _parse_base_model_premise(text: str, task_tag: str) -> str:
+    # The newline before a leading separator may belong to the prompt.
+    premise = "\n" + text.strip()
+    for marker in BASE_MODEL_STOP:
+        premise = premise.partition(marker)[0]
+    premise = premise.strip()
+    if len(premise) < MIN_BASE_PREMISE_CHARS:
+        raise ValueError(f"Degenerate base-model premise for {task_tag}: {premise!r}")
+    return premise
 
 
 def _parse_vs_cot_json(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -617,7 +711,8 @@ def run_ideation_race(
     pruner_client: IdeationClient | None = None,
     normalizer_client: IdeationClient | None = None,
     annotator_client: IdeationClient | None = None,
-    arms: list[str] | tuple[str, ...] = RACE_ARMS,
+    base_model_client: IdeationClient | None = None,
+    arms: list[str] | tuple[str, ...] = DEFAULT_RACE_ARMS,
     samples_per_prompt: int = 8,
     shake_rounds: int = 2,
     pruner_batch_size: int = 4,
@@ -629,7 +724,7 @@ def run_ideation_race(
     skip_sui_generis: bool = False,
     skip_guardrails: bool = False,
 ) -> dict[str, Any]:
-    """Run the Matched-Token Ideation Race across VS-CoT, LLM Card Shake, and JEPA Bundle Evo."""
+    """Run the Matched-Token Ideation Race across the requested arms."""
     if not prompts or not arms:
         raise ValueError("Ideation race requires non-empty prompts and arms")
     if samples_per_prompt < 1:
@@ -646,6 +741,11 @@ def run_ideation_race(
     for arm in arms:
         if arm not in RACE_ARMS:
             raise ValueError(f"Unknown race arm {arm!r}; expected one of {RACE_ARMS}")
+    if "base_model_fewshot" in arms and base_model_client is None:
+        raise ValueError(
+            "Arm 'base_model_fewshot' requires base_model_client: a pre-RLHF base model, "
+            "never the chat generator"
+        )
 
     budget_mode = (
         "matched_token_budget" if token_budget_per_prompt is not None else "matched_sample_count"
@@ -681,6 +781,11 @@ def run_ideation_race(
     gen_cache = load_jsonl_checkpoint(gen_ckpt_path)
     spend_rows = _load_spend_ledger(spend_ckpt_path)
     gen_fp = generator_client.fingerprint()
+    base_fp = (
+        base_model_client.fingerprint()
+        if "base_model_fewshot" in arms and base_model_client is not None
+        else None
+    )
 
     arm_reports: dict[str, Any] = {}
 
@@ -792,30 +897,37 @@ def run_ideation_race(
                 )
 
             sample_specs: list[
-                tuple[int, str, list[dict[str, str]], dict[str, Any], str]
+                tuple[int, str, dict[str, Any], dict[str, Any], str]
             ] = []
             for s_idx in range(max_samples):
-                if arm == "vs_cot":
+                arm_fp = gen_fp
+                if arm == "base_model_fewshot":
+                    text, stop, meta = build_base_model_fewshot_prompt(prompt, s_idx)
+                    request: dict[str, Any] = {"prompt": text, "stop": stop}
+                    arm_fp = base_fp
+                    stage = "race_base_fewshot"
+                elif arm == "vs_cot":
                     messages, meta = build_vs_cot_messages(prompt, s_idx)
+                    request = {"messages": messages}
                     stage = "race_vs_cot"
                 elif arm == "llm_card_shake":
                     assert current_cards is not None
                     card = current_cards[s_idx]
-                    messages = build_card_synthesis_messages(prompt, card)
+                    request = {"messages": build_card_synthesis_messages(prompt, card)}
                     meta = {"arm": arm, "shake_rounds": shake_rounds, "card": card}
                     stage = "race_card_synth"
                 else:
                     bundle = jepa_bundles_by_prompt[prompt.prompt_id][s_idx]
-                    messages = build_jepa_bundle_synthesis_messages(prompt, bundle)
+                    request = {"messages": build_jepa_bundle_synthesis_messages(prompt, bundle)}
                     meta = {"arm": arm, "bundle": bundle.to_dict()}
                     stage = "race_jepa_synth"
 
                 cfg_hash = compute_config_hash(
                     {
                         "stage": stage,
-                        "generator": gen_fp,
+                        "generator": arm_fp,
                         "token_budget_per_prompt": token_budget_per_prompt,
-                        "messages": messages,
+                        **request,
                     }
                 )
                 prior_failed = _matching_failed_spend(
@@ -831,14 +943,14 @@ def run_ideation_race(
                     int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
                     for r in prior_failed
                 )
-                sample_specs.append((s_idx, stage, messages, meta, cfg_hash))
+                sample_specs.append((s_idx, stage, request, meta, cfg_hash))
 
             prompt_cands: dict[int, PremiseCandidate] = {}
             uncached_specs: list[
-                tuple[int, str, list[dict[str, str]], dict[str, Any], str, str]
+                tuple[int, str, dict[str, Any], dict[str, Any], str, str]
             ] = []
             # Replay and charge all cached successful samples before checking budget for new calls.
-            for s_idx, stage, messages, meta, cfg_hash in sample_specs:
+            for s_idx, stage, request, meta, cfg_hash in sample_specs:
                 key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
                 if key in gen_cache:
                     cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
@@ -847,9 +959,9 @@ def run_ideation_race(
                     prompt_cands[s_idx] = cand
                     prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
                 else:
-                    uncached_specs.append((s_idx, stage, messages, meta, cfg_hash, key))
+                    uncached_specs.append((s_idx, stage, request, meta, cfg_hash, key))
 
-            for s_idx, stage, messages, meta, cfg_hash, key in uncached_specs:
+            for s_idx, stage, request, meta, cfg_hash, key in uncached_specs:
                 if (
                     token_budget_per_prompt is not None
                     and s_idx > 0
@@ -858,69 +970,37 @@ def run_ideation_race(
                     break
 
                 task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
-                if arm == "vs_cot":
-                    try:
-                        resp = generator_client.complete_json(messages, task_tag=task_tag)
-                    except LLMRequestError as exc:
-                        _record_failed_spend(
-                            spend_ckpt_path,
-                            spend_rows,
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            stage=stage,
-                            sample_idx=s_idx,
-                            config_hash=cfg_hash,
-                            resp=exc,
-                            error=exc,
-                        )
-                        raise
-                    try:
+                resp: LLMResponse | None = None
+                try:
+                    if arm == "vs_cot":
+                        resp = generator_client.complete_json(**request, task_tag=task_tag)
                         premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
-                    except ValueError as exc:
-                        _record_failed_spend(
-                            spend_ckpt_path,
-                            spend_rows,
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            stage=stage,
-                            sample_idx=s_idx,
-                            config_hash=cfg_hash,
-                            resp=resp,
-                            error=exc,
-                        )
+                        meta.update(extra)
+                    elif arm == "base_model_fewshot":
+                        assert base_model_client is not None
+                        resp = base_model_client.complete_raw(**request, task_tag=task_tag)
+                        premise_text = _parse_base_model_premise(resp.text, task_tag)
+                    else:
+                        resp = generator_client.complete_text(**request, task_tag=task_tag)
+                        premise_text = resp.text.strip()
+                        if not premise_text:
+                            raise ValueError(f"Empty premise text returned for {task_tag}")
+                except (LLMRequestError, ValueError) as exc:
+                    spent = exc if isinstance(exc, LLMRequestError) else resp
+                    if spent is None:  # the call itself broke, so no usage was reported
                         raise
-                    meta.update(extra)
-                else:
-                    try:
-                        resp = generator_client.complete_text(messages, task_tag=task_tag)
-                    except LLMRequestError as exc:
-                        _record_failed_spend(
-                            spend_ckpt_path,
-                            spend_rows,
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            stage=stage,
-                            sample_idx=s_idx,
-                            config_hash=cfg_hash,
-                            resp=exc,
-                            error=exc,
-                        )
-                        raise
-                    premise_text = (resp.text or "").strip()
-                    if not premise_text:
-                        exc = ValueError(f"Empty premise text returned for {task_tag}")
-                        _record_failed_spend(
-                            spend_ckpt_path,
-                            spend_rows,
-                            prompt_id=prompt.prompt_id,
-                            arm=arm,
-                            stage=stage,
-                            sample_idx=s_idx,
-                            config_hash=cfg_hash,
-                            resp=resp,
-                            error=exc,
-                        )
-                        raise exc
+                    _record_failed_spend(
+                        spend_ckpt_path,
+                        spend_rows,
+                        prompt_id=prompt.prompt_id,
+                        arm=arm,
+                        stage=stage,
+                        sample_idx=s_idx,
+                        config_hash=cfg_hash,
+                        resp=spent,
+                        error=exc,
+                    )
+                    raise
                 cand = PremiseCandidate(
                     prompt_id=prompt.prompt_id,
                     arm=arm,
@@ -1063,6 +1143,7 @@ def run_ideation_race(
     return {
         "eval": "ideation_race",
         "generator": gen_fp,
+        "base_model": base_fp,
         "pruner": eff_pruner.fingerprint(),
         "normalizer": eff_normalizer.fingerprint() if normalize_substance else None,
         "annotator": eff_annotator.fingerprint(),

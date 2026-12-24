@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from writing_assistant.evals.ideation.bridge import (
     STAGE_A_ARMS,
     run_stage_a_bridge,
 )
-from writing_assistant.evals.ideation.client import IdeationLLMClient
+from writing_assistant.evals.ideation.client import IdeationLLMClient, same_origin
 from writing_assistant.evals.ideation.phase1 import VALID_PHASE1_ARMS, run_phase1_eval
 from writing_assistant.evals.ideation.phase2 import run_phase2_eval
 from writing_assistant.evals.ideation.priors import (
@@ -29,7 +30,12 @@ from writing_assistant.evals.ideation.priors import (
     load_eval_priors,
     run_prior_ablation,
 )
-from writing_assistant.evals.ideation.race import RACE_ARMS, BundleError, run_ideation_race
+from writing_assistant.evals.ideation.race import (
+    DEFAULT_RACE_ARMS,
+    RACE_ARMS,
+    BundleError,
+    run_ideation_race,
+)
 from writing_assistant.evals.ideation.report import (
     write_phase1_report,
     write_phase2_report,
@@ -181,7 +187,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # race
     rc = sub.add_parser(
         "race",
-        help="Run Matched-Token Ideation Race (VS-CoT vs LLM Card Shake vs JEPA Bundle Evo).",
+        help="Run Matched-Token Ideation Race (VS-CoT, LLM Card Shake, JEPA Bundle Evo, base-model few-shot).",
     )
     rc.add_argument("--base-url", default="http://minibox:8400/v1")
     rc.add_argument("--model", default="qwen3-14b")
@@ -193,9 +199,29 @@ def _build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--annotator-model", default=None)
     rc.add_argument("--thinking", action="store_true", help="Enable Qwen3 thinking mode for generator.")
     rc.add_argument(
+        "--base-model",
+        default=None,
+        help="Pre-RLHF base model for the base_model_fewshot arm (required when it is in --arms).",
+    )
+    rc.add_argument(
+        "--base-model-url",
+        default=None,
+        help="OpenAI-compatible URL serving /completions for --base-model (default: --base-url).",
+    )
+    rc.add_argument(
+        "--base-model-api-key-env",
+        default="IDEATION_BASE_MODEL_API_KEY",
+        help="Environment variable with the base-model API key; if it is unset, the generator's "
+        "key is used only when both URLs share an origin.",
+    )
+    rc.add_argument("--base-model-temperature", type=float, default=0.9)
+    rc.add_argument("--base-model-top-p", type=float, default=0.95)
+    rc.add_argument("--base-model-top-k", type=int, default=40)
+    rc.add_argument("--base-model-min-p", type=float, default=0.05)
+    rc.add_argument(
         "--arms",
         nargs="+",
-        default=list(RACE_ARMS),
+        default=list(DEFAULT_RACE_ARMS),
         choices=list(RACE_ARMS),
     )
     rc.add_argument(
@@ -428,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "race":
+        if "base_model_fewshot" in args.arms and not args.base_model:
+            parser.error("Arm 'base_model_fewshot' requires --base-model")
         prompts = load_phase1_prompts(args.prompts_path)
         if args.limit_prompts is not None:
             prompts = prompts[: args.limit_prompts]
@@ -462,6 +490,24 @@ def main(argv: list[str] | None = None) -> int:
                 max_tokens=args.max_tokens,
             )
 
+        base_model_client = None
+        if "base_model_fewshot" in args.arms:
+            base_model_url = args.base_model_url or args.base_url
+            base_model_key = os.environ.get(args.base_model_api_key_env)
+            if not base_model_key and same_origin(base_model_url, args.base_url):
+                base_model_key = gen_client.api_key
+            base_model_client = IdeationLLMClient(
+                base_url=base_model_url,
+                model=args.base_model,
+                api_key=base_model_key,
+                api_key_env=args.base_model_api_key_env,
+                temperature=args.base_model_temperature,
+                top_p=args.base_model_top_p,
+                top_k=args.base_model_top_k,
+                min_p=args.base_model_min_p,
+                max_tokens=args.max_tokens,
+            )
+
         try:
             report = run_ideation_race(
                 prompts,
@@ -469,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                 pruner_client=pruner_client,
                 normalizer_client=pruner_client,
                 annotator_client=ann_client,
+                base_model_client=base_model_client,
                 arms=args.arms,
                 samples_per_prompt=args.samples_per_prompt,
                 shake_rounds=args.shake_rounds,
