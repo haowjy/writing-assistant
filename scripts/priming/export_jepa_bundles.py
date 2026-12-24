@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -48,6 +49,33 @@ _STOPWORDS: frozenset[str] = frozenset(
         "only", "own", "same", "than", "too", "very", "just", "also", "then",
     }
 )
+
+
+_INDEX_PAGE_PHRASES = (
+    "this is a list of",
+    "useful notes",
+    "list of works",
+    "is an index",
+    "this index",
+    "sub-index",
+    "an index of",
+    "index for",
+)
+_CROSS_REFERENCE_RE = re.compile(r"\bsee (?:also )?(?:the )?(?:useful notes|this index)")
+_YEAR_RE = re.compile(r"\b(?:19|20)\d\d\b")
+
+
+def is_meta_or_index_tag(tag_id: str, description: str) -> bool:
+    """Whether the lead of a description marks a wiki index or admin page, not a trope.
+
+    Real tropes link to such pages ("see the Useful Notes", "see This Index ...") and carry
+    navigation bars (the Character Alignment grid), so only a bar of years counts.
+    """
+    lead = " ".join(description.split()).lower()[:250]
+    if " | " in lead[:180] and _YEAR_RE.search(lead[:180]):
+        return True
+    lead = _CROSS_REFERENCE_RE.sub("", lead)
+    return any(phrase in lead for phrase in _INDEX_PAGE_PHRASES)
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -148,10 +176,34 @@ def export_bundles_for_catalog(
     n_seed_tags: int = 8,
     seed: int = 17,
     max_gloss_chars: int = 220,
+    min_support: int = 15,
+    exclude_index_pages: bool = True,
 ) -> list[dict[str, Any]]:
     """Run CPU-side JEPA concept-bundle evolution for each prompt and write plain JSONL."""
     r_k = compute_csls_neighborhood_means(catalog.tag_vecs, k=csls_k)
-    base_exclude = catalog.build_exclude_mask(exclude_head=True, exclude_not_idea=True)
+    low_support = catalog.support < min_support
+    index_pages = np.array(
+        [
+            exclude_index_pages and is_meta_or_index_tag(tid, catalog.descriptions.get(tid, ""))
+            for tid in catalog.tag_ids
+        ],
+        dtype=bool,
+    )
+
+    def candidate_exclude_mask(visible_tags: Sequence[str] = ()) -> np.ndarray:
+        # A tiny catalog gives up the support floor first, then the head filter.
+        for exclude_head, keep_floor in ((True, True), (True, False), (False, False)):
+            mask = catalog.build_exclude_mask(
+                visible_tags=visible_tags, exclude_head=exclude_head, exclude_not_idea=True
+            )
+            mask |= index_pages | (low_support & keep_floor)
+            if int((~mask).sum()) >= bundle_size * 2:
+                break
+        if not keep_floor and low_support.any():
+            print(f"Too few candidates: ignoring min_support={min_support}", file=sys.stderr)
+        return mask
+
+    base_exclude = candidate_exclude_mask()
 
     rows: list[dict[str, Any]] = []
     for prompt in prompts:
@@ -163,18 +215,7 @@ def export_bundles_for_catalog(
             seed=seed,
         )
         q_vec = catalog.encode_context(seed_tags)
-        exclude_mask = catalog.build_exclude_mask(
-            visible_tags=seed_tags,
-            exclude_head=True,
-            exclude_not_idea=True,
-        )
-        # If excluding head + not-idea + seed leaves too few tags on a tiny catalog, relax head filter
-        if int((~exclude_mask).sum()) < bundle_size * 2:
-            exclude_mask = catalog.build_exclude_mask(
-                visible_tags=seed_tags,
-                exclude_head=False,
-                exclude_not_idea=True,
-            )
+        exclude_mask = candidate_exclude_mask(seed_tags)
 
         prompt_seed = _prompt_seed_int(seed, prompt.prompt_id)
         evolved = evolve_concept_bundles(
@@ -298,6 +339,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--csls-k", type=int, default=10)
     parser.add_argument("--support-penalty", type=float, default=0.03)
     parser.add_argument("--n-seed-tags", type=int, default=8)
+    parser.add_argument(
+        "--min-support", type=int, default=15, help="Skip tags with lower train support; 0 disables."
+    )
+    parser.add_argument(
+        "--no-exclude-index-pages",
+        dest="exclude_index_pages",
+        action="store_false",
+        help="Keep wiki index and admin pages.",
+    )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -342,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
         support_penalty=args.support_penalty,
         n_seed_tags=args.n_seed_tags,
         seed=args.seed,
+        min_support=args.min_support,
+        exclude_index_pages=args.exclude_index_pages,
     )
     print(f"Exported {len(rows)} JEPA concept bundles for {len(prompts)} prompt(s) -> {args.out}")
     return 0

@@ -461,20 +461,22 @@ def test_race_end_to_end_token_accounting_resume_and_readme(tmp_path: Path) -> N
         server.server_close()
 
 
-def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
-    """Verify scripts/priming/export_jepa_bundles.py outputs valid JSONL for race.load_jepa_bundles."""
+def _load_export_script() -> Any:
     script_path = Path(__file__).resolve().parents[1] / "scripts" / "priming" / "export_jepa_bundles.py"
     spec = importlib.util.spec_from_file_location("export_jepa_bundles", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def _export_catalog(support: np.ndarray, index_pages: tuple[int, ...] = ()) -> JEPACatalog:
     rng = np.random.default_rng(7)
-    vocab_size, dim = 24, 16
+    vocab_size, dim = len(support), 16
     tag_ids = [f"Main/Tag{i:02d}" for i in range(vocab_size)]
     terms = [f"Harbor Ledger {i}" if i % 3 == 0 else f"Trope Term {i}" for i in range(vocab_size)]
-    support = np.arange(vocab_size, 0, -1, dtype=np.int64) * 5
     descriptions = {tid: f"Concrete story mechanism involving {terms[i]}." for i, tid in enumerate(tag_ids)}
+    descriptions.update({tag_ids[i]: "An index of works about harbors." for i in index_pages})
 
     # Minimal valid v2-style state_dict for JEPACatalog
     emb = rng.standard_normal((vocab_size + 1, dim)).astype(np.float32)
@@ -496,7 +498,7 @@ def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
         "predictor.net.0.bias": np.zeros(dim, dtype=np.float32),
     }
 
-    catalog = JEPACatalog(
+    return JEPACatalog(
         state_dict=state_dict,
         tag_ids=tag_ids,
         terms=terms,
@@ -504,6 +506,12 @@ def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
         descriptions=descriptions,
         num_heads=4,
     )
+
+
+def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
+    """Verify scripts/priming/export_jepa_bundles.py outputs valid JSONL for race.load_jepa_bundles."""
+    mod = _load_export_script()
+    catalog = _export_catalog(np.arange(24, 0, -1, dtype=np.int64) * 5)
 
     prompts = load_phase1_prompts()[:2]
     out_jsonl = tmp_path / "exported_bundles.jsonl"
@@ -524,6 +532,41 @@ def test_export_jepa_bundles_roundtrip_with_race_loader(tmp_path: Path) -> None:
         assert len(loaded[p.prompt_id]) == 3
         assert [b.bundle_index for b in loaded[p.prompt_id]] == [0, 1, 2]
         assert len(loaded[p.prompt_id][0].concepts) == 3
+
+
+@pytest.mark.parametrize("description,expected", [
+    ("Fanfic Pre-2000 | 2000-2009 | 2010-2011", True),
+    ("An index of fictional works about pirates.", True),
+    ("This is a list of all Useful Notes articles about famous cities.", True),
+    ("Character Alignment Lawful Good | Neutral Good | Chaotic Good", False),
+    ("A feminist drawn to be proven wrong. See also Useful Notes on Feminism.", False),
+    ("The Siamese is the sly one. See This Index Meows for more about cats.", False),
+    ("Adaptations change things; there's a whole index of 'em. A character's gender changes.", False),
+])
+def test_is_meta_or_index_tag(description: str, expected: bool) -> None:
+    assert _load_export_script().is_meta_or_index_tag("Main/Tag", description) is expected
+
+
+def test_export_min_support_and_index_page_filters(tmp_path: Path) -> None:
+    mod = _load_export_script()
+    # Tags 0-11 are well supported, three of them index pages; 12-23 are rare.
+    catalog = _export_catalog(np.array([100] * 12 + [5] * 12), index_pages=(1, 2, 3))
+    rare = set(catalog.tag_ids[12:])
+    index = set(catalog.tag_ids[1:4])
+
+    def exported_ids(**filters: Any) -> set[str]:
+        rows = mod.export_bundles_for_catalog(
+            load_phase1_prompts()[:2], catalog, out_path=tmp_path / "out.jsonl",
+            bundles_per_prompt=3, bundle_size=3, csls_k=4, n_seed_tags=2, **filters,
+        )
+        return {concept["id"] for row in rows for concept in row["concepts"]}
+
+    assert not exported_ids(min_support=15) & (rare | index)
+    unfiltered = exported_ids(min_support=0, exclude_index_pages=False)
+    assert unfiltered & rare and unfiltered & index
+    # Too few tags clear the floor, so it is dropped; index pages stay excluded.
+    relaxed = exported_ids(min_support=1000)
+    assert relaxed & rare and not relaxed & index
 
 
 @pytest.mark.parametrize("bad", [
