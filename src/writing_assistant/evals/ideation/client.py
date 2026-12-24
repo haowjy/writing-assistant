@@ -7,7 +7,6 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
-from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -40,13 +39,8 @@ def qwen3_sampling_defaults(thinking: bool) -> dict[str, Any]:
 
 def same_origin(url_a: str, url_b: str) -> bool:
     """Return True if both URLs share scheme, host and port, so one API key may serve both."""
-    a = urlsplit(url_a)
-    b = urlsplit(url_b)
-    return (
-        a.scheme.lower() == b.scheme.lower()
-        and (a.hostname or "").lower() == (b.hostname or "").lower()
-        and a.port == b.port
-    )
+    a, b = httpx.URL(url_a), httpx.URL(url_b)
+    return (a.scheme, a.raw_host, a.port) == (b.scheme, b.raw_host, b.port)
 
 
 def strip_thinking(

@@ -22,6 +22,7 @@ from writing_assistant.evals.ideation.client import (
     IdeationLLMClient,
     LLMRequestError,
     MockIdeationClient,
+    same_origin,
 )
 from writing_assistant.evals.ideation.race import (
     BASE_MODEL_EXAMPLES,
@@ -1506,3 +1507,10 @@ def test_base_model_cli_end_to_end_keeps_keys_per_origin(
         for server in (chat_server, base_server):
             server.shutdown()
             server.server_close()
+
+
+def test_key_sharing_uses_effective_origin() -> None:
+    url = "https://chat-host/v1"
+    assert same_origin(url, "https://CHAT-HOST:443/base")
+    assert not same_origin(url, "https://chat-host:8443/base")
+    assert not same_origin(url, "http://chat-host/base")
