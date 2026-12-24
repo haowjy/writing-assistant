@@ -264,7 +264,8 @@ class IdeationLLMClient:
                 usage = data["usage"]
                 prompt_tokens += int(usage["prompt_tokens"])
                 completion_tokens += int(usage["completion_tokens"])
-                choice = data["choices"][0]
+                choices = data["choices"]
+                choice = choices[0] if choices else {}
                 # `/completions` choices carry `text` where chat choices carry `message`.
                 msg = choice.get("message") or {"content": choice.get("text")}
                 reasoning = msg.get("reasoning_content")

@@ -1330,7 +1330,7 @@ def test_complete_raw_payload_stop_and_retry_usage(monkeypatch: pytest.MonkeyPat
             200,
             request=httpx.Request("POST", url),
             json={
-                "choices": [choices.pop(0)],
+                "choices": [choices.pop(0)] if choices else [],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 7},
             },
         )
@@ -1358,7 +1358,8 @@ def test_complete_raw_payload_stop_and_retry_usage(monkeypatch: pytest.MonkeyPat
         "top_k": 40, "min_p": 0.05, "max_tokens": 300, "stop": ["\n---"],
     }
 
-    choices[:] = [{"text": "", "finish_reason": "stop"}] * 2
+    # Empty text followed by an empty choices list: both responses incurred usage.
+    choices[:] = [{"text": "  ", "finish_reason": "stop"}]
     with pytest.raises(LLMRequestError) as exc_info:
         client.complete_raw("Premise:\n")
     assert exc_info.value.usage == {
