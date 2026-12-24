@@ -11,9 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 
+from writing_assistant.evals.cpu_diagnostics.metrics import compute_elias_collapse
 from writing_assistant.evals.ideation.__main__ import main as cli_main
 from writing_assistant.evals.ideation.benchmarks import load_phase1_prompts
 from writing_assistant.evals.ideation.client import (
@@ -22,9 +24,11 @@ from writing_assistant.evals.ideation.client import (
     MockIdeationClient,
 )
 from writing_assistant.evals.ideation.race import (
-    RACE_ARMS,
+    BASE_MODEL_EXAMPLES,
+    DEFAULT_RACE_ARMS,
     JEPAConcept,
     JEPAConceptBundle,
+    build_base_model_fewshot_prompt,
     build_card_shake_messages,
     build_card_synthesis_messages,
     build_jepa_bundle_synthesis_messages,
@@ -76,6 +80,8 @@ class _MockOpenAIState:
     def __init__(self, *, reject_second_prompt_for_arm: str | None = None) -> None:
         self.chat_calls: list[dict[str, Any]] = []
         self.embed_calls: list[list[str]] = []
+        self.raw_calls: list[dict[str, Any]] = []
+        self.raw_auth: list[str | None] = []
         self.reject_second_prompt_for_arm = reject_second_prompt_for_arm
         self._lock = threading.Lock()
         self._call_counter = 0
@@ -209,6 +215,19 @@ class _MockOpenAIState:
             },
         }
 
+    def handle_completion(
+        self, payload: dict[str, Any], authorization: str | None
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.raw_calls.append(payload)
+            self.raw_auth.append(authorization)
+            n = len(self.raw_calls)
+        text = f" Base premise #{n}: a tram conductor sells the same lost umbrella twice.\n"
+        return {
+            "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180},
+        }
+
     def handle_embeddings(self, payload: dict[str, Any]) -> dict[str, Any]:
         texts = payload.get("input") or []
         if isinstance(texts, str):
@@ -236,6 +255,8 @@ def _start_mock_server(state: _MockOpenAIState) -> tuple[ThreadingHTTPServer, st
             payload = json.loads(raw.decode("utf-8"))
             if self.path.endswith("/chat/completions"):
                 body = state.handle_chat(payload)
+            elif self.path.endswith("/completions"):
+                body = state.handle_completion(payload, self.headers.get("Authorization"))
             elif self.path.endswith("/embeddings"):
                 body = state.handle_embeddings(payload)
             else:
@@ -357,7 +378,7 @@ def test_race_end_to_end_token_accounting_resume_and_readme(tmp_path: Path) -> N
             prompts,
             generator_client=gen_client,
             pruner_client=pruner_client,
-            arms=list(RACE_ARMS),
+            arms=list(DEFAULT_RACE_ARMS),
             samples_per_prompt=2,
             shake_rounds=2,
             pruner_batch_size=2,
@@ -416,7 +437,7 @@ def test_race_end_to_end_token_accounting_resume_and_readme(tmp_path: Path) -> N
         assert ta_c["pruner_accept_rate"] == pytest.approx(1.0)
 
         # Substance normalizer ran for all 3 arms * 4 premises = 12 normalizer calls
-        for arm in RACE_ARMS:
+        for arm in DEFAULT_RACE_ARMS:
             assert report["results"][arm]["stage_usage"]["normalizer"]["n_calls"] == 4
             assert report["results"][arm]["diversity_scr_vendi"]["vendi_score"] > 1.0
             assert report["results"][arm]["sui_generis"]["unique_rate"] == pytest.approx(1.0)
@@ -441,7 +462,7 @@ def test_race_end_to_end_token_accounting_resume_and_readme(tmp_path: Path) -> N
             prompts,
             generator_client=gen_client,
             pruner_client=pruner_client,
-            arms=list(RACE_ARMS),
+            arms=list(DEFAULT_RACE_ARMS),
             samples_per_prompt=2,
             shake_rounds=2,
             pruner_batch_size=2,
@@ -1296,3 +1317,192 @@ def test_tiny_export_reserves_non_index_candidates_for_distinct_bundles(tmp_path
     )
     assert len(rows) == 8
     assert not {c["id"] for r in rows for c in r["concepts"]} & set(catalog.tag_ids[1:3])
+
+
+def test_complete_raw_payload_stop_and_retry_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    choices: list[dict[str, Any]] = []
+
+    def post(self: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+        seen.append((url, kwargs["json"], kwargs["headers"]))
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [choices.pop(0)],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 7},
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setenv("BASE_KEY", "base-secret")
+    client = IdeationLLMClient(
+        "http://base-host:8402/v1", "Qwen3-8B-Base", api_key_env="BASE_KEY",
+        temperature=0.9, top_p=0.95, top_k=40, min_p=0.05, max_tokens=300,
+        max_retries=2, retry_backoff_s=0.0,
+    )
+
+    # A truncated first attempt is retried and still charged.
+    choices[:] = [
+        {"text": "runs on", "finish_reason": "length"},
+        {"text": " A premise. \n", "finish_reason": "stop"},
+    ]
+    resp = client.complete_raw("Premise:\n", stop=["\n---"])
+    assert (resp.text, resp.prompt_tokens, resp.completion_tokens) == ("A premise.", 200, 14)
+    url, payload, headers = seen[0]
+    assert url == "http://base-host:8402/v1/completions"
+    assert headers["Authorization"] == "Bearer base-secret"
+    assert payload == {
+        "model": "Qwen3-8B-Base", "prompt": "Premise:\n", "temperature": 0.9, "top_p": 0.95,
+        "top_k": 40, "min_p": 0.05, "max_tokens": 300, "stop": ["\n---"],
+    }
+
+    choices[:] = [{"text": "", "finish_reason": "stop"}] * 2
+    with pytest.raises(LLMRequestError) as exc_info:
+        client.complete_raw("Premise:\n")
+    assert exc_info.value.usage == {
+        "prompt_tokens": 200, "completion_tokens": 14, "total_tokens": 214,
+    }
+    assert "stop" not in seen[-1][1]
+
+
+def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
+    prompts = load_phase1_prompts()
+    seeds = {p.seed_text for p in prompts}
+    assert not seeds & {seed for seed, _, _ in BASE_MODEL_EXAMPLES}
+    examples = [f"{seed} {' '.join(cons)} {premise}" for seed, cons, premise in BASE_MODEL_EXAMPLES]
+    assert compute_elias_collapse(examples)["total_hits"] == 0
+
+    texts = []
+    for sample_idx in range(3):
+        text, stop, meta = build_base_model_fewshot_prompt(prompts[0], sample_idx)
+        assert not _WORD_LIMIT_RE.search(text)
+        blocks = text.split("\n---\n")
+        assert len(blocks) == 4
+        assert blocks[-1].startswith(f"Story seed:\n{prompts[0].seed_text}\n\nAuthor constraints:\n- ")
+        assert blocks[-1].endswith("\n\nPremise:\n")
+        assert stop == ["\n---", "\nStory seed:", "\n\nStory seed:"]
+        assert meta["arm"] == "base_model_fewshot"
+        texts.append(text)
+    assert len(set(texts)) == 3
+
+
+def test_base_model_fewshot_budget_failed_spend_and_pruning(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    replies = ["First base premise about a tram conductor's umbrella.", "too short"]
+    base = MockIdeationClient(model="mock-base", raw_fn=lambda *_: replies.pop(0))
+    chat = MockIdeationClient(
+        json_fn=lambda *_: {"action": "ACCEPT", "selected_label": "A", "rationale": "Concrete."}
+    )
+
+    def tokens(sample_idx: int, reply: str) -> int:
+        return len(build_base_model_fewshot_prompt(prompts[0], sample_idx)[0].split()) + len(reply.split())
+
+    s0 = tokens(0, replies[0])
+    failed = tokens(1, replies[1])
+
+    def run() -> dict[str, Any]:
+        return run_ideation_race(
+            prompts, generator_client=chat, base_model_client=base, arms=["base_model_fewshot"],
+            samples_per_prompt=4, token_budget_per_prompt=s0 + failed, out_dir=tmp_path,
+            skip_sui_generis=True, skip_guardrails=True,
+        )
+
+    with pytest.raises(ValueError, match="Degenerate base-model premise"):
+        run()
+    spend = json.loads((tmp_path / "race_spend.jsonl").read_text())
+    assert (spend["arm"], spend["sample_idx"]) == ("base_model_fewshot", 1)
+    assert spend["prompt_tokens"] + spend["completion_tokens"] == failed
+
+    # Cached s0 plus the failed s1 already reach the budget, so the restart generates nothing.
+    report = run()
+    assert len(base.raw_calls) == 2
+    ta = report["results"]["base_model_fewshot"]["token_accounting"]
+    assert (ta["n_premises"], ta["failed_generation_calls"]) == (1, 1)
+    assert ta["total_tokens"] == s0 + failed
+    assert ta["n_surviving_premises"] == 1
+    assert ta["tokens_per_surviving_premise"] == s0 + failed
+    assert len(chat.text_calls) == 1  # substance normalization only
+    assert len(chat.json_calls) == 1  # pruning only
+
+    readme = write_race_report(report, tmp_path)[1].read_text(encoding="utf-8")
+    assert "**Arm D base model:** `mock-base`" in readme
+    assert "| `base_model_fewshot` |" in readme
+
+
+def test_base_model_changes_only_arm_d_hashes(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    chat = MockIdeationClient(
+        json_fn=lambda _, tag: {"premise": f"Premise for {tag}."}
+        if tag.startswith("race_vs_cot")
+        else {"action": "REJECT_ALL"}
+    )
+
+    def run(arms: list[str], base: MockIdeationClient | None) -> None:
+        run_ideation_race(
+            prompts, generator_client=chat, base_model_client=base, arms=arms,
+            samples_per_prompt=1, out_dir=tmp_path, skip_sui_generis=True, skip_guardrails=True,
+        )
+
+    run(["vs_cot"], None)
+    calls = len(chat.json_calls), len(chat.text_calls)
+    run(["vs_cot"], MockIdeationClient(model="base-a"))
+    assert (len(chat.json_calls), len(chat.text_calls)) == calls
+
+    for model in ("base-a", "base-b"):
+        base = MockIdeationClient(model=model)
+        run(["vs_cot", "base_model_fewshot"], base)
+        assert len(base.raw_calls) == 1  # a different base model never reuses the other's premises
+    vs_cot_calls = [c for c in chat.json_calls if c["task_tag"].startswith("race_vs_cot")]
+    assert len(vs_cot_calls) == 1
+
+
+def test_base_model_fewshot_requires_its_own_client(tmp_path: Path) -> None:
+    chat = MockIdeationClient()
+    with pytest.raises(ValueError, match="requires base_model_client"):
+        run_ideation_race(
+            load_phase1_prompts()[:1], generator_client=chat, arms=["base_model_fewshot"],
+            out_dir=tmp_path / "run",
+        )
+    assert not chat.raw_calls and not chat.text_calls
+    with pytest.raises(SystemExit):
+        cli_main(["race", "--arms", "base_model_fewshot", "--out-dir", str(tmp_path / "cli")])
+    with pytest.raises(ValueError, match="Fireworks"):
+        cli_main(
+            ["race", "--arms", "base_model_fewshot", "--base-model", "qwen3-8b-base",
+             "--base-model-url", "https://api.fireworks.ai/inference/v1",
+             "--out-dir", str(tmp_path / "cli")]
+        )
+
+
+def test_base_model_cli_end_to_end_keeps_keys_per_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("IDEATION_API_KEY", "chat-secret")
+    monkeypatch.delenv("IDEATION_BASE_MODEL_API_KEY", raising=False)
+    chat_state, base_state = _MockOpenAIState(), _MockOpenAIState()
+    chat_server, chat_url = _start_mock_server(chat_state)
+    base_server, base_url = _start_mock_server(base_state)
+    argv = [
+        "race", "--base-url", chat_url, "--arms", "vs_cot", "base_model_fewshot",
+        "--base-model", "qwen3-8b-base", "--limit-prompts", "1", "--samples-per-prompt", "8",
+        "--token-budget-per-prompt", "350",
+    ]
+    try:
+        out_dir = tmp_path / "separate"
+        assert cli_main([*argv, "--base-model-url", base_url, "--out-dir", str(out_dir)]) == 0
+        # 175 tokens per vs_cot sample and 180 per base sample: two of each reach 350.
+        report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        spent = {a: r["token_accounting"]["total_tokens"] for a, r in report["results"].items()}
+        assert spent == {"vs_cot": 350, "base_model_fewshot": 360}
+        assert report["base_model"]["model"] == "qwen3-8b-base"
+        assert report["base_model"]["temperature"] == 0.9
+        assert len(base_state.raw_calls) == 2 and not base_state.chat_calls
+        assert "Bearer chat-secret" not in base_state.raw_auth
+
+        assert cli_main([*argv, "--out-dir", str(tmp_path / "shared")]) == 0
+        assert set(chat_state.raw_auth) == {"Bearer chat-secret"}
+    finally:
+        for server in (chat_server, base_server):
+            server.shutdown()
+            server.server_close()

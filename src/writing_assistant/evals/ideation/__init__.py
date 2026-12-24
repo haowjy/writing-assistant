@@ -11,6 +11,7 @@ from writing_assistant.evals.ideation.priors import (
     run_prior_ablation,
 )
 from writing_assistant.evals.ideation.race import (
+    DEFAULT_RACE_ARMS,
     RACE_ARMS,
     JEPAConcept,
     JEPAConceptBundle,
@@ -27,6 +28,7 @@ from writing_assistant.evals.ideation.schema import (
 )
 
 __all__ = [
+    "DEFAULT_RACE_ARMS",
     "IdeationPrompt",
     "JEPAConcept",
     "JEPAConceptBundle",
