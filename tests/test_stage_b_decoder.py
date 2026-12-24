@@ -813,6 +813,8 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
     # Clear captured output before resume
     capsys.readouterr()
     _set_env()
+    if budget_stop:
+        monkeypatch.delenv("SB_BATCH_SIZE")
     seen_after: list[list[str]] = []
     nll_after: list[float] = []
     ns2: dict = {}
