@@ -813,6 +813,8 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
     # Clear captured output before resume
     capsys.readouterr()
     _set_env()
+    if budget_stop:
+        monkeypatch.delenv("SB_BATCH_SIZE")
     seen_after: list[list[str]] = []
     nll_after: list[float] = []
     ns2: dict = {}
@@ -864,3 +866,41 @@ def test_stage_b_mid_epoch_checkpoint_and_exact_resume(
     assert [m["epoch"] for m in metrics] == [1]
     expected_train_nll = sum(nll_before + nll_after) / len(expected_batches)
     assert metrics[0]["train_nll"] == pytest.approx(expected_train_nll, rel=1e-5)
+
+
+def test_synthetic_midpoints_training_split_and_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch")
+    data, checkpoint = _build_synthetic_stage_b_fixture(tmp_path)
+    monkeypatch.setenv("SB_BASE_LLM", "tiny-test")
+    monkeypatch.setenv("SB_LOCAL_DATA_DIR", str(data))
+    monkeypatch.setenv("SB_DRIVE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SB_JEPA_CHECKPOINT_PATH", str(checkpoint))
+    monkeypatch.setenv("SB_MAX_TRAIN_SAMPLES", "8")
+    monkeypatch.delenv("SB_SYNTHETIC_MIDPOINTS_PATH", raising=False)
+    ns: dict = {}
+    cells = _code_cells(_load_notebook())
+    for cell in cells:
+        exec(cell, ns)
+        if "Cell 4:" in cell:
+            break
+
+    a, b = [r["tag"] for r in ns["TRAIN_SINGLE_RECORDS"][:2]]
+    path = tmp_path / "rows.jsonl"
+    ns["CONFIG"]["SYNTHETIC_MIDPOINTS_PATH"] = str(path)
+    row = dict(tag_a=a, tag_b=b, alpha=0.4, text="A unified mechanism.")
+    excluded = set(ns["RANKED_TAGS"]) - {r["tag"] for r in ns["TRAIN_SINGLE_RECORDS"]}
+    lines = [json.dumps(row)] + [json.dumps(dict(row, tag_b=t)) for t in excluded | {"unknown"}]
+    path.write_text("\n".join(lines))
+    exec(cell, ns)
+    assert [r["target_text"] for r in ns["TRAIN_MIXUP_RECORDS"]] == [row["text"]]
+    fingerprint = ns["DATA_FINGERPRINT"]
+    exec(cell, ns)
+    assert ns["DATA_FINGERPRINT"] == fingerprint
+    path.write_text(json.dumps(dict(row, text="Changed.")))
+    exec(cell, ns)
+    assert ns["DATA_FINGERPRINT"] != fingerprint
+
+    for bad in ({"alpha": float("nan")}, {"alpha": -1}, {"alpha": 2}, {"text": " "}, {"tag_b": a}, {}):
+        path.write_text(lines[0] + "\n" + (json.dumps(row | bad) if bad else "{"))
+        with pytest.raises(ValueError, match="rows.jsonl:2:"):
+            exec(cell, ns)
