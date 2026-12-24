@@ -126,8 +126,6 @@ def select_seed_tags_for_prompt(
     if len(chosen) < 2:
         # Deterministic diverse fallback across non-excluded catalog tags
         avail = [i for i in range(catalog.vocab_size) if not base_exclude_mask[i]]
-        if not avail:
-            avail = list(range(catalog.vocab_size))
         rng = np.random.default_rng(_prompt_seed_int(seed, prompt.prompt_id))
         take = min(max(2, n_seed_tags), len(avail))
         picks = rng.choice(avail, size=take, replace=False)
@@ -190,18 +188,24 @@ def export_bundles_for_catalog(
         dtype=bool,
     )
 
+    hard_exclude = catalog.build_exclude_mask(exclude_not_idea=True) | index_pages
+    # Reserve enough non-seed tags for distinct bundles even after both filters relax.
+    available = int((~hard_exclude).sum())
+    required = bundle_size
+    while required < available and math.comb(required, bundle_size) < bundles_per_prompt:
+        required += 1
+    seed_limit = max(0, available - required)
+
     def candidate_exclude_mask(visible_tags: Sequence[str] = ()) -> np.ndarray:
-        # A tiny catalog gives up the support floor first, then the head filter.
-        for exclude_head, keep_floor in ((True, True), (True, False), (False, False)):
-            mask = catalog.build_exclude_mask(
-                visible_tags=visible_tags, exclude_head=exclude_head, exclude_not_idea=True
-            )
-            mask |= index_pages | (low_support & keep_floor)
-            if int((~mask).sum()) >= bundle_size * 2:
-                break
-        if not keep_floor and low_support.any():
+        mandatory = hard_exclude | catalog.build_exclude_mask(visible_tags=visible_tags)
+        without_head = mandatory | catalog.head_mask
+        strict = without_head | low_support
+        threshold = max(bundle_size * 2, required)
+        if (~strict).sum() >= threshold:
+            return strict
+        if low_support.any():
             print(f"Too few candidates: ignoring min_support={min_support}", file=sys.stderr)
-        return mask
+        return without_head if (~without_head).sum() >= threshold else mandatory
 
     base_exclude = candidate_exclude_mask()
 
@@ -213,7 +217,7 @@ def export_bundles_for_catalog(
             base_exclude_mask=base_exclude,
             n_seed_tags=n_seed_tags,
             seed=seed,
-        )
+        )[:seed_limit]
         q_vec = catalog.encode_context(seed_tags)
         exclude_mask = candidate_exclude_mask(seed_tags)
 

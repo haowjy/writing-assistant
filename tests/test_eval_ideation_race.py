@@ -1287,3 +1287,12 @@ def test_restart_replays_all_cached_samples_despite_failed_overshoot(tmp_path: P
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tiny_export_reserves_non_index_candidates_for_distinct_bundles(tmp_path: Path) -> None:
+    catalog = _export_catalog(np.full(12, 100), index_pages=(1, 2))
+    rows = _load_export_script().export_bundles_for_catalog(
+        load_phase1_prompts()[:1], catalog, out_path=tmp_path / "out.jsonl",
+    )
+    assert len(rows) == 8
+    assert not {c["id"] for r in rows for c in r["concepts"]} & set(catalog.tag_ids[1:3])
