@@ -352,6 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
 
+    if args.min_support < 0:
+        parser.error("--min-support must be nonnegative")
+
     prompts = load_phase1_prompts(args.prompts_path)
     if args.limit_prompts is not None:
         prompts = prompts[: args.limit_prompts]
