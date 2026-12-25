@@ -398,11 +398,11 @@ def _source_lang(source_id: str) -> str:
 
 _WIKI_NAMESPACE_RE = re.compile(
     r"^\s*(?:"
-    r"template|category|user(?:\s+talk)?|file|help|wikipedia|portal|special|module|talk|"
-    r"mediawiki|draft|project|image|timedtext|book|topic|thread|widget|"
-    r"分类|模板|用户|用户讨论|模板讨论|分类讨论|讨论|文件|帮助|特殊|模块|萌娘百科(?:讨论)?|"
-    r"틀|분류|사용자|파일|도움말|특수|모듈|토론|"
-    r"ウィキペディア|カテゴリ|テンプレート|利用者|ファイル|ヘルプ|特別|モジュール|ノート"
+    r"(?:template|category|user|file|help|wikipedia|portal|special|module|"
+    r"mediawiki|draft|project|image|timedtext|book|topic|thread|widget)(?:[\s_]+talk)?|talk|"
+    r"(?:分类|模板|用户|文件|帮助|特殊|模块|萌娘百科|讨论)(?:[\s_]+talk|讨论)?|"
+    r"(?:틀|분류|사용자|파일|도움말|특수|모듈|나무위키|토론)(?:[\s_]+talk|토론)?|"
+    r"(?:ウィキペディア|カテゴリ|テンプレート|利用者|ファイル|ヘルプ|特別|モジュール|ノート)(?:[\s_]+talk|ノート)?"
     r")\s*[:：]",
     re.IGNORECASE,
 )
@@ -411,7 +411,12 @@ _DISAMBIG_OR_LIST_RE = re.compile(
     r"|\((?:disambiguation|曖昧さ回避|동음이의어?|消歧义)\)"
     r"|（(?:曖昧さ回避|消歧义)）"
     r"|/\d{4}년(?:\s*\d{1,2}월)?"
-    r"|(?:[/／])(?:doc|sandbox)\s*$",
+    r"|(?:[/／])(?:doc|sandbox|archive\d*)\s*$"
+    r"|(?:^|[/／:：])(?:讨论版|存档|提问求助)(?:$|[/／])",
+    re.IGNORECASE,
+)
+_REDIRECT_TEXT_RE = re.compile(
+    r"^\s*#(?:redirect|重定向|重新導向|転送|넘겨주기)(?:\s|\[\[)",
     re.IGNORECASE,
 )
 _TRAILING_QUALIFIER_RE = re.compile(r"\s*[(\（]([^()（）]+)[)\）]\s*$")
@@ -517,7 +522,15 @@ def _infer_medium(source_id: str, row: dict, qual_medium: str | None) -> str | N
     return None
 
 
-def _compatible_media(m1: str | None, m2: str | None) -> bool:
+def _is_redirect_text(text: str) -> bool:
+    return bool(text and _REDIRECT_TEXT_RE.match(text))
+
+
+def _compatible_verified_media(m1: str | None, m2: str | None) -> bool:
+    return m1 is not None and m2 is not None and m1 != "non_work" and m1 == m2
+
+
+def _media_not_conflicting(m1: str | None, m2: str | None) -> bool:
     if m1 == "non_work" or m2 == "non_work":
         return False
     if m1 is not None and m2 is not None and m1 != m2:
@@ -550,21 +563,31 @@ def _is_valid_verified_character(name: str | None, is_empty_stub: bool) -> bool:
     return _distinctive_char_key(name, allow_cjk=True) is not None
 
 
-def _extract_interwiki_links(row: dict) -> list[tuple[str, str]]:
+def _extract_interwiki_links(
+    row: dict, *, is_excluded: bool = False, is_redirect: bool = False
+) -> list[tuple[str, str]]:
+    if is_excluded or is_redirect:
+        return []
     links: list[tuple[str, str]] = []
     raw = row.get("interwiki_links")
     if isinstance(raw, dict):
         for lang, target in raw.items():
             if lang and target:
-                links.append((str(lang).lower(), str(target).strip()))
+                t = str(target).strip()
+                if not _is_excluded_wiki_page(t):
+                    links.append((str(lang).lower(), t))
     elif isinstance(raw, (list, tuple)):
         for item in raw:
             if isinstance(item, (list, tuple)) and len(item) == 2 and item[0] and item[1]:
-                links.append((str(item[0]).lower(), str(item[1]).strip()))
+                t = str(item[1]).strip()
+                if not _is_excluded_wiki_page(t):
+                    links.append((str(item[0]).lower(), t))
     text = row.get("text")
     if isinstance(text, str) and "[[" in text:
         for lang, target in _INTERWIKI_RE.findall(text):
-            links.append((lang.lower(), target.strip()))
+            t = target.strip()
+            if not _is_excluded_wiki_page(t):
+                links.append((lang.lower(), t))
     return links
 
 
@@ -726,6 +749,7 @@ def _staged_record(source: str, row: dict) -> dict:
     core_title, qual_medium, qual_year = _parse_title_qualifiers(title)
     medium = _infer_medium(source, row, qual_medium)
     is_excluded = _is_excluded_wiki_page(title, text) or medium == "non_work"
+    is_redirect = _is_redirect_text(text)
     is_empty_stub = bool(
         row.get("character") is not None
         and "text" in row
@@ -751,11 +775,14 @@ def _staged_record(source: str, row: dict) -> dict:
         "medium": medium,
         "year": year,
         "is_excluded": is_excluded,
+        "is_redirect": is_redirect,
         "is_empty_stub": is_empty_stub,
         "imdb_id": imdb_id,
         "work_qid": work_qid,
         "char_qid": char_qid,
-        "interwiki": _extract_interwiki_links(row),
+        "interwiki": _extract_interwiki_links(
+            row, is_excluded=is_excluded, is_redirect=is_redirect
+        ),
     }
     return node
 
@@ -884,7 +911,7 @@ def build_identity_graph(
         qid_works: dict[str, list[dict]] = defaultdict(list)
         lang_title_works: dict[tuple[str, str], list[dict]] = defaultdict(list)
         exact_core_works: dict[str, list[dict]] = defaultdict(list)
-        split_core_works: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        all_core_works: dict[str, list[dict]] = defaultdict(list)
         work_entries = []
         source_titles = defaultdict(dict)
         distinctive_char_nodes: dict[str, list[tuple[dict, str]]] = defaultdict(list)
@@ -900,6 +927,7 @@ def build_identity_graph(
             source_id = node["source_id"]
             work_id = node["work_id"]
             key = node["franchise_component_id"]
+            is_canonical = not meta["is_excluded"] and not meta["is_redirect"]
             ref = {
                 "source_id": source_id,
                 "source_record_id": node["source_record_id"],
@@ -913,6 +941,7 @@ def build_identity_graph(
                 "medium": meta["medium"],
                 "year": meta["year"],
                 "is_excluded": meta["is_excluded"],
+                "is_redirect": meta["is_redirect"],
                 "is_empty_stub": meta["is_empty_stub"],
                 "interwiki": meta["interwiki"],
             }
@@ -925,7 +954,12 @@ def build_identity_graph(
                     work_entries.append((source_id, node["title"], meta["core_title"], tokens, key, ref))
                     if tokens and _is_anchor_title(tokens):
                         source_titles[source_id].setdefault(tokens, (ref, key))
-                        split_core_works[meta["core_key"]].append((source_id, key))
+                    if (
+                        meta["core_key"]
+                        and normalize(meta["core_title"]) not in _GENERIC_GENRE_OR_INDEX_TITLES
+                    ):
+                        all_core_works[meta["core_key"]].append(ref)
+                if is_canonical:
                     if meta["imdb_id"]:
                         imdb_works[meta["imdb_id"]].append(ref)
                     if meta["work_qid"]:
@@ -942,7 +976,7 @@ def build_identity_graph(
                     if dc is not None:
                         distinctive_char_nodes[dc].append((ref, key))
                 if (
-                    not meta["is_excluded"]
+                    is_canonical
                     and char_ent_id not in seen_verified_chars
                     and _is_valid_verified_character(
                         node["character"], meta["is_empty_stub"]
@@ -1026,36 +1060,40 @@ def build_identity_graph(
                     if bucket[i]["work_id"] != bucket[j]["work_id"]:
                         _record_verified_edge(bucket[i], bucket[j], "work", "shared_qid", 1.0)
 
-        # Interwiki links between valid works.
-        wikitext_sources = {"ja/jawiki-fiction-2025-06", "ko/namuwiki-20210301", _RAW, _OLD}
+        # Interwiki links between canonical works: strictly reciprocal for verified_interwiki;
+        # one-way links stay split-protection candidates ONLY.
+        one_way_interwiki_pairs: list[tuple[str, str]] = []
         for ref in work_rep.values():
-            if ref["is_excluded"] or not ref["interwiki"]:
+            if ref["is_excluded"] or ref["is_redirect"] or not ref["interwiki"]:
                 continue
             for target_lang, target_title in ref["interwiki"]:
                 if target_lang == ref["lang"]:
                     continue
                 for other in lang_title_works.get((target_lang, _key(target_title)), ()):
-                    if other["is_excluded"] or other["work_id"] == ref["work_id"]:
+                    if other["is_excluded"] or other["is_redirect"] or other["work_id"] == ref["work_id"]:
                         continue
-                    if not _compatible_media(ref["medium"], other["medium"]):
+                    if not _media_not_conflicting(ref["medium"], other["medium"]):
                         continue
                     other_links_back = any(
                         tl == ref["lang"] and _key(tt) == _key(ref["title"])
                         for tl, tt in other["interwiki"]
                     )
-                    if other_links_back or other["source_id"] not in wikitext_sources:
+                    if other_links_back:
                         _record_verified_edge(ref, other, "work", "verified_interwiki", 0.98)
+                    else:
+                        one_way_interwiki_pairs.append((ref["key"], other["key"]))
 
-        # Exact compatible work title across distinct sources.
+        # Exact compatible work title across distinct same-language sources with affirmative matching media.
+        # Cross-language title-only matches stay split-protection candidates (never verified).
         for bucket in exact_core_works.values():
             if len(bucket) < 2:
                 continue
             for i in range(len(bucket)):
                 for j in range(i + 1, len(bucket)):
                     a, b = bucket[i], bucket[j]
-                    if a["source_id"] == b["source_id"]:
+                    if a["source_id"] == b["source_id"] or a["lang"] != b["lang"]:
                         continue
-                    if not _compatible_media(a["medium"], b["medium"]):
+                    if not _compatible_verified_media(a["medium"], b["medium"]):
                         continue
                     if (
                         a["year"] is not None
@@ -1074,13 +1112,38 @@ def build_identity_graph(
                 groups.join(prev_key, key)
                 candidate_keys.update((prev_key, key))
 
-        # Conservative split-protection: identical non-numeric anchor core titles across sources.
-        for items in split_core_works.values():
-            if len(items) >= 2:
-                _, first_key = items[0]
-                for _, other_key in items[1:]:
-                    if groups.find(first_key) != groups.find(other_key):
-                        _link_split_candidate(first_key, other_key)
+        # One-way interwiki links protect splits as candidates without entering verified_positive_edges.
+        for k1, k2 in one_way_interwiki_pairs:
+            _link_split_candidate(k1, k2)
+
+        # Split-protection on normalized bare titles (decoupled from precision-oriented _is_anchor_title):
+        # - Anchor titles union directly across sources.
+        # - Short/generic titles (e.g. "M", "Pan", "Life") union when release year matches (<= 1 yr)
+        #   or both share the same non-empty medium; remaining collisions are quarantined in Pass 2b.
+        for refs in all_core_works.values():
+            if len(refs) < 2:
+                continue
+            if any(_is_anchor_title(_title_tokens(r["core_title"])) for r in refs):
+                first_key = refs[0]["key"]
+                for other in refs[1:]:
+                    _link_split_candidate(first_key, other["key"])
+            else:
+                by_year: dict[int, list[str]] = defaultdict(list)
+                by_medium: dict[str, list[str]] = defaultdict(list)
+                for r in refs:
+                    if r["year"] is not None:
+                        by_year[r["year"]].append(r["key"])
+                    if r["medium"] is not None and r["medium"] != "non_work":
+                        by_medium[r["medium"]].append(r["key"])
+                for y in sorted(by_year):
+                    keys_y = by_year[y]
+                    for other_key in keys_y[1:]:
+                        _link_split_candidate(keys_y[0], other_key)
+                    if y + 1 in by_year:
+                        _link_split_candidate(keys_y[0], by_year[y + 1][0])
+                for keys_m in by_medium.values():
+                    for other_key in keys_m[1:]:
+                        _link_split_candidate(keys_m[0], other_key)
 
         # Distinctive character names across different components (split-protection ONLY).
         for items in distinctive_char_nodes.values():
@@ -1122,8 +1185,13 @@ def build_identity_graph(
                     _link_split_candidate(titles_map[right_tokens][1], key)
 
         # Pass 2b (Split-protection quarantine): mark ambiguous components when the
-        # same character name appears across distinct franchise components.
+        # same bare title or character name collides across distinct franchise components.
         ambiguous = {groups.find(k) for k in candidate_keys}
+        for refs in all_core_works.values():
+            if len(refs) >= 2:
+                roots = {groups.find(r["key"]) for r in refs}
+                if len(roots) >= 2:
+                    ambiguous.update(roots)
         char_roots: dict[str, set[str]] = defaultdict(set)
         for node in _json_lines(staged):
             if (
@@ -1212,7 +1280,8 @@ def build_identity_graph(
             qid_works,
             lang_title_works,
             exact_core_works,
-            split_core_works,
+            all_core_works,
+            one_way_interwiki_pairs,
             char_qid_nodes,
             char_work_nodes,
             lang_char_nodes,

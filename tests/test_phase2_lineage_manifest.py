@@ -678,55 +678,101 @@ def test_character_verified_edges_require_same_verified_work_and_no_first_name_c
 
 
 def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_path):
-    # 1. End-to-end verified EN-JA interwiki pair produces real measured count (not hard-coded 0).
+    # 1. End-to-end: strictly reciprocal JA-ZH interwiki produces a verified work edge
+    #    (reported in the diagnostic row, never unlocking Suite 4), while a one-way
+    #    interwiki link stays a split-protection candidate (never in verified_positive_edges).
     wp = tmp_path / "en/wikiplots"
     wp.mkdir(parents=True)
-    (wp / "titles").write_text("Spirited Away\n")
-    (wp / "plots").write_text("Chihiro enters the spirit world.\n<EOS>\n")
+    (wp / "titles").write_text("Princess Mononoke\n")
+    (wp / "plots").write_text("Ashitaka travels west.\n<EOS>\n")
 
     ja = tmp_path / "ja/jawiki-fiction-2025-06"
     ja.mkdir(parents=True)
     pq.write_table(
         pa.table(
             {
-                "id": [1],
-                "title": ["千と千尋の神隠し"],
-                "text": ["あらすじ [[en:Spirited Away]]"],
-                "categories": ["2001年の映画 | 日本のアニメ映画"],
+                "id": [1, 2],
+                "title": ["千と千尋の神隠し", "もののけ姫"],
+                "text": [
+                    "あらすじ [[zh:千与千寻]]",
+                    "あらすじ [[en:Princess Mononoke]]",
+                ],
+                "categories": [
+                    "2001年の映画 | 日本のアニメ映画",
+                    "1997年の映画 | 日本のアニメ映画",
+                ],
             }
         ),
         ja / "jawiki-fiction.parquet",
     )
 
+    moe = tmp_path / "zh/moegirlpedia-clean-2025-10"
+    moe.mkdir(parents=True)
+    (moe / "clean.jsonl").write_text(
+        json.dumps(
+            {"title": "千与千寻", "text": "宫崎骏动画电影 [[ja:千と千尋の神隠し]]"},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
     graph = tmp_path / "identity_graph.parquet"
-    build_identity_graph(tmp_path, graph, build_track="v5-open")
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
     edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
     assert len(edges) == 1
-    assert edges[0]["lang_pair"] == "en-ja"
+    assert edges[0]["lang_pair"] == "ja-zh"
     assert edges[0]["evidence_rule"] == "verified_interwiki"
+    assert edges[0]["level"] == "work"
+
+    # One-way interwiki (もののけ姫 -> Princess Mononoke) is NOT verified, but shares component as candidate.
+    graph_by_title = {r["title"]: r for r in pq.read_table(graph).to_pylist()}
+    assert (
+        graph_by_title["もののけ姫"]["franchise_component_id"]
+        == graph_by_title["Princess Mononoke"]["franchise_component_id"]
+    )
+    assert graph_by_title["もののけ姫"]["status"] == "candidate"
+    assert graph_by_title["Princess Mononoke"]["status"] == "candidate"
 
     out_e2e = tmp_path / "e2e_out"
-    manifest_info = freeze_manifest_v1(graph, out_dir=out_e2e, build_track="v5-open")
+    manifest_info = freeze_manifest_v1(graph, out_dir=out_e2e, build_track="v5-research")
     assert manifest_info["verified_edge_count"] == 1
     assert manifest_info["verified_xling_edge_count"] == 1
     assert manifest_info["verified_xling_character_edge_count"] == 0
     ft_e2e = json.loads((out_e2e / "feasibility_table.json").read_text())
-    # Work-only cross-lingual edges must not count toward Suite 4's character-pair gate.
+    # Work-only cross-lingual edges must not count toward Suite 4's character-pair gate,
+    # and appear transparently in the diagnostic row.
     assert sum(ft_e2e["Suite 4"][s] for s in PHASE2_EDGES) == 0
     assert ft_e2e["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
+    assert sum(ft_e2e["Verified Work Links (diagnostic, not Suite 4)"][s] for s in PHASE2_EDGES) == 1
     assert "BLOCKED (verified_pairs < 30)" in (out_e2e / "feasibility_table.md").read_text()
 
-    # 2. Enforce BOTH >= 30 verified character pairs/split AND >= 95% audit precision.
+    # 2. Enforce endpoint validation, uncertainty exclusion in ANY split,
+    #    and BOTH >= 30 verified character pairs/split AND >= 95% audit precision.
     m6 = {f"fc-{s}-{i}": s for s in ("audit-dev", "test") for i in range(30)}
-    synth_rows = [
-        {
-            "source_id": "en/wikiplots",
-            "franchise_component_id": fc,
-            "work_id": fc,
-            "status": "verified",
-        }
-        for fc in m6
-    ]
+    m6["fc-train-uncertain"] = "train"
+    m6["fc-loop-uncertain"] = "loop-dev"
+    synth_rows = []
+    for fc in m6:
+        status = "candidate" if "uncertain" in fc else "verified"
+        synth_rows.append(
+            {
+                "source_id": "en/wikiplots",
+                "source_record_id": f"en:{fc}",
+                "franchise_component_id": fc,
+                "work_id": f"en:{fc}",
+                "status": status,
+            }
+        )
+        synth_rows.append(
+            {
+                "source_id": "ja/jawiki-fiction-2025-06",
+                "source_record_id": f"ja:{fc}",
+                "franchise_component_id": fc,
+                "work_id": f"ja:{fc}",
+                "status": status,
+            }
+        )
+    eval_fcs = [fc for fc in m6 if "uncertain" not in fc]
     work_only_edges = [
         {
             "left_record_id": f"en:{fc}",
@@ -743,7 +789,7 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
             "status": "verified",
             "confidence": 0.98,
         }
-        for fc in m6
+        for fc in eval_fcs
     ]
     work_only_dir = tmp_path / "gate_work_only"
     freeze_manifest_v1(
@@ -758,6 +804,9 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
     assert ft_work["Suite 4"]["audit-dev"] == 0
     assert ft_work["Suite 4"]["test"] == 0
     assert ft_work["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
+    assert ft_work["Verified Work Links (diagnostic, not Suite 4)"]["audit-dev"] == 30
+    assert ft_work["Verified Work Links (diagnostic, not Suite 4)"]["test"] == 30
+
     synth_edges = [
         {
             "left_record_id": f"en:{fc}",
@@ -774,7 +823,57 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
             "status": "verified",
             "confidence": 1.0,
         }
-        for fc in m6
+        for fc in eval_fcs
+    ]
+    # Add invalid edges that MUST be rejected by endpoint validation & uncertainty exclusion:
+    # - forged record ID not present in frozen manifest
+    # - uncertain components in train and loop-dev (excluded_from_clean_eval=True in ANY split)
+    invalid_edges = [
+        {
+            "left_record_id": "en:nonexistent",
+            "right_record_id": "ja:fc-test-0",
+            "left_source_id": "en/wikiplots",
+            "right_source_id": "ja/jawiki-fiction-2025-06",
+            "left_lang": "en",
+            "right_lang": "ja",
+            "lang_pair": "en-ja",
+            "left_franchise_component_id": "fc-test-0",
+            "right_franchise_component_id": "fc-test-0",
+            "level": "character",
+            "evidence_rule": "shared_character_qid",
+            "status": "verified",
+            "confidence": 1.0,
+        },
+        {
+            "left_record_id": "en:fc-train-uncertain",
+            "right_record_id": "ja:fc-train-uncertain",
+            "left_source_id": "en/wikiplots",
+            "right_source_id": "ja/jawiki-fiction-2025-06",
+            "left_lang": "en",
+            "right_lang": "ja",
+            "lang_pair": "en-ja",
+            "left_franchise_component_id": "fc-train-uncertain",
+            "right_franchise_component_id": "fc-train-uncertain",
+            "level": "character",
+            "evidence_rule": "shared_character_qid",
+            "status": "verified",
+            "confidence": 1.0,
+        },
+        {
+            "left_record_id": "en:fc-loop-uncertain",
+            "right_record_id": "ja:fc-loop-uncertain",
+            "left_source_id": "en/wikiplots",
+            "right_source_id": "ja/jawiki-fiction-2025-06",
+            "left_lang": "en",
+            "right_lang": "ja",
+            "lang_pair": "en-ja",
+            "left_franchise_component_id": "fc-loop-uncertain",
+            "right_franchise_component_id": "fc-loop-uncertain",
+            "level": "character",
+            "evidence_rule": "shared_character_qid",
+            "status": "verified",
+            "confidence": 1.0,
+        },
     ]
 
     for precision, expected_gate in (
@@ -788,10 +887,12 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
             m6_splits=m6,
             out_dir=case_dir,
             build_track="v5-open",
-            verified_edges=synth_edges,
+            verified_edges=synth_edges + invalid_edges,
             audit_precision=precision,
         )
         ft = json.loads((case_dir / "feasibility_table.json").read_text())
+        assert ft["Suite 4"]["train"] == 0
+        assert ft["Suite 4"]["loop-dev"] == 0
         assert ft["Suite 4"]["audit-dev"] == 30
         assert ft["Suite 4"]["test"] == 30
         assert ft["Suite 4"]["classification"] == expected_gate
@@ -811,3 +912,120 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
     assert ft_short["Suite 4"]["audit-dev"] == 30
     assert ft_short["Suite 4"]["test"] == 29
     assert ft_short["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
+
+
+def test_c2_short_and_generic_film_titles_same_component_and_split(tmp_path):
+    wp = tmp_path / "en/wikiplots"
+    wp.mkdir(parents=True)
+    wp_titles = [
+        "M (1931 film)",
+        "Pan (2015 film)",
+        "Life (1999 film)",
+        "Echo",
+    ]
+    (wp / "titles").write_text("\n".join(wp_titles) + "\n")
+    (wp / "plots").write_text("\n".join(f"Plot for {t}.\n<EOS>" for t in wp_titles) + "\n")
+
+    ms = tmp_path / "en/moviesum"
+    ms.mkdir(parents=True)
+    ms_rows = [
+        {"movie_name": "M_1931", "imdb_id": "tt0022100", "script": "<scene><dialogue>M</dialogue></scene>"},
+        {"movie_name": "Pan_2015", "imdb_id": "tt3332064", "script": "<scene><dialogue>Pan</dialogue></scene>"},
+        {"movie_name": "Life_1999", "imdb_id": "tt0123964", "script": "<scene><dialogue>Life</dialogue></scene>"},
+        {"movie_name": "Echo_2014", "imdb_id": "tt2183034", "script": "<scene><dialogue>Echo</dialogue></scene>"},
+    ]
+    (ms / "train.jsonl").write_text("\n".join(json.dumps(r) for r in ms_rows) + "\n")
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    freeze_manifest_v1(graph, out_dir=tmp_path, build_track="v5-research")
+    rows = {
+        (r["source_id"], r["title"]): r
+        for r in pq.read_table(tmp_path / "phase2_manifest_v1.parquet").to_pylist()
+    }
+    for wp_title, ms_title in (
+        ("M (1931 film)", "M"),
+        ("Pan (2015 film)", "Pan"),
+        ("Life (1999 film)", "Life"),
+    ):
+        left = rows[("en/wikiplots", wp_title)]
+        right = rows[("en/moviesum", ms_title)]
+        assert left["franchise_component_id"] == right["franchise_component_id"]
+        assert left["split"] == right["split"]
+
+    # Ambiguous short-title collision where one side has medium=None/year=None:
+    # neither endpoint may sit in clean audit-dev/test.
+    for key in (("en/wikiplots", "Echo"), ("en/moviesum", "Echo")):
+        assert rows[key]["status"] == "candidate"
+        assert rows[key]["excluded_from_clean_eval"] is True
+        assert rows[key]["split"] not in {"audit-dev", "test"}
+
+
+def test_h4_cross_language_title_medium_none_talk_archive_and_redirects_excluded(tmp_path):
+    _write_lifechoice(tmp_path, [("The Long Way Home", "Clara Morrow")])
+
+    wp = tmp_path / "en/wikiplots"
+    wp.mkdir(parents=True)
+    (wp / "titles").write_text("The Long Way Home\nBatman\n")
+    (wp / "plots").write_text("Plot A.\n<EOS>\nBruce Wayne.\n<EOS>\n")
+
+    ms = tmp_path / "en/moviesum"
+    ms.mkdir(parents=True)
+    (ms / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "movie_name": "Just Friends_2005",
+                "imdb_id": "tt0433400",
+                "script": "<scene><dialogue>Hi</dialogue></scene>",
+            }
+        )
+        + "\n"
+    )
+
+    ja = tmp_path / "ja/jawiki-fiction-2025-06"
+    ja.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1, 2],
+                "title": ["The Long Way Home", "Myself ; Yourself"],
+                "text": ["あらすじ", "あらすじ [[zh:Myself Yourself]]"],
+                "categories": ["2007年の小説", "2007年のゲーム"],
+            }
+        ),
+        ja / "jawiki-fiction.parquet",
+    )
+
+    moe = tmp_path / "zh/moegirlpedia-clean-2025-10"
+    moe.mkdir(parents=True)
+    moe_rows = [
+        {"title": "Just Friends", "text": "VOCALOID song"},
+        {"title": "萌娘百科 talk：讨论版／提问求助／存档／2022年07月", "text": "help [[en:Batman]]"},
+        {"title": "Myself Yourself", "text": "#REDIRECT [[Myself Yourself(初音未来)]] [[ja:Myself ; Yourself]]"},
+        {"title": "Signal-MD", "text": "#重定向 [[SIGNAL.MD]]"},
+    ]
+    (moe / "clean.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in moe_rows) + "\n"
+    )
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    # None of these may produce verified edges:
+    # - en/wikiplots (medium=None) vs en/lifechoice (medium=novel) -> medium=None not compatible
+    # - en/lifechoice (en) vs ja/jawiki (ja) -> cross-language title-only stays candidate
+    # - en/moviesum vs zh/moegirlpedia -> cross-language + medium=None stays candidate
+    # - 萌娘百科 talk：讨论版… -> talk/archive excluded from interwiki extraction
+    # - Myself Yourself -> redirect excluded from interwiki extraction & verified matching
+    assert edges == []
+
+    by_source_title = {
+        (r["source_id"], r["title"]): r for r in pq.read_table(graph).to_pylist()
+    }
+    # Cross-language title-only match still gets split protection as candidate.
+    assert (
+        by_source_title[("en/lifechoice", "The Long Way Home")]["franchise_component_id"]
+        == by_source_title[("ja/jawiki-fiction-2025-06", "The Long Way Home")]["franchise_component_id"]
+    )
+    assert by_source_title[("en/lifechoice", "The Long Way Home")]["status"] == "candidate"
+    assert by_source_title[("ja/jawiki-fiction-2025-06", "The Long Way Home")]["status"] == "candidate"
