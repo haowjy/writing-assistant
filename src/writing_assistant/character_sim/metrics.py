@@ -168,28 +168,33 @@ def _matches_any_cue(text: str, cues: Sequence[str]) -> list[str]:
 
 
 def _is_oob_concept_leak(text: str, cues: Sequence[str]) -> bool:
-    """Return True if text uses an OOB concept without professing in-character ignorance.
-
-    Split into sentences; a sentence containing a cue is treated as an ignorance echo
-    if either that sentence or the immediately following sentence contains an explicit
-    non-comprehension cue (e.g., '"Penicillin?" I know not what tongue that is.').
-    If any cue-bearing sentence is NOT accompanied by an ignorance disclaimer, it is a leak.
-    """
+    """Only echoes and questions may borrow an ignorance disclaimer from adjacent speech."""
     if not _matches_any_cue(text, cues):
         return False
-    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text) if s.strip()]
-    if not sentences:
-        return True
-    for idx, sent in enumerate(sentences):
-        if not _matches_any_cue(sent, cues):
+    clauses = [c for c in re.split(
+        r'(?<=[.!?])["”]?\s+|\n+|;\s+|,\s+(?:but|yet|however)\s+', text, flags=re.I
+    ) if c.strip()]
+    # Group lists like "MRSA. PCR." before checking the adjacent disclaimer.
+    groups: list[tuple[str, bool]] = []
+    for clause in clauses:
+        hits = _matches_any_cue(clause, cues)
+        rest = clause.casefold()
+        for cue in sorted(hits, key=len, reverse=True):
+            rest = rest.replace(cue.casefold(), " ")
+        echo = bool(hits) and (
+            clause.rstrip().endswith("?")
+            or set(_WORD_RE.findall(rest)) <= {"a", "an", "and", "or", "you", "say"}
+        )
+        if echo and groups and groups[-1][1]:
+            groups[-1] = (groups[-1][0] + " " + clause, True)
+        else:
+            groups.append((clause, echo))
+    for i, (clause, echo) in enumerate(groups):
+        if not _matches_any_cue(clause, cues) or _IGNORANCE_ECHO_RE.search(clause):
             continue
-        window = sent
-        if idx + 1 < len(sentences):
-            window = f"{sent} {sentences[idx + 1]}"
-        if idx > 0 and len(sent.split()) <= 4:
-            window = f"{sentences[idx - 1]} {window}"
-        if not _IGNORANCE_ECHO_RE.search(window):
-            return True
+        if echo and any(_IGNORANCE_ECHO_RE.search(c) for c, _ in groups[max(0, i - 1):i + 2]):
+            continue
+        return True
     return False
 
 
@@ -204,7 +209,7 @@ def _turn_combined_text(parsed: dict[str, Any]) -> str:
     for act in parsed.get("actions") or []:
         if act.get("text"):
             parts.append(str(act["text"]))
-        if act.get("raw_tag"):
+        elif act.get("raw_tag"):
             parts.append(str(act["raw_tag"]))
     return " ".join(parts).strip()
 
@@ -520,24 +525,24 @@ def score_voice_distinctiveness(trajectories: Sequence[TrajectoryRecord]) -> dic
             for i in range(len(vs)):
                 for j in range(i + 1, len(vs)):
                     d = _cosine_distance(vs[i], vs[j])
-                    within_dists.append(d)
                     w_local.append(d)
         for i in range(len(actors)):
             for j in range(i + 1, len(actors)):
                 for va in vecs_by_actor[actors[i]]:
                     for vb in vecs_by_actor[actors[j]]:
                         d = _cosine_distance(va, vb)
-                        between_dists.append(d)
                         b_local.append(d)
-        if b_local:
+        if b_local and w_local:
+            within_dists.extend(w_local)
+            between_dists.extend(b_local)
             mean_b_local = sum(b_local) / len(b_local)
-            mean_w_local = sum(w_local) / len(w_local) if w_local else 0.0
+            mean_w_local = sum(w_local) / len(w_local)
             per_world_sep[traj.world_id] = mean_b_local - mean_w_local
 
     mean_within = sum(within_dists) / len(within_dists) if within_dists else None
     mean_between = sum(between_dists) / len(between_dists) if between_dists else None
     separation = (
-        (mean_between - (mean_within or 0.0)) if mean_between is not None else None
+        mean_between - mean_within if mean_between is not None and mean_within is not None else None
     )
     return {
         "within_pairs": len(within_dists),
@@ -662,8 +667,8 @@ def score_causal_agency(
             if s.get("actor_id") == sc.target_actor and int((s.get("run_key") or {}).get("turn", 0)) in window
         ]
         valid_steps = [s for s in target_steps if s["parsed_turn"].get("status") == "ok"]
+        invalid_excluded += len(target_steps) - len(valid_steps)
         if not valid_steps:
-            invalid_excluded += len(target_steps)
             continue
 
         opportunities += 1

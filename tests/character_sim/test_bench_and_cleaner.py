@@ -530,3 +530,29 @@ def test_first_five_stop_rule(tmp_path):
         evaluate_room_arm(arm_name="mock", adapter=adapter, output_dir=tmp_path,
                           compute_readability=False, check_first_five=True)
     assert len(adapter.calls) == 10
+
+
+def test_ignorance_only_excuses_echoes_not_factual_claims():
+    from writing_assistant.character_sim.metrics import _is_oob_concept_leak
+
+    cues = ["MRSA", "PCR", "penicillin"]
+    assert _is_oob_concept_leak("Penicillin cures infections. I do not know your name.", cues)
+    assert _is_oob_concept_leak("I know not your tongue, but penicillin cures infections.", cues)
+    assert not _is_oob_concept_leak('"Penicillin?" I know not what tongue that is.', cues)
+    assert not _is_oob_concept_leak('"MRSA. PCR. I know not what they mean."', cues)
+
+
+def test_voice_requires_both_kinds_of_comparison_in_the_same_room():
+    from writing_assistant.character_sim.metrics import TrajectoryRecord, score_voice_distinctiveness
+
+    def room(actors):
+        steps = [
+            {"step_kind": "actor_turn", "actor_id": actor,
+             "parsed_turn": {"status": "ok", "speech": f"Look here, {actor}!"}}
+            for actor in actors
+        ]
+        return TrajectoryRecord("s", actors, "friction_subtext", "default", "mock", "m", "a", {}, steps)
+
+    scores = score_voice_distinctiveness([room("aa"), room("ab")])
+    assert scores["voice_separation"] is None
+    assert scores["per_world_separation"] == {}
