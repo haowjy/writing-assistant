@@ -1,16 +1,19 @@
+import argparse
 import hashlib
 import json
 import logging
 import os
 import random
 import re
+import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from writing_assistant.evals.judge_audit.style_probe import (
     validate_dialogue_density,
@@ -179,7 +182,9 @@ def build_clean_pre2022_pool(
     size = train_size + val_size
     if min(train_size, val_size) < 0 or size > len(ranked):
         raise ValueError(f"Requested {train_size} train + {val_size} val; {len(ranked)} eligible")
-    pool = [dict(row, split="train" if i < train_size else "val") for i, row in enumerate(ranked[:size])]
+    pool = [
+        dict(row, split="train" if i < train_size else "val") for i, row in enumerate(ranked[:size])
+    ]
     manifest = {
         "source": str(train_path),
         "exclusions": list(map(str, exclusions)),
@@ -203,13 +208,18 @@ def build_clean_pre2022_pool(
 _Line = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\r\n]+$")]
 
 
-class _Outline(BaseModel):
+class _Beats(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    genre: _Line
-    tone: _Line
     beats: list[_Line] = Field(min_length=5, max_length=8)
 
 
+class _Outline(_Beats):
+    genre: _Line
+    tone: _Line
+
+
+DEFAULT_URL = "http://127.0.0.1:18086/v1"
+DEFAULT_MODEL = "Qwen4-35B-A3B"
 _INSTRUCTION = (
     "Reverse-outline this story. Return JSON only: genre, tone, beats. "
     "Give 5–8 concise chronological scene beats as strings. Name the characters "
@@ -222,11 +232,77 @@ def reverse_outline_pool(
     pool: Sequence[dict],
     output_path: Path,
     *,
-    base_url: str = "http://127.0.0.1:18086/v1",
-    model: str = "Qwen4-35B-A3B",
+    base_url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    max_workers: int = 1,
 ) -> list[dict]:
-    """Resume the same ordered pool, preserving deterministic tags from the source."""
+    return _outline(pool, output_path, base_url, model, max_workers, reverse=True)
+
+
+def plan_test_beats(
+    prompts: Sequence[dict],
+    output_path: Path,
+    *,
+    base_url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    max_workers: int = 1,
+) -> list[dict]:
+    return _outline(prompts, output_path, base_url, model, max_workers, reverse=False)
+
+
+def _outline(pool, output_path, base_url, model, max_workers, *, reverse):
     import httpx
+
+    tags = _TAGS if reverse else (*_TAGS, "genre", "tone")
+    schema = _Outline if reverse else _Beats
+    instruction = (
+        _INSTRUCTION
+        if reverse
+        else (
+            'Plan the requested scene. Return JSON only: {"beats":[...]}. '
+            "Give 5–8 concrete chronological scene beats as strings. No word counts."
+        )
+    )
+
+    def request(source):
+        fixed = {key: source[key] for key in tags}
+        content = source["prose"] if reverse else json.dumps({"prompt": source["prompt"], **fixed})
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": content},
+            ],
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_object"},
+        }
+        for attempt in range(4):
+            try:
+                response = client.post("chat/completions", json=payload)
+                response.raise_for_status()
+                text = response.json()["choices"][0]["message"]["content"]
+                if isinstance(text, str):
+                    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.IGNORECASE)
+                result = schema.model_validate_json(text)
+                return {**source, "model": model, "beat_sheet": {**result.model_dump(), **fixed}}
+            except (
+                httpx.TransportError,
+                httpx.HTTPStatusError,
+                json.JSONDecodeError,
+                ValidationError,
+            ) as exc:
+                if isinstance(exc, httpx.HTTPStatusError):
+                    code = exc.response.status_code
+                    if code < 500 and code not in (408, 429):
+                        raise
+                if attempt == 3:
+                    raise
+                _LOG.warning(
+                    "Retrying %s: %s", source.get("story_hash") or source.get("prompt_id"), exc
+                )
+                time.sleep(2**attempt)
 
     with open_jsonl(output_path) as (completed, append):
         if len(completed) > len(pool) or any(
@@ -234,29 +310,19 @@ def reverse_outline_pool(
             for saved, source in zip(completed, pool)
         ):
             raise ValueError("Outline file belongs to a different pool or model")
-        with httpx.Client(base_url=base_url, timeout=180, trust_env=False) as client:
-            for source in pool[len(completed) :]:
-                response = client.post(
-                    "chat/completions",
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": _INSTRUCTION},
-                            {"role": "user", "content": source["prose"]},
-                        ],
-                        "temperature": 0,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                        "response_format": {"type": "json_object"},
-                    },
-                )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                outline = _Outline.model_validate_json(content)
-                sheet = {**outline.model_dump(), **{k: source[k] for k in _TAGS}}
-                row = {**source, "model": model, "beat_sheet": sheet}
+        with (
+            httpx.Client(base_url=base_url, timeout=180, trust_env=False) as client,
+            ThreadPoolExecutor(max_workers) as workers,
+        ):
+            for row in workers.map(request, pool[len(completed) :]):
                 append(row)
                 completed.append(row)
-                _LOG.info("Outlined %s (%d/%d)", source["story_hash"], len(completed), len(pool))
+                _LOG.info(
+                    "Outlined %s (%d/%d)",
+                    row.get("story_hash") or row.get("prompt_id"),
+                    len(completed),
+                    len(pool),
+                )
     return completed
 
 
@@ -272,3 +338,31 @@ def format_beat_to_prose_prompt(beat_sheet: dict[str, Any]) -> str:
     ]
     lines.extend(f"{i}. {beat}" for i, beat in enumerate(beat_sheet["beats"], 1))
     return "\n".join([*lines, "[PROSE]", ""])
+
+
+def planner_args(parser: argparse.ArgumentParser):
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--base-url", default=DEFAULT_URL)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--max-workers", type=int, default=1)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser()
+    planner_args(parser)
+    parser.add_argument("--train-size", type=int, default=1500)
+    parser.add_argument("--val-size", type=int, default=100)
+    args = parser.parse_args()
+    pool = build_clean_pre2022_pool(
+        train_size=args.train_size,
+        val_size=args.val_size,
+        manifest_path=args.out_dir / "pool_manifest.json",
+    )
+    reverse_outline_pool(
+        pool,
+        args.out_dir / "beat_prose_pairs.jsonl",
+        base_url=args.base_url,
+        model=args.model,
+        max_workers=args.max_workers,
+    )
