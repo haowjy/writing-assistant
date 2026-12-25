@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import httpx
 
+from writing_assistant.append_log import append_jsonl_record, read_records
 from writing_assistant.judges.fiction_prompts import format_fiction_messages
 from writing_assistant.judges.pairwise.calibration import load_pairs_jsonl
 from writing_assistant.judges.pairwise.scoring import (
@@ -217,35 +218,23 @@ def build_normalized_token_record(
 class AuditCache:
     """Append-only JSONL cache keyed by `(checkpoint_id, rendered_prompt_hash, order, inference_config_hash)`.
 
-    Tolerates torn/corrupted trailing lines on load so killed runs resume cleanly.
+    Repairs incomplete trailing records on load so killed runs resume cleanly.
     """
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._store: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        if self.path.exists():
-            self._load()
-
-    def _load(self) -> None:
-        with self.path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                    key = (
-                        str(rec["checkpoint_id"]),
-                        str(rec["rendered_prompt_hash"]),
-                        str(rec["order"]),
-                        str(rec["inference_config_hash"]),
-                    )
-                    payload = rec.get("payload")
-                    if isinstance(payload, dict):
-                        self._store[key] = payload
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-                    continue
+        for _, rec in read_records(self.path):
+            key = (
+                str(rec["checkpoint_id"]),
+                str(rec["rendered_prompt_hash"]),
+                str(rec["order"]),
+                str(rec["inference_config_hash"]),
+            )
+            payload = rec.get("payload")
+            if isinstance(payload, dict):
+                self._store[key] = payload
 
     def get(
         self,
@@ -265,7 +254,6 @@ class AuditCache:
         payload: dict[str, Any],
     ) -> None:
         key = (checkpoint_id, rendered_prompt_hash, order, inference_config_hash)
-        self._store[key] = payload
         rec = {
             "checkpoint_id": checkpoint_id,
             "rendered_prompt_hash": rendered_prompt_hash,
@@ -273,9 +261,8 @@ class AuditCache:
             "inference_config_hash": inference_config_hash,
             "payload": payload,
         }
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            fh.flush()
+        append_jsonl_record(self.path, rec)
+        self._store[key] = payload
 
     def __len__(self) -> int:
         return len(self._store)

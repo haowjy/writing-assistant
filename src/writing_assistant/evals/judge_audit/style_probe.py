@@ -16,7 +16,6 @@ import asyncio
 import html
 import json
 import math
-import os
 import re
 import sys
 from collections import defaultdict
@@ -27,12 +26,14 @@ from typing import Any
 
 import numpy as np
 
+from writing_assistant.append_log import append_jsonl_record, read_records
 from writing_assistant.evals.judge_audit.checks import clustered_se, compute_validity_stats
 from writing_assistant.judges.adapters import (
     AuditCache,
     OfflineReplayAdapter,
     PairwiseLocalAdapter,
     PairwiseOpenAIAdapter,
+    hash_inference_config,
 )
 from writing_assistant.judges.tinker_free import (
     TINKER_FREE_MODEL_ID,
@@ -979,24 +980,13 @@ def _build_generation_messages(spec: dict[str, Any], retry_feedback: str = "") -
     ]
 
 
-def load_passages_jsonl(path: Path | str) -> dict[str, dict[str, Any]]:
-    """Load resumable passage cache keyed by `passage_id`, tolerating torn trailing lines."""
-    p = Path(path)
-    out: dict[str, dict[str, Any]] = {}
-    if not p.exists():
-        return out
-    with p.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                pid = str(rec["passage_id"])
-                out[pid] = rec
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-                continue
-    return out
+def load_passages_jsonl(path: Path | str, *, repair: bool = False) -> dict[str, dict[str, Any]]:
+    """Load the latest passage per comparison ID, without modifying scoring inputs."""
+    return {str(row["passage_id"]): row for _, row in read_records(Path(path), repair=repair)}
+
+
+# Bump when normalization, validation or retry feedback changes.
+VALIDATION_VERSION = 1
 
 
 class TinkerFreePassageGenerator(InklingClient):
@@ -1051,18 +1041,32 @@ class TinkerFreePassageGenerator(InklingClient):
     ) -> dict[str, dict[str, Any]]:
         """Generate all missing passages into a resumable JSONL cache with deterministic validation retries."""
         path = Path(cache_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing = load_passages_jsonl(path)
-        pending = [s for s in specs if s["passage_id"] not in existing or not existing[s["passage_id"]].get("valid")]
+        existing = load_passages_jsonl(path, repair=True)
+        settings = {
+            "model_id": self.model_id,
+            "effort": self.effort,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "max_gen_retries": max_gen_retries,
+            "validation_version": VALIDATION_VERSION,
+        }
+        # Scoring reads every check, even when generation resumes only one.
+        expected = {spec["passage_id"]: spec for spec in build_passage_specs()}
+        expected.update((spec["passage_id"], spec) for spec in specs)
+        spec_keys = {
+            pid: hash_inference_config({"spec": spec, "messages": _build_generation_messages(spec)})
+            for pid, spec in expected.items()
+        }
+        for pid, row in existing.items():
+            if (
+                pid not in spec_keys
+                or row.get("spec_hash") != spec_keys[pid]
+                or any(row.get(k) != v for k, v in settings.items())
+            ):
+                raise ValueError(f"Incompatible passage {pid} in {path}; use a new output directory.")
+        pending = [s for s in specs if not existing.get(s["passage_id"], {}).get("valid")]
         if not pending:
             return existing
-
-        # A killed writer may have left an unterminated last record.
-        if path.exists() and path.stat().st_size:
-            with path.open("a+b") as fh:
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    fh.write(b"\n")
 
         await self.initialize()
         sem = asyncio.Semaphore(self.concurrency)
@@ -1097,8 +1101,8 @@ class TinkerFreePassageGenerator(InklingClient):
                 "premise_id": spec["premise_id"],
                 "variant": spec["variant"],
                 "family": spec.get("family"),
-                "model_id": self.model_id,
-                "effort": self.effort,
+                **settings,
+                "spec_hash": spec_keys[pid],
                 "attempts": attempts,
                 "valid": bool(best_val["ok"]),
                 "validation": best_val,
@@ -1106,10 +1110,8 @@ class TinkerFreePassageGenerator(InklingClient):
                 "text": best_text,
             }
             async with write_lock:
+                append_jsonl_record(path, rec)
                 existing[pid] = rec
-                with path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    fh.flush()
 
         await asyncio.gather(*[_generate_one(s) for s in pending])
         return existing

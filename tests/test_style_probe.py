@@ -571,3 +571,39 @@ def test_generator_rejects_sdk_endpoint_override_before_auth(monkeypatch: pytest
     monkeypatch.setenv("TINKER_BASE_URL", "https://example.invalid")
     with pytest.raises(ValueError, match="TINKER_BASE_URL"):
         asyncio.run(TinkerFreePassageGenerator().initialize())
+
+
+def test_resume_requires_matching_generation_request(tmp_path, monkeypatch):
+    from writing_assistant.evals.judge_audit import style_probe
+
+    calls = []
+
+    class StubGenerator(TinkerFreePassageGenerator):
+        async def initialize(self):
+            calls.append("init")
+
+        async def _sample_once(self, messages):
+            return "I waited. " * 80
+
+    path = tmp_path / "passages.jsonl"
+    spec, other = build_passage_specs()[:2]
+    gen = StubGenerator(effort=0.2)
+    records = asyncio.run(gen.generate_all([spec], path))
+    assert records[spec["passage_id"]]["valid"]
+    assert asyncio.run(gen.generate_all([spec], path)) == records
+
+    for generator, requested in [
+        (StubGenerator(effort=0.9), [spec, other]),
+        (StubGenerator(effort=0.9), [other]),
+        (StubGenerator(effort=0.2, max_tokens=512), [spec]),
+        (gen, [dict(spec, generation_brief="New brief")]),
+        (gen, [dict(spec, validators={})]),
+    ]:
+        with pytest.raises(ValueError, match="Incompatible"):
+            asyncio.run(generator.generate_all(requested, path))
+
+    monkeypatch.setattr(style_probe, "VALIDATION_VERSION", "changed")
+    with pytest.raises(ValueError, match="Incompatible"):
+        asyncio.run(gen.generate_all([spec], path))
+    assert calls == ["init"]
+    assert load_passages_jsonl(path) == records

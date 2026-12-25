@@ -15,11 +15,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from writing_assistant.append_log import append_jsonl_record
 from writing_assistant.priming.judge.generate_pillar1_pairs import (
     TINKER_FREE_MODEL_ID,
     TinkerFreeSampler,
     assert_safe_tinker_free_model,
     build_judge_messages,
+    load_jsonl_cache,
     parse_ab_verdict,
 )
 from writing_assistant.priming.ral.rollout import atomic_write_json
@@ -37,18 +39,7 @@ async def score_pairs_tinker_crossfamily(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run swap-averaged cross-family judging via Tinker Free Inkling-2-Mini."""
     model_id = assert_safe_tinker_free_model(model_id)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-
-    cached: dict[str, dict[str, Any]] = {}
-    if cache_path.exists():
-        for ln in cache_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            try:
-                rec = json.loads(ln)
-                cached[str(rec["key"])] = rec
-            except (json.JSONDecodeError, KeyError):
-                continue
+    cached = load_jsonl_cache(cache_path, "key")
 
     def messages_for(p: dict[str, Any], order: str) -> list[dict[str, str]]:
         a, b = p["cand_prose"], p["base_prose"]
@@ -87,10 +78,8 @@ async def score_pairs_tinker_crossfamily(
                 "parse_error": res.get("parse_error", ""),
             }
             async with lock:
+                append_jsonl_record(cache_path, rec)
                 cached[key] = rec
-                with cache_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    fh.flush()
 
         print(f"[TinkerCrossFamily] Scoring {len(missing)} order calls ({len(pairs)} pairs) via {model_id}...", flush=True)
         await asyncio.gather(*[_run_one(k, p, o) for k, p, o in missing])

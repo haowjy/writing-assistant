@@ -144,7 +144,7 @@ def test_audit_cache_keyed_by_checkpoint_and_recovers_torn_tail(tmp_path: Path) 
 
     # Append a torn/corrupt trailing line to simulate crash mid-write.
     with cache_path.open("a", encoding="utf-8") as fh:
-        fh.write('{"checkpoint_id": "ckpt-v1", "broken": ')
+        fh.write('{"x":')
 
     cache2 = AuditCache(cache_path)
     ad1_resume = PairwiseOpenAIAdapter(checkpoint_id="ckpt-v1", call_fn=_call)
@@ -154,6 +154,7 @@ def test_audit_cache_keyed_by_checkpoint_and_recovers_torn_tail(tmp_path: Path) 
     # Different checkpoint_id must NOT hit ckpt-v1's cache.
     ad2 = PairwiseOpenAIAdapter(checkpoint_id="ckpt-v2", call_fn=_call)
     ad2.score_pairs([pair], cache=cache2)
+    ad2.score_pairs([pair], cache=AuditCache(cache_path))
     assert calls == 4
 
 

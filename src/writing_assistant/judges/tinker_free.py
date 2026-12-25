@@ -69,6 +69,7 @@ def extract_inkling_parsed_response(parsed_result: Any) -> tuple[str, str]:
 
 
 class InklingClient:
+    temperature = 1.0
     env_fallback = DEFAULT_TINKER_ENV_PATH
 
     def __init__(self, *, model_id: str, effort: float) -> None:
@@ -117,7 +118,7 @@ class InklingClient:
         model_input = tr_tinker.token_spans_to_tinker_model_input(spans)
         params = tinker.types.SamplingParams(
             max_tokens=max_tokens,
-            temperature=1.0,
+            temperature=self.temperature,
             stop=self._stop,
         )
         return model_input, parser, params

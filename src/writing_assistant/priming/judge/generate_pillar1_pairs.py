@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 import httpx
 import pyarrow.parquet as pq
 
+from writing_assistant.append_log import append_jsonl_record, read_records
 from writing_assistant.judges.fiction_taxonomy import (
     CWS_DIALOGUE_WEIGHT_VALUES as DIALOGUE_WEIGHT_CHOICES,
     CWS_PACING_VALUES as PACING_CHOICES,
@@ -1077,32 +1078,14 @@ def load_storyscope_candidates(
 # ---------------------------------------------------------------------------
 
 
-def load_jsonl_cache(path: Path, key_field: str) -> dict[str, dict[str, Any]]:
+def load_jsonl_cache(path: Path, key_field: str, *, repair: bool = True) -> dict[str, dict[str, Any]]:
     """Load an append-only JSONL cache keyed by `key_field` (later rows win)."""
     cache: dict[str, dict[str, Any]] = {}
-    if not path.exists():
-        return cache
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            k = row.get(key_field)
-            if isinstance(k, str) and k:
-                cache[k] = row
+    for _, row in read_records(path, repair=repair):
+        k = row.get(key_field)
+        if isinstance(k, str) and k:
+            cache[k] = row
     return cache
-
-
-def append_jsonl_record(path: Path, record: dict[str, Any]) -> None:
-    """Append one JSONL record and flush immediately for crash-safe resumability."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        fh.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -1766,7 +1749,7 @@ def build_tinker_judge_request(
         judge_model=model_id,
         sampling={
             "effort": float(effort),
-            "temperature": 1.0,
+            "temperature": InklingClient.temperature,
             "max_tokens": int(max_tokens),
         },
     )
@@ -2359,45 +2342,37 @@ def load_family_judgment_cache(cache_path: Path) -> FamilyJudgmentCache:
     unverifiable_rows = 0
     spec: tuple[str, str, dict[str, Any]] | None = None
 
-    with cache_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            total_rows += 1
-            row_model = row.get("judge_model")
-            request_key = row.get("request_key")
-            messages_hash = row.get("messages_hash")
-            backend = row.get("backend")
-            sampling = row.get("sampling")
-            order = row.get("order")
-            if (
-                not isinstance(request_key, str)
-                or not request_key
-                or not isinstance(messages_hash, str)
-                or not messages_hash
-                or backend not in ("tinker_free", "local_thinking")
-                or not isinstance(sampling, dict)
-                or order not in ("AB", "BA")
-                or not isinstance(row_model, str)
-                or not row_model.strip()
-            ):
-                unverifiable_rows += 1
-                continue
+    for _, row in read_records(cache_path, repair=False):
+        total_rows += 1
+        row_model = row.get("judge_model")
+        request_key = row.get("request_key")
+        messages_hash = row.get("messages_hash")
+        backend = row.get("backend")
+        sampling = row.get("sampling")
+        order = row.get("order")
+        if (
+            not isinstance(request_key, str)
+            or not request_key
+            or not isinstance(messages_hash, str)
+            or not messages_hash
+            or backend not in ("tinker_free", "local_thinking")
+            or not isinstance(sampling, dict)
+            or order not in ("AB", "BA")
+            or not isinstance(row_model, str)
+            or not row_model.strip()
+        ):
+            unverifiable_rows += 1
+            continue
 
-            verified_rows += 1
-            by_request_key[request_key] = row
-            row_spec = (backend, row_model, sampling)
-            if spec is not None and spec != row_spec:
-                raise ValueError(
-                    f"Mixed judge models, backends or sampling settings in {cache_path}; "
-                    "use a separate cache per configuration (--judge-cache-name)."
-                )
-            spec = row_spec
+        verified_rows += 1
+        by_request_key[request_key] = row
+        row_spec = (backend, row_model, sampling)
+        if spec is not None and spec != row_spec:
+            raise ValueError(
+                f"Mixed judge models, backends or sampling settings in {cache_path}; "
+                "use a separate cache per configuration (--judge-cache-name)."
+            )
+        spec = row_spec
 
     request_fn = None
     label = cache_path.stem
@@ -2980,7 +2955,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"Generated brief {b.brief_id} overlaps held-out eval prompts!")
 
     rollouts_cache_path = args.cache_dir / "rollouts_cache.jsonl"
-    rollout_cache = load_jsonl_cache(rollouts_cache_path, "rollout_key")
+    rollout_cache = load_jsonl_cache(rollouts_cache_path, "rollout_key", repair=False)
     print(f"[rollouts] reused cache only (loaded={len(rollout_cache)})", flush=True)
 
     source_b_cands, source_b_stats = build_source_b_candidates(
