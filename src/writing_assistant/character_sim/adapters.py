@@ -12,7 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
@@ -198,6 +200,133 @@ class OpenAICompatAdapter:
             finish_reason=finish_reason,
             reasoning=None if reasoning is None else str(reasoning),
             usage=usage,
+        )
+
+
+class LocalHFAdapter:
+    """Local PyTorch/HF generator with optional lazy DAGRouter FFN pre-hook gating.
+
+    Imports `torch` and `dag_router` lazily so CPU-only tests without torch stay clean.
+    Constructs `GateCache(model, router, tokenizer)` once per immutable router and wraps
+    generation with `DAGHookManager(model).active(cache.gates_for(prompt.role_span_text))`.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        model: Any,
+        tokenizer: Any,
+        router: Any = None,
+        router_checkpoint: Path | str | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self.model = model
+        self.tokenizer = tokenizer
+        self._router = router
+        self._router_checkpoint = router_checkpoint
+        self._gate_cache: Any = None
+        self._hook_manager: Any = None
+
+    def _ensure_dag_hooks(self) -> tuple[Any, Any] | tuple[None, None]:
+        if self._router is None and self._router_checkpoint is None:
+            return None, None
+        if self._gate_cache is None:
+            from writing_assistant.character_sim.dag_router import (
+                DAGHookManager,
+                GateCache,
+                load_router,
+            )
+
+            if self._router is None:
+                self._router = load_router(self._router_checkpoint, self.model)
+            self._gate_cache = GateCache(self.model, self._router, self.tokenizer)
+            self._hook_manager = DAGHookManager(self.model)
+        return self._hook_manager, self._gate_cache
+
+    def _format_input(self, prompt: RenderedPrompt, sampling: SamplingConfig) -> str:
+        if prompt.mode == "instruct" and hasattr(self.tokenizer, "apply_chat_template"):
+            try:
+                return str(
+                    self.tokenizer.apply_chat_template(
+                        prompt.messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=sampling.thinking,
+                    )
+                )
+            except TypeError:
+                return str(
+                    self.tokenizer.apply_chat_template(
+                        prompt.messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+        return prompt.prompt_text
+
+    def generate(
+        self,
+        prompt: RenderedPrompt,
+        sampling: SamplingConfig,
+        seed: int,
+    ) -> AdapterResponse:
+        import torch
+
+        validate_sampling_for_model(self.model_id, sampling)
+        input_text = self._format_input(prompt, sampling)
+        encoded = self.tokenizer(input_text, return_tensors="pt")
+        device = getattr(self.model, "device", None)
+        if device is not None:
+            encoded = {k: v.to(device) for k, v in encoded.items()}
+
+        prompt_len = int(encoded["input_ids"].shape[1])
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": sampling.max_tokens,
+            "do_sample": sampling.temperature > 0.0,
+        }
+        if sampling.temperature > 0.0:
+            gen_kwargs["temperature"] = sampling.temperature
+            gen_kwargs["top_p"] = sampling.top_p
+            if sampling.top_k is not None:
+                gen_kwargs["top_k"] = sampling.top_k
+        pad_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(self.tokenizer, "eos_token_id", None)
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = pad_id
+
+        hook_manager, gate_cache = self._ensure_dag_hooks()
+        hook_ctx = (
+            hook_manager.active(gate_cache.gates_for(prompt.role_span_text))
+            if hook_manager is not None and gate_cache is not None
+            else nullcontext()
+        )
+        with torch.no_grad(), hook_ctx:
+            output_ids = self.model.generate(**encoded, **gen_kwargs)
+
+        gen_ids = output_ids[0, prompt_len:]
+        completion_tokens = int(gen_ids.shape[0])
+        raw_text = str(self.tokenizer.decode(gen_ids, skip_special_tokens=True))
+
+        if TURN_END_MARKER in raw_text:
+            end_idx = raw_text.index(TURN_END_MARKER) + len(TURN_END_MARKER)
+            raw_text = raw_text[:end_idx]
+            finish_reason = "stop"
+        elif completion_tokens >= sampling.max_tokens:
+            finish_reason = "length"
+        else:
+            finish_reason = "stop"
+
+        return AdapterResponse(
+            raw_text=raw_text,
+            finish_reason=finish_reason,
+            reasoning=None,
+            usage={"prompt_tokens": prompt_len, "completion_tokens": completion_tokens},
         )
 
 

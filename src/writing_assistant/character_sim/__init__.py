@@ -3,6 +3,7 @@
 from writing_assistant.character_sim.adapters import (
     ActorAdapter,
     AdapterResponse,
+    LocalHFAdapter,
     MockAdapter,
     OpenAICompatAdapter,
     SamplingConfig,
@@ -69,6 +70,7 @@ __all__ = [
     "DoorState",
     "Entity",
     "EpisodeResult",
+    "LocalHFAdapter",
     "Location",
     "MockAdapter",
     "ObservationChannel",
