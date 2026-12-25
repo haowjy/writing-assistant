@@ -13,15 +13,18 @@ from writing_assistant.phase2 import (
     VARIANT_NAMES,
     AblationConfig,
     Flat512TCLeWMVariant,
+    LRC2StreamVariant,
     MacroEarlyStopper,
     build_ablation_model,
     compute_macro_source_metric,
     evaluate_ablation_decision,
     has_per_id_residual_table,
     load_ablation_trajectories,
+    render_ablation_summary_md,
     run_ablation_suite,
 )
 from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES
+from writing_assistant.phase2.jepa_ablations import WORLD_SLOT_NAMES
 from writing_assistant.phase2.lineage import LineageViolationError
 
 
@@ -181,10 +184,20 @@ def test_cli_synthetic_mode_end_to_end(tmp_path: Path):
         assert v["budget_report"]["parameter_count"] > 0
         assert v["budget_report"]["best_epoch"] >= 1
         assert v["budget_report"]["has_per_id_residual_table"] is False
-        assert 0.0 <= v["franchise_leakage_invariance"]["probe_accuracy"] <= 1.0
-        assert "swap_transfer_score" in v["counterfactual_swap_transfer"]
-        assert "energy_score_lift_vs_negatives" in v["dynamics_forecast_lift"]
-        assert "cosine_lift_vs_negatives" in v["dynamics_forecast_lift"]
+        lk = v["franchise_leakage_invariance"]
+        assert 0.0 <= lk["probe_accuracy"] <= 1.0
+        assert 0.0 <= lk["franchise_leakage_acc"] <= 1.0
+        assert 0.0 <= lk["setting_leakage_acc"] <= 1.0
+        assert lk["franchise_probe_target"] == "source_id"
+        sw = v["counterfactual_swap_transfer"]
+        assert "swap_transfer_score" in sw
+        assert "wrong_target_control" in sw
+        dy = v["dynamics_forecast_lift"]
+        assert dy["status"] == "ok"
+        assert dy["dynamics_update_steps"] > 0
+        assert dy["eligible_queries"] > 0
+        assert "energy_score_lift_vs_negatives" in dy
+        assert "cosine_lift_vs_negatives" in dy
 
     assert "slot_model_justified" in report["decision"]
     assert "recommendation" in report["decision"]
@@ -273,3 +286,164 @@ def test_decision_rule_flags_baseline_when_slots_do_not_win():
     assert verdict["slot_model_justified"] is False
     assert verdict["winning_slot_variant"] is None
     assert verdict["winning_baseline_if_not_justified"] == "lrc_2stream"
+
+
+def test_c3_canonical_lineage_rejects_relabeled_quarantine_even_short_and_unknown_sources(tmp_path: Path):
+    # 1. ja/pixiv-dic-202506 relabeled A_permissive with < 3 beats MUST still raise LineageViolationError
+    relabelled_path = tmp_path / "pixiv_relabelled_short.jsonl"
+    rows = [
+        {
+            "story_id": "pixiv:short_0",
+            "franchise_component_id": "fr_pixiv_0",
+            "source_id": "ja/pixiv-dic-202506",
+            "license_tier": "A_permissive",
+            "split": "pilot-dev",
+            "trajectory": {
+                "beats": [{"summary_only": "Only one beat should not bypass quarantine."}],
+            },
+        }
+    ]
+    relabelled_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    with pytest.raises(LineageViolationError, match="C_quarantine"):
+        load_ablation_trajectories(relabelled_path, d_0=32)
+
+    # 2. Unknown / unregistered source MUST be rejected fail-closed (never allowed as v5-open)
+    unknown_path = tmp_path / "unknown_source.jsonl"
+    unknown_rows = []
+    for split, prefix in (("pilot-dev", "dev"), ("pilot-eval", "ev")):
+        for i in range(2):
+            unknown_rows.append({
+                "story_id": f"mystery:{prefix}_{i}",
+                "franchise_component_id": f"fr_{prefix}_{i}",
+                "source_id": "unregistered/mystery-corpus",
+                "license_tier": "A_permissive",
+                "split": split,
+                "trajectory": {
+                    "beats": [{"summary_only": f"Beat {b} of {prefix} {i}."} for b in range(4)],
+                },
+            })
+    unknown_path.write_text("\n".join(json.dumps(r) for r in unknown_rows) + "\n", encoding="utf-8")
+    with pytest.raises(LineageViolationError, match="unregistered"):
+        load_ablation_trajectories(unknown_path, d_0=32)
+
+
+def test_h7_lrc_2stream_zero_sensitivity_in_free_residual_when_world_masked():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(7)
+    model = LRC2StreamVariant(d_0=32)
+    model.eval()
+
+    x1 = torch.randn(4, len(ALL_SLOT_NAMES), 32)
+    x2 = x1.clone()
+    world_indices = [ALL_SLOT_NAMES.index(s) for s in WORLD_SLOT_NAMES]
+    x2[:, world_indices] = torch.randn(4, len(world_indices), 32) * 10.0 + 5.0
+    valid = torch.ones(4, len(ALL_SLOT_NAMES), dtype=torch.bool)
+
+    with torch.no_grad():
+        enc1 = model.encode(x1, valid, mask_world=True)
+        enc2 = model.encode(x2, valid, mask_world=True)
+        core_diff = (enc1["character_core"] - enc2["character_core"]).norm().item()
+        res_diff = (enc1["free_residual"] - enc2["free_residual"]).norm().item()
+        assert core_diff == 0.0, f"Expected exact 0.0 core diff, got {core_diff}"
+        assert res_diff == 0.0, f"Expected exact 0.0 free_residual diff, got {res_diff}"
+
+        # Also verify the predicted world token under world-masking has exact 0.0 sensitivity to x[:, world]
+        mask = torch.zeros((4, 3), dtype=torch.bool)
+        mask[:, 1] = True
+        _, p_world_1, _ = model._predict_streams(
+            enc1["character_core"], enc1["world_context"], enc1["free_residual"], mask
+        )
+        _, p_world_2, _ = model._predict_streams(
+            enc2["character_core"], enc2["world_context"], enc2["free_residual"], mask
+        )
+        pred_diff = (p_world_1 - p_world_2).norm().item()
+        assert pred_diff == 0.0, f"Expected exact 0.0 p_world diff when world masked, got {pred_diff}"
+
+
+def test_m8_reversing_trajectory_input_order_gives_identical_energy_score_lift(tmp_path: Path):
+    pytest.importorskip("torch")
+    fwd_path = tmp_path / "fwd.jsonl"
+    rev_path = tmp_path / "rev.jsonl"
+
+    rows = []
+    for split, prefix in (("pilot-dev", "dev"), ("pilot-eval", "ev")):
+        for i in range(6):
+            rows.append({
+                "story_id": f"src:{prefix}_{i:02d}",
+                "franchise_component_id": f"fr_{prefix}_{i:02d}",
+                "source_id": "wikiplots",
+                "license_tier": "A_sharealike",
+                "split": split,
+                "trajectory": {
+                    "beats": [
+                        {"summary_only": f"{prefix} arc {i} scene {b} with distinct detail {i * 11 + b}."}
+                        for b in range(5)
+                    ],
+                },
+            })
+    fwd_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    rev_path.write_text("\n".join(json.dumps(r) for r in reversed(rows)) + "\n", encoding="utf-8")
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        epochs=1,
+        dynamics_epochs=2,
+        batch_size=4,
+        min_eligible_negatives=5,
+        seed=13,
+        variants=("v5_slots_6",),
+    )
+    rep_fwd = run_ablation_suite(cfg, trajectories_path=fwd_path)
+    rep_rev = run_ablation_suite(cfg, trajectories_path=rev_path)
+    dy_fwd = rep_fwd["variants"]["v5_slots_6"]["dynamics_forecast_lift"]
+    dy_rev = rep_rev["variants"]["v5_slots_6"]["dynamics_forecast_lift"]
+    assert dy_fwd["status"] == "ok" and dy_rev["status"] == "ok"
+    assert dy_fwd["energy_score_lift_vs_negatives"] == pytest.approx(
+        dy_rev["energy_score_lift_vs_negatives"], abs=1e-6
+    )
+    assert dy_fwd["cosine_lift_vs_negatives"] == pytest.approx(
+        dy_rev["cosine_lift_vs_negatives"], abs=1e-6
+    )
+
+
+def test_m9_zero_eligible_queries_marks_dynamics_unavailable_not_zero():
+    pytest.importorskip("torch")
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=12,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=9999,
+        seed=42,
+        variants=("v5_slots_6", "flat_512_tclewm"),
+    )
+    report = run_ablation_suite(cfg)
+    for vname in cfg.variants:
+        dy = report["variants"][vname]["dynamics_forecast_lift"]
+        assert dy["status"] == "unavailable"
+        assert dy["unavailable_reason"] is not None
+        assert dy["eligible_queries"] == 0
+        assert dy["skipped_queries"] > 0
+        assert dy["energy_score"] is None
+        assert dy["energy_score_lift_vs_negatives"] is None
+        assert dy["cosine_lift_vs_negatives"] is None
+        assert dy["recall_at_10"] is None
+    assert set(report["decision"]["dynamics_unavailable_variants"]) == set(cfg.variants)
+    assert report["decision"]["warnings"]
+    md = render_ablation_summary_md(report)
+    assert "N/A" in md
+
+
+def test_m10_import_identity_graph_succeeds_without_torch(monkeypatch: pytest.MonkeyPatch):
+    # Block torch and clear cached phase2 modules so importing identity_graph tests phase2/__init__.py
+    monkeypatch.setitem(sys.modules, "torch", None)
+    for mod_name in list(sys.modules):
+        if mod_name == "writing_assistant.phase2" or mod_name.startswith("writing_assistant.phase2."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    import importlib
+
+    ig = importlib.import_module("writing_assistant.phase2.identity_graph")
+    assert hasattr(ig, "read_wikiplots")
