@@ -522,3 +522,11 @@ def test_eval_resume_binds_arm_and_weights(tmp_path):
     checkpoint.write_bytes(b"second")
     with pytest.raises(ValueError, match="evaluation_id"):
         evaluate_room_arm(arm_name="isolated_hf_dag", router_checkpoint=checkpoint, **kwargs)
+
+
+def test_first_five_stop_rule(tmp_path):
+    adapter = ScriptedAdapter(callback=lambda *_: "")
+    with pytest.raises(RuntimeError, match="10/10 invalid"):
+        evaluate_room_arm(arm_name="mock", adapter=adapter, output_dir=tmp_path,
+                          compute_readability=False, check_first_five=True)
+    assert len(adapter.calls) == 10

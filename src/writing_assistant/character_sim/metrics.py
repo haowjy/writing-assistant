@@ -26,6 +26,7 @@ import math
 import random
 import re
 from collections import Counter
+from contextlib import nullcontext
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -747,10 +748,10 @@ def score_response_perplexity(
     ids = torch.tensor([ctx_ids + resp_ids], dtype=torch.long)
     if device is not None:
         ids = ids.to(device)
-    with torch.no_grad():
-        logits = model(input_ids=ids[:, :-1], use_cache=False).logits
-        start = max(len(ctx_ids) - 1, 0)
-        resp_logits = logits[0, start : start + len(resp_ids)].float()
+    disable = getattr(model, "disable_adapter", nullcontext)
+    with torch.no_grad(), disable():
+        logits = model(input_ids=ids[:, :-1], use_cache=False, logits_to_keep=len(resp_ids)).logits
+        resp_logits = logits[0].float()
         targets = ids[0, len(ctx_ids) :]
         if resp_logits.shape[0] != targets.shape[0]:
             return None

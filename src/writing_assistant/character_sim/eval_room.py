@@ -387,6 +387,7 @@ def evaluate_room_arm(
     seed: int = 0,
     compute_readability: bool = True,
     ppl_model: str | None = None,
+    check_first_five: bool = False,
 ) -> dict[str, Any]:
     """Run one arm resumably on all 26 scenarios (34 trajectories), score, and write reports."""
     if scenarios is None:
@@ -411,7 +412,13 @@ def evaluate_room_arm(
         )
 
     sampling_cfg = sampling or SamplingConfig.qwen3_non_thinking()
-    ppl_scorer = _load_ppl_scorer(ppl_model, device) if ppl_model else None
+    ppl_scorer = None
+    if ppl_model:
+        if isinstance(resolved_adapter, LocalHFAdapter) and ppl_model == resolved_adapter.model_id:
+            # DAG hooks only span generate(). The SFT adapter is disabled during scoring.
+            ppl_scorer = (resolved_adapter.model, resolved_adapter.tokenizer)
+        else:
+            ppl_scorer = _load_ppl_scorer(ppl_model, device)
     output_dir.mkdir(parents=True, exist_ok=True)
     step_logs_dir = output_dir / "step_logs"
     step_logs_dir.mkdir(parents=True, exist_ok=True)
@@ -430,7 +437,7 @@ def evaluate_room_arm(
     runner = RoomRunner()
     trajectories: list[TrajectoryRecord] = []
 
-    for sc in scenarios:
+    for index, sc in enumerate(scenarios, 1):
         actor_names = {cid: c.name for cid, c in sc.base_ledger.characters.items()}
         cfg = RunConfig(
             scenario_id=sc.scenario_id,
@@ -517,6 +524,12 @@ def evaluate_room_arm(
                 )
             )
 
+        if check_first_five and index == 5:
+            turns = [step["parsed_turn"] for t in trajectories for step in t.steps if step["parsed_turn"]]
+            invalid = sum(t["status"] != "ok" for t in turns)
+            if not turns or invalid > 0.4 * len(turns):
+                raise RuntimeError(f"First five scenarios: {invalid}/{len(turns)} invalid turns")
+
     # Write trajectories.jsonl cleanly.
     traj_path = output_dir / "trajectories.jsonl"
     if traj_path.exists():
@@ -572,6 +585,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-tokens", type=int, default=384)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--ppl-model", type=str, default=None)
+    parser.add_argument("--check-first-five", action="store_true")
     parser.add_argument("--no-readability", action="store_true")
     args = parser.parse_args(argv)
 
@@ -597,6 +611,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         compute_readability=not args.no_readability,
         ppl_model=args.ppl_model,
+        check_first_five=args.check_first_five,
     )
     print(json.dumps(summary["overall"], indent=2, sort_keys=True))
 
