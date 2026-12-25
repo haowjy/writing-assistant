@@ -531,17 +531,17 @@ def normalize_passage_formatting(text: str) -> str:
     return out.strip()
 
 
-def _strip_dialogue(text: str) -> str:
+def strip_dialogue(text: str) -> str:
     """Remove double-quoted dialogue spans so POV/tense checks inspect narration only."""
     norm = normalize_passage_formatting(text)
     return _QUOTED_DIALOGUE_RE.sub(" ", norm)
 
 
 def validate_pov(text: str, target_pov: str) -> dict[str, Any]:
-    """Deterministically verify narrative POV (`first_person` or `close_third`) outside quoted dialogue."""
-    if target_pov not in ("first_person", "close_third"):
+    """Deterministically verify narrative POV (first vs. third person) outside quoted dialogue."""
+    if target_pov not in ("first_person", "close_third", "omniscient"):
         raise ValueError(f"Unsupported target_pov: {target_pov!r}")
-    narration = _strip_dialogue(text)
+    narration = strip_dialogue(text)
     fp_count = len(_FP_PRONOUN_RE.findall(narration))
     tp_count = len(_TP_PRONOUN_RE.findall(narration))
     denom = max(fp_count + tp_count, 1)
@@ -563,7 +563,7 @@ def validate_tense(text: str, target_tense: str) -> dict[str, Any]:
     """Deterministically verify narrative tense (`past` or `present`) outside quoted dialogue."""
     if target_tense not in ("past", "present"):
         raise ValueError(f"Unsupported target_tense: {target_tense!r}")
-    narration = _strip_dialogue(text)
+    narration = strip_dialogue(text)
 
     # Expand perfect auxiliaries before counting verbs, so "I've waited"
     # counts as present, not a standalone simple past. Leave modal "I'd" alone.
@@ -608,14 +608,14 @@ def validate_tense(text: str, target_tense: str) -> dict[str, Any]:
 
 
 def validate_dialogue_density(text: str, target_density: str) -> dict[str, Any]:
-    """Deterministically verify dialogue density (`low <= 0.08`, `high >= 0.42`) via quoted-character ratio."""
-    if target_density not in ("low", "high"):
+    """Deterministically verify dialogue density (low <= 0.08, mid 0.05–0.65, high >= 0.42) via quoted-character ratio."""
+    if target_density not in ("low", "mid", "high"):
         raise ValueError(f"Unsupported target_density: {target_density!r}")
     norm = normalize_passage_formatting(text)
     total_chars = max(len(norm), 1)
     quoted_chars = sum(len(m.group(0)) for m in _QUOTED_DIALOGUE_RE.finditer(norm))
     ratio = quoted_chars / float(total_chars)
-    ok = (ratio <= 0.08) if target_density == "low" else (ratio >= 0.42)
+    ok = {"low": ratio <= 0.08, "mid": 0.05 <= ratio <= 0.65, "high": ratio >= 0.42}[target_density]
     return {
         "ok": bool(ok),
         "target": target_density,

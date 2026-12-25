@@ -29,11 +29,11 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 
 
-def _normalize_words(text: str) -> list[str]:
+def normalize_words(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
 
 
-def _ngrams(words: Sequence[str], n: int = 8) -> list[tuple[str, ...]]:
+def ngrams(words: Sequence[str], n: int = 8) -> list[tuple[str, ...]]:
     if len(words) < n:
         return []
     return [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
@@ -127,7 +127,7 @@ def check_layer0_veto(
         details["script_leaks"] = leaks
         reasons.append(f"non_target_script_or_mojibake:{','.join(sorted(leaks))}")
 
-    out_words = _normalize_words(text)
+    out_words = normalize_words(text)
     if not out_words:
         details["empty_lexical_output"] = True
         reasons.append("empty_lexical_output")
@@ -135,18 +135,18 @@ def check_layer0_veto(
         target_script.lower() == "latin"
         and len(out_words) >= 100
         and not re.search(r"[.,;:!?…]", text)
-        and any(len(_normalize_words(line)) >= 20 for line in text.splitlines())
+        and any(len(normalize_words(line)) >= 20 for line in text.splitlines())
     ):
         details["unpunctuated_prose_wall"] = True
         reasons.append("unpunctuated_prose_wall")
 
-    out_8grams = _ngrams(out_words, n=8)
+    out_8grams = ngrams(out_words, n=8)
 
     # (b) Prompt-echo n-gram cap
     if prompt:
-        prompt_words = _normalize_words(prompt)
+        prompt_words = normalize_words(prompt)
         if len(prompt_words) >= 12 and out_8grams:
-            prompt_8gram_set = set(_ngrams(prompt_words, n=8))
+            prompt_8gram_set = set(ngrams(prompt_words, n=8))
             hits = sum(1 for ng in out_8grams if ng in prompt_8gram_set)
             overlap = hits / len(out_8grams)
             details["prompt_ngram_overlap"] = overlap
@@ -169,7 +169,7 @@ def check_layer0_veto(
         for phrase, count in counts.items():
             if count < 3:
                 continue
-            words = len(_normalize_words(phrase))
+            words = len(normalize_words(phrase))
             if not words:
                 continue
             if count >= 5 or words >= 8 or words * count >= 0.20 * len(out_words):
