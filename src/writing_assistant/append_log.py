@@ -6,7 +6,17 @@ from pathlib import Path
 from typing import Any
 
 
-def _incomplete(exc: json.JSONDecodeError) -> bool:
+def _incomplete(exc: UnicodeDecodeError | json.JSONDecodeError) -> bool:
+    if isinstance(exc, UnicodeDecodeError):
+        if exc.reason != "unexpected end of data":
+            return False
+        # A split multibyte character is only possible inside a JSON string.
+        try:
+            json.loads(exc.object.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as syntax:
+            return syntax.msg.startswith("Unterminated string")
+        return False
+
     # The decoder points at the start, not the end, of an unfinished token.
     suffix = exc.doc[exc.pos:]
     if not suffix or exc.msg.startswith("Unterminated string"):
@@ -29,16 +39,12 @@ def read_records(path: Path, *, repair: bool = True) -> Iterator[tuple[int, Any]
     with path.open("rb") as fh:
         for number, raw in enumerate(fh, 1):
             terminated = raw.endswith(b"\n")
-            if not raw.strip():
+            if not raw.strip(b" \t\r\n"):
                 continue
             try:
                 row = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                incomplete = (
-                    exc.reason == "unexpected end of data" if isinstance(exc, UnicodeDecodeError)
-                    else _incomplete(exc)
-                )
-                if terminated or not incomplete:
+                if terminated or not _incomplete(exc):
                     raise ValueError(f"Corrupt JSONL line {number} in {path}: {exc}") from exc
                 if repair:
                     with path.open("r+b") as out:
