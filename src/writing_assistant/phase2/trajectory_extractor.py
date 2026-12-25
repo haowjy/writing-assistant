@@ -190,8 +190,7 @@ class _Inkling(InklingClient):
 class Backend:
     def __init__(self, client: httpx.AsyncClient, name="local_openai", *, base_url=None, model=None,
                  model_path=None, verify_active_run: CheckpointVerifier | None = None, max_tokens=8192):
-        if base_url is not None:
-            validate_url(base_url)
+        parsed_base = validate_url(base_url) if base_url is not None else None
         self.client = client
         self.name = name
         self.verify_active_run = verify_active_run
@@ -199,15 +198,16 @@ class Backend:
         self.headers = {}
         if name == "local_openai":
             self.url = base_url or LOCAL_URL
-            if validate_url(self.url).host not in {"localhost", "127.0.0.1"}:
+            endpoint = parsed_base or validate_url(self.url)
+            if endpoint.host not in {"localhost", "127.0.0.1"}:
                 raise FreeTierGuardError("local_openai requires loopback")
             self.model = model or "Qwen4-35B-A3B"
             self.decoding["chat_template_kwargs"] = {"enable_thinking": False}
         elif name == "fireworks_free":
             require_checkpoint(model_path, verify_active_run)
-            if not base_url or not validate_url(base_url).host.endswith(".fireworks.ai"):
+            if parsed_base is None or not parsed_base.host.endswith(".fireworks.ai"):
                 raise FreeTierGuardError("An explicit Fireworks free deployment URL is required")
-            if validate_url(base_url).scheme != "https":
+            if parsed_base.scheme != "https":
                 raise FreeTierGuardError("Fireworks requires HTTPS")
             self.url = base_url
             self.model = model_path

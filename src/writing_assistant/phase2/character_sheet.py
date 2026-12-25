@@ -2,6 +2,8 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal, get_args
 
+from .lineage import EligibleLicenseTier
+
 CoreSlotName = Literal[
     "psychology", "decision_policy", "voice", "socioeconomic_background", "theme", "setting_genre",
 ]
@@ -12,16 +14,12 @@ ExtendedSlotName = Literal[
     "tone_register",
     "narrative_role_arc_stage",
 ]
-SlotName = Literal[
-    "psychology", "decision_policy", "voice", "socioeconomic_background", "theme", "setting_genre",
-    "cultural_tradition_era", "relationships_bonds", "capabilities_leverage", "tone_register",
-    "narrative_role_arc_stage",
-]
+SlotName = CoreSlotName | ExtendedSlotName
 CORE_SLOT_NAMES: tuple[CoreSlotName, ...] = get_args(CoreSlotName)
 EXTENDED_SLOT_NAMES: tuple[ExtendedSlotName, ...] = get_args(ExtendedSlotName)
 ALL_SLOT_NAMES: tuple[SlotName, ...] = CORE_SLOT_NAMES + EXTENDED_SLOT_NAMES
 SLOT_NAMES: tuple[CoreSlotName, ...] = CORE_SLOT_NAMES
-SheetTier = Literal["A_permissive", "A_sharealike", "B_noncommercial"]
+SheetTier = EligibleLicenseTier
 
 
 @dataclass(frozen=True)

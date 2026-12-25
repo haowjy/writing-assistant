@@ -1,4 +1,3 @@
-import hashlib
 import html
 import json
 import logging
@@ -17,7 +16,7 @@ from pydantic import BaseModel, Field
 from writing_assistant.priming.contract import norm_sha256, normalize, sha256
 
 from .lineage import DATASET_LINEAGE_REGISTRY as REGISTRY
-from .lineage import DOUBAO, BuildTrack, check_transitive_eligibility, receipt
+from .lineage import DOUBAO, BuildTrack, check_transitive_eligibility, file_sha256, receipt
 
 
 class IdentityLink(BaseModel):
@@ -399,7 +398,10 @@ class _Components:
 
     def find(self, key):
         while key in self.parents:
-            key = self.parents[key]
+            parent = self.parents[key]
+            if parent in self.parents:
+                self.parents[key] = self.parents[parent]
+            key = parent
         return key
 
     def join(self, a, b):
@@ -593,8 +595,7 @@ def build_identity_graph(
         with pq.ParquetWriter(out_parquet, schema.with_metadata(metadata)) as writer:
             for batch in batched(resolved(), 4096):
                 writer.write_table(pa.Table.from_pylist(batch, schema=schema))
-    with out_parquet.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    digest = file_sha256(out_parquet)
     info = receipt("identity_graph", digest, sources, build_track)
     info.update(
         max_rows_per_source=max_rows_per_source,
@@ -603,8 +604,7 @@ def build_identity_graph(
     )
     info["sidecars"] = {}
     for filename in ("redirect_aliases.parquet", "identity_audit_200.jsonl"):
-        with (out / filename).open("rb") as file:
-            side_digest = hashlib.file_digest(file, "sha256").hexdigest()
+        side_digest = file_sha256(out / filename)
         info["sidecars"][filename] = receipt(
             filename, side_digest, sources, build_track
         )["lineage"]

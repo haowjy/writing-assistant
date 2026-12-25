@@ -1,5 +1,6 @@
 import json
 from dataclasses import fields, replace
+from typing import get_args
 
 import numpy as np
 import pytest
@@ -10,7 +11,9 @@ from writing_assistant.phase2.character_sheet import (
     serialize_model_input, stage0_texts,
 )
 from writing_assistant.phase2.core4_compiler import MiniPOMDPLedger, compile_character_sheet_to_actor
+from writing_assistant.phase2.lineage import EligibleLicenseTier
 from writing_assistant.priming.tags.jepa_metadata import (
+    V2_CORE_SLOTS, V2_EXTENDED_SLOTS, V2_TIERS,
     inference_metadata_v2, validate_jepa_metadata, validate_jepa_v2_metadata,
 )
 
@@ -157,6 +160,9 @@ def test_extended_11_slot_sheet_and_jepa_v5_roundtrip():
     assert SLOT_NAMES == CORE_SLOT_NAMES
     assert len(ALL_SLOT_NAMES) == 11
     assert ALL_SLOT_NAMES == CORE_SLOT_NAMES + EXTENDED_SLOT_NAMES
+    assert V2_CORE_SLOTS == CORE_SLOT_NAMES
+    assert V2_EXTENDED_SLOTS == EXTENDED_SLOT_NAMES
+    assert V2_TIERS == get_args(EligibleLicenseTier)
 
     # 6-slot sheet auto-fills omitted extended slots strictly as status="unavailable".
     core_only = sheet()

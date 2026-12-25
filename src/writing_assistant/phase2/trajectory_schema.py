@@ -10,6 +10,8 @@ from typing import Literal, Self
 import regex
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .lineage import EligibleLicenseTier
+
 
 class _Record(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", str_min_length=1, allow_inf_nan=False)
@@ -70,7 +72,7 @@ class _Arc(_Record):
     story_id: str
     franchise_component_id: str
     language: Literal["en", "ko", "zh", "ja"]
-    license_tier: Literal["A_permissive", "A_sharealike", "B_noncommercial"]
+    license_tier: EligibleLicenseTier
     source_id: str
     prose_fidelity: Literal["original_prose", "screenplay_script", "plot_summary"]
     coverage_scope: Literal["full_work", "chapter_window"]

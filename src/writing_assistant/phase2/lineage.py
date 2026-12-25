@@ -1,8 +1,11 @@
 from collections.abc import Mapping
+import hashlib
+from pathlib import Path
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 
+EligibleLicenseTier = Literal["A_permissive", "A_sharealike", "B_noncommercial"]
 LicenseTier = Literal["A_permissive", "A_sharealike", "B_noncommercial", "C_quarantine"]
 PermittedUse = Literal[
     "local_research",
@@ -13,6 +16,11 @@ PermittedUse = Literal[
 ]
 BuildTrack = Literal["v5-open", "v5-research"]
 DOUBAO = "webnovelbench_doubao_candidate"
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 class ArtifactLineage(BaseModel):

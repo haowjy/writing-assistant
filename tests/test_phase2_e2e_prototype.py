@@ -83,3 +83,41 @@ def test_v5_e2e_prototype_synthetic(tmp_path: Path):
     assert g4["beats_static_ci_gt_0"] is True
     assert g4["beats_shuffled_ci_gt_0"] is True
     assert g4["g4_gate_passed"] is True
+
+
+def test_load_accepted_trajectories_reads_extractor_envelope(tmp_path: Path):
+    proto = _load_prototype_module()
+    accepted = tmp_path / "accepted.jsonl"
+    envelope_row = {
+        "key": "k1",
+        "story_id": "en/wikiplots:0",
+        "franchise_component_id": "franchise:abc",
+        "arc_type": "StoryTrajectoryV1",
+        "trajectory": {
+            "story_id": "en/wikiplots:0",
+            "franchise_component_id": "franchise:abc",
+            "beats": [
+                {"summary_only": "First beat summary."},
+                {"summary_only": "Second beat summary."},
+                {"summary_only": "Third beat summary."},
+            ],
+        },
+    }
+    flat_row = {
+        "story_id": "en/wikiplots:1",
+        "franchise_component_id": "franchise:def",
+        "beats": [
+            {"summary_only": "Alpha beat."},
+            {"summary_only": "Beta beat."},
+            {"summary_only": "Gamma beat."},
+        ],
+    }
+    accepted.write_text(
+        json.dumps(envelope_row) + "\n" + json.dumps(flat_row) + "\n",
+        encoding="utf-8",
+    )
+    loaded = proto.load_accepted_trajectories(accepted, d_0=32)
+    assert [(t.story_id, t.franchise_component_id, t.beat_e0.shape) for t in loaded] == [
+        ("en/wikiplots:0", "franchise:abc", (3, 32)),
+        ("en/wikiplots:1", "franchise:def", (3, 32)),
+    ]

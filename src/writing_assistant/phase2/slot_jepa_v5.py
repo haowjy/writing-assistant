@@ -36,6 +36,25 @@ def csls_retrieve(query_128: Tensor, bank_128: Tensor, top_k=10, k_nbr=10):
     return scores.topk(min(top_k, len(bank)))
 
 
+def slot_infonce_loss(
+    predictions: Tensor,
+    targets: Tensor,
+    masked: Tensor,
+    valid_mask: Tensor,
+    temperature: float = 0.1,
+) -> Tensor:
+    """Within-slot InfoNCE on masked valid slots; missing axes are excluded as negatives."""
+    selected = masked & valid_mask
+    loss = predictions.sum() * 0
+    for i in range(predictions.size(1)):
+        rows = selected[:, i]
+        if rows.any():
+            logits = predictions[rows, i] @ targets[valid_mask[:, i], i].T / temperature
+            labels = valid_mask[:, i].long().cumsum(0)[rows] - 1
+            loss = loss + F.cross_entropy(logits, labels, reduction="sum")
+    return loss / selected.sum().clamp_min(1)
+
+
 class CharacterSheetJEPAV5(nn.Module):
     """Inputs [batch, len(slot_names), d_0], boolean masks [batch, len(slot_names)]."""
 
@@ -63,11 +82,14 @@ class CharacterSheetJEPAV5(nn.Module):
         for target, online in zip(self.f_axis_ema.parameters(), self.f_axis.parameters(), strict=True):
             target.lerp_(online, 1 - decay)
 
-    def encode_axes(self, e0: Tensor, *, ema=False) -> Tensor:
+    def encode_axes_raw(self, e0: Tensor, *, ema: bool = False) -> Tensor:
         encoders = self.f_axis_ema if ema else self.f_axis
         if ema:
             e0 = e0.detach()
-        return torch.stack([encoders[k](e0[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
+        return torch.stack([encoders[k].raw(e0[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
+
+    def encode_axes(self, e0: Tensor, *, ema=False) -> Tensor:
+        return F.normalize(self.encode_axes_raw(e0, ema=ema), dim=-1)
 
     def encode_concept_bank(self, slot: SlotName, concept_e0: Tensor) -> Tensor:
         return self.f_axis[slot](concept_e0)
@@ -85,17 +107,8 @@ class CharacterSheetJEPAV5(nn.Module):
 
     def slot_loss(self, e0: Tensor, masked: Tensor, valid_mask: Tensor, temperature=0.1):
         predictions = self(e0, masked, valid_mask)
-        selected = masked & valid_mask
         targets = self.encode_axes(e0, ema=True)
-        # Negatives stay within the predicted slot; missing axes aren't even negatives.
-        loss = predictions.sum() * 0
-        for i in range(len(self.slot_names)):
-            rows = selected[:, i]
-            if rows.any():
-                logits = predictions[rows, i] @ targets[valid_mask[:, i], i].T / temperature
-                labels = valid_mask[:, i].long().cumsum(0)[rows] - 1
-                loss = loss + F.cross_entropy(logits, labels, reduction="sum")
-        return loss / selected.sum().clamp_min(1)
+        return slot_infonce_loss(predictions, targets, masked, valid_mask, temperature=temperature)
 
     def swap_setting(self, source_e0: Tensor, e0_target_setting: Tensor,
                      valid_mask: Tensor | None = None, *, adapt_voice=False) -> dict[SlotName, Tensor]:

@@ -17,6 +17,7 @@ from .lineage import (
     DOUBAO,
     BuildTrack,
     LineageViolationError,
+    file_sha256,
     receipt,
 )
 
@@ -90,8 +91,7 @@ def freeze_manifest_v1(
     sources = set()
     graph_digest = None
     if isinstance(data, Path):
-        with data.open("rb") as file:
-            graph_digest = hashlib.file_digest(file, "sha256").hexdigest()
+        graph_digest = file_sha256(data)
         graph = pq.ParquetFile(data)
         schema = graph.schema_arrow
 
@@ -215,13 +215,11 @@ def main():
     graph = args.out_dir / "identity_graph.parquet"
     if args.resume:
         saved = json.loads((args.out_dir / "lineage_receipt.json").read_text())
-        with graph.open("rb") as file:
-            if (
-                saved["lineage"]["source_revision"]
-                != hashlib.file_digest(file, "sha256").hexdigest()
-                or saved["max_rows_per_source"] != args.max_rows_per_source
-            ):
-                raise ValueError("graph does not match completed build")
+        if (
+            saved["lineage"]["source_revision"] != file_sha256(graph)
+            or saved["max_rows_per_source"] != args.max_rows_per_source
+        ):
+            raise ValueError("graph does not match completed build")
     else:
         build_identity_graph(
             args.data_root,

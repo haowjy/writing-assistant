@@ -23,6 +23,7 @@ import json
 import random
 import re
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ from writing_assistant.phase2.slot_jepa_v5 import (
     orthogonality_penalty,
     polar_reg_loss,
     setting_leakage_probe,
+    slot_infonce_loss,
     tc_sigreg_loss,
 )
 from writing_assistant.priming.tags.jepa_metadata import (
@@ -485,15 +487,7 @@ class Flat512Baseline(nn.Module):
             nn.GELU(),
             nn.Linear(hidden, d_out),
         )
-        self.ema_encoder = nn.Sequential(
-            nn.Linear(d_0, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, d_out),
-        )
-        self.ema_encoder.load_state_dict(self.encoder.state_dict())
-        self.ema_encoder.requires_grad_(False)
+        self.ema_encoder = deepcopy(self.encoder).requires_grad_(False)
         self.predictor = nn.Sequential(
             nn.Linear(d_out, hidden),
             nn.GELU(),
@@ -643,18 +637,13 @@ def train_v5_slot_jepa(
             bm = _sample_slot_mask(bv, gen)
 
             optimizer.zero_grad(set_to_none=True)
-            preds = model(bx, bm, bv)
+            clean_bx = bx.masked_fill(~bv.unsqueeze(-1), 0.0)
+            raw_all = model.encode_axes_raw(clean_bx)
+            u_all = F.normalize(raw_all, dim=-1)
+            preds = model.predict_slots(u_all, bm, bv)
             ema_targets = model.encode_axes(bx, ema=True)
             sel = bm & bv
-            # Masked-slot InfoNCE matching CharacterSheetJEPAV5.slot_loss (single forward pass)
-            s_loss = preds.sum() * 0.0
-            for slot_i in range(len(SLOT_NAMES)):
-                rows = sel[:, slot_i]
-                if rows.any():
-                    logits = preds[rows, slot_i] @ ema_targets[bv[:, slot_i], slot_i].T / 0.1
-                    labels = bv[:, slot_i].long().cumsum(0)[rows] - 1
-                    s_loss = s_loss + F.cross_entropy(logits, labels, reduction="sum")
-            s_loss = s_loss / sel.sum().clamp_min(1)
+            s_loss = slot_infonce_loss(preds, ema_targets, bm, bv, temperature=0.1)
             cos_loss = (
                 (1.0 - (preds[sel] * ema_targets[sel]).sum(dim=-1)).mean()
                 if sel.any()
@@ -663,17 +652,16 @@ def train_v5_slot_jepa(
 
             # PolarReg applied to RAW projections before L2 norm!
             p_terms: list[Tensor] = []
-            for slot_i, slot_name in enumerate(SLOT_NAMES):
+            for slot_i in range(len(model.slot_names)):
                 rows = bv[:, slot_i]
                 if int(rows.sum().item()) >= 2:
-                    raw_z = model.f_axis[slot_name].raw(bx[rows, slot_i])
-                    p_terms.append(polar_reg_loss(raw_z))
+                    p_terms.append(polar_reg_loss(raw_all[rows, slot_i]))
             p_loss = torch.stack(p_terms).mean() if p_terms else s_loss.new_tensor(0.0)
 
             # Ablation A orthogonality penalty between (u_psych, u_policy) and u_setting_genre
-            clean_bx = bx.masked_fill(~bv.unsqueeze(-1), 0.0)
-            u_all = model.encode_axes(clean_bx)
-            o_loss = orthogonality_penalty(u_all[:, :2], u_all[:, 5])
+            core_idx = [model.slot_names.index("psychology"), model.slot_names.index("decision_policy")]
+            setting_idx = model.slot_names.index("setting_genre")
+            o_loss = orthogonality_penalty(u_all[:, core_idx], u_all[:, setting_idx])
             ema_align = (1.0 - (u_all[bv] * ema_targets[bv]).sum(dim=-1)).mean()
 
             total_loss = (
@@ -801,9 +789,12 @@ def evaluate_disentanglement_and_swap(
     y_va = torch.as_tensor(ds.setting_labels[val_idx], device=device)
 
     # 1. Franchise/Setting Leakage Linear Probe on frozen features
+    psych_idx = v5_model.slot_names.index("psychology")
+    policy_idx = v5_model.slot_names.index("decision_policy")
+    core_idx = [psych_idx, policy_idx]
     u_tr = v5_model.encode_axes(e0_tr.masked_fill(~v_tr.unsqueeze(-1), 0.0))
     u_va = v5_model.encode_axes(e0_va.masked_fill(~v_va.unsqueeze(-1), 0.0))
-    v5_leakage_acc = setting_leakage_probe(u_tr[:, :2], y_tr, u_va[:, :2], y_va)
+    v5_leakage_acc = setting_leakage_probe(u_tr[:, core_idx], y_tr, u_va[:, core_idx], y_va)
 
     flat_tr = flat_model.encode(e0_tr, v_tr)
     flat_va = flat_model.encode(e0_va, v_va)
@@ -830,8 +821,8 @@ def evaluate_disentanglement_and_swap(
     tgt_query_e0 = setting_queries[torch.as_tensor(tgt_settings, device=device)]
 
     swapped = v5_model.swap_setting(e0_va, tgt_query_e0, valid_mask=v_va, adapt_voice=False)
-    psych_cos = F.cosine_similarity(swapped["psychology"], u_va[:, 0], dim=-1).mean().item()
-    policy_cos = F.cosine_similarity(swapped["decision_policy"], u_va[:, 1], dim=-1).mean().item()
+    psych_cos = F.cosine_similarity(swapped["psychology"], u_va[:, psych_idx], dim=-1).mean().item()
+    policy_cos = F.cosine_similarity(swapped["decision_policy"], u_va[:, policy_idx], dim=-1).mean().item()
 
     k_nbr = min(10, len(bank_128) - 1)
     _, post_indices = csls_retrieve(swapped["socioeconomic_background"], bank_128, top_k=5, k_nbr=k_nbr)
@@ -957,13 +948,16 @@ def load_accepted_trajectories(path: Path, d_0: int) -> list[TrajectoryRecord]:
             if not line:
                 continue
             row = json.loads(line)
-            beats = row.get("beats", [])
+            traj_obj = row.get("trajectory") if isinstance(row.get("trajectory"), dict) else row
+            beats = traj_obj.get("beats", [])
             if len(beats) < 3:
                 continue
             vecs = np.stack([hash_ngram_embed(b["summary_only"], d_0) for b in beats], axis=0).astype(np.float32)
             trajectories.append(TrajectoryRecord(
-                story_id=str(row.get("story_id", f"story_{idx:04d}")),
-                franchise_component_id=str(row.get("franchise_component_id", f"f_{idx:04d}")),
+                story_id=str(row.get("story_id") or traj_obj.get("story_id") or f"story_{idx:04d}"),
+                franchise_component_id=str(
+                    row.get("franchise_component_id") or traj_obj.get("franchise_component_id") or f"f_{idx:04d}"
+                ),
                 beat_e0=vecs,
             ))
     if not trajectories:
