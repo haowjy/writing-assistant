@@ -26,9 +26,13 @@ from writing_assistant.evals.ideation.client import (
 )
 from writing_assistant.evals.ideation.race import (
     BASE_MODEL_EXAMPLES,
+    BASE_MODEL_STOP,
     DEFAULT_RACE_ARMS,
+    RACE_ARMS,
+    BundleError,
     JEPAConcept,
     JEPAConceptBundle,
+    _parse_base_model_premise,
     build_base_model_fewshot_prompt,
     build_card_shake_messages,
     build_card_synthesis_messages,
@@ -38,6 +42,7 @@ from writing_assistant.evals.ideation.race import (
     run_ideation_race,
 )
 from writing_assistant.evals.ideation.report import write_race_report
+from writing_assistant.evals.ideation.schema import compute_config_hash
 from writing_assistant.priming.tags.steering import JEPACatalog
 
 _WORD_LIMIT_RE = re.compile(
@@ -1343,8 +1348,8 @@ def test_complete_raw_payload_stop_and_retry_usage(monkeypatch: pytest.MonkeyPat
 def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
     prompts = load_phase1_prompts()
     seeds = {p.seed_text for p in prompts}
-    assert not seeds & {seed for seed, _, _ in BASE_MODEL_EXAMPLES}
-    examples = [f"{seed} {' '.join(cons)} {premise}" for seed, cons, premise in BASE_MODEL_EXAMPLES]
+    assert not seeds & {seed for seed, _, _, _ in BASE_MODEL_EXAMPLES}
+    examples = [f"{seed} {' '.join(cons)} {premise}" for seed, cons, premise, _ in BASE_MODEL_EXAMPLES]
     assert compute_elias_collapse(examples)["total_hits"] == 0
 
     texts = []
@@ -1355,7 +1360,7 @@ def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
         assert len(blocks) == 4
         assert blocks[-1].startswith(f"Story seed:\n{prompts[0].seed_text}\n\nAuthor constraints:\n- ")
         assert blocks[-1].endswith("\n\nPremise:\n")
-        assert stop == ["\n---", "\nStory seed:", "\n\nStory seed:"]
+        assert stop == ["\n---", "\nStory seed:", "Assistant:", "User:", "###"]
         assert meta["arm"] == "base_model_fewshot"
         texts.append(text)
     assert len(set(texts)) == 3
@@ -1401,7 +1406,7 @@ def test_base_model_fewshot_budget_failed_spend_and_pruning(tmp_path: Path, bad_
     assert len(chat.json_calls) == 1  # pruning only
 
     readme = write_race_report(report, tmp_path)[1].read_text(encoding="utf-8")
-    assert "**Arm D base model:** `mock-base`" in readme
+    assert "**Arm D / E base model:** `mock-base`" in readme
     assert "| `base_model_fewshot` |" in readme
 
 
@@ -1547,3 +1552,212 @@ def test_retry_admission_charges_invalid_responses_on_restart(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("marker", ["\nAssistant: Sure, here is another one.", "\nUser: Give me more", "\n### Next Seed"])
+def test_parse_base_model_premise_strips_bleed_markers_mid_text(marker: str) -> None:
+    clean = "A harbor clerk pawns the union banner to the quarry manager's wife."
+    assert _parse_base_model_premise(f"  {clean}{marker}\nextra text", "test") == clean
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Assistant: A long continuation that starts with a chat role marker.",
+        "User: A long continuation that starts with a user role marker.",
+        "### A heading that starts immediately instead of a premise.",
+        "Too short.\nAssistant: followed by a long continuation that must be stripped.",
+        "Too short.\nUser: followed by a long continuation that must be stripped.",
+        "Too short.\n### followed by a long heading that must be stripped.",
+    ],
+)
+def test_parse_base_model_premise_rejects_leading_or_short_after_bleed_strip(raw: str) -> None:
+    with pytest.raises(ValueError, match="Degenerate base-model premise"):
+        _parse_base_model_premise(raw, "test")
+
+
+def test_jepa_base_fewshot_prompt_rotates_includes_bundle_and_has_no_word_limits() -> None:
+    assert DEFAULT_RACE_ARMS == ("vs_cot", "llm_card_shake", "jepa_bundle_evo")
+    assert RACE_ARMS == (*DEFAULT_RACE_ARMS, "base_model_fewshot", "jepa_base_fewshot")
+
+    prompts = load_phase1_prompts()
+    seeds = {p.seed_text for p in prompts}
+    assert not seeds & {seed for seed, _, _, _ in BASE_MODEL_EXAMPLES}
+    fewshot_texts = [
+        f"{seed} {' '.join(cons)} {' '.join(f'{t} {g}' for t, g in ex_bundle)} {premise}"
+        for seed, cons, premise, ex_bundle in BASE_MODEL_EXAMPLES
+    ]
+    assert compute_elias_collapse(fewshot_texts)["total_hits"] == 0
+
+    bundle = JEPAConceptBundle(
+        prompt_id=prompts[0].prompt_id,
+        bundle_index=2,
+        concepts=(
+            JEPAConcept(id="Main/A", term="Forged Manifest", gloss="Altered cargo weights hide a debt."),
+            JEPAConcept(id="Main/B", term="Borrowed Alibi", gloss=""),
+        ),
+        jepa_coherence=0.612,
+        raw_cooccurrence_rate=0.015,
+        mean_r_k=0.28,
+    )
+
+    texts = []
+    for sample_idx in range(len(BASE_MODEL_EXAMPLES)):
+        text, stop, meta = build_base_model_fewshot_prompt(prompts[0], sample_idx, bundle=bundle)
+        assert not _WORD_LIMIT_RE.search(text)
+        blocks = text.split("\n---\n")
+        assert len(blocks) == len(BASE_MODEL_EXAMPLES) + 1
+        target = blocks[-1]
+        assert target.startswith(f"Story seed:\n{prompts[0].seed_text}\n\nAuthor constraints:\n- ")
+        assert "Concept bundle:\n- Forged Manifest: Altered cargo weights hide a debt.\n- Borrowed Alibi\n\nPremise:\n" in target
+        assert target.endswith("\n\nPremise:\n")
+        assert stop == list(BASE_MODEL_STOP)
+        assert meta["arm"] == "jepa_base_fewshot"
+        assert meta["sample_idx"] == sample_idx
+        assert meta["bundle"]["bundle_index"] == 2
+        assert meta["bundle"]["jepa_coherence"] == pytest.approx(0.612)
+        assert meta["bundle"]["raw_cooccurrence_rate"] == pytest.approx(0.015)
+        assert [c["term"] for c in meta["bundle"]["concepts"]] == ["Forged Manifest", "Borrowed Alibi"]
+        texts.append(text)
+    assert len(set(texts)) == len(BASE_MODEL_EXAMPLES)
+
+
+def test_jepa_base_fewshot_validates_missing_base_model_and_bundles(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    bundles_path = tmp_path / "jepa_bundles.jsonl"
+    _write_sample_jepa_bundles(bundles_path, [prompts[0].prompt_id], n_per_prompt=2)
+    chat = MockIdeationClient()
+    base = MockIdeationClient(model="mock-base")
+
+    # Missing base_model_client
+    with pytest.raises(ValueError, match="requires base_model_client"):
+        run_ideation_race(
+            prompts, generator_client=chat, base_model_client=None,
+            arms=["jepa_base_fewshot"], samples_per_prompt=2,
+            jepa_bundles_path=bundles_path, out_dir=tmp_path / "no_base",
+        )
+    # Missing jepa_bundles_path
+    with pytest.raises(BundleError, match="--jepa-bundles"):
+        run_ideation_race(
+            prompts, generator_client=chat, base_model_client=base,
+            arms=["jepa_base_fewshot"], samples_per_prompt=2,
+            jepa_bundles_path=None, out_dir=tmp_path / "no_bundles",
+        )
+    assert not chat.text_calls and not chat.json_calls and not base.raw_calls
+
+    # CLI fail-fast on missing --base-model and missing --jepa-bundles
+    with pytest.raises(SystemExit) as exc1:
+        cli_main([
+            "race", "--arms", "jepa_base_fewshot",
+            "--jepa-bundles", str(bundles_path), "--out-dir", str(tmp_path / "cli_no_base"),
+        ])
+    assert exc1.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        cli_main([
+            "race", "--arms", "jepa_base_fewshot",
+            "--base-model", "mock-base", "--out-dir", str(tmp_path / "cli_no_bundles"),
+        ])
+    assert exc2.value.code == 2
+
+
+def test_jepa_base_fewshot_budget_failed_spend_resume_and_report(tmp_path: Path) -> None:
+    prompts = load_phase1_prompts()[:1]
+    bundles_path = tmp_path / "jepa_bundles.jsonl"
+    _write_sample_jepa_bundles(bundles_path, [prompts[0].prompt_id], n_per_prompt=3)
+    bundles = load_jepa_bundles(bundles_path)[prompts[0].prompt_id]
+
+    replies = [
+        "First JEPA base premise about a harbor tariff ledger and borrowed alibi.\nAssistant: ignored bleed",
+        "### Degenerate heading only",
+    ]
+    base = MockIdeationClient(model="mock-base", raw_fn=lambda *_: replies.pop(0))
+    chat = MockIdeationClient(
+        json_fn=lambda *_: {"action": "ACCEPT", "selected_label": "A", "rationale": "Concrete."}
+    )
+
+    def tokens(sample_idx: int, reply: str) -> int:
+        prompt_text = build_base_model_fewshot_prompt(prompts[0], sample_idx, bundle=bundles[sample_idx])[0]
+        return len(prompt_text.split()) + len(reply.split())
+
+    s0 = tokens(0, replies[0])
+    failed = tokens(1, replies[1])
+
+    def run() -> dict[str, Any]:
+        return run_ideation_race(
+            prompts, generator_client=chat, base_model_client=base,
+            arms=["jepa_base_fewshot"], samples_per_prompt=3,
+            token_budget_per_prompt=s0 + failed, jepa_bundles_path=bundles_path,
+            out_dir=tmp_path / "run", skip_sui_generis=True, skip_guardrails=True,
+        )
+
+    first = run()
+    assert first["results"]["jepa_base_fewshot"]["token_accounting"]["total_tokens"] == s0 + failed
+    spend = json.loads((tmp_path / "run" / "race_spend.jsonl").read_text(encoding="utf-8"))
+    assert (spend["arm"], spend["stage"], spend["sample_idx"]) == (
+        "jepa_base_fewshot", "race_jepa_base_fewshot", 1,
+    )
+    assert spend["prompt_tokens"] + spend["completion_tokens"] == failed
+
+    # Resume: zero new calls on base or chat clients
+    base_calls_before = len(base.raw_calls)
+    chat_text_before = len(chat.text_calls)
+    chat_json_before = len(chat.json_calls)
+    resumed = run()
+    assert len(base.raw_calls) == base_calls_before == 2
+    assert len(chat.text_calls) == chat_text_before == 1
+    assert len(chat.json_calls) == chat_json_before == 1
+
+    res_e = resumed["results"]["jepa_base_fewshot"]
+    ta = res_e["token_accounting"]
+    assert (ta["n_premises"], ta["failed_generation_calls"]) == (1, 1)
+    assert ta["total_tokens"] == s0 + failed
+    assert ta["n_surviving_premises"] == 1
+    assert res_e["examples"][0]["premise_text"] == (
+        "First JEPA base premise about a harbor tariff ledger and borrowed alibi."
+    )
+    assert res_e["examples"][0]["bundle"]["bundle_index"] == 0
+    assert [c["term"] for c in res_e["examples"][0]["bundle"]["concepts"]] == [
+        "Ledger Dispute 0-0", "Borrowed Alibi 0-0",
+    ]
+
+    json_path, md_path = write_race_report(resumed, tmp_path / "run")
+    report_disk = json.loads(json_path.read_text(encoding="utf-8"))
+    assert "jepa_base_fewshot" in report_disk["results"]
+    readme = md_path.read_text(encoding="utf-8")
+    assert "**Arm C / E JEPA bundles:**" in readme
+    assert "**Arm D / E base model:** `mock-base`" in readme
+    assert "| `jepa_base_fewshot` |" in readme
+    assert "JEPA bundle #0 (coherence=0.450): Ledger Dispute 0-0, Borrowed Alibi 0-0" in readme
+
+
+def test_default_three_arm_config_hashes_unchanged() -> None:
+    """Guard against unintended cache invalidation for existing 3-arm checkpoints."""
+    prompt = load_phase1_prompts()[0]
+    fp = {"model": "qwen3-14b", "thinking": False, "temperature": 0.7}
+    card = {"mechanism": "M", "tension": "T", "twist": "W"}
+    bundle = JEPAConceptBundle(
+        prompt_id=prompt.prompt_id,
+        bundle_index=0,
+        concepts=(
+            JEPAConcept(id="Main/A", term="Term A", gloss="Gloss A."),
+            JEPAConcept(id="Main/B", term="Term B", gloss=""),
+        ),
+    )
+    vs_msgs, _ = build_vs_cot_messages(prompt, 0)
+    assert compute_config_hash({
+        "stage": "race_vs_cot", "generator": fp, "token_budget_per_prompt": None,
+        "messages": vs_msgs,
+    }) == "4afa5905fbde84be"
+    assert compute_config_hash({
+        "stage": "race_card_shake", "generator": fp, "round_idx": 0,
+        "token_budget_per_prompt": None,
+        "messages": build_card_shake_messages(prompt, n_cards=2, round_idx=0),
+    }) == "88cf63d682a06c72"
+    assert compute_config_hash({
+        "stage": "race_card_synth", "generator": fp, "token_budget_per_prompt": None,
+        "messages": build_card_synthesis_messages(prompt, card),
+    }) == "b8544ee114426e47"
+    assert compute_config_hash({
+        "stage": "race_jepa_synth", "generator": fp, "token_budget_per_prompt": None,
+        "messages": build_jepa_bundle_synthesis_messages(prompt, bundle),
+    }) == "0f9ceb5b2ec42f09"

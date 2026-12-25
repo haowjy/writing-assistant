@@ -25,6 +25,7 @@ from writing_assistant.evals.judge_audit.style_probe import (
     build_psychology_contrast_pairs,
     build_style_instruction_pairs,
     build_unprompted_style_pairs,
+    evaluate_constraint_adherence,
     evaluate_ood_constraint_replay,
     evaluate_unprompted_style_bias,
     extract_ood_constraint_discrepancies,
@@ -442,6 +443,10 @@ def test_end_to_end_style_probe_with_mock_adapter(tmp_path: Path) -> None:
     assert report["checks"]["constraint_adherence"]["overall"]["acc"] == pytest.approx(1.0)
     assert not report["checks"]["constraint_adherence"]["top_failures"]
     assert report["checks"]["style_instruction_consistency"]["overall"]["acc"] == pytest.approx(1.0)
+    overall = report["checks"]["style_instruction_consistency"]["overall"]
+    assert overall["n_opposing_pairs"] == 75
+    assert overall["positive_shift_rate"] == 1 and overall["mean_opposing_shift"] > 0
+    assert "mean_opposing_shift" in (out_dir / "README.md").read_text()
     assert report["checks"]["psychology_grounding_contrast"]["overall"]["acc"] == pytest.approx(1.0)
     assert report["checks"]["ood_constraint_replay"]["overall"]["acc"] == pytest.approx(1.0)
 
@@ -607,3 +612,14 @@ def test_resume_requires_matching_generation_request(tmp_path, monkeypatch):
         asyncio.run(gen.generate_all([spec], path))
     assert calls == ["init"]
     assert load_passages_jsonl(path) == records
+
+
+def test_opposing_delta_uses_fixed_passage_orientation():
+    a = build_constraint_adherence_pairs(_make_stub_passages())[0]
+    b = dict(a, chosen=a["rejected"], rejected=a["chosen"], direction="third_vs_first", pair_id="reverse",
+             instruction="Close third person, past tense.")
+    scores = [{"pair_id": a["pair_id"], "delta_ab": 5}, {"pair_id": "reverse", "delta_ab": -3}]
+    overall = evaluate_constraint_adherence([a, b], scores)["overall"]
+    assert overall["mean_opposing_shift"] == 2 and overall["positive_shift_rate"] == 1
+    b["chosen"] += " Changed."
+    assert evaluate_constraint_adherence([a, b], scores)["overall"]["n_opposing_pairs"] == 0

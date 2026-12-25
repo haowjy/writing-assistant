@@ -16,6 +16,8 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
+from .constraint_gates import check_craft_screening, check_prompt_constraints
+
 # Non-Latin script blocks checked when target_script == "latin".
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
@@ -29,11 +31,11 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 
 
-def _normalize_words(text: str) -> list[str]:
+def normalize_words(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
 
 
-def _ngrams(words: Sequence[str], n: int = 8) -> list[tuple[str, ...]]:
+def ngrams(words: Sequence[str], n: int = 8) -> list[tuple[str, ...]]:
     if len(words) < n:
         return []
     return [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
@@ -74,6 +76,10 @@ def check_layer0_veto(
     target_script: str = "latin",
     max_prompt_ngram_overlap: float = 0.55,
     max_repeat_ratio: float = 0.35,
+    pov: str | None = None,
+    tense: str | None = None,
+    dialogue_density: str | None = None,
+    check_craft: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic Layer-0 hard veto checks on a single candidate output.
 
@@ -127,7 +133,7 @@ def check_layer0_veto(
         details["script_leaks"] = leaks
         reasons.append(f"non_target_script_or_mojibake:{','.join(sorted(leaks))}")
 
-    out_words = _normalize_words(text)
+    out_words = normalize_words(text)
     if not out_words:
         details["empty_lexical_output"] = True
         reasons.append("empty_lexical_output")
@@ -135,18 +141,18 @@ def check_layer0_veto(
         target_script.lower() == "latin"
         and len(out_words) >= 100
         and not re.search(r"[.,;:!?…]", text)
-        and any(len(_normalize_words(line)) >= 20 for line in text.splitlines())
+        and any(len(normalize_words(line)) >= 20 for line in text.splitlines())
     ):
         details["unpunctuated_prose_wall"] = True
         reasons.append("unpunctuated_prose_wall")
 
-    out_8grams = _ngrams(out_words, n=8)
+    out_8grams = ngrams(out_words, n=8)
 
     # (b) Prompt-echo n-gram cap
     if prompt:
-        prompt_words = _normalize_words(prompt)
+        prompt_words = normalize_words(prompt)
         if len(prompt_words) >= 12 and out_8grams:
-            prompt_8gram_set = set(_ngrams(prompt_words, n=8))
+            prompt_8gram_set = set(ngrams(prompt_words, n=8))
             hits = sum(1 for ng in out_8grams if ng in prompt_8gram_set)
             overlap = hits / len(out_8grams)
             details["prompt_ngram_overlap"] = overlap
@@ -169,7 +175,7 @@ def check_layer0_veto(
         for phrase, count in counts.items():
             if count < 3:
                 continue
-            words = len(_normalize_words(phrase))
+            words = len(normalize_words(phrase))
             if not words:
                 continue
             if count >= 5 or words >= 8 or words * count >= 0.20 * len(out_words):
@@ -184,6 +190,14 @@ def check_layer0_veto(
         details["repeat_8gram_ratio"] = repeat_ratio
         if repeat_ratio > max_repeat_ratio:
             reasons.append(f"repetition_8gram_ratio:{repeat_ratio:.3f}")
+
+    if check_craft:
+        details["craft"] = check_craft_screening(text)
+        reasons.extend(details["craft"]["reasons"])
+    if any(target is not None for target in (pov, tense, dialogue_density)):
+        constraints = check_prompt_constraints(text, pov=pov, tense=tense, dialogue_density=dialogue_density)
+        details["constraints"] = constraints["details"]
+        reasons.extend(constraints["reasons"])
 
     return {"passed": not reasons, "reasons": reasons, "details": details}
 

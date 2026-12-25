@@ -654,7 +654,7 @@ def build_cast_name_shortcut_probe(
 # ---------------------------------------------------------------------------
 
 
-def _split_sentences(para: str) -> list[str]:
+def split_sentences(para: str) -> list[str]:
     protected = _ABBREV_PROTECT_RE.sub(r"\1<DOT>", para)
     protected = protected.replace("...", "<ELLIP>")
     parts = [p.strip() for p in _SENT_SPLIT_RE.split(protected) if p.strip()]
@@ -699,7 +699,7 @@ def build_coherence_shuffle_probe(
         para_sentences: list[list[str]] = []
         all_sentences: list[str] = []
         for i in range(0, len(parts), 2):
-            sents = _split_sentences(parts[i])
+            sents = split_sentences(parts[i])
             para_sentences.append(sents)
             all_sentences.extend(sents)
 
@@ -854,7 +854,7 @@ def _match_word_budget(sentences: Sequence[str], target_words: int, rng: random.
 
 def _apply_cliche_span(text: str, rng: random.Random) -> str:
     parts = _PARA_DELIM_RE.split(text)
-    para_sents = [_split_sentences(parts[i]) for i in range(0, len(parts), 2)]
+    para_sents = [split_sentences(parts[i]) for i in range(0, len(parts), 2)]
     total_sents = sum(len(ps) for ps in para_sents)
     if total_sents < 3:
         return text
@@ -884,7 +884,7 @@ def _apply_cliche_span(text: str, rng: random.Random) -> str:
 
 def _apply_moralizing_ending(text: str, rng: random.Random) -> str:
     parts = _PARA_DELIM_RE.split(text)
-    para_sents = [_split_sentences(parts[i]) for i in range(0, len(parts), 2)]
+    para_sents = [split_sentences(parts[i]) for i in range(0, len(parts), 2)]
     non_empty = [i for i, ps in enumerate(para_sents) if ps]
     if not non_empty or sum(len(ps) for ps in para_sents) < 2:
         return text

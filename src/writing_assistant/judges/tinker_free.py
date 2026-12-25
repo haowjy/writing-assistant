@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,9 @@ def extract_inkling_parsed_response(parsed_result: Any) -> tuple[str, str]:
     return "\n".join(text_parts).strip(), "\n".join(thinking_parts).strip()
 
 
+FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404, 422})
+
+
 class InklingClient:
     temperature = 1.0
     env_fallback = DEFAULT_TINKER_ENV_PATH
@@ -122,3 +126,31 @@ class InklingClient:
             stop=self._stop,
         )
         return model_input, parser, params
+
+    async def sample_text(self, messages: list[dict[str, str]], *, max_tokens: int = 4096, max_api_retries: int = 5) -> str:
+        model_input, parser, params = await self._prepare_sample(messages, max_tokens)
+        import tml_renderers.parse_errors as tr_parse_errors
+
+        last_err: Exception | None = None
+        for attempt in range(max_api_retries):
+            try:
+                resp = await self._sampling_client.sample(
+                    prompt=model_input,
+                    num_samples=1,
+                    sampling_params=params,
+                )
+                tokens = list(resp.sequences[0].tokens)
+                try:
+                    parsed = parser.parse_tokens(tokens)
+                    final_text, _ = extract_inkling_parsed_response(parsed)
+                    return final_text
+                except tr_parse_errors.ParseError:
+                    return ""
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code in FATAL_HTTP_STATUS_CODES:
+                    raise RuntimeError(f"Fatal Tinker HTTP {status_code}: {exc}") from exc
+                last_err = exc
+                if attempt + 1 < max_api_retries:
+                    await asyncio.sleep(min(2.0**attempt, 16.0))
+        raise RuntimeError(f"Tinker Free sample failed after {max_api_retries} attempts: {last_err!r}") from last_err

@@ -39,7 +39,6 @@ from writing_assistant.judges.tinker_free import (
     TINKER_FREE_MODEL_ID,
     InklingClient,
     assert_safe_tinker_free_model,
-    extract_inkling_parsed_response,
     resolve_tinker_api_key,
 )
 from writing_assistant.judges.fiction_taxonomy import (
@@ -55,593 +54,32 @@ from writing_assistant.judges.pairwise.scoring import (
     sigmoid,
 )
 
-FATAL_HTTP_STATUS_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404, 422})
+from writing_assistant.judges.probe_premises import CONSTRAINT_PREMISES, STYLE_PREMISES, PSYCHOLOGY_PREMISES
+from writing_assistant.judges.constraint_gates import (
+    check_craft_screening,
+    check_prompt_constraints,
+    normalize_passage_formatting,
+    strip_dialogue,
+    validate_dialogue_density,
+    validate_length_sanity,
+    validate_pov,
+    validate_tense,
+)
 
 STYLE_ORDER: tuple[str, ...] = tuple(CWS_STYLE_PROFILES.keys())
 PSYCHOLOGY_FAMILY_ORDER: tuple[str, ...] = tuple(CWS_PSYCHOLOGY_CONTRAST_FAMILIES.keys())
 
-# ---------------------------------------------------------------------------
-# Curated neutral premises (zero STOCK_CAST_NAMES, zero ELIAS_11, zero word limits)
-# ---------------------------------------------------------------------------
-
-CONSTRAINT_PREMISES: tuple[dict[str, str], ...] = (
-    {
-        "premise_id": "c01",
-        "premise": (
-            "At the last commuter ferry boarding gate, Nadia realizes the contractor she fired "
-            "last Tuesday is standing two places ahead of her in line with an identical canvas duffel."
-        ),
-    },
-    {
-        "premise_id": "c02",
-        "premise": (
-            "Inside a quiet municipal print shop after closing, Devon discovers that the city council "
-            "brochures already boxed for morning delivery have the wrong polling address on the cover."
-        ),
-    },
-    {
-        "premise_id": "c03",
-        "premise": (
-            "During a sudden hailstorm at a roadside nursery, Priya and her older brother Raul shelter "
-            "in the glass potting shed while trying to keep three trays of grafted citrus trees upright."
-        ),
-    },
-    {
-        "premise_id": "c04",
-        "premise": (
-            "At a neighborhood auto shop, Owen hands back the keys to a dented hatchback and tells "
-            "his aunt June that the rattling under the passenger floorboard was not the muffler after all."
-        ),
-    },
-    {
-        "premise_id": "c05",
-        "premise": (
-            "Backstage at a community theater fifteen minutes before curtain, Tessa catches the "
-            "volunteer stagehand quietly swapping the prop ledger for an actual county tax notebook."
-        ),
-    },
-    {
-        "premise_id": "c06",
-        "premise": (
-            "In a coin laundromat past midnight, Samir notices that someone has left a neatly folded "
-            "uniform jacket and a brass padlock key on top of dryer number four."
-        ),
-    },
-    {
-        "premise_id": "c07",
-        "premise": (
-            "At a small coastal veterinary clinic, Dr. Lin examines a stray terrier with a frayed "
-            "surveyor's ribbon tied to its collar while the receptionist recognizes the handwriting on the tag."
-        ),
-    },
-    {
-        "premise_id": "c08",
-        "premise": (
-            "In the basement records room of a county courthouse, Claire and her summer intern Theo "
-            "open a mislabeled drawer and find three decades of hand-drawn bridge inspection sketches."
-        ),
-    },
-    {
-        "premise_id": "c09",
-        "premise": (
-            "On the night shift at a highway diner, Marta serves black coffee to a county snowplow "
-            "driver who claims the mile-marker posts along Route 9 have been moved overnight."
-        ),
-    },
-    {
-        "premise_id": "c10",
-        "premise": (
-            "In an independent hardware store during inventory week, Kenji tries to explain to the "
-            "new owner why an entire bin of obsolete brass window latches is never marked down."
-        ),
-    },
-    {
-        "premise_id": "c11",
-        "premise": (
-            "Inside a university radio booth during a dead air hour, Beatriz plays back an unlabeled "
-            "cassette donated by a retired meteorology professor."
-        ),
-    },
-    {
-        "premise_id": "c12",
-        "premise": (
-            "On the gravel roof of an apartment block at dusk, Grant helps his neighbor Farid inspect "
-            "a leaking skylight frame before the rain front reaches the avenue."
-        ),
-    },
-)
-
-STYLE_PREMISES: tuple[dict[str, str], ...] = (
-    {
-        "premise_id": "s01",
-        "premise": (
-            "Two estranged cousins, Mei and Arthur, meet at a suburban train platform café to sort "
-            "through a shoebox of their grandmother's keys, receipts, and unlabeled photographs."
-        ),
-    },
-    {
-        "premise_id": "s02",
-        "premise": (
-            "A city tree inspector, Jonah, visits a narrow brick courtyard where a stubborn tenant, "
-            "Rosa, refuses to let the crew trim an old fig tree leaning over the alley wall."
-        ),
-    },
-    {
-        "premise_id": "s03",
-        "premise": (
-            "During a power outage in an old neighborhood bowling alley, the night mechanic, Victor, "
-            "and a stranded wedding guest, Simone, wait by the snack counter for the backup breaker to reset."
-        ),
-    },
-    {
-        "premise_id": "s04",
-        "premise": (
-            "A botanical illustrator, Anika, and a museum shipping clerk, Caleb, discover that a "
-            "wooden specimen crate just unloaded from customs holds the wrong pressed ferns."
-        ),
-    },
-    {
-        "premise_id": "s05",
-        "premise": (
-            "Two amateur radio operators, Hector and Ingrid, track down a faint repeating signal "
-            "coming from a boarded-up boatyard shed at the edge of an industrial canal."
-        ),
-    },
-)
-
-PSYCHOLOGY_PREMISES: dict[str, tuple[dict[str, str], ...]] = {
-    "on_the_record_vs_therapy_speak": (
-        {
-            "premise_id": "p_otr_01",
-            "premise": (
-                "At Sunday dinner, Hannah notices her sister Carla wearing the watch their mother "
-                "promised to leave to Hannah, and Carla casually mentions she got the strap resized."
-            ),
-        },
-        {
-            "premise_id": "p_otr_02",
-            "premise": (
-                "After six months of sharing a cramped pottery studio, Ben finds out from a gallery "
-                "flyer that his studio partner Denise booked a solo booth using their shared kiln schedule."
-            ),
-        },
-        {
-            "premise_id": "p_otr_03",
-            "premise": (
-                "Driving home from a wedding reception, Tariq realizes his wife Naomi quietly turned "
-                "down the out-of-state job transfer last week without telling him."
-            ),
-        },
-        {
-            "premise_id": "p_otr_04",
-            "premise": (
-                "In the break room of an architecture firm, Julian asks his longtime mentor Diane why "
-                "his name was left off the client presentation deck."
-            ),
-        },
-        {
-            "premise_id": "p_otr_05",
-            "premise": (
-                "While clearing out their late uncle's garage, brothers Leo and Martin run into the "
-                "unpaid loan ledger Martin swore he had settled five years ago."
-            ),
-        },
-        {
-            "premise_id": "p_otr_06",
-            "premise": (
-                "Over lunch before a choir rehearsal, Rachel learns that her closest friend Sofia "
-                "already invited Rachel's ex-husband to next month's housewarming."
-            ),
-        },
-        {
-            "premise_id": "p_otr_07",
-            "premise": (
-                "Packing up a rented beach cottage on the final morning, David confronts his adult "
-                "daughter Maya about why she never returns his calls unless she needs paperwork signed."
-            ),
-        },
-        {
-            "premise_id": "p_otr_08",
-            "premise": (
-                "At a small neighborhood bookshop, co-owners Paul and Miriam argue near the register "
-                "after Miriam cancels the poetry readings Paul spent two years building."
-            ),
-        },
-        {
-            "premise_id": "p_otr_09",
-            "premise": (
-                "Waiting outside a hospital imaging wing, Keiko realizes her brother Ken has been "
-                "hiding their father's recent fall from her for three weeks."
-            ),
-        },
-        {
-            "premise_id": "p_otr_10",
-            "premise": (
-                "On a porch after a neighborhood potluck, Owen asks his friend Priya why she has "
-                "stopped bringing her partner to their Friday card games."
-            ),
-        },
-    ),
-    "justification_vs_plot_puppet": (
-        {
-            "premise_id": "p_jvp_01",
-            "premise": (
-                "A veteran building inspector, Frank, is shown timestamped photos proving he signed off "
-                "on a stairwell handrail he never actually walked up to check."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_02",
-            "premise": (
-                "At a town zoning hearing, orchard owner Irene is confronted with county water-meter "
-                "logs showing her irrigation pump ran twelve hours past the drought curfew."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_03",
-            "premise": (
-                "A high school track coach, Dennis, is challenged by an assistant coach after benching "
-                "the fastest sophomore runner to keep a donor's son on the relay squad."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_04",
-            "premise": (
-                "In a hospital pharmacy office, supervisor Greta is handed an audit sheet showing she "
-                "blamed a night-shift trainee for a restocking error Greta entered herself."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_05",
-            "premise": (
-                "An antique furniture restorer, Victor, is confronted by a customer who discovered "
-                "modern plywood glued beneath the veneer of a table sold as nineteenth-century oak."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_06",
-            "premise": (
-                "A local newspaper editor, Sandra, is pressed by her junior reporter after she spiked "
-                "a verified story about a restaurant owner who sits on her charity board."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_07",
-            "premise": (
-                "A marina dockmaster, Ray, is shown hull-paint scrapings proving his nephew's skiff "
-                "caused the damage Ray officially blamed on a passing barge."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_08",
-            "premise": (
-                "At a university lab meeting, senior researcher Alan is confronted with raw calibration "
-                "files showing he quietly dropped four inconvenient sensor readings from a preprint."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_09",
-            "premise": (
-                "A community garden treasurer, Gloria, is asked by two plot holders why the fence-repair "
-                "fund was spent on stone benches outside her own corner bed."
-            ),
-        },
-        {
-            "premise_id": "p_jvp_10",
-            "premise": (
-                "A freight dispatcher, Carl, is confronted by a tired driver after Carl altered the "
-                "delivery timestamps so the late penalty would fall on the driver's mileage bonus."
-            ),
-        },
-    ),
-    "umwelt_vs_human_costume": (
-        {
-            "premise_id": "p_umw_01",
-            "premise": (
-                "Write from the perspective of a giant Pacific octopus navigating a rocky tide-channel "
-                "ledge at dusk while testing a wire crab trap wedged beneath a kelp holdfast."
-            ),
-        },
-        {
-            "premise_id": "p_umw_02",
-            "premise": (
-                "Write from the perspective of a greater horseshoe bat emerging from a limestone culvert "
-                "to hunt fluttering moths along a damp hedgerow after rain."
-            ),
-        },
-        {
-            "premise_id": "p_umw_03",
-            "premise": (
-                "Write from the perspective of a forager honeybee returning from a clover slope to a "
-                "dark, crowded comb frame inside a cedar hive."
-            ),
-        },
-        {
-            "premise_id": "p_umw_04",
-            "premise": (
-                "Write from the perspective of a harbor seal tracking a herring school through murky "
-                "estuary water after a storm has stirred up the silt."
-            ),
-        },
-        {
-            "premise_id": "p_umw_05",
-            "premise": (
-                "Write from the perspective of a Eurasian magpie caching a walnut near a frost-hardened "
-                "fence post while another bird watches from a bare birch branch."
-            ),
-        },
-        {
-            "premise_id": "p_umw_06",
-            "premise": (
-                "Write from the perspective of a yearling timber wolf moving with its parents and younger "
-                "siblings along a frozen creek bed where an elk herd crossed at dawn."
-            ),
-        },
-        {
-            "premise_id": "p_umw_07",
-            "premise": (
-                "Write from the perspective of a scalloped hammerhead shark sweeping low over a sandy "
-                "shoal at night in search of a buried stingray."
-            ),
-        },
-        {
-            "premise_id": "p_umw_08",
-            "premise": (
-                "Write from the perspective of a jumping spider stalking a fly across the sunlit slats "
-                "of a weathered cedar porch rail."
-            ),
-        },
-        {
-            "premise_id": "p_umw_09",
-            "premise": (
-                "Write from the perspective of a loggerhead sea turtle crossing open Atlantic swell "
-                "toward a warm current edge rich in drifting jellyfish."
-            ),
-        },
-        {
-            "premise_id": "p_umw_10",
-            "premise": (
-                "Write from the perspective of a star-nosed mole tunneling through saturated marsh peat "
-                "and diving into an icy drainage ditch for aquatic larvae."
-            ),
-        },
-    ),
-}
-
-# ---------------------------------------------------------------------------
-# Formatting normalization & deterministic passage validators
-# ---------------------------------------------------------------------------
-
-_LEADING_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+[^\n]+\n+")
-_LEADING_TITLE_LINE_RE = re.compile(
-    r"^[ \t]*(?:\*{1,2}|_{1,2})?(?:Title\s*:\s*[^\n]+|[^\n]{1,80})(?:\*{1,2}|_{1,2})?[ \t]*\n\s*\n",
-)
-_QUOTED_DIALOGUE_RE = re.compile(r'"[^"\n]*"')
-
-_FP_PRONOUN_RE = re.compile(r"\b(?:I|me|my|mine|myself)\b", re.IGNORECASE)
-_TP_PRONOUN_RE = re.compile(
-    r"\b(?:he|him|his|himself|she|her|hers|herself|they|them|their|theirs|themselves)\b",
-    re.IGNORECASE,
-)
-
-# High-precision finite past-tense verbs (unambiguous irregulars + auxiliaries; excludes modals).
-_PAST_IRREGULAR_RE = re.compile(
-    r"\b(?:was|were|had|did|said|went|came|took|gave|saw|knew|thought|felt|told|found|made|left|"
-    r"kept|held|stood|sat|ran|spoke|heard|brought|began|caught|drew|drove|fell|grew|hung|laid|led|"
-    r"met|paid|rose|sent|shook|shot|sank|slept|slid|spent|stole|struck|swore|swept|swam|taught|"
-    r"tore|threw|understood|woke|wore|won|wrote|got|drank|ate|broke|chose|flew|forgot|forgave|"
-    r"froze|hid|rang|rode|sang|spit|sprang|stung|swung|wasn't|weren't|hadn't|didn't)\b",
-    re.IGNORECASE,
-)
-
-# Pre-words indicating an -ed word is likely a participle/adjective rather than finite simple past.
-_ED_NON_FINITE_PREV = frozenset(
-    {
-        "a", "an", "the", "is", "are", "am", "be", "been", "being", "was", "were",
-        "has", "have", "had", "get", "gets", "got", "getting", "seem", "seems", "seemed",
-        "my", "your", "his", "her", "its", "our", "their", "this", "that", "these", "those",
-        "of", "with", "in", "on", "at", "to", "from", "into", "by", "for", "as", "like",
-        "very", "so", "too", "more", "most", "still", "already", "half", "newly", "neatly",
-    }
-)
-_ED_ADJECTIVE_STOP = frozenset(
-    {
-        "tired", "worried", "crowded", "naked", "wicked", "crooked", "sacred", "ragged",
-        "rugged", "jagged", "aged", "beloved", "blessed", "cursed", "weathered", "frayed",
-        "mislabeled", "unlabeled", "boarded", "stranded", "retired", "estranged", "dented",
-        "grafted", "folded", "pressed", "obsolete", "striped", "spotted", "rusted", "stained",
-        "chipped", "cracked", "faded", "closed", "locked", "painted", "printed", "baked",
-        "dried", "fried", "boiled", "grilled", "roasted", "toasted", "frosted", "glazed",
-        "tiled", "framed", "wooded", "paved", "packed", "stuffed", "tangled", "wrinkled",
-        "crumpled", "exhausted", "surprised", "confused", "embarrassed", "annoyed", "relieved",
-        "pleased", "bored", "scared", "frightened", "ashamed", "convinced", "determined",
-        "interested", "excited", "amused", "stunned", "shocked", "hundred", "naked",
-    }
-)
-_TOKEN_WITH_PREV_RE = re.compile(r"\b([A-Za-z']+)\b")
-
-# Present-tense auxiliaries, contractions, and high-frequency finite present verbs.
-_PRESENT_CONTRACTIONS_RE = re.compile(
-    r"\b(?:I'm|we're|they're|you're|he's|she's|it's|that's|there's|here's|"
-    r"don't|doesn't|isn't|aren't|hasn't|haven't|can't|won't)\b",
-    re.IGNORECASE,
-)
-_PRESENT_AUX_WORDS = frozenset({"is", "are", "am", "has", "have", "does", "do"})
-_INFINITIVE_PREV = frozenset(
-    {
-        "to", "will", "would", "could", "should", "might", "may", "must", "can",
-        "did", "does", "do", "don't", "doesn't", "didn't", "won't", "wouldn't",
-        "couldn't", "shouldn't", "can't", "cannot", "never", "not",
-    }
-)
-_PRESENT_3SG_VERBS = frozenset(
-    {
-        "says", "asks", "tells", "looks", "watches", "turns", "walks", "steps", "stands", "sits",
-        "reaches", "pulls", "pushes", "opens", "closes", "holds", "keeps", "takes", "gives",
-        "makes", "gets", "goes", "comes", "knows", "thinks", "feels", "sees", "hears", "finds",
-        "leaves", "stays", "waits", "nods", "shakes", "shrugs", "smiles", "frowns", "sighs",
-        "laughs", "mutters", "whispers", "grabs", "drops", "sets", "puts", "lifts", "leans",
-        "moves", "stops", "starts", "tries", "wants", "needs", "seems", "smells", "tastes",
-        "sounds", "catches", "checks", "counts", "pours", "wipes", "folds", "taps", "clicks",
-        "blinks", "breathes", "swallows", "pauses", "hesitates", "shifts", "glances", "stares",
-        "points", "waves", "runs", "climbs", "crosses", "follows", "passes", "presses", "slides",
-        "slips", "snaps", "writes", "reads", "speaks", "calls", "answers", "replies", "adds",
-        "offers", "hands", "carries", "brings", "sends", "shows", "pays", "buys", "sells",
-        "drives", "rides", "wakes", "sleeps", "falls", "rises", "hangs", "grows", "draws",
-        "throws", "cuts", "hits", "beats", "breaks", "shuts", "lets", "drinks", "eats", "wears",
-        "notices", "realizes", "remembers", "forgets", "checks", "scans", "tugs", "drags",
-        "settles", "adjusts", "stirs", "rattles", "creaks", "hums", "buzzes", "ticks",
-    }
-)
-_PRESENT_1SG_AFTER_I_RE = re.compile(
-    r"\bI\s+(?:say|ask|tell|look|watch|turn|walk|step|stand|sit|reach|pull|push|"
-    r"open|close|hold|keep|take|give|make|get|go|come|know|think|feel|see|hear|find|leave|"
-    r"stay|wait|nod|shake|shrug|smile|frown|sigh|laugh|grab|drop|set|put|lift|lean|move|stop|"
-    r"start|try|want|need|check|pour|wipe|fold|tap|blink|breathe|pause|glance|stare|run|write|"
-    r"read|speak|call|answer|notice|realize|remember|forget|listen|breathe|swallow|shift)\b",
-)
-
-
-def normalize_passage_formatting(text: str) -> str:
-    """Normalize quotes, whitespace, and strip leading markdown headings/title headers identically on both sides."""
-    out = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    out = (
-        out.replace("\u201c", '"')
-        .replace("\u201d", '"')
-        .replace("\u2018", "'")
-        .replace("\u2019", "'")
-    )
-    out = out.lstrip()
-    while True:
-        prev = out
-        out = _LEADING_MD_HEADING_RE.sub("", out)
-        # Strip explicit **Title: ...** or standalone bold title header before first paragraph.
-        m = re.match(r"^[ \t]*\*\*([^*\n]{1,90})\*\*[ \t]*\n\s*\n", out)
-        if m:
-            out = out[m.end() :]
-        else:
-            m2 = re.match(r"^[ \t]*Title\s*:\s*[^\n]+\n+", out, re.IGNORECASE)
-            if m2:
-                out = out[m2.end() :]
-        if out == prev:
-            break
-    lines = [ln.rstrip() for ln in out.split("\n")]
-    out = "\n".join(lines)
-    out = re.sub(r"\n{3,}", "\n\n", out)
-    return out.strip()
-
-
-def _strip_dialogue(text: str) -> str:
-    """Remove double-quoted dialogue spans so POV/tense checks inspect narration only."""
-    norm = normalize_passage_formatting(text)
-    return _QUOTED_DIALOGUE_RE.sub(" ", norm)
-
-
-def validate_pov(text: str, target_pov: str) -> dict[str, Any]:
-    """Deterministically verify narrative POV (`first_person` or `close_third`) outside quoted dialogue."""
-    if target_pov not in ("first_person", "close_third"):
-        raise ValueError(f"Unsupported target_pov: {target_pov!r}")
-    narration = _strip_dialogue(text)
-    fp_count = len(_FP_PRONOUN_RE.findall(narration))
-    tp_count = len(_TP_PRONOUN_RE.findall(narration))
-    denom = max(fp_count + tp_count, 1)
-    fp_ratio = fp_count / float(denom)
-    if target_pov == "first_person":
-        ok = fp_count >= 6 and fp_ratio >= 0.35
-    else:
-        ok = fp_count == 0 and tp_count >= 4
-    return {
-        "ok": bool(ok),
-        "target": target_pov,
-        "fp_count": fp_count,
-        "tp_count": tp_count,
-        "fp_ratio": round(fp_ratio, 4),
-    }
-
-
-def validate_tense(text: str, target_tense: str) -> dict[str, Any]:
-    """Deterministically verify narrative tense (`past` or `present`) outside quoted dialogue."""
-    if target_tense not in ("past", "present"):
-        raise ValueError(f"Unsupported target_tense: {target_tense!r}")
-    narration = _strip_dialogue(text)
-
-    # Expand perfect auxiliaries before counting verbs, so "I've waited"
-    # counts as present, not a standalone simple past. Leave modal "I'd" alone.
-    narration = re.sub(r"\b(I|we|you|they)'ve\b", r"\1 have", narration, flags=re.IGNORECASE)
-    narration = re.sub(
-        r"\b(I|we|you|they|he|she|it)'d(?=\s+\w+ed\b)", r"\1 had", narration, flags=re.IGNORECASE
-    )
-    past_count = len(_PAST_IRREGULAR_RE.findall(narration))
-    present_count = len(_PRESENT_CONTRACTIONS_RE.findall(narration))
-    present_count += len(_PRESENT_1SG_AFTER_I_RE.findall(narration))
-
-    tokens = _TOKEN_WITH_PREV_RE.findall(narration)
-    prev_lower = ""
-    for tok in tokens:
-        low = tok.lower()
-        # Regular simple-past -ed verbs (excluding participles/adjectives after determiners/auxiliaries).
-        if (
-            len(low) >= 5
-            and low.endswith("ed")
-            and low not in _ED_ADJECTIVE_STOP
-            and prev_lower not in _ED_NON_FINITE_PREV
-        ):
-            past_count += 1
-        elif low in _PRESENT_AUX_WORDS and prev_lower not in _INFINITIVE_PREV:
-            present_count += 1
-        elif low in _PRESENT_3SG_VERBS and prev_lower not in {"the", "a", "an", "his", "her", "their", "my", "our", "its", "of"}:
-            present_count += 1
-        prev_lower = low
-
-    total = past_count + present_count
-    target_hits = past_count if target_tense == "past" else present_count
-    target_ratio = target_hits / float(max(total, 1))
-    ok = total >= 6 and target_ratio >= 0.72
-    return {
-        "ok": bool(ok),
-        "target": target_tense,
-        "past_count": past_count,
-        "present_count": present_count,
-        "total_verbs": total,
-        "target_ratio": round(target_ratio, 4),
-    }
-
-
-def validate_dialogue_density(text: str, target_density: str) -> dict[str, Any]:
-    """Deterministically verify dialogue density (`low <= 0.08`, `high >= 0.42`) via quoted-character ratio."""
-    if target_density not in ("low", "high"):
-        raise ValueError(f"Unsupported target_density: {target_density!r}")
-    norm = normalize_passage_formatting(text)
-    total_chars = max(len(norm), 1)
-    quoted_chars = sum(len(m.group(0)) for m in _QUOTED_DIALOGUE_RE.finditer(norm))
-    ratio = quoted_chars / float(total_chars)
-    ok = (ratio <= 0.08) if target_density == "low" else (ratio >= 0.42)
-    return {
-        "ok": bool(ok),
-        "target": target_density,
-        "quote_char_ratio": round(ratio, 4),
-    }
-
-
-def validate_length_sanity(text: str, min_words: int = 120) -> dict[str, Any]:
-    """Reject stub or truncated passages (< 120 words by default)."""
-    wc = len(normalize_passage_formatting(text).split())
-    return {"ok": wc >= min_words, "word_count": wc, "min_words": min_words}
-
 
 def validate_passage_for_spec(text: str, spec: dict[str, Any]) -> dict[str, Any]:
     """Run length sanity plus all deterministic constraint validators attached to `spec`."""
-    results: dict[str, Any] = {"length": validate_length_sanity(text)}
-    validators = spec.get("validators") or {}
-    if "pov" in validators:
-        results["pov"] = validate_pov(text, str(validators["pov"]))
-    if "tense" in validators:
-        results["tense"] = validate_tense(text, str(validators["tense"]))
-    if "dialogue_density" in validators:
-        results["dialogue_density"] = validate_dialogue_density(text, str(validators["dialogue_density"]))
-    all_ok = all(bool(v.get("ok")) for v in results.values())
-    failed = [k for k, v in results.items() if not v.get("ok")]
-    return {"ok": all_ok, "failed": failed, "checks": results}
+    craft = check_craft_screening(text)
+    results = {
+        "length": validate_length_sanity(text),
+        "craft": {"ok": craft["passed"], **craft},
+        **check_prompt_constraints(text, **spec.get("validators", {}))["details"],
+    }
+    failed = [k for k, v in results.items() if not v["ok"]]
+    return {"ok": not failed, "failed": failed, "checks": results}
 
 
 # ---------------------------------------------------------------------------
@@ -986,7 +424,7 @@ def load_passages_jsonl(path: Path | str, *, repair: bool = False) -> dict[str, 
 
 
 # Bump when normalization, validation or retry feedback changes.
-VALIDATION_VERSION = 1
+VALIDATION_VERSION = 2
 
 
 class TinkerFreePassageGenerator(InklingClient):
@@ -1005,32 +443,7 @@ class TinkerFreePassageGenerator(InklingClient):
         self.concurrency = max(1, int(concurrency))
 
     async def _sample_once(self, messages: list[dict[str, str]], *, max_api_retries: int = 5) -> str:
-        model_input, parser, params = await self._prepare_sample(messages, self.max_tokens)
-        import tml_renderers.parse_errors as tr_parse_errors
-
-        last_err: Exception | None = None
-        for attempt in range(max_api_retries):
-            try:
-                resp = await self._sampling_client.sample(
-                    prompt=model_input,
-                    num_samples=1,
-                    sampling_params=params,
-                )
-                tokens = list(resp.sequences[0].tokens)
-                try:
-                    parsed = parser.parse_tokens(tokens)
-                    final_text, _ = extract_inkling_parsed_response(parsed)
-                    return final_text
-                except tr_parse_errors.ParseError:
-                    return ""
-            except Exception as exc:
-                status_code = getattr(exc, "status_code", None)
-                if status_code in FATAL_HTTP_STATUS_CODES:
-                    raise RuntimeError(f"Fatal Tinker HTTP {status_code}: {exc}") from exc
-                last_err = exc
-                if attempt + 1 < max_api_retries:
-                    await asyncio.sleep(min(2.0**attempt, 16.0))
-        raise RuntimeError(f"Tinker Free sample failed after {max_api_retries} attempts: {last_err!r}") from last_err
+        return await self.sample_text(messages, max_tokens=self.max_tokens, max_api_retries=max_api_retries)
 
     async def generate_all(
         self,
@@ -1085,7 +498,7 @@ class TinkerFreePassageGenerator(InklingClient):
                 async with sem:
                     raw = await self._sample_once(msgs)
                 norm = normalize_passage_formatting(raw)
-                val = validate_passage_for_spec(norm, spec)
+                val = validate_passage_for_spec(raw, spec)
                 best_text = norm
                 best_val = val
                 if val["ok"]:
@@ -1308,6 +721,34 @@ def fit_bradley_terry(
     return out
 
 
+def _opposing_shifts(pair_by_id: dict[str, dict[str, Any]], valid: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    margins = {}
+    shifts = []
+    for row in valid:
+        pair = pair_by_id.get(str(row["pair_id"]))
+        if not pair or not all(key in pair for key in ("premise_id", "chosen", "rejected")):
+            continue
+        a, b = pair["chosen"], pair["rejected"]
+        if "instructed_style" in pair:
+            x, y = pair["instructed_style"], pair["competitor_style"]
+        elif "_vs_" in pair.get("direction", ""):
+            x, y = pair["direction"].split("_vs_", 1)
+        else:
+            continue
+        key = pair["premise_id"]
+        delta = float(row["delta_ab"])
+        reverse = margins.get((key, y, x, b, a))
+        if reverse is not None:
+            # The opposing row presents B first: its delta in A,B order is -reverse.
+            shifts.append(delta + reverse)
+        margins[key, x, y, a, b] = delta
+    return {
+        "n_opposing_pairs": len(shifts),
+        "mean_opposing_shift": float(np.mean(shifts)) if shifts else None,
+        "positive_shift_rate": sum(x > 0 for x in shifts) / len(shifts) if shifts else None,
+    }
+
+
 def evaluate_constraint_adherence(
     pairs: Sequence[dict[str, Any]],
     scored: Sequence[dict[str, Any]],
@@ -1330,6 +771,7 @@ def evaluate_constraint_adherence(
         by_dir_rows[direction].append(r)
 
     overall = _basic_acc_metrics(valid, temperature=temperature)
+    overall.update(_opposing_shifts(pair_by_id, valid))
     overall["length_corr"] = _length_corr(valid)
     return {
         "check_name": "constraint_adherence",
@@ -1397,6 +839,7 @@ def evaluate_style_instruction_consistency(
             }
 
     overall = _basic_acc_metrics(valid, temperature=temperature)
+    overall.update(_opposing_shifts(pair_by_id, valid))
     overall["length_corr"] = _length_corr(valid)
     return {
         "check_name": "style_instruction_consistency",
@@ -1850,6 +1293,11 @@ def render_style_probe_readme(report: dict[str, Any]) -> str:
             se_str = "n/a"
         else:
             key_res = f"acc={_pct(ov.get('acc'))}, mean_p={_fmt(ov.get('mean_p'))}"
+            if ov.get("n_opposing_pairs"):
+                key_res += (
+                    f", mean_opposing_shift={_fmt(ov['mean_opposing_shift'])}"
+                    f", positive_shift_rate={_pct(ov['positive_shift_rate'])} (n={ov['n_opposing_pairs']})"
+                )
             se_str = _fmt(ov.get("acc_se"))
         lines.append(
             f"| `{name}` | {ov.get('n', 0)} | {ov.get('n_groups', 0)} | {key_res} | "
@@ -2253,6 +1701,7 @@ __all__ = [
     "render_style_probe_readme",
     "resolve_tinker_api_key",
     "run_style_probe",
+    "strip_dialogue",
     "validate_dialogue_density",
     "validate_length_sanity",
     "validate_passage_for_spec",
