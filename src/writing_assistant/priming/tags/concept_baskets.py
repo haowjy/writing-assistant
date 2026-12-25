@@ -345,6 +345,8 @@ def publish_split_baskets(
                 if shard.name != "00000.jsonl.gz":
                     raise ValueError(f"Unexpected shard {shard}; use a clean output directory")
 
+    # Distinguish an interrupted first publish from a bare legacy split directory.
+    (out_dir / ".concept-baskets").touch()
     (out_dir / "receipt.json").unlink(missing_ok=True)
 
     def record(rel: str, data: bytes) -> None:

@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .baskets import Baskets
+from .jepa_metadata import validate_jepa_metadata, validate_stage0
 
 _SQRT_2 = math.sqrt(2.0)
 
@@ -432,24 +433,42 @@ def load_jepa_checkpoint(
                   if not k.startswith("target_tag_emb.")}
 
     train_vocab = json.loads(train_vocab_path.read_text(encoding="utf-8"))
-    ranked_tags = [
-        tag for tag, _ in sorted(train_vocab.items(), key=lambda kv: (-int(kv[1]["train_support"]), kv[0]))
-    ]
+    metadata = meta.get("inference_metadata")
+    prefix = ""
+    desc_matrix = desc_mask = None
+    if metadata is not None:
+        if vectors_path is None:
+            raise ValueError("Inductive JEPA requires Stage 0 vectors")
+        sidecar = vectors_path.with_suffix(".ids.json")
+        if ids_path is None:
+            ids_path = sidecar if sidecar.is_file() else vectors_path.parent / "ids.json"
+        ranked_tags = json.loads(ids_path.read_text())
+        resolved_heads = validate_jepa_metadata(metadata, state_dict, ranked_tags, train_vocab)
+        if num_heads is not None and num_heads != resolved_heads:
+            raise ValueError("num_heads conflicts with JEPA architecture")
+        prefix = metadata["source_mapping"]["tvtropes"]
+        ids = json.loads(sidecar.read_text()) if sidecar != ids_path and sidecar.is_file() else ranked_tags
+        desc_matrix = np.load(vectors_path, mmap_mode="r")
+        validate_stage0(metadata, ranked_tags, ids, desc_matrix)
+        desc_mask = (np.linalg.norm(desc_matrix, axis=1) > 1e-8).astype(np.float32)
+    else:
+        # Frozen v2 orders the full catalog by support and aligns sparse description IDs.
+        if "tag_emb.id_emb.weight" not in state_dict:
+            raise ValueError("Inductive JEPA checkpoint missing inference_metadata")
+        cfg = meta.get("config") or {}
+        resolved_heads = int(num_heads if num_heads is not None else cfg.get("NUM_HEADS", 4))
+        ranked_tags = sorted(train_vocab, key=lambda tag: (-int(train_vocab[tag]["train_support"]), tag))
+        if vectors_path is not None:
+            desc_matrix, desc_mask = load_description_vectors(
+                vectors_path,
+                {tag: i + 1 for i, tag in enumerate(ranked_tags)},
+                len(ranked_tags),
+                ids_path=ids_path,
+                sample_npz_path=sample_npz_path,
+            )
+
     terms = [str(train_vocab[t].get("term", t)) for t in ranked_tags]
     support = np.array([int(train_vocab[t]["train_support"]) for t in ranked_tags], dtype=np.int64)
-    tag_to_idx_1based = {tag: i + 1 for i, tag in enumerate(ranked_tags)}
-
-    desc_matrix: np.ndarray | None = None
-    desc_mask: np.ndarray | None = None
-    if vectors_path is not None:
-        desc_matrix, desc_mask = load_description_vectors(
-            vectors_path,
-            tag_to_idx_1based,
-            len(ranked_tags),
-            ids_path=ids_path,
-            sample_npz_path=sample_npz_path,
-        )
-
     descriptions: dict[str, str] | None = None
     if descriptions_path is not None:
         descriptions = load_descriptions_json(descriptions_path)
@@ -457,12 +476,11 @@ def load_jepa_checkpoint(
     not_idea_mask = np.zeros(len(ranked_tags), dtype=bool)
     if idea_panel_labels_path is not None:
         panel_labels = load_idea_panel_labels(idea_panel_labels_path, design_path=idea_panel_design_path)
-        for i, tag in enumerate(ranked_tags):
-            if panel_labels.get(tag) == "not-idea":
-                not_idea_mask[i] = True
+        excluded = {prefix + tag for tag, label in panel_labels.items() if label == "not-idea"}
+        if metadata is not None and (missing := excluded - train_vocab.keys()):
+            raise ValueError(f"Unmapped not-idea panel tags: {sorted(missing)}")
+        not_idea_mask = np.array([tag in excluded for tag in ranked_tags], dtype=bool)
 
-    cfg = meta.get("config") if isinstance(meta.get("config"), Mapping) else {}
-    resolved_heads = int(num_heads if num_heads is not None else cfg.get("NUM_HEADS", 4))
     epoch = int(meta["epoch"]) if "epoch" in meta and meta["epoch"] is not None else None
 
     return JEPACatalog(

@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from writing_assistant.priming.tags.packing import split_shards
+
 DEFAULT_SOURCE_DIR = Path(
     os.environ.get(
         "WA_DATA",
@@ -51,15 +53,10 @@ def collect_bundle_entries(source_dir: Path) -> tuple[list[tuple[str, Path]], di
 
     required_files: list[tuple[str, Path]] = []
 
-    for split in ("train", "loop-dev"):
+    for split, shards in split_shards(tv / "matrix").items():
         split_dir = tv / "matrix" / split
-        shards = sorted(split_dir.glob("*.jsonl.gz"))
-        for counts in split_dir.glob("*.jsonl.counts.json"):
-            shard = counts.with_suffix("").with_suffix(".gz")
-            if not shard.is_file():
-                raise FileNotFoundError(f"Missing matrix shard: {shard}")
-        if not shards:
-            raise FileNotFoundError(f"No .jsonl.gz shards found in {split_dir}")
+        if not shards or any(path.suffix != ".gz" for path in shards):
+            raise ValueError(f"Expected .jsonl.gz shards in {split_dir}")
         for shard in shards:
             required_files.append((f"tvtropes/20000/matrix/{split}/{shard.name}", shard))
         vocab_path = split_dir / "vocab.json"

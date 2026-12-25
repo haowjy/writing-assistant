@@ -52,3 +52,16 @@ and source importers (`sources/`). Harness and trainer notes live in
   reported, never gated: matching or scrubbing pairs until a style probe fails removes real style.
 - `continuity` pairs have their own questions (`judge/prompts.py`). Judges trained on `data-v2` never saw it, so their scores on
   those pairs are not comparable.
+
+## Track 2 JEPA artifacts
+
+Edit the inference contract in `tags/jepa_metadata.py` and run
+`python scripts/priming/sync_jepa_metadata.py` to refresh both standalone Colab notebooks.
+CPU export accepts a frozen v2 ID table without metadata. Inductive export needs a
+self-describing `best.pt` and its actual Stage 0 cache, not the pre-alignment input vectors.
+Attention heads cannot be recovered from weight shapes. Stage B can still extract tag vectors
+from legacy v3 (it doesn't use attention), but cannot authenticate that cache against training.
+
+Keep `.concept-baskets` in split directories: before a first publication reaches
+`descriptions.json`, it distinguishes an interrupted build from standalone legacy shards.
+Basket receipts hash outputs; matrix receipts identify upstream inputs.
