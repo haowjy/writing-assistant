@@ -64,18 +64,35 @@ def render_candidates(plans, path, adapter, base_model=BASE_MODEL):
             stop_strings=[_STOP],
         )
         with torch.inference_mode():
-            for idx, job in enumerate(jobs[len(saved) :], len(saved)):
+            idx = len(saved)
+            while idx < len(jobs):
+                pid = jobs[idx]["prompt_id"]
+                group = [jobs[idx]]
+                while idx + len(group) < len(jobs) and jobs[idx + len(group)]["prompt_id"] == pid:
+                    group.append(jobs[idx + len(group)])
                 torch.manual_seed(42 + idx)
                 inputs = tokenizer(
-                    format_beat_to_prose_prompt(job["beat_sheet"]),
+                    format_beat_to_prose_prompt(group[0]["beat_sheet"]),
                     add_special_tokens=False,
                     return_tensors="pt",
                 ).to(model.device)
-                output = model.generate(**inputs, generation_config=sampling, tokenizer=tokenizer)
-                completion = output[0, inputs.input_ids.shape[1] :]
-                prose = tokenizer.decode(completion, skip_special_tokens=True).partition(_STOP)[0]
-                append(dict(job, prose=prose.strip(), generated_tokens=len(completion)))
-                _LOG.info("Rendered %s sample %d", job["prompt_id"], job["sample_idx"])
+                outputs = model.generate(
+                    **inputs,
+                    generation_config=sampling,
+                    tokenizer=tokenizer,
+                    num_return_sequences=len(group),
+                )
+                prompt_len = inputs.input_ids.shape[1]
+                for job, seq in zip(group, outputs):
+                    completion = seq[prompt_len:]
+                    if tokenizer.eos_token_id is not None:
+                        eos_pos = (completion == tokenizer.eos_token_id).nonzero(as_tuple=True)[0]
+                        if len(eos_pos):
+                            completion = completion[: int(eos_pos[0]) + 1]
+                    prose = tokenizer.decode(completion, skip_special_tokens=True).partition(_STOP)[0]
+                    append(dict(job, prose=prose.strip(), generated_tokens=len(completion)))
+                    _LOG.info("Rendered %s sample %d", job["prompt_id"], job["sample_idx"])
+                idx += len(group)
 
 
 def _diagnose(plan, row, scorer):
