@@ -1,0 +1,273 @@
+"""Fast CPU tests for Wave 2 Lane 2 head-to-head JEPA ablation harness."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from writing_assistant.phase2 import (
+    VARIANT_NAMES,
+    AblationConfig,
+    Flat512TCLeWMVariant,
+    MacroEarlyStopper,
+    build_ablation_model,
+    compute_macro_source_metric,
+    evaluate_ablation_decision,
+    has_per_id_residual_table,
+    load_ablation_trajectories,
+    run_ablation_suite,
+)
+from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES
+from writing_assistant.phase2.lineage import LineageViolationError
+
+
+def _load_cli_module():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "phase2" / "run_v5_ablations.py"
+    spec = importlib.util.spec_from_file_location("run_v5_ablations", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_four_variants_build_parameter_budget_no_residual_tables_and_forward_backward():
+    torch = pytest.importorskip("torch")
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        param_counts: dict[str, int] = {}
+        x = torch.randn(6, len(ALL_SLOT_NAMES), 64)
+        valid = torch.ones(6, len(ALL_SLOT_NAMES), dtype=torch.bool)
+        valid[:, ALL_SLOT_NAMES.index("tone_register")] = False
+        masked = torch.zeros_like(valid)
+        masked[:, ALL_SLOT_NAMES.index("socioeconomic_background")] = True
+        target_axis = torch.randn(6, 64)
+        beat_prefix = torch.randn(6, 4, 64)
+
+        for name in VARIANT_NAMES:
+            model = build_ablation_model(name, d_0=64)
+            assert model.variant_name == name
+            assert not has_per_id_residual_table(model), f"{name} must not have nn.Embedding tables"
+            p_count = model.parameter_count()
+            assert p_count > 0
+            param_counts[name] = p_count
+
+            enc = model.encode(x, valid)
+            assert {"full", "world", "non_world"}.issubset(enc.keys())
+            for tensor in (enc["full"], enc["world"], enc["non_world"]):
+                assert tensor.shape[0] == 6 and torch.isfinite(tensor).all()
+
+            atoms, weights = model.predict_next_beat(beat_prefix)
+            assert atoms.shape == (6, 6, 512)
+            assert weights.shape == (6, 6)
+            assert torch.allclose(weights.sum(dim=-1), torch.ones(6), atol=1e-5)
+
+            swapped = model.swap_axis(x, target_axis, valid_mask=valid)
+            for k in ("pre_world", "post_world", "pre_non_world", "post_non_world", "swapped_full"):
+                assert k in swapped and torch.isfinite(swapped[k]).all()
+
+            loss = model.representation_step_loss(x, masked, valid)
+            assert torch.isfinite(loss)
+            loss.backward()
+            grad_nonzero = any(
+                p.grad is not None and p.grad.count_nonzero().item() > 0
+                for p in model.parameters()
+                if p.requires_grad
+            )
+            assert grad_nonzero, f"{name} had zero gradients on backward"
+
+        # Matched parameter budget check: all 4 variants share the same backbone capacity
+        ratio = max(param_counts.values()) / min(param_counts.values())
+        assert ratio <= 1.25, f"Parameter budget mismatch across variants: {param_counts}"
+    finally:
+        torch.set_num_threads(threads)
+
+
+def test_macro_source_stratified_early_stopping_equal_weight_on_90_10_skew():
+    torch = pytest.importorskip("torch")
+
+    # 90 examples from dominant_src (loss 0.2) + 10 examples from minority_src (loss 2.0)
+    # Weighted mean would be 0.38; unweighted macro mean MUST be (0.2 + 2.0) / 2 = 1.10
+    scores_ep1 = [0.2] * 90 + [2.0] * 10
+    sources = ["dominant_src"] * 90 + ["minority_src"] * 10
+    macro1, by_src1 = compute_macro_source_metric(scores_ep1, sources)
+    assert by_src1 == pytest.approx({"dominant_src": 0.2, "minority_src": 2.0})
+    assert macro1 == pytest.approx(1.10)
+
+    # Epoch 2: dominant improves slightly (0.2 -> 0.1), minority degrades (2.0 -> 2.3).
+    # Weighted mean drops (0.38 -> 0.32), but macro mean worsens (1.10 -> 1.20), so MUST NOT improve!
+    scores_ep2 = [0.1] * 90 + [2.3] * 10
+    macro2, by_src2 = compute_macro_source_metric(scores_ep2, sources)
+    assert macro2 == pytest.approx(1.20)
+
+    dummy = torch.nn.Linear(4, 2)
+    stopper = MacroEarlyStopper(patience=2)
+    imp1, stop1 = stopper.step(1, by_src1, dummy)
+    assert imp1 is True and stop1 is False
+    imp2, stop2 = stopper.step(2, by_src2, dummy)
+    assert imp2 is False and stop2 is False
+    imp3, stop3 = stopper.step(3, by_src2, dummy)
+    assert imp3 is False and stop3 is True
+    assert stopper.best_epoch == 1
+
+
+def test_flat_512_steering_fits_strictly_on_dev_never_eval():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    model = Flat512TCLeWMVariant(d_0=32)
+    dev_e0 = torch.randn(16, len(ALL_SLOT_NAMES), 32)
+    dev_valid = torch.ones(16, len(ALL_SLOT_NAMES), dtype=torch.bool)
+    dev_labels = torch.arange(16) % 4
+
+    with pytest.raises(ValueError, match="strictly on 'dev'"):
+        model.fit_steering_directions(dev_e0, dev_valid, dev_labels, split_name="eval")
+
+    info = model.fit_steering_directions(dev_e0, dev_valid, dev_labels, split_name="dev")
+    assert info["fitted_split"] == "dev"
+    assert info["n_dev_samples"] == 16
+    assert model.steering_fitted_split == "dev"
+    centroids_before = {k: v.clone() for k, v in model._steering_centroids.items()}
+    assert model._world_basis is not None
+    basis_before = model._world_basis.clone()
+
+    # Running encode/swap on eval tensors must never mutate dev-fitted steering directions
+    eval_e0 = torch.randn(8, len(ALL_SLOT_NAMES), 32) * 5.0
+    eval_valid = torch.ones(8, len(ALL_SLOT_NAMES), dtype=torch.bool)
+    _ = model.encode(eval_e0, eval_valid)
+    _ = model.swap_axis(eval_e0, torch.randn(8, 32), valid_mask=eval_valid)
+    for k, prev in centroids_before.items():
+        assert torch.equal(model._steering_centroids[k], prev)
+    assert torch.equal(model._world_basis, basis_before)
+
+
+def test_cli_synthetic_mode_end_to_end(tmp_path: Path):
+    pytest.importorskip("torch")
+    cli = _load_cli_module()
+    out_dir = tmp_path / "ablation_out"
+    rc = cli.main([
+        "--mode", "synthetic",
+        "--out", str(out_dir),
+        "--d0", "32",
+        "--num-characters", "48",
+        "--num-trajectories", "24",
+        "--epochs", "2",
+        "--dynamics-epochs", "2",
+        "--batch-size", "16",
+        "--min-eligible-negatives", "5",
+        "--seed", "42",
+    ])
+    assert rc == 0
+
+    report_path = out_dir / "ablation_report.json"
+    summary_path = out_dir / "ablation_summary.md"
+    assert report_path.is_file()
+    assert summary_path.is_file()
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["mode"] == "synthetic"
+    assert report["lineage"]["build_track"] == "v5-open"
+    assert report["lineage"]["quarantine_checked"] is True
+    assert set(report["variants"].keys()) == set(VARIANT_NAMES)
+
+    for vname in VARIANT_NAMES:
+        v = report["variants"][vname]
+        assert v["budget_report"]["parameter_count"] > 0
+        assert v["budget_report"]["best_epoch"] >= 1
+        assert v["budget_report"]["has_per_id_residual_table"] is False
+        assert 0.0 <= v["franchise_leakage_invariance"]["probe_accuracy"] <= 1.0
+        assert "swap_transfer_score" in v["counterfactual_swap_transfer"]
+        assert "energy_score_lift_vs_negatives" in v["dynamics_forecast_lift"]
+        assert "cosine_lift_vs_negatives" in v["dynamics_forecast_lift"]
+
+    assert "slot_model_justified" in report["decision"]
+    assert "recommendation" in report["decision"]
+    summary_md = summary_path.read_text(encoding="utf-8")
+    for vname in VARIANT_NAMES:
+        assert vname in summary_md
+
+
+def _write_trajectories_jsonl(path: Path, license_tier: str) -> None:
+    rows = []
+    for split, prefix in (("pilot-dev", "dev"), ("pilot-eval", "ev")):
+        for i in range(4):
+            rows.append({
+                "story_id": f"src:{prefix}_{i}",
+                "franchise_component_id": f"fr_{prefix}_{i}",
+                "source_id": "wikiplots",
+                "license_tier": license_tier,
+                "split": split,
+                "trajectory": {
+                    "story_id": f"src:{prefix}_{i}",
+                    "franchise_component_id": f"fr_{prefix}_{i}",
+                    "source_id": "wikiplots",
+                    "license_tier": license_tier,
+                    "beats": [
+                        {"summary_only": f"{prefix} story {i} beat {b} unfolds cleanly."}
+                        for b in range(5)
+                    ],
+                },
+            })
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def test_trajectories_rejects_quarantine_and_propagates_lineage(tmp_path: Path):
+    pytest.importorskip("torch")
+    # 1. Fail-closed on C_quarantine
+    quarantine_path = tmp_path / "quarantine.jsonl"
+    _write_trajectories_jsonl(quarantine_path, "C_quarantine")
+    with pytest.raises(LineageViolationError, match="C_quarantine"):
+        load_ablation_trajectories(quarantine_path, d_0=32)
+
+    # 2. B_noncommercial propagates v5-research into report
+    research_path = tmp_path / "research.jsonl"
+    _write_trajectories_jsonl(research_path, "B_noncommercial")
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        variants=("v5_slots_6", "flat_512_tclewm"),
+    )
+    rep_research = run_ablation_suite(cfg, trajectories_path=research_path)
+    assert rep_research["mode"] == "trajectories"
+    assert rep_research["lineage"]["build_track"] == "v5-research"
+    assert "B_noncommercial" in rep_research["lineage"]["license_tiers"]
+    assert rep_research["lineage"]["trajectory_sha256"] is not None
+
+    # 3. Tier A only propagates v5-open
+    open_path = tmp_path / "open.jsonl"
+    _write_trajectories_jsonl(open_path, "A_permissive")
+    rep_open = run_ablation_suite(cfg, trajectories_path=open_path)
+    assert rep_open["lineage"]["build_track"] == "v5-open"
+    assert rep_open["lineage"]["license_tiers"] == ["A_permissive", "A_sharealike"]
+
+
+def test_decision_rule_flags_baseline_when_slots_do_not_win():
+    mock_results = {
+        "v5_slots_11": {
+            "counterfactual_swap_transfer": {"swap_transfer_score": 0.40},
+            "franchise_leakage_invariance": {"probe_accuracy": 0.45},
+        },
+        "v5_slots_6": {
+            "counterfactual_swap_transfer": {"swap_transfer_score": 0.42},
+            "franchise_leakage_invariance": {"probe_accuracy": 0.40},
+        },
+        "lrc_2stream": {
+            "counterfactual_swap_transfer": {"swap_transfer_score": 0.55},
+            "franchise_leakage_invariance": {"probe_accuracy": 0.30},
+        },
+        "flat_512_tclewm": {
+            "counterfactual_swap_transfer": {"swap_transfer_score": 0.35},
+            "franchise_leakage_invariance": {"probe_accuracy": 0.50},
+        },
+    }
+    verdict = evaluate_ablation_decision(mock_results)
+    assert verdict["slot_model_justified"] is False
+    assert verdict["winning_slot_variant"] is None
+    assert verdict["winning_baseline_if_not_justified"] == "lrc_2stream"

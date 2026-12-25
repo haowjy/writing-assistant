@@ -1,0 +1,1951 @@
+"""Wave 2 Lane 2: Head-to-head JEPA ablation harness.
+
+Compares four parameter-matched / compute-matched architectures under Core 1's v4
+audit guardrails (macro / source-stratified early stopping + zero unconstrained
+per-ID residual tables):
+
+1. ``v5_slots_11``: Full 11-slot CharacterSheetV5 (6 core + 5 extended slots).
+2. ``v5_slots_6``: 6 core slots only (CORE_SLOT_NAMES).
+3. ``lrc_2stream``: Minimal 2-stream functional split (LRC-JEPA style,
+   arXiv:2609.34375): ``character_core`` (R^256) + ``world_context`` (R^256) +
+   unlabeled ``free_residual`` (R^128).
+4. ``flat_512_tclewm``: Unstructured flat R^512 JEPA + TC-LeWM temporal residual
+   with post-hoc linear steering directions fitted strictly on ``dev``.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import time
+from typing import Any, Literal, get_args
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from .character_sheet import (
+    ALL_SLOT_NAMES,
+    CORE_SLOT_NAMES,
+    AxisPayload,
+    CharacterRecordBundle,
+    CharacterSheetV5,
+    ConflictingWant,
+    SheetTier,
+    SlotName,
+    serialize_model_input,
+    stage0_texts,
+)
+from .lineage import BuildTrack, DOUBAO, EligibleLicenseTier, LineageViolationError
+from .slot_jepa_v5 import (
+    CharacterSheetJEPAV5,
+    MultimodalBeatPredictor,
+    _Projector,
+    energy_score_loss,
+    orthogonality_penalty,
+    polar_reg_loss,
+    setting_leakage_probe,
+    slot_infonce_loss,
+    tc_sigreg_loss,
+)
+
+VariantName = Literal["v5_slots_11", "v5_slots_6", "lrc_2stream", "flat_512_tclewm"]
+VARIANT_NAMES: tuple[VariantName, ...] = get_args(VariantName)
+
+WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
+    "setting_genre",
+    "socioeconomic_background",
+    "cultural_tradition_era",
+)
+CORE_NON_WORLD_SLOTS: tuple[SlotName, ...] = ("psychology", "decision_policy")
+_ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
+_VALID_SPLITS: frozenset[str] = frozenset({"pilot-dev", "pilot-eval", "dev", "eval"})
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Stage-0 hash/n-gram embedder (zero external weights)
+# ---------------------------------------------------------------------------
+
+
+def hash_ngram_embed(text: str, d_0: int) -> np.ndarray:
+    """Deterministically embed text into L2-normalized R^{d_0} via signed n-gram hashing."""
+    vec = np.zeros(d_0, dtype=np.float32)
+    lowered = text.lower().strip()
+    if not lowered:
+        return vec
+
+    tokens = _TOKEN_RE.findall(lowered)
+    features: list[tuple[str, float]] = []
+    for tok in tokens:
+        features.append((f"w:{tok}", 1.5))
+        if len(tok) >= 3:
+            padded = f"<{tok}>"
+            for i in range(len(padded) - 2):
+                features.append((f"c:{padded[i:i + 3]}", 0.5))
+    for i in range(len(tokens) - 1):
+        features.append((f"b:{tokens[i]}_{tokens[i + 1]}", 1.0))
+
+    for feat, weight in features:
+        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest[:4], "little") % d_0
+        sign = 1.0 if (digest[4] & 1) else -1.0
+        vec[idx] += sign * weight
+        idx2 = int.from_bytes(digest[4:8], "little") % d_0
+        sign2 = 1.0 if (digest[4] & 2) else -1.0
+        vec[idx2] += 0.5 * sign2 * weight
+
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-8:
+        vec /= norm
+    return vec
+
+
+def _beat_content_hash(text: str) -> str:
+    return hashlib.sha256(" ".join(text.lower().split()).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Guardrail helpers: zero per-ID residual tables + macro early stopping
+# ---------------------------------------------------------------------------
+
+
+def has_per_id_residual_table(model: nn.Module) -> bool:
+    """Return True if the model contains any unconstrained nn.Embedding lookup table."""
+    return any(isinstance(module, nn.Embedding) for module in model.modules())
+
+
+def compute_macro_source_metric(
+    per_example_scores: Sequence[float] | np.ndarray,
+    sources: Sequence[str],
+) -> tuple[float, dict[str, float]]:
+    """Unweighted macro mean across sources so dominant sources cannot dominate selection."""
+    if len(per_example_scores) != len(sources):
+        raise ValueError(
+            f"Length mismatch: {len(per_example_scores)} scores vs {len(sources)} sources"
+        )
+    grouped: dict[str, list[float]] = defaultdict(list)
+    for score, src in zip(per_example_scores, sources, strict=True):
+        grouped[src].append(float(score))
+    per_source = {src: float(np.mean(vals)) for src, vals in sorted(grouped.items())}
+    macro = float(np.mean(list(per_source.values()))) if per_source else float("inf")
+    return macro, per_source
+
+
+class MacroEarlyStopper:
+    """Source-stratified macro early stopping (minimizing unweighted mean loss across sources)."""
+
+    def __init__(self, patience: int = 4, min_delta: float = 1e-4) -> None:
+        self.patience = patience
+        self.min_delta = min_delta
+        self.best_macro: float = float("inf")
+        self.best_epoch: int = 0
+        self.best_per_source: dict[str, float] = {}
+        self.best_state: dict[str, Tensor] | None = None
+        self.stale_epochs: int = 0
+        self.history: list[dict[str, Any]] = []
+
+    def step(
+        self,
+        epoch: int,
+        per_source_scores: dict[str, float],
+        model: nn.Module,
+        *,
+        train_loss: float = 0.0,
+    ) -> tuple[bool, bool]:
+        """Record one epoch's per-source validation scores; returns (improved, should_stop)."""
+        if not per_source_scores:
+            raise ValueError("per_source_scores must be non-empty")
+        macro = float(np.mean(list(per_source_scores.values())))
+        self.history.append({
+            "epoch": epoch,
+            "train_loss": float(train_loss),
+            "macro_val_loss": macro,
+            "val_loss_by_source": dict(sorted(per_source_scores.items())),
+        })
+        if macro < self.best_macro - self.min_delta:
+            self.best_macro = macro
+            self.best_epoch = epoch
+            self.best_per_source = dict(sorted(per_source_scores.items()))
+            self.best_state = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+            self.stale_epochs = 0
+            return True, False
+        self.stale_epochs += 1
+        return False, self.stale_epochs >= self.patience
+
+
+# ---------------------------------------------------------------------------
+# Shared ablation model interface and 4 parameter-matched variants
+# ---------------------------------------------------------------------------
+
+
+def _pool_masked(x: Tensor, mask: Tensor | None) -> Tensor:
+    if mask is None:
+        return x.mean(dim=1)
+    weights = mask.float().unsqueeze(-1)
+    return (x * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1.0)
+
+
+def _split_world_non_world_indices(slot_names: tuple[SlotName, ...]) -> tuple[list[int], list[int]]:
+    world_idx = [i for i, s in enumerate(slot_names) if s in WORLD_SLOT_NAMES]
+    non_world_idx = [i for i, s in enumerate(slot_names) if s not in WORLD_SLOT_NAMES]
+    return world_idx, non_world_idx
+
+
+class JEPAAblationModel(nn.Module):
+    """Common interface for all 4 Wave 2 JEPA ablation variants."""
+
+    variant_name: VariantName
+
+    def parameter_count(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    def parameter_breakdown(self) -> dict[str, int]:
+        dyn_modules = self._dynamics_modules()
+        dyn_ids = {id(p) for m in dyn_modules for p in m.parameters() if p.requires_grad}
+        total = self.parameter_count()
+        dynamics = sum(
+            p.numel() for m in dyn_modules for p in m.parameters() if p.requires_grad
+        )
+        encoder = sum(
+            p.numel() for p in self.parameters() if p.requires_grad and id(p) not in dyn_ids
+        )
+        return {
+            "parameter_count": total,
+            "slot_or_encoder_params": encoder,
+            "dynamics_params": dynamics,
+        }
+
+    def _dynamics_modules(self) -> tuple[nn.Module, ...]:
+        raise NotImplementedError
+
+    def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
+        raise NotImplementedError
+
+    def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
+        raise NotImplementedError
+
+    def encode_beat(self, beat_e0: Tensor) -> Tensor:
+        return F.normalize(self.encode_beat_raw(beat_e0), dim=-1)
+
+    def predict_next_beat(
+        self, prefix_e0: Tensor, control: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        beats = self.encode_beat(prefix_e0)
+        return self.predict_next_beat_from_latents(beats, control=control)
+
+    def predict_next_beat_from_latents(
+        self, prefix_z: Tensor, control: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        raise NotImplementedError
+
+    def swap_axis(
+        self,
+        e0: Tensor,
+        target_axis_e0: Tensor,
+        valid_mask: Tensor | None = None,
+        *,
+        axis: str = "setting_genre",
+        steering_direction: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        raise NotImplementedError
+
+    def representation_step_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        polar_weight: float = 0.005,
+        ortho_weight: float = 0.05,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        raise NotImplementedError
+
+    def eval_representation_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        raise NotImplementedError
+
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.996) -> None:
+        raise NotImplementedError
+
+
+class _SlotJEPAVariantBase(JEPAAblationModel):
+    """Wraps production CharacterSheetJEPAV5 for 11-slot or 6-slot ablations."""
+
+    def __init__(self, d_0: int, slot_names: tuple[SlotName, ...]) -> None:
+        super().__init__()
+        self.slot_names = slot_names
+        self.model = CharacterSheetJEPAV5(d_0=d_0, slot_names=slot_names)
+        self._slot_indices_in_all = [ALL_SLOT_NAMES.index(s) for s in slot_names]
+        self._world_idx, self._non_world_idx = _split_world_non_world_indices(slot_names)
+        self._core_idx = [slot_names.index("psychology"), slot_names.index("decision_policy")]
+        self._setting_idx = slot_names.index("setting_genre")
+        self._bg_idx = slot_names.index("socioeconomic_background")
+
+    def _slice_inputs(
+        self, e0: Tensor, valid_mask: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        if e0.size(1) == len(ALL_SLOT_NAMES) and len(self.slot_names) != len(ALL_SLOT_NAMES):
+            e0 = e0[:, self._slot_indices_in_all]
+            if valid_mask is not None and valid_mask.size(1) == len(ALL_SLOT_NAMES):
+                valid_mask = valid_mask[:, self._slot_indices_in_all]
+        if valid_mask is None:
+            valid_mask = torch.ones(e0.shape[:2], device=e0.device, dtype=torch.bool)
+        return e0, valid_mask
+
+    def _dynamics_modules(self) -> tuple[nn.Module, ...]:
+        return (self.model.f_beat, self.model.dynamics)
+
+    def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
+        x, v = self._slice_inputs(e0, valid_mask)
+        u = self.model.encode_axes(x, v).masked_fill(~v.unsqueeze(-1), 0)
+        world = F.normalize(u[:, self._world_idx].flatten(1), dim=-1)
+        non_world = F.normalize(u[:, self._non_world_idx].flatten(1), dim=-1)
+        full = F.normalize(u.flatten(1), dim=-1)
+        return {
+            "full": full,
+            "world": world,
+            "non_world": non_world,
+            "core": u[:, self._core_idx].flatten(1),
+            "slots": u,
+        }
+
+    def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
+        return self.model.encode_beat_raw(beat_e0)
+
+    def predict_next_beat_from_latents(
+        self, prefix_z: Tensor, control: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        return self.model.dynamics(prefix_z, control=control)
+
+    def swap_axis(
+        self,
+        e0: Tensor,
+        target_axis_e0: Tensor,
+        valid_mask: Tensor | None = None,
+        *,
+        axis: str = "setting_genre",
+        steering_direction: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        _ = steering_direction
+        x, v = self._slice_inputs(e0, valid_mask)
+        pre_u = self.model.encode_axes(x, v).masked_fill(~v.unsqueeze(-1), 0)
+        if axis == "setting_genre":
+            swapped_dict = self.model.swap_setting(
+                x, target_axis_e0, valid_mask=v, adapt_voice=False
+            )
+            post_u = torch.stack([swapped_dict[s] for s in self.slot_names], dim=1)
+        else:
+            if axis not in self.slot_names:
+                raise ValueError(f"Axis {axis!r} not in {self.slot_names}")
+            ax_idx = self.slot_names.index(axis)
+            src = x.clone()
+            src[:, ax_idx] = target_axis_e0
+            v_new = v.clone()
+            v_new[:, ax_idx] = True
+            post_u = self.model.encode_axes(src, v_new).masked_fill(~v_new.unsqueeze(-1), 0)
+
+        return {
+            "pre_world": F.normalize(pre_u[:, self._world_idx].flatten(1), dim=-1),
+            "post_world": F.normalize(post_u[:, self._world_idx].flatten(1), dim=-1),
+            "pre_target_bg": pre_u[:, self._bg_idx],
+            "post_target_bg": post_u[:, self._bg_idx],
+            "pre_non_world": F.normalize(pre_u[:, self._non_world_idx].flatten(1), dim=-1),
+            "post_non_world": F.normalize(post_u[:, self._non_world_idx].flatten(1), dim=-1),
+            "swapped_full": F.normalize(post_u.flatten(1), dim=-1),
+        }
+
+    def representation_step_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        polar_weight: float = 0.005,
+        ortho_weight: float = 0.05,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        x, v = self._slice_inputs(e0, valid_mask)
+        m = masked[:, self._slot_indices_in_all] if masked.size(1) != len(self.slot_names) else masked
+        raw_all = self.model.encode_axes_raw(x, v)
+        u_all = F.normalize(raw_all, dim=-1)
+        preds = self.model.predict_slots(u_all, m, v)
+        ema_targets = self.model.encode_axes(x, v, ema=True)
+        sel = m & v
+        s_loss = slot_infonce_loss(preds, ema_targets, m, v, temperature=temperature)
+        cos_loss = (
+            (1.0 - (preds[sel] * ema_targets[sel]).sum(dim=-1)).mean()
+            if sel.any()
+            else s_loss.new_tensor(0.0)
+        )
+        p_terms = [
+            polar_reg_loss(raw_all[v[:, i], i])
+            for i in range(len(self.slot_names))
+            if int(v[:, i].sum().item()) >= 2
+        ]
+        p_loss = torch.stack(p_terms).mean() if p_terms else s_loss.new_tensor(0.0)
+        o_loss = orthogonality_penalty(u_all[:, self._core_idx], u_all[:, self._setting_idx])
+        ema_align = (1.0 - (u_all[v] * ema_targets[v]).sum(dim=-1)).mean()
+        return 0.5 * s_loss + 2.0 * cos_loss + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
+
+    @torch.no_grad()
+    def eval_representation_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        x, v = self._slice_inputs(e0, valid_mask)
+        m = masked[:, self._slot_indices_in_all] if masked.size(1) != len(self.slot_names) else masked
+        return self.model.slot_loss(x, m, v, temperature=temperature)
+
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.996) -> None:
+        self.model.update_ema(decay=decay)
+
+
+class V5Slots11Variant(_SlotJEPAVariantBase):
+    """Full 11-slot CharacterSheetV5 (6 core + 5 Jimmy dimensions)."""
+
+    variant_name: VariantName = "v5_slots_11"
+
+    def __init__(self, d_0: int = 64) -> None:
+        super().__init__(d_0=d_0, slot_names=ALL_SLOT_NAMES)
+
+
+class V5Slots6Variant(_SlotJEPAVariantBase):
+    """6 core slots only (CORE_SLOT_NAMES)."""
+
+    variant_name: VariantName = "v5_slots_6"
+
+    def __init__(self, d_0: int = 64) -> None:
+        super().__init__(d_0=d_0, slot_names=CORE_SLOT_NAMES)
+
+
+class LRC2StreamVariant(JEPAAblationModel):
+    """Minimal 2-stream functional split (LRC-JEPA style, arXiv:2609.34375).
+
+    Streams:
+    - ``character_core`` (R^256): compact character identity stream.
+    - ``world_context`` (R^256): persistent world/setting stream.
+    - ``free_residual`` (R^128): unlabeled free residual latent.
+
+    Uses the same 4-layer d=512 Transformer predictor and MultimodalBeatPredictor
+    so total trainable parameters match the slot models.
+    """
+
+    variant_name: VariantName = "lrc_2stream"
+
+    def __init__(self, d_0: int = 64) -> None:
+        super().__init__()
+        self._world_idx, self._non_world_idx = _split_world_non_world_indices(ALL_SLOT_NAMES)
+        self.f_core = _Projector(d_0, 256)
+        self.f_world = _Projector(d_0, 256)
+        self.f_residual = _Projector(d_0, 128)
+        self.f_core_ema = deepcopy(self.f_core).requires_grad_(False)
+        self.f_world_ema = deepcopy(self.f_world).requires_grad_(False)
+        self.f_residual_ema = deepcopy(self.f_residual).requires_grad_(False)
+
+        self.w_in_core = nn.Linear(256, 512)
+        self.w_in_world = nn.Linear(256, 512)
+        self.w_in_res = nn.Linear(128, 512)
+        self.w_out_core = nn.Linear(512, 256)
+        self.w_out_world = nn.Linear(512, 256)
+        self.w_out_res = nn.Linear(512, 128)
+
+        self.stream_emb = nn.Parameter(torch.randn(3, 512) * 0.02)
+        self.mask_tokens = nn.Parameter(torch.randn(3, 512) * 0.02)
+        layer = nn.TransformerEncoderLayer(512, 8, dropout=0.0, batch_first=True)
+        self.predictor = nn.TransformerEncoder(layer, 4, enable_nested_tensor=False)
+
+        self.f_beat = _Projector(d_0, 512)
+        self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
+
+    def _dynamics_modules(self) -> tuple[nn.Module, ...]:
+        return (self.f_beat, self.dynamics)
+
+    def _stream_inputs(self, e0: Tensor, valid_mask: Tensor | None) -> tuple[Tensor, Tensor, Tensor]:
+        if valid_mask is None:
+            valid_mask = torch.ones(e0.shape[:2], device=e0.device, dtype=torch.bool)
+        if e0.size(1) == len(ALL_SLOT_NAMES):
+            w_idx, nw_idx = self._world_idx, self._non_world_idx
+        else:
+            w_idx, nw_idx = _split_world_non_world_indices(CORE_SLOT_NAMES)
+        clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
+        x_core = _pool_masked(clean[:, nw_idx], valid_mask[:, nw_idx])
+        x_world = _pool_masked(clean[:, w_idx], valid_mask[:, w_idx])
+        x_full = _pool_masked(clean, valid_mask)
+        return x_core, x_world, x_full
+
+    def _encode_streams_raw(
+        self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        x_core, x_world, x_full = self._stream_inputs(e0, valid_mask)
+        if ema:
+            x_core, x_world, x_full = x_core.detach(), x_world.detach(), x_full.detach()
+            return (
+                self.f_core_ema.raw(x_core),
+                self.f_world_ema.raw(x_world),
+                self.f_residual_ema.raw(x_full),
+            )
+        return self.f_core.raw(x_core), self.f_world.raw(x_world), self.f_residual.raw(x_full)
+
+    def _predict_streams(
+        self,
+        u_core: Tensor,
+        u_world: Tensor,
+        u_res: Tensor,
+        stream_mask: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        tokens = torch.stack(
+            [self.w_in_core(u_core), self.w_in_world(u_world), self.w_in_res(u_res)], dim=1
+        )
+        tokens = torch.where(stream_mask.unsqueeze(-1), self.mask_tokens, tokens) + self.stream_emb
+        hidden = self.predictor(tokens)
+        p_core = F.normalize(self.w_out_core(hidden[:, 0]), dim=-1)
+        p_world = F.normalize(self.w_out_world(hidden[:, 1]), dim=-1)
+        p_res = F.normalize(self.w_out_res(hidden[:, 2]), dim=-1)
+        return p_core, p_world, p_res
+
+    def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
+        r_core, r_world, r_res = self._encode_streams_raw(e0, valid_mask)
+        u_core = F.normalize(r_core, dim=-1)
+        u_world = F.normalize(r_world, dim=-1)
+        u_res = F.normalize(r_res, dim=-1)
+        return {
+            "full": F.normalize(torch.cat([u_core, u_world, u_res], dim=-1), dim=-1),
+            "world": u_world,
+            "non_world": u_core,
+            "character_core": u_core,
+            "world_context": u_world,
+            "free_residual": u_res,
+        }
+
+    def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
+        return self.f_beat.raw(beat_e0)
+
+    def predict_next_beat_from_latents(
+        self, prefix_z: Tensor, control: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        return self.dynamics(prefix_z, control=control)
+
+    def swap_axis(
+        self,
+        e0: Tensor,
+        target_axis_e0: Tensor,
+        valid_mask: Tensor | None = None,
+        *,
+        axis: str = "setting_genre",
+        steering_direction: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        _ = (axis, steering_direction)
+        pre = self.encode(e0, valid_mask)
+        u_core = pre["character_core"]
+        u_world_tgt = F.normalize(self.f_world.raw(target_axis_e0), dim=-1)
+        # Mask free_residual and predict it conditioned on (character_core, target_world)
+        bsz = e0.size(0)
+        mask = torch.zeros((bsz, 3), device=e0.device, dtype=torch.bool)
+        mask[:, 2] = True
+        _, _, post_res = self._predict_streams(u_core, u_world_tgt, pre["free_residual"], mask)
+        return {
+            "pre_world": pre["world_context"],
+            "post_world": u_world_tgt,
+            "pre_non_world": u_core,
+            "post_non_world": u_core,
+            "swapped_full": F.normalize(torch.cat([u_core, u_world_tgt, post_res], dim=-1), dim=-1),
+        }
+
+    def _stream_infonce(self, pred: Tensor, target: Tensor, temperature: float) -> Tensor:
+        logits = pred @ target.T / temperature
+        labels = torch.arange(len(pred), device=pred.device)
+        return F.cross_entropy(logits, labels)
+
+    def representation_step_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        polar_weight: float = 0.005,
+        ortho_weight: float = 0.05,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        _ = masked
+        r_core, r_world, r_res = self._encode_streams_raw(e0, valid_mask)
+        u_core = F.normalize(r_core, dim=-1)
+        u_world = F.normalize(r_world, dim=-1)
+        u_res = F.normalize(r_res, dim=-1)
+        with torch.no_grad():
+            t_core, t_world, t_res = (
+                F.normalize(t, dim=-1) for t in self._encode_streams_raw(e0, valid_mask, ema=True)
+            )
+        bsz = e0.size(0)
+        # Predict masked world_context and masked free_residual across alternating rows
+        stream_mask = torch.zeros((bsz, 3), device=e0.device, dtype=torch.bool)
+        stream_mask[0::2, 1] = True
+        stream_mask[1::2, 2] = True
+        p_core, p_world, p_res = self._predict_streams(u_core, u_world, u_res, stream_mask)
+        _ = p_core
+
+        nce = 0.5 * (
+            self._stream_infonce(p_world, t_world, temperature)
+            + self._stream_infonce(p_res, t_res, temperature)
+        )
+        cos = 0.5 * (
+            (1.0 - (p_world * t_world).sum(dim=-1)).mean()
+            + (1.0 - (p_res * t_res).sum(dim=-1)).mean()
+        )
+        ema_align = (
+            (1.0 - (u_core * t_core).sum(dim=-1)).mean()
+            + (1.0 - (u_world * t_world).sum(dim=-1)).mean()
+            + (1.0 - (u_res * t_res).sum(dim=-1)).mean()
+        ) / 3.0
+        p_loss = (polar_reg_loss(r_core) + polar_reg_loss(r_world) + polar_reg_loss(r_res)) / 3.0
+        o_loss = orthogonality_penalty(u_core, u_world)
+        return 0.5 * nce + 2.0 * cos + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
+
+    @torch.no_grad()
+    def eval_representation_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        _ = masked
+        r_core, r_world, r_res = self._encode_streams_raw(e0, valid_mask)
+        u_core, u_world, u_res = (
+            F.normalize(r_core, dim=-1),
+            F.normalize(r_world, dim=-1),
+            F.normalize(r_res, dim=-1),
+        )
+        t_core, t_world, t_res = (
+            F.normalize(t, dim=-1) for t in self._encode_streams_raw(e0, valid_mask, ema=True)
+        )
+        _ = t_core
+        stream_mask = torch.zeros((e0.size(0), 3), device=e0.device, dtype=torch.bool)
+        stream_mask[:, 1] = True
+        _, p_world, _ = self._predict_streams(u_core, u_world, u_res, stream_mask)
+        stream_mask2 = torch.zeros((e0.size(0), 3), device=e0.device, dtype=torch.bool)
+        stream_mask2[:, 2] = True
+        _, _, p_res = self._predict_streams(u_core, u_world, u_res, stream_mask2)
+        return 0.5 * (
+            self._stream_infonce(p_world, t_world, temperature)
+            + self._stream_infonce(p_res, t_res, temperature)
+        )
+
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.996) -> None:
+        for ema_m, on_m in (
+            (self.f_core_ema, self.f_core),
+            (self.f_world_ema, self.f_world),
+            (self.f_residual_ema, self.f_residual),
+        ):
+            for t, o in zip(ema_m.parameters(), on_m.parameters(), strict=True):
+                t.lerp_(o, 1.0 - decay)
+
+
+class Flat512TCLeWMVariant(JEPAAblationModel):
+    """Unstructured flat R^512 JEPA + TC-LeWM temporal residual + dev-fitted linear steering."""
+
+    variant_name: VariantName = "flat_512_tclewm"
+
+    def __init__(self, d_0: int = 64) -> None:
+        super().__init__()
+        self.encoder = _Projector(d_0, 512)
+        self.encoder_ema = deepcopy(self.encoder).requires_grad_(False)
+        self.mask_token = nn.Parameter(torch.randn(1, 1, 512) * 0.02)
+        self.pos_emb = nn.Parameter(torch.randn(1, 2, 512) * 0.02)
+        layer = nn.TransformerEncoderLayer(512, 8, dropout=0.0, batch_first=True)
+        self.predictor = nn.TransformerEncoder(layer, 4, enable_nested_tensor=False)
+        self.pred_head = nn.Linear(512, 512)
+
+        self.f_beat = _Projector(d_0, 512)
+        self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
+
+        # Post-hoc linear steering state (fitted strictly on dev, never eval)
+        self._steering_centroids: dict[int, Tensor] = {}
+        self._world_basis: Tensor | None = None  # [512, r] orthonormal basis of dev setting span
+        self.steering_fitted_split: str | None = None
+        self.steering_n_dev_samples: int = 0
+
+    def _dynamics_modules(self) -> tuple[nn.Module, ...]:
+        return (self.f_beat, self.dynamics)
+
+    def encode_raw(self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False) -> Tensor:
+        clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else e0
+        pooled = _pool_masked(clean, valid_mask)
+        if ema:
+            return self.encoder_ema.raw(pooled.detach())
+        return self.encoder.raw(pooled)
+
+    def _project_world_and_non_world(self, z: Tensor) -> tuple[Tensor, Tensor]:
+        if self._world_basis is None:
+            return z, z
+        basis = self._world_basis.to(z.device)
+        z_world = (z @ basis) @ basis.T
+        z_non_world = z - z_world
+        return F.normalize(z_world, dim=-1), F.normalize(z_non_world, dim=-1)
+
+    @torch.no_grad()
+    def fit_steering_directions(
+        self,
+        dev_e0: Tensor,
+        dev_valid: Tensor,
+        dev_labels: Tensor,
+        *,
+        split_name: str = "dev",
+    ) -> dict[str, Any]:
+        """Fit post-hoc linear steering centroids strictly on dev (never eval)."""
+        if split_name != "dev":
+            raise ValueError(
+                f"Post-hoc steering directions must be fitted strictly on 'dev', got {split_name!r}"
+            )
+        z = F.normalize(self.encode_raw(dev_e0, dev_valid), dim=-1).detach().cpu()
+        labels = dev_labels.detach().cpu()
+        classes = sorted(int(c.item()) for c in labels.unique())
+        centroids: dict[int, Tensor] = {}
+        for c in classes:
+            centroids[c] = F.normalize(z[labels == c].mean(dim=0), dim=-1)
+        self._steering_centroids = centroids
+        if len(classes) >= 2:
+            mat = torch.stack([centroids[c] for c in classes], dim=0)
+            centered = mat - mat.mean(dim=0, keepdim=True)
+            _, s, vh = torch.linalg.svd(centered, full_matrices=False)
+            rank = int((s > 1e-5).sum().item())
+            self._world_basis = vh[:max(1, rank)].T.contiguous()
+        else:
+            self._world_basis = None
+        self.steering_fitted_split = split_name
+        self.steering_n_dev_samples = int(len(z))
+        return {
+            "fitted_split": self.steering_fitted_split,
+            "n_dev_samples": self.steering_n_dev_samples,
+            "n_classes": len(classes),
+            "subspace_rank": int(self._world_basis.size(1)) if self._world_basis is not None else 0,
+        }
+
+    def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
+        z = F.normalize(self.encode_raw(e0, valid_mask), dim=-1)
+        z_world, z_non_world = self._project_world_and_non_world(z)
+        return {
+            "full": z,
+            "world": z_world,
+            "non_world": z_non_world,
+        }
+
+    def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
+        return self.f_beat.raw(beat_e0)
+
+    def decompose_temporal_residual(self, raw_beats_seq: Tensor) -> tuple[Tensor, Tensor]:
+        """TC-LeWM temporal decomposition: persistent identity vs dynamic beat residuals."""
+        persistent = raw_beats_seq.mean(dim=1, keepdim=True)
+        dynamic_residual = raw_beats_seq - persistent
+        return persistent.squeeze(1), dynamic_residual
+
+    def predict_next_beat_from_latents(
+        self, prefix_z: Tensor, control: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        persistent = prefix_z.mean(dim=1)
+        merged_ctrl = persistent if control is None else persistent + control
+        return self.dynamics(prefix_z, control=merged_ctrl)
+
+    def swap_axis(
+        self,
+        e0: Tensor,
+        target_axis_e0: Tensor,
+        valid_mask: Tensor | None = None,
+        *,
+        axis: str = "setting_genre",
+        steering_direction: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        _ = axis
+        z_pre = F.normalize(self.encode_raw(e0, valid_mask), dim=-1)
+        pre_world, pre_non_world = self._project_world_and_non_world(z_pre)
+        if steering_direction is not None:
+            delta = steering_direction.to(z_pre.device)
+        else:
+            # Fallback when no dev steering vector is passed: shift toward encoded target axis
+            z_tgt = F.normalize(self.encoder.raw(target_axis_e0), dim=-1)
+            delta = z_tgt - z_pre
+        z_post = F.normalize(z_pre + delta, dim=-1)
+        post_world, post_non_world = self._project_world_and_non_world(z_post)
+        return {
+            "pre_world": pre_world,
+            "post_world": post_world,
+            "pre_non_world": pre_non_world,
+            "post_non_world": post_non_world,
+            "swapped_full": z_post,
+        }
+
+    def _predict_from_context(self, ctx: Tensor) -> Tensor:
+        bsz = ctx.size(0)
+        tokens = torch.cat([ctx.unsqueeze(1), self.mask_token.expand(bsz, 1, -1)], dim=1)
+        hidden = self.predictor(tokens + self.pos_emb)
+        return F.normalize(self.pred_head(hidden[:, 1]), dim=-1)
+
+    def representation_step_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        polar_weight: float = 0.005,
+        ortho_weight: float = 0.05,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        _ = ortho_weight
+        visible = valid_mask & (~masked)
+        empty = visible.sum(dim=1) == 0
+        if empty.any():
+            visible = torch.where(empty.unsqueeze(-1), valid_mask, visible)
+        raw_ctx = self.encode_raw(e0, visible)
+        pred = self._predict_from_context(F.normalize(raw_ctx, dim=-1))
+        with torch.no_grad():
+            target = F.normalize(self.encode_raw(e0, valid_mask, ema=True), dim=-1)
+        logits = pred @ target.T / temperature
+        labels = torch.arange(len(e0), device=e0.device)
+        nce = F.cross_entropy(logits, labels)
+        cos = (1.0 - (pred * target).sum(dim=-1)).mean()
+        return 0.5 * nce + 2.0 * cos + polar_weight * polar_reg_loss(raw_ctx)
+
+    @torch.no_grad()
+    def eval_representation_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        visible = valid_mask & (~masked)
+        empty = visible.sum(dim=1) == 0
+        if empty.any():
+            visible = torch.where(empty.unsqueeze(-1), valid_mask, visible)
+        pred = self._predict_from_context(F.normalize(self.encode_raw(e0, visible), dim=-1))
+        target = F.normalize(self.encode_raw(e0, valid_mask, ema=True), dim=-1)
+        logits = pred @ target.T / temperature
+        labels = torch.arange(len(e0), device=e0.device)
+        return F.cross_entropy(logits, labels)
+
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.996) -> None:
+        for t, o in zip(self.encoder_ema.parameters(), self.encoder.parameters(), strict=True):
+            t.lerp_(o, 1.0 - decay)
+
+
+def build_ablation_model(variant: VariantName, d_0: int = 64) -> JEPAAblationModel:
+    """Instantiate one of the 4 Wave 2 JEPA ablation variants."""
+    if variant == "v5_slots_11":
+        return V5Slots11Variant(d_0=d_0)
+    if variant == "v5_slots_6":
+        return V5Slots6Variant(d_0=d_0)
+    if variant == "lrc_2stream":
+        return LRC2StreamVariant(d_0=d_0)
+    if variant == "flat_512_tclewm":
+        return Flat512TCLeWMVariant(d_0=d_0)
+    raise ValueError(f"Unknown ablation variant: {variant!r}; expected one of {VARIANT_NAMES}")
+
+
+# ---------------------------------------------------------------------------
+# Datasets: synthetic 11-slot characters + trajectories, and real accepted.jsonl
+# ---------------------------------------------------------------------------
+
+SETTINGS: tuple[str, ...] = (
+    "xianxia_cultivation",
+    "cyberpunk_megacity",
+    "victorian_gothic",
+    "space_opera_fleet",
+)
+
+ARCHETYPES: tuple[str, ...] = (
+    "vengeful_idealist",
+    "reluctant_caretaker",
+    "cynical_strategist",
+    "curious_outcast",
+)
+
+SOURCES: tuple[tuple[str, str, str, SheetTier], ...] = (
+    ("en/wikiplots", "en", "en", "A_sharealike"),
+    ("ja/jawiki", "ja", "ja", "A_sharealike"),
+    ("en/tvtropes", "en", "en", "A_sharealike"),
+    ("en/lifechoice", "en", "en", "A_permissive"),
+)
+
+_SETTING_DATA: dict[str, dict[str, Any]] = {
+    "xianxia_cultivation": {
+        "concepts": ("xianxia:qi_meridians", "xianxia:immortal_sect"),
+        "summary": "Martial cultivation realms with qi meridians, jade talismans, and mountain sects.",
+        "era": "Classical xianxia dynastic era rooted in Daoist alchemy traditions.",
+        "bg": (
+            "disgraced outer-sect disciple guarding a shattered jade seal",
+            "wandering spirit-herb apothecary tending injured mountain disciples",
+            "calculating peak-elder scheming across rival cultivation sects",
+            "exiled scripture-pavilion scholar studying forbidden qi arrays",
+        ),
+    },
+    "cyberpunk_megacity": {
+        "concepts": ("cyberpunk:neural_jack", "cyberpunk:megacorp_arcology"),
+        "summary": "Rain-slicked neon megacity ruled by megacorp arcologies and chrome clinics.",
+        "era": "Near-future late-capitalist cyberpunk urban sprawl.",
+        "bg": (
+            "blacklisted street netrunner hunting a megacorp board director",
+            "exhausted back-alley ripperdoc patching uninsured chrome runners",
+            "cold corporate fixer brokering zero-day exploits across neon wards",
+            "underground hardware tinker reverse-engineering illegal neural decks",
+        ),
+    },
+    "victorian_gothic": {
+        "concepts": ("gothic:gaslamp_manor", "gothic:occult_parlor"),
+        "summary": "Gaslamp cobblestone estates shrouded in moor fog and aristocratic scandals.",
+        "era": "Nineteenth-century Victorian gaslamp gothic tradition.",
+        "bg": (
+            "disinherited estate heir swearing reckoning over a cursed manor deed",
+            "devoted parish governess shielding orphans inside a haunted house",
+            "calculating London barrister trading blackmail letters in gaslamp clubs",
+            "ostracized cellar anatomist cataloging forbidden alchemical manuscripts",
+        ),
+    },
+    "space_opera_fleet": {
+        "concepts": ("space:ftl_jumpgate", "space:starship_armada"),
+        "summary": "Interstellar jumpgate lanes patrolled by starship armadas and orbital citadels.",
+        "era": "Far-future interstellar fleet space-opera epoch.",
+        "bg": (
+            "court-martialed fleet ensign hunting the admiral who glassed a colony",
+            "weary orbital medbay quartermaster rationing oxygen for refugee decks",
+            "ruthless fleet attache leveraging jumpgate tariffs between star systems",
+            "exiled deep-space salvager decoding derelict alien nav-beacons",
+        ),
+    },
+}
+
+_ARCHETYPE_DATA: dict[str, dict[str, str]] = {
+    "vengeful_idealist": {
+        "psych": "Burning moral outrage, unyielding vow of justice, fear of forgiving betrayal.",
+        "policy": "Escalates directly against authority when cornered; refuses quiet bargains.",
+        "voice": "Clipped, intense declarations delivered with bitter irony.",
+        "theme": "Whether righteous vengeance corrupts the justice it seeks to restore.",
+        "bonds": "Fiercely loyal to fallen comrades; suspicious of comfortable allies.",
+        "leverage": "Relentless combat resolve and incriminating records.",
+        "tone": "High-stakes tragic earnestness.",
+        "role": "Catalyst protagonist entering the reckoning arc.",
+    },
+    "reluctant_caretaker": {
+        "psych": "Protective guilt, deep empathy for the vulnerable, dread of abandoning dependents.",
+        "policy": "Absorbs blows personally, buys time for others, avoids reckless gambles.",
+        "voice": "Measured, dryly warm tone softened by practical warnings.",
+        "theme": "The cost of carrying everyone else's survival until nothing remains.",
+        "bonds": "Bound by quiet obligation to younger dependents and survivors.",
+        "leverage": "Triage skill, safe-house access, and calm crisis logistics.",
+        "tone": "Grounded bittersweet resilience.",
+        "role": "Anchor mentor holding the group together at mid-arc.",
+    },
+    "cynical_strategist": {
+        "psych": "Hyper-vigilant distrust, contempt for naive idealism, compulsion to hold leverage.",
+        "policy": "Engineers indirect traps, trades information selectively, keeps an exit.",
+        "voice": "Cool, economical phrasing laced with barbed pragmatism.",
+        "theme": "How total preparation isolates a mind from human bonds.",
+        "bonds": "Transactional network of informants and one uneasy rival.",
+        "leverage": "Blackmail dossiers, contingency funds, and political foresight.",
+        "tone": "Dry noir intrigue.",
+        "role": "Foil tactician pivoting between ally and antagonist.",
+    },
+    "curious_outcast": {
+        "psych": "Relentless intellectual curiosity, fascination with anomalies, fear of rejection.",
+        "policy": "Improvises unorthodox tests, dissects rules, follows evidence past warnings.",
+        "voice": "Quick, associative cadence jumping to tangential questions.",
+        "theme": "The price of seeing clearly in a world built on illusions.",
+        "bonds": "Distant from peers yet devoted to a single eccentric mentor.",
+        "leverage": "Rare diagnostic intuition and forbidden technical lore.",
+        "tone": "Wry uncanny wonder.",
+        "role": "Wildcard investigator triggering the revelation beat.",
+    },
+}
+
+_DEV_ARCS: tuple[tuple[str, ...], ...] = (
+    (
+        "An envoy discovers forged succession seals hidden inside the council archive.",
+        "Secret allies meet at midnight to audit the regent garrison payrolls.",
+        "A trusted lieutenant leaks the dossier and triggers a palace lockdown.",
+        "Rebel banners seize the outer bridge while the chancellor burns ledgers.",
+        "The hero confronts the regent before the assembled senate chamber.",
+        "An uneasy coalition signs a provisional charter over the smoking courtyard.",
+    ),
+    (
+        "Secret allies meet at midnight to audit the regent garrison payrolls.",
+        "An envoy discovers forged succession seals hidden inside the council archive.",
+        "A key witness vanishes after warning about a second assassination.",
+        "Armed smugglers ambush the detective inside a fog-bound warehouse.",
+        "The culprit is cornered on the clocktower catwalk with the stolen ledger.",
+        "The morning gazette publishes indictments as the detective closes the case.",
+    ),
+    (
+        "Cartographers unearth a humming obsidian gate beneath a dried salt lake.",
+        "The survey team decodes warning glyphs as compasses spin erratically.",
+        "A sudden cave-in traps the vanguard inside a flooded subterranean sanctum.",
+        "An awakened stone sentinel forces the crew to abandon supply sleds.",
+        "The lead scholar overloads the relic core to shatter the guardian shield.",
+        "Survivors climb into dawn light carrying a single intact navigation shard.",
+    ),
+    (
+        "The survey team decodes warning glyphs as compasses spin erratically.",
+        "Cartographers unearth a humming obsidian gate beneath a dried salt lake.",
+        "Sappers breach the east cistern wall during a blinding sleet storm.",
+        "Defenders retreat to the inner keep while medic teams triage the wounded.",
+        "A cavalry sortie breaks the siege battery and captures the enemy standard.",
+        "Bells ring across the valley as grain wagons roll through the repaired gate.",
+    ),
+)
+
+_EVAL_ARCS: tuple[tuple[str, ...], ...] = (
+    (
+        "A quartermaster uncovers forged admiralty seals buried inside the frigate vault.",
+        "Covert officers gather at midnight to audit orbital fleet payrolls.",
+        "A nervous ensign leaks the dossier and triggers a starship lockdown.",
+        "Mutinous squads seize the docking bridge while the commodore burns ledgers.",
+        "The captain confronts the admiral before the assembled fleet chamber.",
+        "A fragile coalition signs a provisional charter over the battered flightdeck.",
+    ),
+    (
+        "Covert officers gather at midnight to audit orbital fleet payrolls.",
+        "A quartermaster uncovers forged admiralty seals buried inside the frigate vault.",
+        "A deck witness vanishes after warning about a second assassination.",
+        "Masked corsairs ambush the investigator inside a flooded cargo warehouse.",
+        "The traitor is cornered on the gantry catwalk with the stolen ledger.",
+        "The harbor bulletin publishes indictments as the investigator closes the file.",
+    ),
+    (
+        "Geologists unearth a humming basalt gate beneath a frozen glacier cavern.",
+        "The drilling team decodes warning glyphs as gauges spin erratically.",
+        "A sudden rockslide traps climbers inside a flooded underground sanctum.",
+        "An awakened bronze sentinel forces the expedition to abandon cargo sleds.",
+        "The chief engineer overloads the relic core to shatter the guardian shield.",
+        "Explorers climb into morning light carrying a single calibration shard.",
+    ),
+    (
+        "The drilling team decodes warning glyphs as gauges spin erratically.",
+        "Geologists unearth a humming basalt gate beneath a frozen glacier cavern.",
+        "Miners breach the north bastion wall during a blinding blizzard storm.",
+        "Garrison troops retreat to the inner citadel while medics triage the wounded.",
+        "An armored sortie breaks the siege battery and captures the rival standard.",
+        "Sirens ring across the ridge as supply convoys roll through the repaired gate.",
+    ),
+)
+
+
+@dataclass
+class AblationTrajectory:
+    story_id: str
+    franchise_component_id: str
+    beat_e0: np.ndarray  # [T, d_0] float32
+    split: Literal["dev", "eval"]
+    source_id: str
+    license_tier: EligibleLicenseTier
+    beat_hashes: tuple[str, ...]
+    extractor_provenance: str | None = None
+
+
+@dataclass
+class AblationDataset:
+    """Split-isolated dataset (train / dev / eval) for head-to-head JEPA ablations."""
+
+    e0: np.ndarray  # [N, 11, d_0] float32
+    valid_mask: np.ndarray  # [N, 11] bool
+    sources: list[str]
+    setting_labels: np.ndarray  # [N] int64
+    archetype_labels: np.ndarray  # [N] int64
+    splits: list[Literal["train", "dev", "eval"]]
+    setting_query_e0: np.ndarray  # [num_settings, d_0] float32
+    trajectories: list[AblationTrajectory]
+    license_tiers: tuple[str, ...]
+    build_track: BuildTrack
+    trajectory_sources: tuple[str, ...]
+    trajectory_sha256: str | None = None
+
+
+def _normalize_split_name(raw_split: str) -> Literal["dev", "eval"]:
+    if raw_split in ("pilot-dev", "dev"):
+        return "dev"
+    if raw_split in ("pilot-eval", "eval"):
+        return "eval"
+    raise ValueError(f"Unsupported split {raw_split!r}; expected one of {sorted(_VALID_SPLITS)}")
+
+
+def infer_build_track(
+    license_tiers: Sequence[str],
+    extractor_provenances: Sequence[str | None] = (),
+) -> BuildTrack:
+    """Propagate v5-open vs v5-research build track; fail-closed on C_quarantine."""
+    for tier in license_tiers:
+        if tier == "C_quarantine" or tier not in _ELIGIBLE_TIERS:
+            raise LineageViolationError(
+                f"Disallowed license_tier {tier!r}: C_quarantine and unknown tiers are rejected fail-closed"
+            )
+    if "B_noncommercial" in license_tiers or any(p == DOUBAO for p in extractor_provenances):
+        return "v5-research"
+    return "v5-open"
+
+
+def load_ablation_trajectories(path: Path, d_0: int) -> tuple[list[AblationTrajectory], dict[str, Any]]:
+    """Load extracted trajectories from accepted.jsonl, rejecting C_quarantine fail-closed."""
+    trajectories: list[AblationTrajectory] = []
+    seen_ids: set[str] = set()
+    tiers_seen: list[str] = []
+    provenances_seen: list[str | None] = []
+    sources_seen: set[str] = set()
+
+    with path.open("r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            has_nested = isinstance(row.get("trajectory"), dict)
+            traj_obj = row["trajectory"] if has_nested else row
+            beats = traj_obj.get("beats", [])
+            if len(beats) < 3:
+                continue
+
+            def _resolve(name: str, *, required: bool = True) -> str | None:
+                env_val = row.get(name)
+                nest_val = traj_obj.get(name) if has_nested else None
+                if has_nested and env_val is not None and nest_val is not None and env_val != nest_val:
+                    raise ValueError(
+                        f"Envelope vs nested trajectory {name} mismatch on row {idx}: "
+                        f"{env_val!r} != {nest_val!r}"
+                    )
+                val = env_val if env_val is not None else nest_val
+                if val is None:
+                    if required:
+                        raise ValueError(f"Trajectory row {idx} missing required field {name!r}")
+                    return None
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"Trajectory row {idx} has invalid {name!r}: {val!r}")
+                return val
+
+            story_id = _resolve("story_id", required=True)
+            assert story_id is not None
+            if story_id in seen_ids:
+                raise ValueError(f"Duplicate story_id in trajectories: {story_id!r}")
+            seen_ids.add(story_id)
+
+            franchise_id = _resolve("franchise_component_id", required=True)
+            assert franchise_id is not None
+            raw_split = _resolve("split", required=True)
+            assert raw_split is not None
+            split = _normalize_split_name(raw_split)
+
+            tier = _resolve("license_tier", required=True)
+            assert tier is not None
+            if tier == "C_quarantine" or tier not in _ELIGIBLE_TIERS:
+                raise LineageViolationError(
+                    f"Trajectory {story_id!r} has disallowed license_tier {tier!r}"
+                )
+            source_id = _resolve("source_id", required=False) or "unknown"
+            provenance = _resolve("extractor_provenance", required=False)
+
+            beat_texts = [b["summary_only"] for b in beats]
+            vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in beat_texts], axis=0).astype(np.float32)
+            trajectories.append(
+                AblationTrajectory(
+                    story_id=story_id,
+                    franchise_component_id=franchise_id,
+                    beat_e0=vecs,
+                    split=split,
+                    source_id=source_id,
+                    license_tier=tier,  # type: ignore[arg-type]
+                    beat_hashes=tuple(_beat_content_hash(bt) for bt in beat_texts),
+                    extractor_provenance=provenance,
+                )
+            )
+            tiers_seen.append(tier)
+            provenances_seen.append(provenance)
+            sources_seen.add(source_id)
+
+    if not trajectories:
+        raise ValueError(f"No valid trajectories with >=3 beats found in {path}")
+
+    dev_fr = {t.franchise_component_id for t in trajectories if t.split == "dev"}
+    eval_fr = {t.franchise_component_id for t in trajectories if t.split == "eval"}
+    overlap = dev_fr & eval_fr
+    if overlap:
+        raise ValueError(f"Cross-split franchise_component_id overlap: {sorted(overlap)}")
+    if not dev_fr or not eval_fr:
+        raise ValueError(f"Trajectories must contain both dev ({len(dev_fr)}) and eval ({len(eval_fr)}) splits")
+
+    build_track = infer_build_track(tiers_seen, provenances_seen)
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    lineage_meta = {
+        "build_track": build_track,
+        "license_tiers": tuple(sorted(set(tiers_seen))),
+        "trajectory_sources": tuple(sorted(sources_seen)),
+        "trajectory_sha256": sha256,
+        "quarantine_checked": True,
+    }
+    return trajectories, lineage_meta
+
+
+def build_synthetic_ablation_dataset(
+    *,
+    num_characters: int = 96,
+    num_trajectories: int = 40,
+    d_0: int = 64,
+    seed: int = 42,
+    trajectories_override: tuple[list[AblationTrajectory], dict[str, Any]] | None = None,
+) -> AblationDataset:
+    """Build a franchise-disjoint train/dev/eval 11-slot dataset + trajectories for ablations."""
+    rng = random.Random(seed)
+    chars_per_setting = max(3, num_characters // len(SETTINGS))
+    franchises_per_setting = max(3, min(chars_per_setting, max(6, chars_per_setting // 2)))
+    franchises_by_setting: dict[int, list[str]] = defaultdict(list)
+    for si in range(len(SETTINGS)):
+        for fi in range(franchises_per_setting):
+            franchises_by_setting[si].append(f"franchise_s{si}_{fi:03d}")
+
+    split_by_franchise: dict[str, Literal["train", "dev", "eval"]] = {}
+    for si in range(len(SETTINGS)):
+        f_list = list(franchises_by_setting[si])
+        rng.shuffle(f_list)
+        n_eval = max(1, int(round(len(f_list) * 0.25)))
+        n_dev = max(1, int(round(len(f_list) * 0.25)))
+        if n_eval + n_dev >= len(f_list):
+            n_eval, n_dev = 1, 1
+        for f in f_list[:n_eval]:
+            split_by_franchise[f] = "eval"
+        for f in f_list[n_eval:n_eval + n_dev]:
+            split_by_franchise[f] = "dev"
+        for f in f_list[n_eval + n_dev:]:
+            split_by_franchise[f] = "train"
+
+    setting_counts = [0] * len(SETTINGS)
+
+    e0_rows: list[np.ndarray] = []
+    valid_rows: list[list[bool]] = []
+    sources: list[str] = []
+    setting_labels: list[int] = []
+    archetype_labels: list[int] = []
+    splits: list[Literal["train", "dev", "eval"]] = []
+    sheet_tiers: set[str] = set()
+
+    for idx in range(num_characters):
+        src_id, lang, culture, tier = SOURCES[idx % len(SOURCES)]
+        sheet_tiers.add(tier)
+        s_idx = (idx // len(SOURCES)) % len(SETTINGS)
+        a_idx = (idx // (len(SOURCES) * len(SETTINGS)) + idx % len(ARCHETYPES)) % len(ARCHETYPES)
+        s_name = SETTINGS[s_idx]
+        a_name = ARCHETYPES[a_idx]
+        s_data = _SETTING_DATA[s_name]
+        a_data = _ARCHETYPE_DATA[a_name]
+
+        f_pool = franchises_by_setting[s_idx]
+        franchise_id = f_pool[setting_counts[s_idx] % len(f_pool)]
+        setting_counts[s_idx] += 1
+        bg_desc = s_data["bg"][a_idx]
+
+        # Exercise unavailable slots realistically (no hallucinated text on unavailable)
+        voice_missing = (src_id == "ja/jawiki") and (idx % 3 == 0)
+        tone_missing = (src_id == "en/wikiplots") and (idx % 4 == 0)
+
+        axes: dict[SlotName, AxisPayload] = {
+            "psychology": AxisPayload(
+                "psychology", "observed", (f"psych:{a_name}",),
+                f"{a_data['psych']} Variant {idx % 7}.", ((0, 16),), src_id, tier,
+                conflicting_wants=(ConflictingWant("duty", "desire", f"tension_{a_name}"),),
+            ),
+            "decision_policy": AxisPayload(
+                "decision_policy", "observed", (f"policy:{a_name}",),
+                f"{a_data['policy']} Step {idx % 5}.", ((0, 16),), src_id, tier,
+            ),
+            "voice": (
+                AxisPayload("voice", "unavailable", (), "", (), src_id, tier)
+                if voice_missing
+                else AxisPayload("voice", "observed", (f"voice:{a_name}",), a_data["voice"], ((0, 12),), src_id, tier)
+            ),
+            "socioeconomic_background": AxisPayload(
+                "socioeconomic_background", "observed", (f"bg:{s_name}:{a_name}",),
+                f"{bg_desc} ({s_name}).", ((0, 16),), src_id, tier,
+            ),
+            "theme": AxisPayload(
+                "theme", "inferred", (f"theme:{a_name}",), a_data["theme"], ((0, 12),), src_id, tier,
+            ),
+            "setting_genre": AxisPayload(
+                "setting_genre", "observed", s_data["concepts"], s_data["summary"], ((0, 16),), src_id, tier,
+            ),
+            "cultural_tradition_era": AxisPayload(
+                "cultural_tradition_era", "observed", (f"era:{s_name}",), s_data["era"], ((0, 12),), src_id, tier,
+            ),
+            "relationships_bonds": AxisPayload(
+                "relationships_bonds", "observed", (f"bonds:{a_name}",), a_data["bonds"], ((0, 12),), src_id, tier,
+            ),
+            "capabilities_leverage": AxisPayload(
+                "capabilities_leverage", "inferred", (f"cap:{a_name}",), a_data["leverage"], ((0, 12),), src_id, tier,
+            ),
+            "tone_register": (
+                AxisPayload("tone_register", "unavailable", (), "", (), src_id, tier)
+                if tone_missing
+                else AxisPayload("tone_register", "inferred", (f"tone:{a_name}",), a_data["tone"], ((0, 12),), src_id, tier)
+            ),
+            "narrative_role_arc_stage": AxisPayload(
+                "narrative_role_arc_stage", "inferred", (f"role:{a_name}",), a_data["role"], ((0, 12),), src_id, tier,
+            ),
+        }
+
+        sheet = CharacterSheetV5(
+            source_record_id=f"{src_id}:char_{idx:04d}",
+            character_entity_id=f"ent_{idx:04d}",
+            work_id=f"{franchise_id}_w{idx % 2}",
+            franchise_component_id=franchise_id,
+            phase_cutoff="pre_spoiler",
+            display_name=f"Character_{idx:04d}",
+            language=lang,  # type: ignore[arg-type]
+            origin_culture=culture,  # type: ignore[arg-type]
+            license_tier=tier,
+            axes=axes,
+        )
+        model_in = serialize_model_input(CharacterRecordBundle(sheet=sheet), anonymize=True)
+        texts = stage0_texts(model_in, slot_names=ALL_SLOT_NAMES)
+        row_vecs = np.stack([hash_ngram_embed(texts[s], d_0) for s in ALL_SLOT_NAMES], axis=0)
+        row_valid = [sheet.axes[s].status != "unavailable" for s in ALL_SLOT_NAMES]
+        for j, ok in enumerate(row_valid):
+            if not ok:
+                row_vecs[j] = 0.0
+
+        e0_rows.append(row_vecs)
+        valid_rows.append(row_valid)
+        sources.append(src_id)
+        setting_labels.append(s_idx)
+        archetype_labels.append(a_idx)
+        splits.append(split_by_franchise[franchise_id])
+
+    setting_queries = np.stack([
+        hash_ngram_embed(
+            f"{_SETTING_DATA[s]['summary']}\n" + "\n".join(_SETTING_DATA[s]["concepts"]), d_0
+        )
+        for s in SETTINGS
+    ], axis=0).astype(np.float32)
+
+    if trajectories_override is not None:
+        trajectories, lineage_meta = trajectories_override
+        all_tiers = tuple(sorted(sheet_tiers | set(lineage_meta["license_tiers"])))
+        build_track = infer_build_track(
+            all_tiers, [t.extractor_provenance for t in trajectories]
+        )
+        traj_sources = lineage_meta["trajectory_sources"]
+        traj_sha = lineage_meta["trajectory_sha256"]
+    else:
+        trajectories = _build_synthetic_trajectories(num_trajectories, d_0)
+        all_tiers = tuple(sorted(sheet_tiers))
+        build_track = infer_build_track(all_tiers)
+        traj_sources = ("synthetic",)
+        traj_sha = None
+
+    return AblationDataset(
+        e0=np.stack(e0_rows, axis=0).astype(np.float32),
+        valid_mask=np.asarray(valid_rows, dtype=bool),
+        sources=sources,
+        setting_labels=np.asarray(setting_labels, dtype=np.int64),
+        archetype_labels=np.asarray(archetype_labels, dtype=np.int64),
+        splits=splits,
+        setting_query_e0=setting_queries,
+        trajectories=trajectories,
+        license_tiers=all_tiers,
+        build_track=build_track,
+        trajectory_sources=traj_sources,
+        trajectory_sha256=traj_sha,
+    )
+
+
+def _build_synthetic_trajectories(num_stories: int, d_0: int) -> list[AblationTrajectory]:
+    textures_dev = (
+        "in tense silence", "as rain hammers the roof", "before dawn breaks",
+        "while alarms echo nearby", "under flickering lanterns", "as crowds scatter",
+    )
+    textures_eval = (
+        "beneath grey clouds", "as footsteps fade downhill", "while bells toll afar",
+        "across slick flagstones", "behind shuttered glass", "before watch changes",
+    )
+    n_eval = max(4, int(round(num_stories * 0.4)))
+    n_dev = max(4, num_stories - n_eval)
+    trajectories: list[AblationTrajectory] = []
+    for split, count, arcs, textures in (
+        ("dev", n_dev, _DEV_ARCS, textures_dev),
+        ("eval", n_eval, _EVAL_ARCS, textures_eval),
+    ):
+        for i in range(count):
+            phases = arcs[i % len(arcs)]
+            texts = [
+                f"{p} {textures[(i // len(arcs) + j) % len(textures)]} (v{i})"
+                for j, p in enumerate(phases)
+            ]
+            vecs = np.stack([hash_ngram_embed(t, d_0) for t in texts], axis=0).astype(np.float32)
+            trajectories.append(
+                AblationTrajectory(
+                    story_id=f"{split}_story_{i:04d}",
+                    franchise_component_id=f"{split}_fr_{i % max(4, count // 2):03d}",
+                    beat_e0=vecs,
+                    split=split,  # type: ignore[arg-type]
+                    source_id="synthetic",
+                    license_tier="A_permissive",
+                    beat_hashes=tuple(_beat_content_hash(t) for t in texts),
+                )
+            )
+    return trajectories
+
+
+# ---------------------------------------------------------------------------
+# Unified Training & Held-Out Evaluation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AblationConfig:
+    d_0: int = 64
+    num_characters: int = 96
+    num_trajectories: int = 40
+    epochs: int = 6
+    dynamics_epochs: int = 8
+    batch_size: int = 16
+    lr: float = 5e-4
+    dynamics_lr: float = 2e-3
+    polar_weight: float = 0.005
+    ortho_weight: float = 0.05
+    ema_decay: float = 0.996
+    patience: int = 4
+    min_eligible_negatives: int = 20
+    seed: int = 42
+    device: str = "cpu"
+    variants: tuple[VariantName, ...] = VARIANT_NAMES
+
+
+def _sample_mask(valid_mask: Tensor, generator: torch.Generator) -> Tensor:
+    bsz, n_slots = valid_mask.shape
+    bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
+    masked = torch.zeros_like(valid_mask)
+    probs = torch.rand((bsz, n_slots), generator=generator, device=valid_mask.device)
+    for b in range(bsz):
+        valid_ids = torch.nonzero(valid_mask[b], as_tuple=False).flatten()
+        if len(valid_ids) < 2:
+            continue
+        if probs[b, bg_idx] < 0.6 and valid_mask[b, bg_idx]:
+            masked[b, bg_idx] = True
+        else:
+            pick = valid_ids[int((probs[b, 0] * len(valid_ids)).item()) % len(valid_ids)]
+            masked[b, pick] = True
+        if len(valid_ids) >= 4 and probs[b, 1] < 0.35:
+            others = [int(i.item()) for i in valid_ids if not masked[b, i]]
+            if others:
+                pick2 = others[int((probs[b, 2] * len(others)).item()) % len(others)]
+                masked[b, pick2] = True
+    return masked
+
+
+def _deterministic_dev_mask(valid_mask: Tensor) -> Tensor:
+    masked = torch.zeros_like(valid_mask)
+    bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
+    pol_idx = ALL_SLOT_NAMES.index("decision_policy")
+    masked[:, bg_idx] = valid_mask[:, bg_idx]
+    alt = torch.arange(len(valid_mask), device=valid_mask.device) % 2 == 1
+    masked[alt, pol_idx] = valid_mask[alt, pol_idx]
+    return masked
+
+
+def _train_representation(
+    model: JEPAAblationModel,
+    ds: AblationDataset,
+    cfg: AblationConfig,
+    device: torch.device,
+    seed_offset: int,
+) -> dict[str, Any]:
+    train_idx = [i for i, s in enumerate(ds.splits) if s == "train"]
+    dev_idx = [i for i, s in enumerate(ds.splits) if s == "dev"]
+    e0_tr = torch.as_tensor(ds.e0[train_idx], device=device)
+    v_tr = torch.as_tensor(ds.valid_mask[train_idx], device=device)
+    e0_dev = torch.as_tensor(ds.e0[dev_idx], device=device)
+    v_dev = torch.as_tensor(ds.valid_mask[dev_idx], device=device)
+    dev_sources = [ds.sources[i] for i in dev_idx]
+    dev_mask = _deterministic_dev_mask(v_dev)
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=cfg.lr,
+        weight_decay=1e-4,
+    )
+    gen = torch.Generator(device=device).manual_seed(cfg.seed + seed_offset)
+    stopper = MacroEarlyStopper(patience=cfg.patience)
+    t_start = time.perf_counter()
+
+    for epoch in range(1, cfg.epochs + 1):
+        model.train()
+        perm = torch.randperm(len(e0_tr), generator=gen, device=device)
+        batch_losses: list[float] = []
+        for start in range(0, len(e0_tr), cfg.batch_size):
+            b_ids = perm[start:start + cfg.batch_size]
+            if len(b_ids) < 4:
+                continue
+            bx, bv = e0_tr[b_ids], v_tr[b_ids]
+            bm = _sample_mask(bv, gen)
+            optimizer.zero_grad(set_to_none=True)
+            loss = model.representation_step_loss(
+                bx, bm, bv, polar_weight=cfg.polar_weight, ortho_weight=cfg.ortho_weight
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+            model.update_ema(decay=cfg.ema_decay)
+            batch_losses.append(float(loss.item()))
+
+        model.eval()
+        per_source: dict[str, float] = {}
+        with torch.no_grad():
+            for src in sorted(set(dev_sources)):
+                s_rows = [i for i, s in enumerate(dev_sources) if s == src]
+                idx_t = torch.tensor(s_rows, dtype=torch.long, device=device)
+                val_loss = model.eval_representation_loss(e0_dev[idx_t], dev_mask[idx_t], v_dev[idx_t])
+                per_source[src] = float(val_loss.item())
+
+        _, should_stop = stopper.step(
+            epoch,
+            per_source,
+            model,
+            train_loss=float(np.mean(batch_losses)) if batch_losses else 0.0,
+        )
+        if should_stop:
+            break
+
+    total_sec = time.perf_counter() - t_start
+    if stopper.best_state is not None:
+        model.load_state_dict(stopper.best_state)
+    model.eval()
+
+    # For flat_512_tclewm, fit post-hoc linear steering strictly on dev (never eval)
+    steering_info: dict[str, Any] | None = None
+    if isinstance(model, Flat512TCLeWMVariant):
+        y_dev = torch.as_tensor(ds.setting_labels[dev_idx], device=device)
+        steering_info = model.fit_steering_directions(e0_dev, v_dev, y_dev, split_name="dev")
+
+    epochs_run = len(stopper.history)
+    return {
+        "best_epoch": stopper.best_epoch,
+        "epochs_run": epochs_run,
+        "best_macro_val_loss": stopper.best_macro,
+        "best_val_loss_by_source": stopper.best_per_source,
+        "early_stopping_criterion": "macro_unweighted_mean_across_sources",
+        "epoch_seconds": total_sec / max(1, epochs_run),
+        "total_train_seconds": total_sec,
+        "steering_fit": steering_info,
+    }
+
+
+def _train_and_eval_dynamics(
+    model: JEPAAblationModel,
+    trajectories: list[AblationTrajectory],
+    cfg: AblationConfig,
+    device: torch.device,
+    seed_offset: int,
+) -> dict[str, Any]:
+    dev_trajs = [t for t in trajectories if t.split == "dev"]
+    eval_trajs = [t for t in trajectories if t.split == "eval"]
+    dyn_modules = model._dynamics_modules()
+    dyn_params = [p for m in dyn_modules for p in m.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(dyn_params, lr=cfg.dynamics_lr, weight_decay=1e-4)
+
+    dev_tensors = [torch.as_tensor(t.beat_e0, device=device) for t in dev_trajs]
+    rng = random.Random(cfg.seed + seed_offset + 500)
+
+    for _ in range(cfg.dynamics_epochs):
+        for m in dyn_modules:
+            m.train()
+        order = list(range(len(dev_tensors)))
+        rng.shuffle(order)
+        by_len: dict[int, list[Tensor]] = defaultdict(list)
+        for idx in order:
+            by_len[len(dev_tensors[idx])].append(dev_tensors[idx])
+        for seq_list in by_len.values():
+            for start in range(0, len(seq_list), cfg.batch_size):
+                batch = torch.stack(seq_list[start:start + cfg.batch_size], dim=0)
+                if len(batch) < 2 or batch.size(1) < 3:
+                    continue
+                optimizer.zero_grad(set_to_none=True)
+                raw_seq = model.encode_beat_raw(batch)
+                beats = F.normalize(raw_seq, dim=-1)
+                all_cands = beats.reshape(-1, beats.size(-1)).detach()
+
+                e_losses: list[Tensor] = []
+                nce_losses: list[Tensor] = []
+                for t in range(1, batch.size(1) - 1):
+                    prefix = beats[:, :t + 1]
+                    target = beats[:, t + 1]
+                    atoms, weights = model.predict_next_beat_from_latents(prefix)
+                    e_losses.append(energy_score_loss(atoms, weights, target.detach()))
+                    pred_dir = F.normalize((atoms * weights.unsqueeze(-1)).sum(dim=1), dim=-1)
+                    logits = pred_dir @ all_cands.T / 0.1
+                    target_cols = torch.arange(batch.size(0), device=device) * batch.size(1) + (t + 1)
+                    nce_losses.append(F.cross_entropy(logits, target_cols))
+
+                # TC-SIGReg on temporal residual for Flat512TCLeWM, raw beat sequence otherwise
+                if isinstance(model, Flat512TCLeWMVariant):
+                    _, tc_input = model.decompose_temporal_residual(raw_seq)
+                else:
+                    tc_input = raw_seq
+                tc_loss = tc_sigreg_loss(tc_input, window_size=min(4, batch.size(1)))
+                pr_loss = polar_reg_loss(raw_seq.reshape(-1, raw_seq.size(-1)))
+                loss = (
+                    torch.stack(e_losses).mean()
+                    + 0.5 * torch.stack(nce_losses).mean()
+                    + 0.01 * tc_loss
+                    + 0.0005 * pr_loss
+                )
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(dyn_params, 2.0)
+                optimizer.step()
+
+    # Held-out evaluation on untouched eval split with same-source deduplicated hard negatives
+    for m in dyn_modules:
+        m.eval()
+    with torch.no_grad():
+        encoded: list[tuple[AblationTrajectory, Tensor]] = []
+        by_source: dict[str, list[tuple[int, int, str, Tensor]]] = defaultdict(list)
+        for s_idx, traj in enumerate(eval_trajs):
+            z = model.encode_beat(torch.as_tensor(traj.beat_e0, device=device))
+            encoded.append((traj, z))
+            for b_idx in range(len(z)):
+                by_source[traj.source_id].append((s_idx, b_idx, traj.beat_hashes[b_idx], z[b_idx]))
+
+        pos_energies: list[float] = []
+        neg_energies: list[float] = []
+        pos_cosines: list[float] = []
+        neg_cosines: list[float] = []
+        static_cosines: list[float] = []
+        recalls_at_10: list[float] = []
+        skipped_queries = 0
+
+        for s_idx, (traj, z) in enumerate(encoded):
+            source_cands = by_source[traj.source_id]
+            for t in range(1, len(z) - 1):
+                target_vec = z[t + 1]
+                excluded = set(traj.beat_hashes[:t + 1]) | {traj.beat_hashes[t + 1]}
+                seen_neg: set[str] = set()
+                neg_vecs: list[Tensor] = []
+                for cs, cb, ch, cv in source_cands:
+                    if cs == s_idx and cb <= t + 1:
+                        continue
+                    if ch in excluded or ch in seen_neg:
+                        continue
+                    seen_neg.add(ch)
+                    neg_vecs.append(cv)
+
+                if len(neg_vecs) < cfg.min_eligible_negatives:
+                    skipped_queries += 1
+                    continue
+
+                pool = torch.stack([target_vec, *neg_vecs], dim=0)
+                atoms, weights = model.predict_next_beat_from_latents(z[:t + 1].unsqueeze(0))
+                # Router-weighted cosine similarity
+                sims = (weights[0].unsqueeze(-1) * (atoms[0] @ pool.T)).sum(dim=0)
+                pos_cos = float(sims[0].item())
+                neg_cos = float(sims[1:].mean().item())
+                static_cos = float((z[t] @ target_vec).item())
+
+                # K-MDN Energy Score (lower is better)
+                pos_es = float(energy_score_loss(atoms, weights, target_vec.unsqueeze(0)).item())
+                neg_stack = torch.stack(neg_vecs[: min(16, len(neg_vecs))], dim=0)
+                neg_es = float(
+                    energy_score_loss(
+                        atoms.expand(len(neg_stack), -1, -1),
+                        weights.expand(len(neg_stack), -1),
+                        neg_stack,
+                    ).item()
+                )
+                topk = sims.topk(min(10, len(sims))).indices.cpu().tolist()
+
+                pos_energies.append(pos_es)
+                neg_energies.append(neg_es)
+                pos_cosines.append(pos_cos)
+                neg_cosines.append(neg_cos)
+                static_cosines.append(static_cos)
+                recalls_at_10.append(1.0 if 0 in topk else 0.0)
+
+    if pos_energies:
+        mean_pos_es = float(np.mean(pos_energies))
+        mean_neg_es = float(np.mean(neg_energies))
+        mean_pos_cos = float(np.mean(pos_cosines))
+        mean_neg_cos = float(np.mean(neg_cosines))
+        mean_static_cos = float(np.mean(static_cosines))
+        recall_10 = float(np.mean(recalls_at_10))
+    else:
+        mean_pos_es = mean_neg_es = mean_pos_cos = mean_neg_cos = mean_static_cos = recall_10 = 0.0
+
+    return {
+        "energy_score": mean_pos_es,
+        "hard_negative_energy_score": mean_neg_es,
+        "energy_score_lift_vs_negatives": mean_neg_es - mean_pos_es,
+        "cosine_lift_vs_negatives": mean_pos_cos - mean_neg_cos,
+        "cosine_lift_vs_static": mean_pos_cos - mean_static_cos,
+        "recall_at_10": recall_10,
+        "n_eval_queries": len(pos_energies),
+        "skipped_queries": skipped_queries,
+    }
+
+
+@torch.no_grad()
+def _evaluate_heldout_representation(
+    model: JEPAAblationModel,
+    ds: AblationDataset,
+    device: torch.device,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Evaluate counterfactual swap transfer and franchise-leakage invariance on untouched eval."""
+    model.eval()
+    dev_idx = [i for i, s in enumerate(ds.splits) if s == "dev"]
+    eval_idx = [i for i, s in enumerate(ds.splits) if s == "eval"]
+
+    e0_dev = torch.as_tensor(ds.e0[dev_idx], device=device)
+    v_dev = torch.as_tensor(ds.valid_mask[dev_idx], device=device)
+    y_dev = torch.as_tensor(ds.setting_labels[dev_idx], device=device)
+
+    e0_ev = torch.as_tensor(ds.e0[eval_idx], device=device)
+    v_ev = torch.as_tensor(ds.valid_mask[eval_idx], device=device)
+    y_ev = torch.as_tensor(ds.setting_labels[eval_idx], device=device)
+
+    # 1. Franchise / setting leakage linear probe on non-world representations (dev -> eval)
+    dev_enc = model.encode(e0_dev, v_dev)
+    ev_enc = model.encode(e0_ev, v_ev)
+    probe_acc = setting_leakage_probe(dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev)
+    chance = 1.0 / len(SETTINGS)
+    leakage_metrics = {
+        "probe_accuracy": float(probe_acc),
+        "chance_accuracy": float(chance),
+        "excess_over_chance": float(max(0.0, probe_acc - chance)),
+        "n_dev_fit": len(dev_idx),
+        "n_eval": len(eval_idx),
+    }
+
+    # 2. Counterfactual swap transfer on untouched eval
+    src_settings = ds.setting_labels[eval_idx]
+    tgt_settings = (src_settings + 1) % len(SETTINGS)
+    setting_queries = torch.as_tensor(ds.setting_query_e0, device=device)
+    tgt_query_e0 = setting_queries[torch.as_tensor(tgt_settings, device=device)]
+
+    steering_dir: Tensor | None = None
+    if isinstance(model, Flat512TCLeWMVariant) and model._steering_centroids:
+        zero = torch.zeros(512)
+        dirs = [
+            model._steering_centroids.get(int(t), zero) - model._steering_centroids.get(int(s), zero)
+            for s, t in zip(src_settings, tgt_settings, strict=True)
+        ]
+        steering_dir = torch.stack(dirs, dim=0).to(device)
+
+    swapped = model.swap_axis(
+        e0_ev, tgt_query_e0, valid_mask=v_ev, axis="setting_genre", steering_direction=steering_dir
+    )
+    target_shift = float(
+        (1.0 - F.cosine_similarity(swapped["post_world"], swapped["pre_world"], dim=-1))
+        .mean()
+        .item()
+    )
+    non_target_pres = float(
+        F.cosine_similarity(swapped["post_non_world"], swapped["pre_non_world"], dim=-1)
+        .mean()
+        .item()
+    )
+    non_target_leak = float(max(0.0, 1.0 - non_target_pres))
+    swap_metrics = {
+        "target_shift_magnitude": target_shift,
+        "non_target_preservation": non_target_pres,
+        "non_target_leakage": non_target_leak,
+        "swap_transfer_score": float(target_shift * max(0.0, non_target_pres)),
+        "n_swaps": len(eval_idx),
+    }
+    return swap_metrics, leakage_metrics
+
+
+def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Explicit Wave 2 decision rule: keep slots only if they beat BOTH simpler baselines."""
+    baselines = ("lrc_2stream", "flat_512_tclewm")
+    slot_variants = ("v5_slots_11", "v5_slots_6")
+    present_baselines = [b for b in baselines if b in variant_results]
+
+    def _swap_score(name: str) -> float:
+        return float(variant_results[name]["counterfactual_swap_transfer"]["swap_transfer_score"])
+
+    def _leak_acc(name: str) -> float:
+        return float(variant_results[name]["franchise_leakage_invariance"]["probe_accuracy"])
+
+    best_base_swap = max((_swap_score(b) for b in present_baselines), default=0.0)
+    best_base_leak = min((_leak_acc(b) for b in present_baselines), default=1.0)
+
+    checks: dict[str, dict[str, bool]] = {}
+    passing_slots: list[str] = []
+    for sv in slot_variants:
+        if sv not in variant_results:
+            continue
+        beats_swap = _swap_score(sv) > best_base_swap
+        beats_leak = _leak_acc(sv) < best_base_leak
+        both = beats_swap and beats_leak
+        checks[sv] = {
+            "beats_both_baselines_swap_transfer": beats_swap,
+            "beats_both_baselines_franchise_leakage": beats_leak,
+            "beats_both_criteria": both,
+        }
+        if both:
+            passing_slots.append(sv)
+
+    if passing_slots:
+        winner = max(passing_slots, key=lambda n: (_swap_score(n), -_leak_acc(n)))
+        return {
+            "slot_model_justified": True,
+            "winning_slot_variant": winner,
+            "winning_baseline_if_not_justified": None,
+            "slot_checks": checks,
+            "recommendation": (
+                f"Keep {winner}: beats both lrc_2stream and flat_512_tclewm on "
+                f"counterfactual swap transfer and franchise-leakage invariance."
+            ),
+        }
+
+    best_baseline = (
+        max(present_baselines, key=lambda n: (_swap_score(n), -_leak_acc(n)))
+        if present_baselines
+        else None
+    )
+    return {
+        "slot_model_justified": False,
+        "winning_slot_variant": None,
+        "winning_baseline_if_not_justified": best_baseline,
+        "slot_checks": checks,
+        "recommendation": (
+            f"Do NOT assume explicit slots are justified: neither v5_slots_11 nor v5_slots_6 "
+            f"beat both baselines on swap transfer and franchise-leakage invariance; "
+            f"leading simpler baseline is {best_baseline}."
+        ),
+    }
+
+
+def run_ablation_suite(
+    cfg: AblationConfig,
+    *,
+    trajectories_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run all 4 Wave 2 JEPA variants head-to-head and return the structured report."""
+    device = torch.device(cfg.device)
+    traj_override: tuple[list[AblationTrajectory], dict[str, Any]] | None = None
+    mode = "synthetic"
+    if trajectories_path is not None:
+        traj_override = load_ablation_trajectories(trajectories_path, d_0=cfg.d_0)
+        mode = "trajectories"
+
+    ds = build_synthetic_ablation_dataset(
+        num_characters=cfg.num_characters,
+        num_trajectories=cfg.num_trajectories,
+        d_0=cfg.d_0,
+        seed=cfg.seed,
+        trajectories_override=traj_override,
+    )
+
+    variant_results: dict[str, dict[str, Any]] = {}
+    for idx, variant in enumerate(cfg.variants):
+        torch.manual_seed(cfg.seed + idx * 100)
+        model = build_ablation_model(variant, d_0=cfg.d_0).to(device)
+        if has_per_id_residual_table(model):
+            raise RuntimeError(f"Variant {variant!r} violates zero per-ID residual table guardrail")
+
+        train_info = _train_representation(model, ds, cfg, device, seed_offset=idx * 31)
+        swap_metrics, leakage_metrics = _evaluate_heldout_representation(model, ds, device)
+        dynamics_metrics = _train_and_eval_dynamics(
+            model, ds.trajectories, cfg, device, seed_offset=idx * 37
+        )
+        p_breakdown = model.parameter_breakdown()
+        budget_report = {
+            **p_breakdown,
+            "epoch_seconds": train_info["epoch_seconds"],
+            "total_train_seconds": train_info["total_train_seconds"],
+            "best_epoch": train_info["best_epoch"],
+            "epochs_run": train_info["epochs_run"],
+            "has_per_id_residual_table": False,
+        }
+        variant_results[variant] = {
+            "training": train_info,
+            "counterfactual_swap_transfer": swap_metrics,
+            "franchise_leakage_invariance": leakage_metrics,
+            "dynamics_forecast_lift": dynamics_metrics,
+            "budget_report": budget_report,
+        }
+
+    decision = evaluate_ablation_decision(variant_results)
+    return {
+        "mode": mode,
+        "config": asdict(cfg),
+        "lineage": {
+            "build_track": ds.build_track,
+            "license_tiers": list(ds.license_tiers),
+            "trajectory_sources": list(ds.trajectory_sources),
+            "trajectory_sha256": ds.trajectory_sha256,
+            "quarantine_checked": True,
+        },
+        "variants": variant_results,
+        "decision": decision,
+    }
+
+
+def render_ablation_summary_md(report: dict[str, Any]) -> str:
+    """Render a concise human-readable Markdown comparison table for the ablation report."""
+    lineage = report["lineage"]
+    decision = report["decision"]
+    lines = [
+        "# Wave 2 JEPA Head-to-Head Ablation Summary",
+        "",
+        f"- **Mode:** `{report['mode']}`",
+        f"- **Build track:** `{lineage['build_track']}`",
+        f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`",
+        f"- **Trajectory sources:** `{', '.join(lineage['trajectory_sources'])}`",
+        f"- **Early stopping:** macro unweighted mean across sources (`best_epoch` per variant)",
+        f"- **Guardrail:** zero unconstrained per-ID residual tables verified for all variants",
+        "",
+        "## Held-Out Eval Comparison",
+        "",
+        "| Variant | Params | Best Ep | Ep Sec | Swap Shift | Non-Tgt Pres | Swap Score | Leakage Acc ↓ | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, res in report["variants"].items():
+        b = res["budget_report"]
+        sw = res["counterfactual_swap_transfer"]
+        lk = res["franchise_leakage_invariance"]
+        dy = res["dynamics_forecast_lift"]
+        lines.append(
+            f"| `{name}` | {b['parameter_count']:,} | {b['best_epoch']}/{b['epochs_run']} "
+            f"| {b['epoch_seconds']:.2f}s | {sw['target_shift_magnitude']:.3f} "
+            f"| {sw['non_target_preservation']:.3f} | {sw['swap_transfer_score']:.3f} "
+            f"| {lk['probe_accuracy']:.3f} | {dy['energy_score_lift_vs_negatives']:+.3f} "
+            f"| {dy['cosine_lift_vs_negatives']:+.3f} | {dy['recall_at_10']:.3f} |"
+        )
+    lines.extend([
+        "",
+        "## Decision Rule Verdict",
+        "",
+        f"- **Slot model justified:** `{decision['slot_model_justified']}`",
+        f"- **Winning slot variant:** `{decision['winning_slot_variant']}`",
+        f"- **Winning baseline (if not justified):** `{decision['winning_baseline_if_not_justified']}`",
+        f"- **Recommendation:** {decision['recommendation']}",
+        "",
+    ])
+    return "\n".join(lines)
