@@ -247,14 +247,24 @@ def score_head_to_head(
         raise ValueError("Expected matching, unique, nonempty prompt sets")
     shared_ids = list(base_by_id)
 
-    def _prep(text: str) -> str:
-        return normalize_markdown_formatting(text) if normalize_formatting else text
+    # Saved rollouts can predate the current gate. Measure both arms on the text judged.
+    for arm in (base_by_id, cand_by_id):
+        for pid, row in arm.items():
+            prose = normalize_markdown_formatting(row["prose"]) if normalize_formatting else row["prose"]
+            diag = surface_diagnostics(prose)
+            arm[pid] = dict(
+                row,
+                prose=prose,
+                word_count=int(diag["word_count"]),
+                dialogue_ratio=diag["dialogue_ratio"],
+                layer0_passed=not row.get("unclosed_think") and check_layer0_veto(prose, prompt=row["prompt"])["passed"],
+            )
 
     pairs = [
         {
             "pair_id": pid,
-            "chosen": _prep(cand_by_id[pid]["prose"]),
-            "rejected": _prep(base_by_id[pid]["prose"]),
+            "chosen": cand_by_id[pid]["prose"],
+            "rejected": base_by_id[pid]["prose"],
             "context": base_by_id[pid]["prompt"],
             "kind": "prose",
         }
@@ -325,10 +335,23 @@ def score_head_to_head(
     if not p_vals:
         raise ValueError("No valid judge pairs")
 
-    base_words = [base_by_id[pid]["word_count"] for pid in shared_ids]
-    cand_words = [cand_by_id[pid]["word_count"] for pid in shared_ids]
-    base_think = [int(base_by_id[pid].get("think_tokens", 0)) for pid in shared_ids]
-    cand_think = [int(cand_by_id[pid].get("think_tokens", 0)) for pid in shared_ids]
+    def arm_summary(arm: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        rows = list(arm.values())
+        words = [r["word_count"] for r in rows]
+        think = [r["think_tokens"] for r in rows if "think_tokens" in r]
+        unclosed = [r["unclosed_think"] for r in rows if "unclosed_think" in r]
+        return {
+            "median_words": round(float(statistics.median(words)), 1),
+            "mean_words": round(float(np.mean(words)), 1),
+            "median_think_tokens": round(float(statistics.median(think)), 1) if len(think) == len(rows) else None,
+            "p90_think_tokens": round(float(np.percentile(think, 90)), 1) if len(think) == len(rows) else None,
+            "unclosed_think_rate": round(sum(unclosed) / len(rows), 4) if len(unclosed) == len(rows) else None,
+            "trunc_rate": round(sum(not r["hit_eos"] for r in rows) / len(rows), 4),
+            "layer0_veto_rate": round(sum(not r["layer0_passed"] for r in rows) / len(rows), 4),
+            "mean_dialogue_ratio": round(float(np.mean([r["dialogue_ratio"] for r in rows])), 4),
+            "distinct_2": round(distinct_n([r["prose"] for r in rows], 2), 4),
+        }
+
     sat_count = sum(1 for p in p_vals if p <= 0.05 or p >= 0.95)
     strict_wins = sum(1 for p in p_vals if p > 0.5)
     ci_lo, ci_hi, p_val_50 = _one_sample_t_ci_and_p(p_vals, popmean=0.5)
@@ -349,28 +372,8 @@ def score_head_to_head(
         "mean_abs_pos_bias": round(float(np.mean(pos_biases)), 4) if pos_biases else None,
         "strict_win_rate": round(strict_wins / len(p_vals), 4) if p_vals else None,
         "wins_ties_losses": {"W": wins, "T": ties, "L": losses, "tie_band": tie_band},
-        "base": {
-            "median_words": round(float(statistics.median(base_words)), 1) if base_words else 0.0,
-            "mean_words": round(float(np.mean(base_words)), 1) if base_words else 0.0,
-            "median_think_tokens": round(float(statistics.median(base_think)), 1) if base_think else 0.0,
-            "p90_think_tokens": round(float(np.percentile(base_think, 90)), 1) if base_think else 0.0,
-            "unclosed_think_rate": round(sum(1 for pid in shared_ids if base_by_id[pid].get("unclosed_think")) / max(1, len(shared_ids)), 4),
-            "trunc_rate": round(sum(1 for pid in shared_ids if not base_by_id[pid]["hit_eos"]) / max(1, len(shared_ids)), 4),
-            "layer0_veto_rate": round(sum(1 for pid in shared_ids if not base_by_id[pid]["layer0_passed"]) / max(1, len(shared_ids)), 4),
-            "mean_dialogue_ratio": round(float(np.mean([base_by_id[pid]["dialogue_ratio"] for pid in shared_ids])), 4),
-            "distinct_2": round(distinct_n([base_by_id[pid]["prose"] for pid in shared_ids], 2), 4),
-        },
-        "cand": {
-            "median_words": round(float(statistics.median(cand_words)), 1) if cand_words else 0.0,
-            "mean_words": round(float(np.mean(cand_words)), 1) if cand_words else 0.0,
-            "median_think_tokens": round(float(statistics.median(cand_think)), 1) if cand_think else 0.0,
-            "p90_think_tokens": round(float(np.percentile(cand_think, 90)), 1) if cand_think else 0.0,
-            "unclosed_think_rate": round(sum(1 for pid in shared_ids if cand_by_id[pid].get("unclosed_think")) / max(1, len(shared_ids)), 4),
-            "trunc_rate": round(sum(1 for pid in shared_ids if not cand_by_id[pid]["hit_eos"]) / max(1, len(shared_ids)), 4),
-            "layer0_veto_rate": round(sum(1 for pid in shared_ids if not cand_by_id[pid]["layer0_passed"]) / max(1, len(shared_ids)), 4),
-            "mean_dialogue_ratio": round(float(np.mean([cand_by_id[pid]["dialogue_ratio"] for pid in shared_ids])), 4),
-            "distinct_2": round(distinct_n([cand_by_id[pid]["prose"] for pid in shared_ids], 2), 4),
-        },
+        "base": arm_summary(base_by_id),
+        "cand": arm_summary(cand_by_id),
     }
     return summary, merged
 
