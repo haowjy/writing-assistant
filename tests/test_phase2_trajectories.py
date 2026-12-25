@@ -618,3 +618,166 @@ async def test_upgrade_resume_rejects_incompatible_legacy_shard_key(tmp_path):
 
     assert ex.BEATS_WRAPPER_SCHEMA["properties"]["beats"]["minItems"] == 3
     assert ex.BEATS_WRAPPER_SCHEMA["properties"]["beats"]["maxItems"] == 24
+
+
+def test_prompt_contains_beat_id_and_span_constraints():
+    assert "causal_parents and foreshadow_setups MUST ONLY reference strictly earlier beat_id values" in ex.PROMPT
+    assert "0 <= start < end <= input_length" in ex.PROMPT
+    assert ex.PROMPT_VERSION == ex.sha256(ex.PROMPT)
+
+
+def test_build_bulk_shard_disjoint_and_manifest_splits(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def wiki_reader(_path):
+        for i in range(60):
+            yield dict(record=i, title=f"w-{i}", plot=TEXT)
+
+    def movie_reader(_path):
+        for i in range(60):
+            yield dict(record=i, title=f"m-{i}", script=TEXT)
+
+    monkeypatch.setattr(
+        ex,
+        "SOURCES",
+        {
+            "wikiplots": ("en/wikiplots", wiki_reader, "plot_summary"),
+            "moviesum": ("en/moviesum", movie_reader, "screenplay_script"),
+        },
+    )
+
+    rows = []
+    for i, row in enumerate(wiki_reader(None)):
+        split = "test" if i == 0 else "audit-dev" if i == 1 else ("loop-dev" if i % 3 == 0 else "train")
+        comp = "shared_franchise" if i == 45 else f"w_comp_{i}"
+        rows.append(dict(source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+                         franchise_component_id=comp, split=split))
+    for i, row in enumerate(movie_reader(None)):
+        split = "test" if i == 0 else "audit-dev" if i == 1 else ("loop-dev" if i % 4 == 0 else "train")
+        comp = "shared_franchise" if i == 45 else f"m_comp_{i}"
+        rows.append(dict(source_record_id=ex.graph.source_record_id("en/moviesum", row),
+                         franchise_component_id=comp, split=split))
+
+    manifest = tmp_path / "manifest.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), manifest)
+
+    with pytest.raises(ValueError, match=">= 1"):
+        ex.build_bulk_shard(0, tmp_path, manifest)
+    with pytest.raises(ValueError, match="manifest"):
+        ex.build_bulk_shard(1, tmp_path, None)
+
+    pilot = ex.build_shard_000(tmp_path, manifest)
+    shard1 = ex.build_bulk_shard(1, tmp_path, manifest, per_source=5)
+    shard2 = ex.build_bulk_shard(2, tmp_path, manifest, per_source=5)
+    assert shard1 == ex.build_bulk_shard(1, tmp_path, manifest, per_source=5)
+    assert len(shard1) == 10 and len(shard2) == 10
+
+    pilot_comps = {s.franchise_component_id for s in pilot}
+    s1_comps = {s.franchise_component_id for s in shard1}
+    s2_comps = {s.franchise_component_id for s in shard2}
+    assert len(s1_comps) == 10 and len(s2_comps) == 10
+    assert pilot_comps.isdisjoint(s1_comps)
+    assert pilot_comps.isdisjoint(s2_comps)
+    assert s1_comps.isdisjoint(s2_comps)
+
+    split_by_record = {r["source_record_id"]: r["split"] for r in rows}
+    for s in shard1 + shard2:
+        assert s.split in {"train", "loop-dev"}
+        assert s.split == split_by_record[s.story_id]
+        assert s.g3_overlap is False
+
+    # Cross-source shared franchise appears at most once across all bulk shards
+    all_bulk = (
+        ex.build_bulk_shard(1, tmp_path, manifest, per_source=20)
+        + ex.build_bulk_shard(2, tmp_path, manifest, per_source=20)
+    )
+    assert sum(s.franchise_component_id == "shared_franchise" for s in all_bulk) == 1
+
+    # Explicit exclude_components skips additional franchises
+    extra_excluded = {shard1[0].franchise_component_id}
+    shard1_excl = ex.build_bulk_shard(1, tmp_path, manifest, per_source=5, exclude_components=extra_excluded)
+    assert shard1[0].franchise_component_id not in {s.franchise_component_id for s in shard1_excl}
+
+
+async def test_extract_jsonl_file_local_resume_and_fail_closed(tmp_path, monkeypatch):
+    jsonl_path = tmp_path / "human_vs_ai.jsonl"
+    jsonl_rows = [
+        {"story_id": "human_01", "text": TEXT, "source_id": "human_eval", "prose_fidelity": "original_prose"},
+        {"story_id": "ai_01", "text": TEXT, "source_id": "ai_eval", "prose_fidelity": "original_prose"},
+    ]
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in jsonl_rows) + "\n", encoding="utf-8")
+
+    calls = 0
+
+    def sample(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"beats": raw()["beats"]})}}]},
+        )
+
+    out_dir = tmp_path / "jsonl_out"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        local_backend = ex.Backend(client, "local_openai")
+        summary = await ex.extract_jsonl_file(jsonl_path, out_dir, local_backend, concurrency=2)
+        assert summary == {"total": 2, "accepted": 2, "rejected": 0}
+        assert calls == 2
+
+        accepted = [rec for _, rec in read_records(out_dir / "accepted.jsonl")]
+        assert len(accepted) == 2
+        assert {r["story_id"] for r in accepted} == {"human_01", "ai_01"}
+        assert all(r["prose_fidelity"] == "original_prose" for r in accepted)
+        assert all(r["trajectory"]["beats"][0]["pacing_profile"]["prose_density"] is not None for r in accepted)
+
+        # Resuming skips already-accepted stories with zero additional LLM calls
+        summary_resume = await ex.extract_jsonl_file(jsonl_path, out_dir, local_backend, concurrency=2)
+        assert summary_resume == {"total": 2, "accepted": 2, "rejected": 0}
+        assert calls == 2
+
+        # Non-local backends fail closed via guard_transfer with zero HTTP calls
+        monkeypatch.setenv("CF_WORKERS_AI_ACCOUNT_ID", "abc")
+        monkeypatch.setenv("CF_WORKERS_AI_API_TOKEN", "cf")
+        for remote in (ex.Backend(client, "cf_workers_ai"), ex.Backend(client, "tinker_free")):
+            with pytest.raises(FreeTierGuardError, match="external_hosted_processing"):
+                await ex.extract_jsonl_file(jsonl_path, tmp_path / f"remote_{remote.name}", remote, concurrency=1)
+        assert calls == 2
+
+
+async def test_cli_bulk_shard_and_input_jsonl_routing(tmp_path, monkeypatch, capsys):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    jsonl_path = tmp_path / "stories.jsonl"
+    jsonl_path.write_text(
+        json.dumps({"story_id": "s1", "text": TEXT, "source_id": "custom_src", "prose_fidelity": "original_prose"})
+        + "\n",
+        encoding="utf-8",
+    )
+    await ex.main(["--out", str(tmp_path / "j_out"), "--input-jsonl", str(jsonl_path)])
+    out_data = json.loads(capsys.readouterr().out)
+    assert out_data["stories"] == 1 and out_data["ran"] is False
+
+    def reader(_path):
+        for i in range(50):
+            yield dict(record=i, title=f"t-{i}", plot=TEXT)
+
+    monkeypatch.setattr(ex, "SOURCES", {"wikiplots": ("en/wikiplots", reader, "plot_summary")})
+    rows = [
+        dict(source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+             franchise_component_id=f"c-{i}", split="train")
+        for i, row in enumerate(reader(None))
+    ]
+    manifest = tmp_path / "manifest.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), manifest)
+
+    await ex.main([
+        "--out", str(tmp_path / "b_out"),
+        "--data-root", str(tmp_path),
+        "--manifest", str(manifest),
+        "--shard-num", "1",
+        "--per-source", "5",
+    ])
+    bulk_data = json.loads(capsys.readouterr().out)
+    assert bulk_data == {"shard": "shard_001", "stories": 5, "ran": False}

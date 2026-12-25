@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import fcntl
+import heapq
 import json
 import os
 import re
@@ -72,13 +73,28 @@ class Story:
     lineage: ArtifactLineage
     split: str
     g3_overlap: bool
+    language: str | None = None
+    prose_fidelity: str | None = None
+    coverage_scope: str | None = None
 
     def metadata(self) -> dict:
-        path, _, fidelity = SOURCES[self.source_id]
-        return dict(story_id=self.story_id, franchise_component_id=self.franchise_component_id,
-                    language=path[:2], source_id=self.source_id, prose_fidelity=fidelity,
-                    license_tier=self.lineage.license_tier,
-                    coverage_scope="chapter_window" if self.source_id == "webnovelbench" else "full_work")
+        if self.source_id in SOURCES:
+            path, _, default_fidelity = SOURCES[self.source_id]
+            default_language = path[:2]
+            default_scope = "chapter_window" if self.source_id == "webnovelbench" else "full_work"
+        else:
+            default_language = "en"
+            default_fidelity = "original_prose"
+            default_scope = "full_work"
+        return dict(
+            story_id=self.story_id,
+            franchise_component_id=self.franchise_component_id,
+            language=self.language or default_language,
+            source_id=self.source_id,
+            prose_fidelity=self.prose_fidelity or default_fidelity,
+            license_tier=self.lineage.license_tier,
+            coverage_scope=self.coverage_scope or default_scope,
+        )
 
     def receipt(self) -> dict:
         return dict(**self.metadata(), source_revision=self.lineage.source_revision,
@@ -103,20 +119,23 @@ def _source_text(source: str, row: dict) -> str:
     return re.split(end, text[match.end():], maxsplit=1, flags=re.M)[0].strip()
 
 
-def _components(manifest: Path) -> dict[str, str]:
+def _manifest_entries(manifest: Path) -> dict[str, tuple[str, str]]:
     import pyarrow.parquet as pq
 
-    components = {}
+    entries: dict[str, tuple[str, str]] = {}
     with pq.ParquetFile(manifest) as file:
         for batch in file.iter_batches(columns=["source_record_id", "franchise_component_id", "split"]):
             for row in batch.to_pylist():
                 if row["split"] in {"train", "loop-dev"}:
-                    components[row["source_record_id"]] = row["franchise_component_id"]
-    return components
+                    entries[row["source_record_id"]] = (row["franchise_component_id"], row["split"])
+    return entries
 
 
-def build_shard_000(data_root: Path = ROOT, manifest: Path | None = None) -> list[Story]:
-    components = _components(manifest) if manifest else None
+def _components(manifest: Path) -> dict[str, str]:
+    return {record: component for record, (component, _) in _manifest_entries(manifest).items()}
+
+
+def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str]] | None) -> list[Story]:
     seen = set()
     pilot = []
     for source, (path, reader, _) in SOURCES.items():
@@ -125,7 +144,11 @@ def build_shard_000(data_root: Path = ROOT, manifest: Path | None = None) -> lis
             if "alias" in row:
                 continue
             record = graph.source_record_id(path, row)
-            component = components.get(record) if components is not None else "preview:" + norm_sha256(row["title"])
+            if entries is not None:
+                entry = entries.get(record)
+                component = entry[0] if entry is not None else None
+            else:
+                component = "preview:" + norm_sha256(row["title"])
             if not component or component in seen:
                 continue
             text = _source_text(source, row)
@@ -142,6 +165,57 @@ def build_shard_000(data_root: Path = ROOT, manifest: Path | None = None) -> lis
             pilot.append(Story(source, record, component, text, DATASET_LINEAGE_REGISTRY[path],
                                "pilot-dev" if i < 24 else "pilot-eval", i >= 32))
     return pilot
+
+
+def build_shard_000(data_root: Path = ROOT, manifest: Path | None = None) -> list[Story]:
+    entries = _manifest_entries(manifest) if manifest else None
+    return _collect_shard_000(data_root, entries)
+
+
+def build_bulk_shard(
+    number: int,
+    data_root: Path = ROOT,
+    manifest: Path | None = None,
+    *,
+    per_source: int = 100,
+    exclude_components: set[str] | None = None,
+) -> list[Story]:
+    if number < 1:
+        raise ValueError("Bulk shard number must be >= 1")
+    if per_source < 1:
+        raise ValueError("per_source must be >= 1")
+    if manifest is None:
+        raise ValueError("build_bulk_shard requires a frozen manifest")
+    entries = _manifest_entries(manifest)
+    seen = {s.franchise_component_id for s in _collect_shard_000(data_root, entries)}
+    if exclude_components:
+        seen.update(exclude_components)
+    start = (number - 1) * per_source
+    end = number * per_source
+    stories: list[Story] = []
+    for source, (path, reader, _) in SOURCES.items():
+        def _candidates(src=source, src_path=path, src_reader=reader):
+            for row in src_reader(data_root / src_path):
+                if "alias" in row:
+                    continue
+                record = graph.source_record_id(src_path, row)
+                entry = entries.get(record)
+                if entry is None:
+                    continue
+                component, split = entry
+                if not component or component in seen:
+                    continue
+                text = _source_text(src, row)
+                if len(text) < 300:
+                    continue
+                seen.add(component)
+                yield (rank(component, "phase2/bulk-v1"), component, record, split, text)
+
+        top = heapq.nsmallest(end, _candidates(), key=lambda item: (item[0], item[1]))
+        lineage = DATASET_LINEAGE_REGISTRY[path]
+        for _, component, record, split, text in top[start:end]:
+            stories.append(Story(source, record, component, text, lineage, split, False))
+    return stories
 
 
 def _iou(a: StoryBeat, b: StoryBeat) -> float:
@@ -221,8 +295,13 @@ def _prompt() -> str:
         'never pad. Number beat_id strictly "b00", "b01", "b02", ... and set t_page to the '
         "0-based incrementing beat index matching beat_id (b00->0, b01->1, b02->2, ...; never repeat 0). "
         "Only the first temporal_rel is null. Unknown story ranks are null. "
-        "Causal parents precede the effect in story time; setups precede payoff on page. "
-        "Give each beat a source span [start,end) in Unicode characters from zero. "
+        "causal_parents and foreshadow_setups MUST ONLY reference strictly earlier beat_id values "
+        "(b00..b{k-1}) that exist in your beats array — NEVER reference the current beat, forward beats, "
+        "or non-existent IDs (use [] when none apply). "
+        "Causal parents also precede the effect in story time; setups precede payoff on page. "
+        "Give each beat a source span [start,end) in Unicode characters from zero; "
+        "every evidence_spans [start, end] must satisfy 0 <= start < end <= input_length "
+        "(never exceed source text length). "
         "Use only valid schema enum values. "
         "summary_only: events in the source language without IDs or labels. Schema: "
         + json.dumps(BEATS_WRAPPER_SCHEMA, separators=(",", ":"))
@@ -605,26 +684,139 @@ async def run_shard(
         await asyncio.gather(*(_worker(story) for story in unique_stories))
 
 
-async def main() -> None:
+def _load_jsonl_stories(input_path: Path) -> list[Story]:
+    stories: list[Story] = []
+    with input_path.open(encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"{input_path}:{line_no}: expected JSON object")
+            story_id = row.get("story_id")
+            text = row.get("text")
+            if not isinstance(story_id, str) or not story_id.strip():
+                raise ValueError(f"{input_path}:{line_no}: missing non-empty story_id")
+            if not isinstance(text, str) or not text:
+                raise ValueError(f"{input_path}:{line_no}: missing non-empty text")
+            source_id = row.get("source_id") or "custom_jsonl"
+            if not isinstance(source_id, str) or not source_id.strip():
+                raise ValueError(f"{input_path}:{line_no}: invalid source_id")
+            if source_id in SOURCES:
+                lineage = DATASET_LINEAGE_REGISTRY[SOURCES[source_id][0]]
+            else:
+                lineage = ArtifactLineage(
+                    artifact_id=f"custom_jsonl:{source_id}",
+                    source_id=source_id,
+                    source_revision=row.get("source_revision") or "custom_jsonl",
+                    field_policy={"raw_text": "custom_jsonl_input"},
+                    license_spdx_or_status="custom_local_only",
+                    license_tier=row.get("license_tier") or "B_noncommercial",
+                    attribution_required=False,
+                    share_alike=False,
+                    permitted_uses=frozenset({"local_research"}),
+                )
+            component = row.get("franchise_component_id") or f"jsonl:{source_id}:{story_id}"
+            split = row.get("split") or "custom"
+            stories.append(
+                Story(
+                    source_id=source_id,
+                    story_id=story_id,
+                    franchise_component_id=component,
+                    text=text,
+                    lineage=lineage,
+                    split=split,
+                    g3_overlap=False,
+                    language=row.get("language"),
+                    prose_fidelity=row.get("prose_fidelity"),
+                    coverage_scope=row.get("coverage_scope"),
+                )
+            )
+    return stories
+
+
+async def extract_jsonl_file(
+    input_path: Path,
+    out: Path,
+    backend: Backend,
+    *,
+    concurrency: int = 2,
+) -> dict[str, int]:
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+    stories = _load_jsonl_stories(input_path)
+    statuses: dict[str, str] = {}
+    with shard_logs(out) as records:
+        unique_stories = _claim_unique_stories(stories, backend)
+        for story in unique_stories:
+            _check_frozen_identity(records, story, _key(story, backend))
+        sem = asyncio.Semaphore(concurrency)
+        write_lock = asyncio.Lock()
+
+        async def _worker(story: Story) -> None:
+            async with sem:
+                statuses[story.story_id] = await extract_story(
+                    out, records, story, backend, write_lock=write_lock
+                )
+
+        await asyncio.gather(*(_worker(story) for story in unique_stories))
+    accepted = sum(status == "accepted" for status in statuses.values())
+    rejected = sum(status == "rejected" for status in statuses.values())
+    return {"total": len(unique_stories), "accepted": accepted, "rejected": rejected}
+
+
+async def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--data-root", type=Path, default=ROOT)
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--shard-num", type=int, default=0)
+    parser.add_argument("--per-source", type=int, default=100)
+    parser.add_argument("--input-jsonl", type=Path)
     parser.add_argument("--backend", choices=("local_openai", "cf_workers_ai", "tinker_free"), default="local_openai")
     parser.add_argument("--model")
     parser.add_argument("--base-url")
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--run", action="store_true", help="Sample; otherwise build the pilot offline")
-    args = parser.parse_args()
-    if args.run and not args.manifest:
-        parser.error("--run requires --manifest to exclude formal evaluation franchises")
-    stories = build_shard_000(args.data_root, args.manifest)
-    async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
-        backend = Backend(client, args.backend, base_url=args.base_url, model=args.model) if args.run else None
-        report = await run_canary(args.out, stories, backend, concurrency=args.concurrency)
-    print(json.dumps(report))
-    if args.run and not report["release_shards"]:
-        raise SystemExit(1)
+    args = parser.parse_args(argv)
+
+    if args.input_jsonl is not None:
+        if args.shard_num != 0:
+            parser.error("--input-jsonl cannot be combined with --shard-num")
+        if not args.run:
+            stories = _load_jsonl_stories(args.input_jsonl)
+            print(json.dumps({"input_jsonl": str(args.input_jsonl), "stories": len(stories), "ran": False}))
+            return
+        async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
+            backend = Backend(client, args.backend, base_url=args.base_url, model=args.model)
+            summary = await extract_jsonl_file(args.input_jsonl, args.out, backend, concurrency=args.concurrency)
+        print(json.dumps(summary))
+        return
+
+    if args.shard_num < 0:
+        parser.error("--shard-num must be >= 0")
+
+    if args.shard_num == 0:
+        if args.run and not args.manifest:
+            parser.error("--run requires --manifest to exclude formal evaluation franchises")
+        stories = build_shard_000(args.data_root, args.manifest)
+        async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
+            backend = Backend(client, args.backend, base_url=args.base_url, model=args.model) if args.run else None
+            report = await run_canary(args.out, stories, backend, concurrency=args.concurrency)
+        print(json.dumps(report))
+        if args.run and not report["release_shards"]:
+            raise SystemExit(1)
+        return
+
+    if not args.manifest:
+        parser.error("--shard-num >= 1 requires --manifest")
+    stories = build_bulk_shard(args.shard_num, args.data_root, args.manifest, per_source=args.per_source)
+    if args.run:
+        async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
+            backend = Backend(client, args.backend, base_url=args.base_url, model=args.model)
+            await run_shard(args.out, args.shard_num, stories, backend, concurrency=args.concurrency)
+    print(json.dumps({"shard": f"shard_{args.shard_num:03}", "stories": len(stories), "ran": args.run}))
 
 
 if __name__ == "__main__":
