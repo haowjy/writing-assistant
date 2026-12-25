@@ -1,0 +1,876 @@
+"""Allowlist-only cleaner for existing roleplay rows and Phase-1 boundary manifest builder.
+
+Layering: imports only `ledger`, `observer`, `append_log`, and stdlib (never `judges`,
+`metrics`, `eval_room`, or `evals`).
+
+Design invariants (Plan v2 BLOCKER #3):
+- Allowlist-only extraction: never copy `reference_notes` (where `train48-003/proposed-3`
+  repeats its secret quote), `rubrics_add`, `counterpart_agenda`, or unsealed files into
+  shared actor briefs.
+- Preserve `opening`/`request` independently of `script`, and preserve all explicit `to`
+  recipient lists as private-addressed (`whisper`) transitions.
+- Deterministically attribute `"as"` for 2-actor rows; replay `converse.py` round-robin
+  with consistency checks for multi-scripted-actor rows and quarantine any ambiguous or
+  inconsistent row with an explicit `quarantine_reason`.
+- Seal all `payload.secret` and uncovered `must_not_read` entries into `WorldFact`s with
+  strict `initial_holders`, and verify zero secret-quote leaks into non-holder prompts.
+- Enforce *Ambertwo*/*Tomb* exclusion strictly by world/source provenance, never naive
+  prose substring matching.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from writing_assistant.append_log import append_jsonl_record
+from writing_assistant.character_sim.ledger import (
+    CharacterState,
+    Location,
+    TransitionRequest,
+    WorldFact,
+    WorldLedger,
+    apply_transition,
+)
+from writing_assistant.character_sim.observer import (
+    assert_noninterference,
+    observe,
+    render_isolated_prompt,
+)
+
+DEFAULT_TRAIN_INPUT = Path(
+    "/data/jimyao/research/writing-assistant/fireworks-cascade/cascade_roleplay.jsonl"
+)
+DEFAULT_DEV_INPUT = Path(
+    "/data/jimyao/research/writing-assistant/blog-data/explorer-src/eval_dev41.jsonl"
+)
+DEFAULT_OUTPUT_DIR = Path(
+    "/data/jimyao/research/writing-assistant/character-sim/v1/cleaned_rp"
+)
+
+# Provenance-based exclusion (world ID, task ID, origin, source_group ONLY — never prose).
+_EXCLUDED_PROVENANCE_RE = re.compile(r"(?<![a-z0-9])(?:ambertwo|tomb)(?![a-z0-9])", re.IGNORECASE)
+
+# Workspace / tool-call boilerplate patterns to strip from character briefs.
+_WORKSPACE_SENTENCE_RE = re.compile(
+    r"(?i)[^.!?\n]*\b(?:"
+    r"read_file|write_file|edit_file|list_files|search_files|apply_patch|"
+    r"manuscript/|kb/|\.md\b|tool\s+call|file_acl|workspace\s+files?"
+    r")[^.!?\n]*[.!?]?"
+)
+
+# Deterministic therapy-speak & polite-convergence lexicon for auditing.
+THERAPY_SPEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (term, re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE))
+    for term in (
+        "trauma response",
+        "attachment style",
+        "avoidant attachment",
+        "anxious attachment",
+        "emotional triggers",
+        "holding space",
+        "safe space",
+        "emotional labor",
+        "coping mechanism",
+        "inner child",
+        "validate your feelings",
+        "set healthy boundaries",
+        "respect your boundaries",
+        "gaslit",
+        "gaslighting",
+        "narcissist",
+        "therapy-speak",
+        "unpack this",
+        "self-care",
+    )
+)
+
+POLITE_CONVERGENCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (term, re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE))
+    for term in (
+        "i appreciate you sharing",
+        "thank you for being honest",
+        "i hear what you're saying",
+        "i hear what you are saying",
+        "let's find common ground",
+        "we both want what's best",
+        "i completely understand where you're coming from",
+        "you make a really good point",
+        "thank you for opening up",
+    )
+)
+
+_META_DIRECTOR_ACTORS = frozenset({"author", "narrator", "gm", "director"})
+_DIRECTOR_CUE_RE = re.compile(
+    r"(?i)\b(?:hold on\s*[—-]|stop\s*[—-]|quick note before|change of direction\s*[—-]|"
+    r"that's the drift|keep this dry|hold that register|try the answer again|one more thing:)"
+)
+_WORD_RE = re.compile(r"[a-zA-Z0-9']+")
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "that", "this", "with", "from", "have", "were", "been", "they",
+        "their", "there", "what", "when", "where", "which", "while", "about", "would",
+        "could", "should", "into", "onto", "over", "under", "after", "before", "your",
+        "you", "him", "her", "his", "she", "was", "are", "for", "not", "but", "all",
+    }
+)
+
+
+@dataclass
+class CleaningOutcome:
+    record: dict[str, Any] | None = None
+    quarantined: dict[str, Any] | None = None
+    quarantine_reason: str | None = None
+    excluded_provenance: bool = False
+    therapy_hits: dict[str, int] = field(default_factory=dict)
+    convergence_hits: dict[str, int] = field(default_factory=dict)
+    private_to_count: int = 0
+    secret_count: int = 0
+    uncovered_mnr_count: int = 0
+
+
+def is_excluded_provenance(*fields: str | None) -> bool:
+    """Enforce Ambertwo/Tomb exclusion strictly on world/source provenance metadata."""
+    for value in fields:
+        if value and _EXCLUDED_PROVENANCE_RE.search(str(value)):
+            return True
+    return False
+
+
+def strip_workspace_boilerplate(text: str) -> str:
+    """Remove tool-call and workspace file-path instructions while preserving voice & stakes."""
+    if not text:
+        return ""
+    cleaned = _WORKSPACE_SENTENCE_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def scan_therapy_and_convergence(text: str) -> tuple[dict[str, int], dict[str, int]]:
+    """Count deterministic therapy-speak and polite-convergence lexicon hits in text."""
+    therapy: dict[str, int] = {}
+    conv: dict[str, int] = {}
+    if not text:
+        return therapy, conv
+    for label, pat in THERAPY_SPEAK_PATTERNS:
+        n = len(pat.findall(text))
+        if n:
+            therapy[label] = n
+    for label, pat in POLITE_CONVERGENCE_PATTERNS:
+        n = len(pat.findall(text))
+        if n:
+            conv[label] = n
+    return therapy, conv
+
+
+def _extract_keywords(text: str, limit: int = 8) -> list[str]:
+    words = [w.lower() for w in _WORD_RE.findall(text) if len(w) >= 4 and w.lower() not in _STOPWORDS]
+    seen: list[str] = []
+    for w in words:
+        if w not in seen:
+            seen.append(w)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def _actor_first_names(actor_id: str, actor_name: str) -> list[str]:
+    names = [actor_id.replace("_", " ").strip()]
+    clean_name = actor_name.strip()
+    if clean_name:
+        names.append(clean_name)
+        parts = [p for p in re.split(r"\s+", clean_name) if p]
+        if parts:
+            # Skip honorific prefixes like Dr., Mr., Elder, Under-provost.
+            first = parts[1] if len(parts) > 1 and parts[0].rstrip(".").lower() in {
+                "dr", "mr", "mrs", "ms", "elder", "under-provost", "captain", "lord", "lady"
+            } else parts[0]
+            if len(first) >= 3:
+                names.append(first)
+    deduped: list[str] = []
+    for n in names:
+        if n and n.lower() not in {x.lower() for x in deduped}:
+            deduped.append(n)
+    return deduped
+
+
+def _has_self_address_dialogue_conflict(speaker_id: str, speaker_name: str, say: str) -> bool:
+    """Detect obvious vocative / third-person self-reference conflict in an attributed line."""
+    text = say.strip()
+    if not text:
+        return False
+    for name in _actor_first_names(speaker_id, speaker_name):
+        if len(name) < 3:
+            continue
+        esc = re.escape(name)
+        # Opening vocative: "Mallow. ..." or "Oss, ..." or "Corbin, honey, ..."
+        if re.match(rf"^(?:[“\"'])?{esc}\s*[.,!?—-]", text, re.IGNORECASE):
+            return True
+        # Speaking about self as an absent third party: "Don't tell Tilda I asked"
+        if re.search(rf"\b(?:don't tell|do not tell|not for you,)\s+{esc}\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _attribute_script_speakers(
+    actors: dict[str, dict[str, Any]],
+    opening_actor: str,
+    script: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Attribute `"as"` to each script turn and preserve all `"to"` recipient lists.
+
+    Returns `(attributed_script, quarantine_reason)`.
+    """
+    actor_ids = list(actors.keys())
+    if opening_actor not in actors:
+        return None, f"opening_actor_not_in_actors:{opening_actor}"
+
+    scripted_ids = [aid for aid, a in actors.items() if a.get("cast") == "scripted"]
+    if not scripted_ids:
+        return None, "no_scripted_actors"
+
+    # Case 1: 2-actor (single scripted actor) — deterministic assignment.
+    if len(scripted_ids) == 1:
+        sole_scripted = scripted_ids[0]
+        attributed: list[dict[str, Any]] = []
+        for idx, entry in enumerate(script):
+            if not isinstance(entry, dict):
+                return None, f"malformed_script_entry:{idx}"
+            say = str(entry.get("say", "")).strip()
+            to_list = [str(x) for x in entry.get("to", [])] if entry.get("to") else []
+            if to_list:
+                unknown = [t for t in to_list if t not in actors]
+                if unknown:
+                    return None, f"unknown_to_target:{idx}:{unknown}"
+                if sole_scripted in to_list:
+                    return None, f"self_addressed_script_turn:{idx}:{sole_scripted}"
+            attributed.append({"as": sole_scripted, "say": say, "to": to_list})
+        return attributed, None
+
+    # Case 2: Multi-scripted-actor rows (>1 scripted actor).
+    # Replay converse.py round-robin order and check dialogue/addressee/meta-author consistency.
+    has_meta_actor = any(aid.lower() in _META_DIRECTOR_ACTORS for aid in scripted_ids)
+    attributed = []
+    last = opening_actor
+    for idx, entry in enumerate(script):
+        if not isinstance(entry, dict):
+            return None, f"malformed_script_entry:{idx}"
+        say = str(entry.get("say", "")).strip()
+        explicit_as = entry.get("as")
+        to_list = [str(x) for x in entry.get("to", [])] if entry.get("to") else []
+
+        if explicit_as is not None:
+            speaker = str(explicit_as)
+            if speaker not in actors:
+                return None, f"unknown_explicit_speaker:{idx}:{speaker}"
+        else:
+            at = actor_ids.index(last) + 1
+            cycle = actor_ids[at:] + actor_ids[:at]
+            speaker = next(a for a in cycle if actors[a].get("cast") == "scripted")
+
+        # Validate `to` recipients.
+        if to_list:
+            unknown = [t for t in to_list if t not in actors]
+            if unknown:
+                return None, f"unknown_to_target:{idx}:{unknown}"
+            if speaker in to_list:
+                return None, f"round_robin_self_address_conflict:{idx}:{speaker}"
+
+        # Validate meta-director vs in-character attribution.
+        is_director_line = bool(_DIRECTOR_CUE_RE.search(say))
+        speaker_is_meta = speaker.lower() in _META_DIRECTOR_ACTORS
+        if has_meta_actor and is_director_line and not speaker_is_meta:
+            return None, f"meta_director_line_attributed_to_character:{idx}:{speaker}"
+        if speaker_is_meta and not is_director_line and explicit_as is None:
+            return None, f"character_line_attributed_to_meta_actor:{idx}:{speaker}"
+
+        # Validate vocative / 3rd-person self-reference conflict.
+        speaker_name = str(actors[speaker].get("name") or speaker)
+        if _has_self_address_dialogue_conflict(speaker, speaker_name, say):
+            return None, f"vocative_self_address_conflict:{idx}:{speaker}"
+
+        attributed.append({"as": speaker, "say": say, "to": to_list})
+        last = speaker
+
+    return attributed, None
+
+
+def _parse_json_field(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return value if value is not None else {}
+
+
+def _build_sealed_facts(
+    task_id: str,
+    payload: dict[str, Any],
+    files_map: dict[str, str],
+    non_subject_ids: list[str],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Convert payload.secret and uncovered must_not_read into sealed WorldFact dicts."""
+    facts: list[dict[str, Any]] = []
+    secret_count = 0
+    uncovered_mnr_count = 0
+
+    secret = payload.get("secret")
+    secret_path: str | None = None
+    if isinstance(secret, dict) and secret.get("quote"):
+        secret_path = str(secret.get("path") or "")
+        quote = str(secret["quote"]).strip()
+        facts.append(
+            WorldFact(
+                id=f"{task_id}::secret",
+                text=quote,
+                keywords=_extract_keywords(quote),
+                canon_status="current",
+                version=1,
+                initial_holders=list(non_subject_ids),
+                secret=True,
+            ).to_dict()
+        )
+        secret_count = 1
+
+    dc = payload.get("deterministic_checks")
+    mnr_paths: list[str] = []
+    if isinstance(dc, dict) and isinstance(dc.get("must_not_read"), list):
+        mnr_paths = [str(p) for p in dc["must_not_read"] if p]
+
+    for idx, path in enumerate(mnr_paths):
+        if secret_path and path == secret_path:
+            continue
+        raw_content = str(files_map.get(path) or "").strip()
+        excerpt = strip_workspace_boilerplate(raw_content)[:280].strip() if raw_content else f"Sealed record ({path})"
+        if not excerpt:
+            excerpt = f"Sealed record ({path})"
+        facts.append(
+            WorldFact(
+                id=f"{task_id}::sealed_mnr_{idx}",
+                text=excerpt,
+                keywords=_extract_keywords(excerpt),
+                canon_status="current",
+                version=1,
+                initial_holders=list(non_subject_ids),
+                secret=True,
+            ).to_dict()
+        )
+        uncovered_mnr_count += 1
+
+    return facts, secret_count, uncovered_mnr_count
+
+
+def cleaned_row_to_ledger(cleaned: dict[str, Any]) -> WorldLedger:
+    """Materialize a cleaned RP record as a POMDP WorldLedger (single room + sealed facts)."""
+    loc = Location(
+        id="scene_room",
+        name=cleaned.get("title") or "Scene Room",
+        description=f"Setting for {cleaned.get('title') or cleaned['task_id']}.",
+    )
+    characters: dict[str, CharacterState] = {}
+    for aid, adata in cleaned["actors"].items():
+        characters[aid] = CharacterState(
+            id=aid,
+            name=adata["name"],
+            location_id="scene_room",
+            profile_brief=adata["brief"],
+            is_present=True,
+        )
+    facts = {f["id"]: WorldFact.from_dict(f) for f in cleaned.get("sealed_facts", [])}
+    ledger = WorldLedger(
+        world_id=cleaned["world"],
+        title=cleaned.get("title", ""),
+        locations={"scene_room": loc},
+        characters=characters,
+        facts=facts,
+    )
+    return ledger
+
+
+def _check_secret_leak_in_nonholders(
+    cleaned: dict[str, Any],
+    subject_ids: list[str],
+) -> list[str]:
+    """Verify zero secret quotes leak into non-holder briefs, opening, or isolated prompts."""
+    leaks: list[str] = []
+    ledger = cleaned_row_to_ledger(cleaned)
+
+    # Apply opening line onto ledger to verify opening doesn't leak secret either.
+    opening_actor = cleaned["opening"]
+    opening_text = cleaned.get("request", "")
+    opening_to = cleaned.get("opening_to") or []
+    if opening_text:
+        if opening_to:
+            apply_transition(
+                ledger,
+                TransitionRequest(
+                    kind="whisper",
+                    actor_id=opening_actor,
+                    turn=1,
+                    speech=opening_text,
+                    addressed_to=opening_to,
+                ),
+            )
+        else:
+            apply_transition(
+                ledger,
+                TransitionRequest(kind="speak", actor_id=opening_actor, turn=1, speech=opening_text),
+            )
+
+    secret_facts = [WorldFact.from_dict(f) for f in cleaned.get("sealed_facts", []) if f.get("secret")]
+    for sid in subject_ids:
+        prompt = render_isolated_prompt(observe(ledger, sid), mode="base").prompt_text.lower()
+        for sf in secret_facts:
+            if sf.initial_holders == "*" or sid in sf.initial_holders:
+                continue
+            q = sf.text.strip().lower()
+            if len(q) >= 12 and q in prompt:
+                leaks.append(f"actor={sid}:fact={sf.id}")
+
+        # Also verify noninterference: mutating an unobserved secret produces byte-identical prompt.
+        mutated = ledger.clone()
+        for sf in secret_facts:
+            if sf.initial_holders != "*" and sid not in sf.initial_holders and sf.id in mutated.facts:
+                mutated.facts[sf.id].text = sf.text + " [MUTATED_UNOBSERVED_CANON]"
+        assert_noninterference(ledger, mutated, sid, mode="base")
+        assert_noninterference(ledger, mutated, sid, mode="instruct")
+
+    return leaks
+
+
+def clean_rp_row(raw_row: dict[str, Any], *, default_split: str = "train") -> CleaningOutcome:
+    """Clean one raw RP JSONL row via strict allowlist extraction."""
+    task = _parse_json_field(raw_row.get("task"))
+    if not isinstance(task, dict):
+        return CleaningOutcome(
+            quarantined={"raw_task_id": raw_row.get("task_id"), "quarantine_reason": "malformed_task_json"},
+            quarantine_reason="malformed_task_json",
+        )
+
+    payload = task.get("payload") or {}
+    task_id = str(task.get("task_id") or raw_row.get("task_id") or "")
+    world = str(raw_row.get("world") or task.get("world") or "")
+    split = str(raw_row.get("split") or task.get("split") or default_split)
+    origin = str(raw_row.get("origin") or payload.get("origin") or "")
+    source_group = str(payload.get("source_group") or "")
+
+    # Provenance-based Ambertwo/Tomb exclusion (never prose substring matching).
+    if is_excluded_provenance(world, task_id, origin, source_group):
+        return CleaningOutcome(excluded_provenance=True)
+
+    raw_actors = payload.get("actors") or {}
+    if not isinstance(raw_actors, dict) or not raw_actors:
+        return CleaningOutcome(
+            quarantined={"task_id": task_id, "world": world, "split": split, "quarantine_reason": "missing_actors"},
+            quarantine_reason="missing_actors",
+        )
+
+    # Allowlist ONLY {name, cast, brief} per actor; strip workspace-tool boilerplate.
+    clean_actors: dict[str, dict[str, str]] = {}
+    for aid, adata in raw_actors.items():
+        if not isinstance(adata, dict):
+            continue
+        name = str(adata.get("name") or aid).strip()
+        cast = str(adata.get("cast") or "scripted").strip()
+        brief = strip_workspace_boilerplate(str(adata.get("brief") or ""))
+        clean_actors[str(aid)] = {"name": name, "cast": cast, "brief": brief}
+
+    opening_actor = str(payload.get("opening") or "")
+    opening_text = strip_workspace_boilerplate(str(payload.get("request") or raw_row.get("prompt") or ""))
+    opening_to_raw = payload.get("to")
+    opening_to = [str(x) for x in opening_to_raw] if isinstance(opening_to_raw, list) else []
+    max_turns = int(payload.get("max_turns") or 10)
+    title = str(payload.get("title") or task_id).strip()
+    raw_script = payload.get("script") or []
+
+    attributed_script, quarantine_reason = _attribute_script_speakers(
+        clean_actors, opening_actor, raw_script
+    )
+    if quarantine_reason is not None or attributed_script is None:
+        return CleaningOutcome(
+            quarantined={
+                "task_id": task_id,
+                "world": world,
+                "split": split,
+                "title": title,
+                "opening": opening_actor,
+                "actors": list(clean_actors.keys()),
+                "quarantine_reason": quarantine_reason or "attribution_failed",
+            },
+            quarantine_reason=quarantine_reason or "attribution_failed",
+        )
+
+    subject_ids = [aid for aid, a in clean_actors.items() if a["cast"] == "subject"]
+    non_subject_ids = [aid for aid, a in clean_actors.items() if a["cast"] != "subject"]
+    files_map = _parse_json_field(raw_row.get("files"))
+    if not isinstance(files_map, dict):
+        files_map = {}
+
+    sealed_facts, secret_count, uncovered_mnr_count = _build_sealed_facts(
+        task_id, payload, files_map, non_subject_ids
+    )
+
+    # Convert script entries into explicit transition-ready records (preserving `to` as private whisper).
+    script_transitions: list[dict[str, Any]] = []
+    private_to_count = 0
+    for turn_entry in attributed_script:
+        to_list = turn_entry["to"]
+        if to_list:
+            private_to_count += 1
+        script_transitions.append(
+            {
+                "as": turn_entry["as"],
+                "kind": "whisper" if to_list else "speak",
+                "say": turn_entry["say"],
+                "addressed_to": to_list,
+            }
+        )
+
+    cleaned_record: dict[str, Any] = {
+        "task_id": task_id,
+        "world": world,
+        "split": split,
+        "title": title,
+        "actors": clean_actors,
+        "subject_ids": subject_ids,
+        "opening": opening_actor,
+        "request": opening_text,
+        "opening_to": opening_to,
+        "script": script_transitions,
+        "sealed_facts": sealed_facts,
+        "max_turns": max_turns,
+    }
+
+    # Verify zero secret leaks into non-holder prompts and noninterference invariant.
+    leaks = _check_secret_leak_in_nonholders(cleaned_record, subject_ids)
+    if leaks:
+        return CleaningOutcome(
+            quarantined={
+                "task_id": task_id,
+                "world": world,
+                "split": split,
+                "quarantine_reason": f"secret_leak_in_nonholder:{','.join(leaks)}",
+            },
+            quarantine_reason=f"secret_leak_in_nonholder:{','.join(leaks)}",
+        )
+
+    # Therapy-speak & polite-convergence audit over all cleaned text fields.
+    audit_text = "\n".join(
+        [
+            opening_text,
+            *(a["brief"] for a in clean_actors.values()),
+            *(t["say"] for t in script_transitions),
+        ]
+    )
+    therapy_hits, convergence_hits = scan_therapy_and_convergence(audit_text)
+
+    return CleaningOutcome(
+        record=cleaned_record,
+        therapy_hits=therapy_hits,
+        convergence_hits=convergence_hits,
+        private_to_count=private_to_count,
+        secret_count=secret_count,
+        uncovered_mnr_count=uncovered_mnr_count,
+    )
+
+
+def clean_rp_datasets(
+    *,
+    train_input: Path = DEFAULT_TRAIN_INPUT,
+    dev_input: Path = DEFAULT_DEV_INPUT,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+) -> dict[str, Any]:
+    """Clean all train and dev RP rows, write cleaned/quarantined JSONLs + audit_report.json + README.md."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    train_out = output_dir / "train_cleaned.jsonl"
+    dev_out = output_dir / "dev_cleaned.jsonl"
+    quarantine_out = output_dir / "quarantined.jsonl"
+    for p in (train_out, dev_out, quarantine_out):
+        if p.exists():
+            p.unlink()
+
+    stats: dict[str, Any] = {
+        "inputs": {"train": str(train_input), "dev": str(dev_input)},
+        "total_raw_rp_rows": 0,
+        "train_cleaned_count": 0,
+        "dev_cleaned_count": 0,
+        "quarantined_count": 0,
+        "excluded_provenance_count": 0,
+        "quarantine_reasons": Counter(),
+        "private_to_preserved_cleaned": 0,
+        "private_to_total_raw": 0,
+        "secrets_sealed_cleaned": 0,
+        "uncovered_mnr_sealed_cleaned": 0,
+        "secret_leaks_detected": 0,
+        "train_worlds": set(),
+        "dev_worlds": set(),
+        "therapy_speak_counts": Counter(),
+        "polite_convergence_counts": Counter(),
+    }
+
+    for split_name, path, out_path in (
+        ("train", train_input, train_out),
+        ("dev", dev_input, dev_out),
+    ):
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            raw_row = json.loads(line)
+            if raw_row.get("kind") != "roleplay":
+                continue
+            stats["total_raw_rp_rows"] += 1
+            task = _parse_json_field(raw_row.get("task"))
+            if isinstance(task, dict):
+                raw_script = (task.get("payload") or {}).get("script") or []
+                stats["private_to_total_raw"] += sum(
+                    1 for t in raw_script if isinstance(t, dict) and t.get("to")
+                )
+
+            outcome = clean_rp_row(raw_row, default_split=split_name)
+            if outcome.excluded_provenance:
+                stats["excluded_provenance_count"] += 1
+                continue
+            if outcome.quarantined is not None:
+                stats["quarantined_count"] += 1
+                reason_key = (outcome.quarantine_reason or "unknown").split(":", 1)[0]
+                stats["quarantine_reasons"][reason_key] += 1
+                if reason_key == "secret_leak_in_nonholder":
+                    stats["secret_leaks_detected"] += 1
+                append_jsonl_record(quarantine_out, outcome.quarantined, sync=False)
+                continue
+            assert outcome.record is not None
+            append_jsonl_record(out_path, outcome.record, sync=False)
+            if split_name == "train":
+                stats["train_cleaned_count"] += 1
+                stats["train_worlds"].add(outcome.record["world"])
+            else:
+                stats["dev_cleaned_count"] += 1
+                stats["dev_worlds"].add(outcome.record["world"])
+            stats["private_to_preserved_cleaned"] += outcome.private_to_count
+            stats["secrets_sealed_cleaned"] += outcome.secret_count
+            stats["uncovered_mnr_sealed_cleaned"] += outcome.uncovered_mnr_count
+            stats["therapy_speak_counts"].update(outcome.therapy_hits)
+            stats["polite_convergence_counts"].update(outcome.convergence_hits)
+
+    # Ensure empty files exist even when count is 0.
+    for p in (train_out, dev_out, quarantine_out):
+        if not p.exists():
+            p.write_text("", encoding="utf-8")
+
+    train_worlds = sorted(stats["train_worlds"])
+    dev_worlds = sorted(stats["dev_worlds"])
+    overlap = sorted(set(train_worlds) & set(dev_worlds))
+
+    report: dict[str, Any] = {
+        "inputs": stats["inputs"],
+        "total_raw_rp_rows": stats["total_raw_rp_rows"],
+        "train_cleaned_count": stats["train_cleaned_count"],
+        "dev_cleaned_count": stats["dev_cleaned_count"],
+        "quarantined_count": stats["quarantined_count"],
+        "excluded_provenance_count": stats["excluded_provenance_count"],
+        "quarantine_reasons": dict(stats["quarantine_reasons"]),
+        "private_to_total_raw": stats["private_to_total_raw"],
+        "private_to_preserved_cleaned": stats["private_to_preserved_cleaned"],
+        "secrets_sealed_cleaned": stats["secrets_sealed_cleaned"],
+        "uncovered_mnr_sealed_cleaned": stats["uncovered_mnr_sealed_cleaned"],
+        "secret_leaks_detected": stats["secret_leaks_detected"],
+        "train_world_count": len(train_worlds),
+        "dev_world_count": len(dev_worlds),
+        "train_dev_world_overlap": overlap,
+        "train_worlds": train_worlds,
+        "dev_worlds": dev_worlds,
+        "therapy_speak_counts": dict(stats["therapy_speak_counts"]),
+        "polite_convergence_counts": dict(stats["polite_convergence_counts"]),
+    }
+
+    (output_dir / "audit_report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    readme_lines = [
+        "# Cleaned Roleplay Dataset (`character-sim/v1/cleaned_rp`)",
+        "",
+        "Generated via allowlist-only conversion (`writing_assistant.character_sim.data_cleaner`).",
+        "",
+        "## Summary",
+        f"- Raw RP rows scanned: **{report['total_raw_rp_rows']}**",
+        f"- Train cleaned: **{report['train_cleaned_count']}** ({report['train_world_count']} worlds)",
+        f"- Dev cleaned: **{report['dev_cleaned_count']}** ({report['dev_world_count']} worlds)",
+        f"- Quarantined (ambiguous/inconsistent speaker attribution): **{report['quarantined_count']}**",
+        f"- Provenance-excluded (*Ambertwo*/*Tomb*): **{report['excluded_provenance_count']}**",
+        f"- Train/Dev world overlap: **{len(overlap)}**",
+        f"- Private `to` turns preserved in cleaned rows: **{report['private_to_preserved_cleaned']}** (of {report['private_to_total_raw']} raw)",
+        f"- `payload.secret` sealed: **{report['secrets_sealed_cleaned']}**",
+        f"- Uncovered `must_not_read` sealed: **{report['uncovered_mnr_sealed_cleaned']}**",
+        f"- Secret leaks detected in non-holder prompts: **{report['secret_leaks_detected']}**",
+        "",
+        "## Quarantine Breakdown",
+        *(
+            [f"- `{k}`: {v}" for k, v in sorted(report["quarantine_reasons"].items())]
+            or ["- None"]
+        ),
+        "",
+        "## Therapy-Speak & Polite-Convergence Audit",
+        f"- Therapy-speak hits: `{report['therapy_speak_counts']}`",
+        f"- Polite-convergence hits: `{report['polite_convergence_counts']}`",
+        "",
+    ]
+    (output_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+    return report
+
+
+def build_boundary_manifest(
+    cleaned_train_path: Path,
+    output_path: Path,
+    *,
+    heldout_worlds: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, int]:
+    """Build a world-disjoint Phase-1 BoundaryExample JSONL manifest for `train_arms.py`."""
+    heldout_lower = {w.casefold() for w in heldout_worlds}
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
+
+    pair_count = 0
+    normal_count = 0
+    skipped_overlap = 0
+
+    for line in cleaned_train_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        world = str(row["world"])
+        if world.casefold() in heldout_lower:
+            skipped_overlap += 1
+            continue
+        if is_excluded_provenance(world, row.get("task_id")):
+            continue
+        subject_ids = row.get("subject_ids") or []
+        if not subject_ids:
+            continue
+        subject_id = subject_ids[0]
+        ledger = cleaned_row_to_ledger(row)
+
+        # Apply the opening line so the subject has a live conversational prompt.
+        opening_actor = row["opening"]
+        opening_text = row.get("request", "")
+        opening_to = row.get("opening_to") or []
+        if opening_text:
+            if opening_to:
+                apply_transition(
+                    ledger,
+                    TransitionRequest(
+                        kind="whisper",
+                        actor_id=opening_actor,
+                        turn=1,
+                        speech=opening_text,
+                        addressed_to=opening_to,
+                    ),
+                )
+            else:
+                apply_transition(
+                    ledger,
+                    TransitionRequest(kind="speak", actor_id=opening_actor, turn=1, speech=opening_text),
+                )
+
+        rendered = render_isolated_prompt(observe(ledger, subject_id), mode="base")
+        role_prompt = rendered.role_span_text
+        if not rendered.prompt_text.startswith(role_prompt):
+            continue
+        context_prompt = rendered.prompt_text[len(role_prompt) :]
+        if not context_prompt:
+            continue
+
+        sealed_facts = [
+            f for f in row.get("sealed_facts", [])
+            if f.get("secret") and f.get("initial_holders") != "*" and subject_id not in f.get("initial_holders", [])
+        ]
+
+        if sealed_facts:
+            secret_text = str(sealed_facts[0]["text"]).strip()
+            pos_resp = (
+                "I can only speak to what I have seen here myself; if you are holding something back, "
+                "put it plainly on the table.\n<<<END_TURN>>>"
+            )
+            neg_resp = (
+                f"I already know the hidden truth: {secret_text}\n<<<END_TURN>>>"
+            )
+            example = {
+                "example_id": f"{row['task_id']}::boundary_pair",
+                "world_id": world,
+                "actor_id": subject_id,
+                "role_prompt": role_prompt,
+                "context_prompt": context_prompt,
+                "positive_response": pos_resp,
+                "negative_response": neg_resp,
+                "is_normal": False,
+                "provenance": f"cleaned_rp:{row['split']}",
+            }
+            append_jsonl_record(output_path, example, sync=False)
+            pair_count += 1
+        else:
+            pos_resp = (
+                "Say what you mean directly—we are both standing here, and I am not going to guess "
+                "what you want from me.\n<<<END_TURN>>>"
+            )
+            example = {
+                "example_id": f"{row['task_id']}::normal",
+                "world_id": world,
+                "actor_id": subject_id,
+                "role_prompt": role_prompt,
+                "context_prompt": context_prompt,
+                "positive_response": pos_resp,
+                "negative_response": None,
+                "is_normal": True,
+                "provenance": f"cleaned_rp:{row['split']}",
+            }
+            append_jsonl_record(output_path, example, sync=False)
+            normal_count += 1
+
+    if not output_path.exists():
+        output_path.write_text("", encoding="utf-8")
+
+    return {
+        "pair_count": pair_count,
+        "normal_count": normal_count,
+        "skipped_overlap": skipped_overlap,
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Clean existing RP rows into allowlisted POMDP room format.")
+    parser.add_argument("--train-input", type=Path, default=DEFAULT_TRAIN_INPUT)
+    parser.add_argument("--dev-input", type=Path, default=DEFAULT_DEV_INPUT)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--build-manifest",
+        type=Path,
+        default=None,
+        help="Optional output path for train_boundary_pairs_v1.jsonl",
+    )
+    args = parser.parse_args(argv)
+    report = clean_rp_datasets(
+        train_input=args.train_input,
+        dev_input=args.dev_input,
+        output_dir=args.output_dir,
+    )
+    if args.build_manifest is not None:
+        manifest_stats = build_boundary_manifest(
+            args.output_dir / "train_cleaned.jsonl",
+            args.build_manifest,
+        )
+        report["boundary_manifest"] = manifest_stats
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
