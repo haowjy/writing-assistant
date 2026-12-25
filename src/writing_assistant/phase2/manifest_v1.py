@@ -43,7 +43,55 @@ _SUITES = {
 }
 
 
-def _feasibility(groups, assignments, out_dir):
+SUITE4_MIN_VERIFIED_PAIRS_PER_SPLIT = 30
+SUITE4_MIN_AUDIT_PRECISION = 0.95
+
+
+def _edge_langs(edge: dict) -> tuple[str, str]:
+    left = edge.get("left_lang") or str(edge.get("left_source_id", "")).partition("/")[0]
+    right = edge.get("right_lang") or str(edge.get("right_source_id", "")).partition("/")[0]
+    return left, right
+
+
+def _is_xling_edge(edge: dict) -> bool:
+    left, right = _edge_langs(edge)
+    return bool(left and right and left != right)
+
+
+def _suite4_classification(counts: Counter, audit_precision: float | None) -> str:
+    if min(counts["audit-dev"], counts["test"]) < SUITE4_MIN_VERIFIED_PAIRS_PER_SPLIT:
+        return "BLOCKED (verified_pairs < 30)"
+    if audit_precision is None:
+        return "BLOCKED (audit_pending)"
+    if audit_precision < SUITE4_MIN_AUDIT_PRECISION:
+        return "BLOCKED (audit_precision < 0.95)"
+    return "FEASIBLE (Primary Promotion Gate)"
+
+
+def _load_verified_edges(verified_edges, identity_source) -> list[dict]:
+    src = verified_edges
+    if src is None and isinstance(identity_source, Path):
+        candidate = identity_source.parent / "verified_positive_edges.parquet"
+        if candidate.exists():
+            src = candidate
+    if src is None:
+        return []
+    if isinstance(src, Path):
+        return pq.read_table(src).to_pylist()
+    if isinstance(src, pa.Table):
+        return src.to_pylist()
+    return [r.model_dump() if hasattr(r, "model_dump") else dict(r) for r in src]
+
+
+def _feasibility(
+    groups,
+    assignments,
+    out_dir,
+    *,
+    verified_edges: list[dict] | None = None,
+    record_meta: dict[str, tuple[str, str, str | None]] | None = None,
+    audit_precision: float | None = None,
+):
     table = {}
     lines = [
         "| Suite / dataset | train | loop-dev | audit-dev | test | Count gate |",
@@ -59,6 +107,104 @@ def _feasibility(groups, assignments, out_dir):
         values = {k: counts[k] for k in PHASE2_EDGES}
         table[name] = dict(**values, classification=role)
         lines.append("| " + " | ".join([name, *map(str, values.values()), role]) + " |")
+
+    # Measure actual verified cross-lingual character pairs per language pair and split
+    # (04 §1.2 & §2: Suite 4 gates strictly on verified character_entity_id matches, never work-only edges).
+    # Validate BOTH endpoints against the frozen manifest records and reject any edge whose
+    # component is excluded_from_clean_eval=True in ANY split.
+    suite4_overall: Counter = Counter()
+    suite4_by_lang: dict[str, Counter] = defaultdict(Counter)
+    work_xling_overall: Counter = Counter()
+    seen_suite4_pairs: set[tuple[str, str]] = set()
+    seen_work_xling_pairs: set[tuple[str, str]] = set()
+    for edge in verified_edges or ():
+        if edge.get("status") != "verified":
+            continue
+        level = edge.get("level")
+        if level not in ("character", "work"):
+            continue
+        left_id = edge.get("left_record_id")
+        right_id = edge.get("right_record_id")
+        if not left_id or not right_id:
+            continue
+        left_id, right_id = str(left_id), str(right_id)
+        if left_id == right_id:
+            continue
+        if record_meta is None or left_id not in record_meta or right_id not in record_meta:
+            continue
+        left_fc, left_source, left_char_id = record_meta[left_id]
+        right_fc, right_source, right_char_id = record_meta[right_id]
+        edge_lfc = edge.get("left_franchise_component_id")
+        edge_rfc = edge.get("right_franchise_component_id")
+        if (edge_lfc and edge_lfc != left_fc) or (edge_rfc and edge_rfc != right_fc):
+            continue
+        left_lang = left_source.partition("/")[0]
+        right_lang = right_source.partition("/")[0]
+        if not left_lang or not right_lang or left_lang == right_lang:
+            continue
+        if left_fc not in assignments or right_fc not in assignments:
+            continue
+        l_split, l_excl = assignments[left_fc]
+        r_split, r_excl = assignments[right_fc]
+        if l_split is None or l_split != r_split:
+            continue
+        if l_excl or r_excl:
+            continue
+        if level == "character":
+            if not left_char_id or not right_char_id:
+                continue
+            if left_fc != right_fc:
+                continue
+            char_pair_key = (
+                (left_char_id, right_char_id)
+                if left_char_id < right_char_id
+                else (right_char_id, left_char_id)
+            )
+            if char_pair_key in seen_suite4_pairs:
+                continue
+            seen_suite4_pairs.add(char_pair_key)
+            lang_pair = "-".join(sorted((left_lang, right_lang)))
+            suite4_overall[l_split] += 1
+            suite4_by_lang[lang_pair][l_split] += 1
+        else:
+            pair_key = (left_id, right_id) if left_id < right_id else (right_id, left_id)
+            if pair_key in seen_work_xling_pairs:
+                continue
+            seen_work_xling_pairs.add(pair_key)
+            work_xling_overall[l_split] += 1
+
+    overall_role = _suite4_classification(suite4_overall, audit_precision)
+    overall_values = {k: suite4_overall[k] for k in PHASE2_EDGES}
+    table["Suite 4"] = dict(
+        **overall_values,
+        classification=overall_role,
+        audit_precision=audit_precision,
+    )
+    lines.append(
+        "| " + " | ".join(["Suite 4", *map(str, overall_values.values()), overall_role]) + " |"
+    )
+    for lang_pair in sorted(suite4_by_lang):
+        lp_counts = suite4_by_lang[lang_pair]
+        lp_role = _suite4_classification(lp_counts, audit_precision)
+        lp_values = {k: lp_counts[k] for k in PHASE2_EDGES}
+        lp_name = f"Suite 4 ({lang_pair})"
+        table[lp_name] = dict(
+            **lp_values,
+            classification=lp_role,
+            audit_precision=audit_precision,
+        )
+        lines.append(
+            "| " + " | ".join([lp_name, *map(str, lp_values.values()), lp_role]) + " |"
+        )
+
+    work_diag_name = "Verified Work Links (diagnostic, not Suite 4)"
+    work_diag_role = "Diagnostic ONLY (not Suite 4)"
+    work_diag_values = {k: work_xling_overall[k] for k in PHASE2_EDGES}
+    table[work_diag_name] = dict(**work_diag_values, classification=work_diag_role)
+    lines.append(
+        "| " + " | ".join([work_diag_name, *map(str, work_diag_values.values()), work_diag_role]) + " |"
+    )
+
     (out_dir / "feasibility_table.json").write_text(json.dumps(table, indent=2))
     (out_dir / "feasibility_table.md").write_text("\n".join(lines) + "\n")
 
@@ -82,6 +228,8 @@ def freeze_manifest_v1(
     m6_splits: dict[str, str] | None = None,
     out_dir: Path,
     build_track: BuildTrack,
+    verified_edges=None,
+    audit_precision: float | None = None,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     m6 = m6_splits or {}
@@ -94,6 +242,12 @@ def freeze_manifest_v1(
         graph_digest = file_sha256(data)
         graph = pq.ParquetFile(data)
         schema = graph.schema_arrow
+        if audit_precision is None:
+            receipt_path = data.parent / "lineage_receipt.json"
+            if receipt_path.exists():
+                audit_precision = json.loads(receipt_path.read_text()).get(
+                    "audit_precision"
+                )
 
         def batches():
             return graph.iter_batches(batch_size=8192)
@@ -104,13 +258,21 @@ def freeze_manifest_v1(
         def batches():
             return table.to_batches(max_chunksize=8192)
 
+    loaded_verified_edges = _load_verified_edges(verified_edges, data)
     metadata = schema.metadata or {}
     if b"build_track" in metadata and metadata[b"build_track"].decode() != build_track:
         raise LineageViolationError("wrong identity graph track")
     sources.update(json.loads(metadata.get(b"sources", b"[]")))
 
+    edge_record_ids = {
+        str(rid)
+        for edge in loaded_verified_edges
+        if edge.get("status") == "verified"
+        for rid in (edge.get("left_record_id"), edge.get("right_record_id"))
+        if rid
+    }
+    record_meta: dict[str, tuple[str, str, str | None]] = {}
     groups = defaultdict(set)
-    groups["Suite 4"] = set()  # Disabled until cross-language audit passes.
     inherited = defaultdict(set)
     uncertain = set()
     components = set()
@@ -129,6 +291,11 @@ def freeze_manifest_v1(
                 raise LineageViolationError(source)
             sources.add(source)
             components.add(key)
+            rec_id = row.get("source_record_id")
+            if rec_id is not None and str(rec_id) in edge_record_ids:
+                raw_char_id = row.get("character_entity_id")
+                char_id = str(raw_char_id).strip() if raw_char_id is not None else ""
+                record_meta[str(rec_id)] = (key, source, char_id or None)
             groups[source].add(key)
             for suite in _SUITES.get(source, ()):
                 if suite != "1-Ext" or build_track == "v5-research":
@@ -158,6 +325,9 @@ def freeze_manifest_v1(
         digest.update(
             (json.dumps([key, split, excluded], separators=(",", ":")) + "\n").encode()
         )
+    verified_only = [e for e in loaded_verified_edges if e.get("status") == "verified"]
+    verified_xling = [e for e in verified_only if _is_xling_edge(e)]
+    verified_xling_chars = [e for e in verified_xling if e.get("level") == "character"]
     info = receipt(
         PHASE2_SALT, digest.hexdigest(), sources, build_track, graph_digest=graph_digest
     )
@@ -167,6 +337,10 @@ def freeze_manifest_v1(
         edges=PHASE2_EDGES,
         components=len(assignments),
         m6_matches=len(inherited),
+        verified_edge_count=len(verified_only),
+        verified_xling_edge_count=len(verified_xling),
+        verified_xling_character_edge_count=len(verified_xling_chars),
+        audit_precision=audit_precision,
     )
     output = out_dir / "phase2_manifest_v1.parquet"
     schema = schema.append(pa.field("split", pa.string())).append(
@@ -189,7 +363,14 @@ def freeze_manifest_v1(
                     schema=schema,
                 )
             )
-    _feasibility(groups, assignments, out_dir)
+    _feasibility(
+        groups,
+        assignments,
+        out_dir,
+        verified_edges=loaded_verified_edges,
+        record_meta=record_meta,
+        audit_precision=audit_precision,
+    )
     (out_dir / "manifest_receipt.json").write_text(json.dumps(info, indent=2))
     return info
 
