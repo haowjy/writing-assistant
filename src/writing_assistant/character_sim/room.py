@@ -3,7 +3,8 @@
 Persists one committed transition record per step via `writing_assistant.append_log`
 bound to `(scenario_id, scenario_version, model_id, arm, sampling_hash, seed, twin, turn)`,
 so interrupted runs recover cleanly from torn JSONL tails without double-applying
-scheduled events or mixing incompatible model/sampling configs.
+scheduled events or mixing incompatible model/sampling configs. Use one writer per
+log path; concurrent runs must use distinct output directories.
 """
 
 from __future__ import annotations
@@ -255,6 +256,10 @@ def _validate_and_replay_log(
                     f"log has {actual_val!r}, current run has {expected_val!r}"
                 )
         step = StepRecord.from_dict(raw_row)
+        if step.slot_id in committed_slots or step.step_index != len(steps):
+            raise ResumeConfigMismatchError(
+                f"Duplicate or out-of-order step in {log_path} line {line_no}: {step.slot_id}"
+            )
         ledger.turn = int(step.run_key["turn"])
         for req_dict in step.transition_requests:
             apply_transition(ledger, TransitionRequest.from_dict(req_dict))

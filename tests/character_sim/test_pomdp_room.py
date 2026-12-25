@@ -799,3 +799,14 @@ def test_guessing_a_concealed_unheld_object_cannot_reveal_it():
     world.entities["brass_key"].holder_id = None
     with pytest.raises(TransitionError):
         apply_transition(world, TransitionRequest(kind="reveal", actor_id="alice", entity_id="brass_key"))
+
+
+def test_resume_refuses_duplicate_commits(tmp_path):
+    path = tmp_path / "episode.jsonl"
+    runner = RoomRunner()
+    kwargs = dict(turn_order=["alice"], adapter=MockAdapter(), log_path=path,
+                  config=RunConfig("duplicate", max_turns=1))
+    runner.run_episode(_make_manor_ledger(), **kwargs)
+    path.write_bytes(path.read_bytes() * 2)
+    with pytest.raises(ResumeConfigMismatchError, match="Duplicate"):
+        runner.run_episode(_make_manor_ledger(), **kwargs)
