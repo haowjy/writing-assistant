@@ -98,7 +98,7 @@ BASE_MODEL_EXAMPLE_BUNDLES: tuple[tuple[tuple[str, str], ...], ...] = (
     (
         (
             "Collateralized Loyalty",
-            "Personal heirlooms and symbols held as debt security turn private need into public leverage.",
+            "Pledging family heirlooms for food gives the lender a say in village politics.",
         ),
         (
             "Exact Compliance",
