@@ -155,7 +155,7 @@ def check_layer0_veto(
 
     # Inline loops can end before there are enough words to repeat an 8-gram.
     word_run = _max_consecutive_run(out_words)
-    if word_run >= 5 or (word_run >= 3 and word_run >= 0.20 * len(out_words)):
+    if word_run >= 8 or (word_run >= 3 and word_run >= 0.20 * len(out_words)):
         reasons.append(f"repetition_word_loop:consec={word_run}")
 
     for unit, splitter in (("sentence", _SENT_SPLIT_RE), ("paragraph", _PARA_SPLIT_RE)):
