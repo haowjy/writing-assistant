@@ -202,6 +202,7 @@ class Backend:
             if validate_url(self.url).host not in {"localhost", "127.0.0.1"}:
                 raise FreeTierGuardError("local_openai requires loopback")
             self.model = model or "Qwen4-35B-A3B"
+            self.decoding["chat_template_kwargs"] = {"enable_thinking": False}
         elif name == "fireworks_free":
             require_checkpoint(model_path, verify_active_run)
             if not base_url or not validate_url(base_url).host.endswith(".fireworks.ai"):
@@ -284,6 +285,27 @@ def _key(story: Story, backend: Backend) -> str:
                      backend.snapshot, PROMPT_VERSION, "StoryTrajectoryV1", backend.decoding)
 
 
+def _parse_beats_json(answer: str) -> list | None:
+    """Extract a JSON beat list from raw model output, stripping <think> and markdown fences."""
+    text = re.sub(r"<think>.*?</think>", "", answer, flags=re.S).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.S | re.I)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start, end = text.find("["), text.rfind("]")
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(text[start:end + 1])
+        except ValueError:
+            return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("beats"), list):
+        return parsed["beats"]
+    return parsed if isinstance(parsed, list) else None
+
+
 async def extract_story(directory: Path, records: dict, story: Story, backend: Backend) -> str:
     key = _key(story, backend)
     last = records.get(key, {})
@@ -303,10 +325,7 @@ async def extract_story(directory: Path, records: dict, story: Story, backend: B
             append_jsonl_record(directory / "audit.jsonl", dict(**receipt, attempt=attempt - 1,
                                 error=last.get("error"), paused=type(exc).__name__), sync=True)
             raise
-        try:
-            beats = json.loads(answer)
-        except ValueError:
-            beats = None
+        beats = _parse_beats_json(answer)
         result = validate_trajectory(dict(**story.metadata(), extractor_provenance=backend.snapshot, beats=beats),
                                      story.text)
         status = "accepted" if result.valid else "audit" if attempt == 1 else "rejected"
