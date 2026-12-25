@@ -487,7 +487,7 @@ def _spend_row_key(row: dict[str, Any]) -> tuple[str, str, str, str, int, int]:
 def _load_spend_ledger(path: Path, *, truncate_corrupt_tail: bool = True) -> list[dict[str, Any]]:
     """Load append-only failed-attempt spend entries without collapsing retries."""
     entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str, int]] = set()
+    seen: set[tuple[str, str, str, str, int, int]] = set()
     for number, row in read_records(path, repair=truncate_corrupt_tail):
         if not isinstance(row, dict):
             raise ValueError(f"Expected JSON object on line {number} in {path}")
@@ -807,7 +807,7 @@ def run_ideation_race(
             # Charge all cached samples and failures before admitting any new request.
             prompt_cands: dict[int, PremiseCandidate] = {}
             uncached_specs: list[
-                tuple[int, str, dict[str, Any], dict[str, Any], str, str]
+                tuple[int, str, dict[str, Any], dict[str, Any], str, tuple[str, str, int, str]]
             ] = []
             for s_idx in range(max_samples):
                 arm_fp = gen_fp
