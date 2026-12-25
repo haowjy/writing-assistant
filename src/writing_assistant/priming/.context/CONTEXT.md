@@ -45,6 +45,13 @@ and source importers (`sources/`). Harness and trainer notes live in
   The builder appends corrupted copies of clean train winners only after splitting and shuffling.
   Keep the training tokens and phrases disjoint from `evals/judge_audit/probes.py` so the audit
   measures transfer to unseen wording.
+- For data-v3.2 use `python -m writing_assistant.priming.judge.build_v32_contrasts`.
+  `--dry-run` emits the 600 generation requests. Keep each premise on one free model.
+  Supply external responses (`passage_id`, `model_id`, `text`) with `--passages-jsonl`, or
+  use `--backend tinker --generate-only` to fill missing scenes in the output directory's
+  append log. Reuse the same directory and external inputs for `--assemble-only`.
+  Inspect the psychology contrasts before training: deterministic checks cannot tell
+  whether the rejected passage exhibits the intended flaw.
 - `python scripts/priming/build_judge_data.py --recipe v3 --cache-only` builds on CPU from local caches. Without `--cache-only`, a missing tag or summary
   calls the summarizer endpoint.
 - The v3 residue gate checks damage no writer chose (stray spacing, dividers, broken line breaks)

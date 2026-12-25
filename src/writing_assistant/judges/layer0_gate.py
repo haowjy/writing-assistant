@@ -16,6 +16,8 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
+from .constraint_gates import check_craft_screening, check_prompt_constraints
+
 # Non-Latin script blocks checked when target_script == "latin".
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
@@ -74,6 +76,10 @@ def check_layer0_veto(
     target_script: str = "latin",
     max_prompt_ngram_overlap: float = 0.55,
     max_repeat_ratio: float = 0.35,
+    pov: str | None = None,
+    tense: str | None = None,
+    dialogue_density: str | None = None,
+    check_craft: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic Layer-0 hard veto checks on a single candidate output.
 
@@ -184,6 +190,14 @@ def check_layer0_veto(
         details["repeat_8gram_ratio"] = repeat_ratio
         if repeat_ratio > max_repeat_ratio:
             reasons.append(f"repetition_8gram_ratio:{repeat_ratio:.3f}")
+
+    if check_craft:
+        details["craft"] = check_craft_screening(text)
+        reasons.extend(details["craft"]["reasons"])
+    if any(target is not None for target in (pov, tense, dialogue_density)):
+        constraints = check_prompt_constraints(text, pov=pov, tense=tense, dialogue_density=dialogue_density)
+        details["constraints"] = constraints["details"]
+        reasons.extend(constraints["reasons"])
 
     return {"passed": not reasons, "reasons": reasons, "details": details}
 
