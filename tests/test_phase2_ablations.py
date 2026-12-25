@@ -477,3 +477,37 @@ def test_m9_zero_representation_update_steps_withholds_verdict_and_warns():
     md = render_ablation_summary_md(report)
     assert "N/A" in md
     assert "unavailable" in md
+
+
+def test_h5_zero_eligible_franchise_queries_withholds_verdict_and_warns():
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=16,
+        num_trajectories=12,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+    )
+    report = run_ablation_suite(cfg)
+    for vname in cfg.variants:
+        v = report["variants"][vname]
+        assert v["training"]["representation_update_steps"] >= 1
+        lk = v["franchise_leakage_invariance"]
+        assert lk["n_eligible_franchise_queries"] == 0
+        assert lk["status"] == "unavailable"
+        assert lk["unavailable_reason"] == "zero_eligible_eval_franchise_queries"
+        assert lk["franchise_leakage_acc"] is None
+        assert lk["probe_accuracy"] is None
+        assert lk["franchise_chance_accuracy"] is None
+        assert lk["excess_over_chance"] is None
+
+    decision = report["decision"]
+    assert decision["verdict"] == "unavailable"
+    assert decision["recommended_variant"] is None
+    assert decision["slot_model_justified"] is None
+    assert set(decision["representation_unavailable_variants"]) == set(cfg.variants)
+    assert any("zero eligible eval franchise queries" in w for w in decision["warnings"])
+    md = render_ablation_summary_md(report)
+    assert "N/A" in md
+    assert "unavailable" in md

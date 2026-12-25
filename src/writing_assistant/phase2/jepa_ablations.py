@@ -1999,13 +1999,19 @@ def _evaluate_heldout_representation(
         hits = sum(
             1 for i in eligible_idx if eval_fids[int(sim[i].argmax().item())] == eval_fids[i]
         )
-        franchise_leakage_acc = hits / len(eligible_idx)
-        franchise_chance = float(
+        franchise_leakage_acc: float | None = float(hits / len(eligible_idx))
+        franchise_chance: float | None = float(
             np.mean([(fid_counts[eval_fids[i]] - 1) / (n_eval - 1) for i in eligible_idx])
         )
+        leakage_status = "ok"
+        leakage_unavailable_reason = None
+        excess_over_chance: float | None = float(max(0.0, franchise_leakage_acc - franchise_chance))
     else:
-        franchise_leakage_acc = 0.0
-        franchise_chance = 0.0
+        franchise_leakage_acc = None
+        franchise_chance = None
+        leakage_status = "unavailable"
+        leakage_unavailable_reason = "zero_eligible_eval_franchise_queries"
+        excess_over_chance = None
 
     unique_sources = sorted(set(ds.sources))
     src_to_id = {src: i for i, src in enumerate(unique_sources)}
@@ -2023,11 +2029,11 @@ def _evaluate_heldout_representation(
     setting_chance = 1.0 / len(SETTINGS)
 
     leakage_metrics = {
-        "status": "ok",
-        "unavailable_reason": None,
-        "probe_accuracy": float(franchise_leakage_acc),
-        "franchise_leakage_acc": float(franchise_leakage_acc),
-        "franchise_chance_accuracy": float(franchise_chance),
+        "status": leakage_status,
+        "unavailable_reason": leakage_unavailable_reason,
+        "probe_accuracy": franchise_leakage_acc,
+        "franchise_leakage_acc": franchise_leakage_acc,
+        "franchise_chance_accuracy": franchise_chance,
         "franchise_probe_target": "franchise_id",
         "franchise_probe_method": "same_franchise_1nn_cosine",
         "n_eligible_franchise_queries": len(eligible_idx),
@@ -2035,8 +2041,8 @@ def _evaluate_heldout_representation(
         "source_chance_accuracy": float(source_chance),
         "setting_leakage_acc": float(setting_leakage_acc),
         "setting_chance_accuracy": float(setting_chance),
-        "chance_accuracy": float(franchise_chance),
-        "excess_over_chance": float(max(0.0, franchise_leakage_acc - franchise_chance)),
+        "chance_accuracy": franchise_chance,
+        "excess_over_chance": excess_over_chance,
         "n_dev_fit": len(dev_idx),
         "n_eval": len(eval_idx),
     }
@@ -2168,7 +2174,8 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
     warnings: list[str] = []
     if representation_unavailable:
         warnings.append(
-            f"Representation training unavailable (zero update steps) for variants: "
+            f"Representation training or held-out franchise probe unavailable (zero update steps "
+            f"or zero eligible eval franchise queries) for variants: "
             f"{', '.join(representation_unavailable)}; architecture recommendation withheld."
         )
     if dynamics_unavailable:
@@ -2189,7 +2196,7 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
             "dynamics_unavailable_variants": dynamics_unavailable,
             "warnings": warnings,
             "recommendation": (
-                f"Withheld: representation training unavailable (zero update steps) for "
+                f"Withheld: representation training or held-out franchise probe unavailable for "
                 f"{', '.join(representation_unavailable)}. [WARNING: {' '.join(warnings)}]"
             ),
         }
