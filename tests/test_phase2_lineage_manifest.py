@@ -629,6 +629,7 @@ def test_character_verified_edges_require_same_verified_work_and_no_first_name_c
             ("Great Expectations", "Estella"),
             ("Tom Lake", "Emily Nelson"),
             ("Pride and Prejudice", "Elizabeth Bennet"),
+            ("Pride and Prejudice", "Elizabeth Bennet"),
         ],
     )
     arc = tmp_path / "en/arcane/sft"
@@ -636,11 +637,12 @@ def test_character_verified_edges_require_same_verified_work_and_no_first_name_c
     pq.write_table(
         pa.table(
             {
-                "source": ["SuikodenIII", "A Simple Favor", "Pride and Prejudice"],
+                "source": ["SuikodenIII", "A Simple Favor", "Pride and Prejudice", "Pride and Prejudice"],
                 "meta_data": [
                     {"character": "Estella", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s1"},
                     {"character": "Emily Nelson", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s2"},
                     {"character": "Elizabeth Bennet", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s3"},
+                    {"character": "Elizabeth Bennet", "anchor_phase_idx": 0, "phase_idx": 1, "scenario": "s4"},
                 ],
             }
         ),
@@ -707,13 +709,14 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
     manifest_info = freeze_manifest_v1(graph, out_dir=out_e2e, build_track="v5-open")
     assert manifest_info["verified_edge_count"] == 1
     assert manifest_info["verified_xling_edge_count"] == 1
+    assert manifest_info["verified_xling_character_edge_count"] == 0
     ft_e2e = json.loads((out_e2e / "feasibility_table.json").read_text())
-    assert sum(ft_e2e["Suite 4"][s] for s in PHASE2_EDGES) == 1
-    assert sum(ft_e2e["Suite 4 (en-ja)"][s] for s in PHASE2_EDGES) == 1
+    # Work-only cross-lingual edges must not count toward Suite 4's character-pair gate.
+    assert sum(ft_e2e["Suite 4"][s] for s in PHASE2_EDGES) == 0
     assert ft_e2e["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
     assert "BLOCKED (verified_pairs < 30)" in (out_e2e / "feasibility_table.md").read_text()
 
-    # 2. Enforce BOTH >= 30 verified pairs/split AND >= 95% audit precision.
+    # 2. Enforce BOTH >= 30 verified character pairs/split AND >= 95% audit precision.
     m6 = {f"fc-{s}-{i}": s for s in ("audit-dev", "test") for i in range(30)}
     synth_rows = [
         {
@@ -724,6 +727,37 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
         }
         for fc in m6
     ]
+    work_only_edges = [
+        {
+            "left_record_id": f"en:{fc}",
+            "right_record_id": f"ja:{fc}",
+            "left_source_id": "en/wikiplots",
+            "right_source_id": "ja/jawiki-fiction-2025-06",
+            "left_lang": "en",
+            "right_lang": "ja",
+            "lang_pair": "en-ja",
+            "left_franchise_component_id": fc,
+            "right_franchise_component_id": fc,
+            "level": "work",
+            "evidence_rule": "verified_interwiki",
+            "status": "verified",
+            "confidence": 0.98,
+        }
+        for fc in m6
+    ]
+    work_only_dir = tmp_path / "gate_work_only"
+    freeze_manifest_v1(
+        synth_rows,
+        m6_splits=m6,
+        out_dir=work_only_dir,
+        build_track="v5-open",
+        verified_edges=work_only_edges,
+        audit_precision=0.99,
+    )
+    ft_work = json.loads((work_only_dir / "feasibility_table.json").read_text())
+    assert ft_work["Suite 4"]["audit-dev"] == 0
+    assert ft_work["Suite 4"]["test"] == 0
+    assert ft_work["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
     synth_edges = [
         {
             "left_record_id": f"en:{fc}",

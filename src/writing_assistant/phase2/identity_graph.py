@@ -547,28 +547,7 @@ def _is_eligible_verified_work_title(core_title: str) -> bool:
 def _is_valid_verified_character(name: str | None, is_empty_stub: bool) -> bool:
     if not name or is_empty_stub:
         return False
-    if _WIKI_NAMESPACE_RE.match(name) or _DISAMBIG_OR_LIST_RE.search(name):
-        return False
-    norm = normalize(name)
-    if not norm or norm in _GENERIC_CHAR_HEADINGS:
-        return False
-    tokens = [t for t in re.split(r"[\W_]+", norm) if t]
-    if not tokens or " ".join(tokens) in _GENERIC_CHAR_HEADINGS:
-        return False
-    cjk_chars = _CJK_HANGUL_RE.findall(norm)
-    if cjk_chars:
-        return len(cjk_chars) >= 2
-    if len(tokens) >= 2:
-        return sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2
-    tok = tokens[0]
-    return (
-        len(tok) >= 7
-        and tok.isalpha()
-        and tok not in _GENERIC_CHAR_TOKENS
-        and tok not in _COMMON_FIRST_NAMES
-        and tok not in _GENERIC_TITLE_WORDS
-        and tok not in _GENERIC_CHAR_HEADINGS
-    )
+    return _distinctive_char_key(name, allow_cjk=True) is not None
 
 
 def _extract_interwiki_links(row: dict) -> list[tuple[str, str]]:
@@ -648,15 +627,19 @@ _COMMON_FIRST_NAMES = frozenset(
 )
 
 
-def _distinctive_char_key(name: str) -> str | None:
+def _distinctive_char_key(name: str, *, allow_cjk: bool = False) -> str | None:
     if _WIKI_NAMESPACE_RE.match(name) or _DISAMBIG_OR_LIST_RE.search(name):
         return None
     norm = normalize(name)
-    if norm in _GENERIC_CHAR_HEADINGS:
+    if not norm or norm in _GENERIC_CHAR_HEADINGS:
         return None
     tokens = [t for t in re.split(r"[\W_]+", norm) if t]
     if not tokens or " ".join(tokens) in _GENERIC_CHAR_HEADINGS:
         return None
+    if allow_cjk:
+        cjk_chars = _CJK_HANGUL_RE.findall(norm)
+        if cjk_chars:
+            return norm if len(cjk_chars) >= 2 else None
     if len(tokens) >= 2 and sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2:
         return " ".join(tokens)
     if len(tokens) == 1:
@@ -909,6 +892,8 @@ def build_identity_graph(
         char_work_nodes: dict[str, list[dict]] = defaultdict(list)
         lang_char_nodes: dict[tuple[str, str], list[dict]] = defaultdict(list)
         seen_works = set()
+        seen_split_chars: set[str] = set()
+        seen_verified_chars: set[str] = set()
 
         for node in _json_lines(staged):
             meta = node["_meta"]
@@ -950,13 +935,20 @@ def build_identity_graph(
                         exact_core_works[meta["core_key"]].append(ref)
 
             if node["character"]:
-                if not meta["is_excluded"]:
+                char_ent_id = node["character_entity_id"]
+                if not meta["is_excluded"] and char_ent_id not in seen_split_chars:
+                    seen_split_chars.add(char_ent_id)
                     dc = _distinctive_char_key(node["character"])
                     if dc is not None:
                         distinctive_char_nodes[dc].append((ref, key))
-                if not meta["is_excluded"] and _is_valid_verified_character(
-                    node["character"], meta["is_empty_stub"]
+                if (
+                    not meta["is_excluded"]
+                    and char_ent_id not in seen_verified_chars
+                    and _is_valid_verified_character(
+                        node["character"], meta["is_empty_stub"]
+                    )
                 ):
+                    seen_verified_chars.add(char_ent_id)
                     if meta["char_qid"]:
                         char_qid_nodes[meta["char_qid"]].append(ref)
                     char_work_nodes[work_id].append(ref)
@@ -1209,6 +1201,8 @@ def build_identity_graph(
         del (
             distinctive_char_nodes,
             seen_works,
+            seen_split_chars,
+            seen_verified_chars,
             work_entries,
             source_titles,
             stem_owners,

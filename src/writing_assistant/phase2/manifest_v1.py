@@ -47,6 +47,17 @@ SUITE4_MIN_VERIFIED_PAIRS_PER_SPLIT = 30
 SUITE4_MIN_AUDIT_PRECISION = 0.95
 
 
+def _edge_langs(edge: dict) -> tuple[str, str]:
+    left = edge.get("left_lang") or str(edge.get("left_source_id", "")).partition("/")[0]
+    right = edge.get("right_lang") or str(edge.get("right_source_id", "")).partition("/")[0]
+    return left, right
+
+
+def _is_xling_edge(edge: dict) -> bool:
+    left, right = _edge_langs(edge)
+    return bool(left and right and left != right)
+
+
 def _suite4_classification(counts: Counter, audit_precision: float | None) -> str:
     if min(counts["audit-dev"], counts["test"]) < SUITE4_MIN_VERIFIED_PAIRS_PER_SPLIT:
         return "BLOCKED (verified_pairs < 30)"
@@ -96,16 +107,21 @@ def _feasibility(
         table[name] = dict(**values, classification=role)
         lines.append("| " + " | ".join([name, *map(str, values.values()), role]) + " |")
 
-    # Measure actual verified cross-lingual positive pairs per language pair and split.
+    # Measure actual verified cross-lingual character pairs per language pair and split
+    # (04 §1.2 & §2: Suite 4 gates strictly on verified character_entity_id matches, never work-only edges).
     suite4_overall: Counter = Counter()
     suite4_by_lang: dict[str, Counter] = defaultdict(Counter)
+    seen_suite4_pairs: set[tuple[str, str]] = set()
     for edge in verified_edges or ():
-        if edge.get("status") != "verified":
+        if edge.get("status") != "verified" or edge.get("level") != "character":
             continue
-        left_lang = edge.get("left_lang") or str(edge.get("left_source_id", "")).partition("/")[0]
-        right_lang = edge.get("right_lang") or str(edge.get("right_source_id", "")).partition("/")[0]
+        left_lang, right_lang = _edge_langs(edge)
         if not left_lang or not right_lang or left_lang == right_lang:
             continue
+        pair_key = tuple(sorted((str(edge.get("left_record_id", "")), str(edge.get("right_record_id", "")))))
+        if pair_key in seen_suite4_pairs:
+            continue
+        seen_suite4_pairs.add(pair_key)
         lang_pair = edge.get("lang_pair") or "-".join(sorted((left_lang, right_lang)))
         left_fc = edge.get("left_franchise_component_id")
         right_fc = edge.get("right_franchise_component_id")
@@ -252,12 +268,8 @@ def freeze_manifest_v1(
             (json.dumps([key, split, excluded], separators=(",", ":")) + "\n").encode()
         )
     verified_only = [e for e in loaded_verified_edges if e.get("status") == "verified"]
-    verified_xling = [
-        e
-        for e in verified_only
-        if (e.get("left_lang") or str(e.get("left_source_id", "")).partition("/")[0])
-        != (e.get("right_lang") or str(e.get("right_source_id", "")).partition("/")[0])
-    ]
+    verified_xling = [e for e in verified_only if _is_xling_edge(e)]
+    verified_xling_chars = [e for e in verified_xling if e.get("level") == "character"]
     info = receipt(
         PHASE2_SALT, digest.hexdigest(), sources, build_track, graph_digest=graph_digest
     )
@@ -269,6 +281,7 @@ def freeze_manifest_v1(
         m6_matches=len(inherited),
         verified_edge_count=len(verified_only),
         verified_xling_edge_count=len(verified_xling),
+        verified_xling_character_edge_count=len(verified_xling_chars),
         audit_precision=audit_precision,
     )
     output = out_dir / "phase2_manifest_v1.parquet"
