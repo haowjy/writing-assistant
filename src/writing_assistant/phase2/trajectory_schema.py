@@ -110,6 +110,11 @@ class ValidationResult:
 _CJK = regex.compile(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]")
 _QUOTED = re.compile(r'"[^"]*"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’')
 _DIALOGUE = re.compile(r"<dialogue\b[^>]*>(.*?)</dialogue>", re.I | re.S)
+_SUMMARY_LEAKAGE = re.compile(
+    r"\bb\d{2}\b|\b(?:t_page|causal_parents|foreshadow_setups|t_story_rank|beat_id|referenced_event_id|evidence_spans)\s*:",
+    re.IGNORECASE,
+)
+_DERIVED_PACING_FIELDS = ("beats_per_1k_words", "latent_velocity", "state_change_rate")
 
 
 def _plain(text: str) -> str:
@@ -184,20 +189,28 @@ def validate_trajectory(raw_or_model: dict | str | bytes | _Arc, source_text: st
             return ValidationResult(None, "Expected consecutive beat IDs and t_page from zero")
         if (beat.temporal_rel is None) != (i == 0):
             return ValidationResult(None, "Only the first temporal_rel must be null")
+        if _SUMMARY_LEAKAGE.search(beat.summary_only):
+            return ValidationResult(None, "Machine-annotation leakage in summary_only")
+        if any(getattr(beat.pacing_profile, field) is not None for field in _DERIVED_PACING_FIELDS):
+            return ValidationResult(None, "Derived pacing fields must be null at extraction time")
         if not index.keys() >= set(beat.causal_parents + beat.foreshadow_setups):
             return ValidationResult(None, "Unknown beat reference")
         if any(index[s].t_page >= i for s in beat.foreshadow_setups):
             return ValidationResult(None, "Setup must precede payoff")
-        for parent in beat.causal_parents:
-            rank = index[parent].t_story_rank
-            if rank is not None and beat.t_story_rank is not None and rank >= beat.t_story_rank:
-                return ValidationResult(None, "Parent must precede child in story time")
         if not beat.evidence_spans or any(not 0 <= a < b <= len(source_text) for a, b in beat.evidence_spans):
             return ValidationResult(None, "Missing or invalid evidence span")
     try:
-        TopologicalSorter({b.beat_id: b.causal_parents for b in arc.beats}).prepare()
+        order = list(TopologicalSorter({b.beat_id: b.causal_parents for b in arc.beats}).static_order())
     except CycleError:
         return ValidationResult(None, "Causal cycle")
+    max_ancestor_rank: dict[str, int | None] = {}
+    for bid in order:
+        beat = index[bid]
+        inherited = [max_ancestor_rank[p] for p in beat.causal_parents if max_ancestor_rank[p] is not None]
+        max_known = max(inherited) if inherited else None
+        if beat.t_story_rank is not None and max_known is not None and max_known >= beat.t_story_rank:
+            return ValidationResult(None, "Parent must precede child in story time")
+        max_ancestor_rank[bid] = beat.t_story_rank if beat.t_story_rank is not None else max_known
 
     beats = []
     script = arc.prose_fidelity == "screenplay_script"

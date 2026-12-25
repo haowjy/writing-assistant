@@ -187,6 +187,45 @@ class _Inkling(InklingClient):
         return extract_inkling_parsed_response(parsed)[0]
 
 
+def _beats_wrapper_schema() -> dict:
+    raw_schema = TypeAdapter(list[StoryBeat]).json_schema()
+    defs = raw_schema.pop("$defs")
+    for key in ("beat_word_count", "prose_density", "latent_velocity", "beats_per_1k_words", "state_change_rate"):
+        defs["PacingProfile"]["properties"].pop(key, None)
+    defs.pop("LocalProseDensity", None)
+    for def_schema in defs.values():
+        if def_schema.get("type") == "object":
+            def_schema.setdefault("additionalProperties", False)
+    return {
+        "type": "object",
+        "properties": {"beats": raw_schema},
+        "required": ["beats"],
+        "additionalProperties": False,
+        "$defs": defs,
+    }
+
+
+BEATS_WRAPPER_SCHEMA = _beats_wrapper_schema()
+
+
+def _prompt() -> str:
+    return (
+        'Extract 5–24 distinct story beats in page order as a JSON object {"beats": [...]} '
+        "(or JSON array). For <300 characters or fewer than 5 events give 3–5 summary beats; "
+        'never pad. Number beat_id strictly "b00", "b01", ... with t_page strictly 0, 1, ... '
+        "Only the first temporal_rel is null. Unknown story ranks are null. "
+        "Causal parents precede the effect in story time; setups precede payoff on page. "
+        "Give each beat a source span [start,end) in Unicode characters from zero. "
+        "Use only valid schema enum values. "
+        "summary_only: events in the source language without IDs or labels. Schema: "
+        + json.dumps(BEATS_WRAPPER_SCHEMA, separators=(",", ":"))
+    )
+
+
+PROMPT = _prompt()
+PROMPT_VERSION = sha256(PROMPT)
+
+
 class Backend:
     def __init__(self, client: httpx.AsyncClient, name="local_openai", *, base_url=None, model=None,
                  model_path=None, verify_active_run: CheckpointVerifier | None = None, max_tokens=8192):
@@ -203,6 +242,14 @@ class Backend:
                 raise FreeTierGuardError("local_openai requires loopback")
             self.model = model or "Qwen4-35B-A3B"
             self.decoding["chat_template_kwargs"] = {"enable_thinking": False}
+            self.decoding["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "story_beats",
+                    "strict": True,
+                    "schema": BEATS_WRAPPER_SCHEMA,
+                },
+            }
         elif name == "fireworks_free":
             require_checkpoint(model_path, verify_active_run)
             if parsed_base is None or not parsed_base.host.endswith(".fireworks.ai"):
@@ -248,26 +295,6 @@ class Backend:
             return result if isinstance(result, str) else ""
 
 
-def _prompt() -> str:
-    schema = TypeAdapter(list[StoryBeat]).json_schema()
-    for key in ("beat_word_count", "prose_density", "latent_velocity", "beats_per_1k_words", "state_change_rate"):
-        del schema["$defs"]["PacingProfile"]["properties"][key]
-    del schema["$defs"]["LocalProseDensity"]
-    return (
-        "Extract 5–24 distinct story beats in page order as a JSON array. For <300 characters "
-        "or fewer than 5 events give 3–5 summary beats; never pad. Number b00, b01, ... with "
-        "t_page from 0. Only the first temporal_rel is null. Unknown story ranks are null. "
-        "Causal parents precede the effect in story time; setups precede payoff on page. "
-        "Give each beat a source span [start,end) in Unicode characters from zero. "
-        "summary_only: events in the source language without IDs or labels. Schema: "
-        + json.dumps(schema, separators=(",", ":"))
-    )
-
-
-PROMPT = _prompt()
-PROMPT_VERSION = sha256(PROMPT)
-
-
 @contextmanager
 def shard_logs(directory: Path) -> Iterator[dict[str, dict]]:
     directory.mkdir(parents=True, exist_ok=True)
@@ -306,14 +333,34 @@ def _parse_beats_json(answer: str) -> list | None:
     return parsed if isinstance(parsed, list) else None
 
 
-async def extract_story(directory: Path, records: dict, story: Story, backend: Backend) -> str:
+async def extract_story(
+    directory: Path,
+    records: dict,
+    story: Story,
+    backend: Backend,
+    *,
+    write_lock: asyncio.Lock | None = None,
+) -> str:
+    async def _write(filename: str, payload: dict, state_update: dict | None = None) -> None:
+        if write_lock is None:
+            append_jsonl_record(directory / filename, payload, sync=True)
+            if state_update is not None:
+                records[key] = state_update
+            return
+        async with write_lock:
+            append_jsonl_record(directory / filename, payload, sync=True)
+            if state_update is not None:
+                records[key] = state_update
+
     key = _key(story, backend)
     last = records.get(key, {})
     if last.get("status") in {"accepted", "rejected"}:
         return last["status"]
     receipt = dict(key=key, **story.receipt(), **backend.identity())
-    append_jsonl_record(directory / "audit.jsonl", dict(**receipt, attempt=last.get("attempt", 0),
-                        error=last.get("error"), event="started"), sync=True)
+    await _write(
+        "audit.jsonl",
+        dict(**receipt, attempt=last.get("attempt", 0), error=last.get("error"), event="started"),
+    )
     for attempt in range(last.get("attempt", 0) + 1, 3):
         system = PROMPT
         if last.get("error"):
@@ -322,8 +369,10 @@ async def extract_story(directory: Path, records: dict, story: Story, backend: B
         try:
             answer = await with_backoff(lambda: backend.sample(story, messages))
         except Exception as exc:
-            append_jsonl_record(directory / "audit.jsonl", dict(**receipt, attempt=attempt - 1,
-                                error=last.get("error"), paused=type(exc).__name__), sync=True)
+            await _write(
+                "audit.jsonl",
+                dict(**receipt, attempt=attempt - 1, error=last.get("error"), paused=type(exc).__name__),
+            )
             raise
         beats = _parse_beats_json(answer)
         result = validate_trajectory(dict(**story.metadata(), extractor_provenance=backend.snapshot, beats=beats),
@@ -333,13 +382,49 @@ async def extract_story(directory: Path, records: dict, story: Story, backend: B
         if result.valid:
             row.update(arc_type=type(result.trajectory).__name__,
                        trajectory=result.trajectory.model_dump(mode="json"))
-        append_jsonl_record(directory / f"{status}.jsonl", row, sync=True)
-        records[key] = last = dict(status=status, attempt=attempt, error=result.error)
+        last = dict(status=status, attempt=attempt, error=result.error)
+        await _write(f"{status}.jsonl", row, last)
         if status != "audit":
             return status
 
 
+def validate_pilot(stories: list[Story]) -> list[str]:
+    errors: list[str] = []
+    if len(stories) != 200:
+        errors.append(f"Expected 200 pilot stories, got {len(stories)}")
+    if len({s.story_id for s in stories}) != 200:
+        errors.append(f"Expected 200 distinct story_ids, got {len({s.story_id for s in stories})}")
+    if len({s.franchise_component_id for s in stories}) != 200:
+        errors.append(
+            f"Expected 200 distinct franchise_component_ids, got {len({s.franchise_component_id for s in stories})}"
+        )
+    invalid_splits = {s.split for s in stories} - {"pilot-dev", "pilot-eval"}
+    if invalid_splits:
+        errors.append(f"Invalid pilot splits: {sorted(invalid_splits)}")
+    dev_rows = [s for s in stories if s.split == "pilot-dev"]
+    eval_rows = [s for s in stories if s.split == "pilot-eval"]
+    if len(dev_rows) != 120 or len(eval_rows) != 80:
+        errors.append(f"Expected 120 pilot-dev and 80 pilot-eval stories, got {len(dev_rows)}/{len(eval_rows)}")
+    overlap = {s.franchise_component_id for s in dev_rows} & {s.franchise_component_id for s in eval_rows}
+    if overlap:
+        errors.append(f"pilot-dev and pilot-eval share {len(overlap)} franchise_component_ids")
+    unknown_sources = {s.source_id for s in stories} - set(SOURCES)
+    if unknown_sources:
+        errors.append(f"Unknown pilot sources: {sorted(unknown_sources)}")
+    for source in SOURCES:
+        src_rows = [s for s in stories if s.source_id == source]
+        dev = sum(s.split == "pilot-dev" for s in src_rows)
+        ev = sum(s.split == "pilot-eval" for s in src_rows)
+        g3 = sum(bool(s.g3_overlap) for s in src_rows)
+        if len(src_rows) != 40 or dev != 24 or ev != 16 or g3 != 8:
+            errors.append(
+                f"{source}: expected 40 stories (24 dev / 16 eval / 8 g3_overlap), got {len(src_rows)} ({dev}/{ev}/{g3})"
+            )
+    return errors
+
+
 def g1_report(stories: list[Story], statuses: Mapping[str, str]) -> dict:
+    pilot_errors = validate_pilot(stories)
     per_source = {}
     for source in SOURCES:
         all_rows = [s for s in stories if s.source_id == source]
@@ -353,7 +438,8 @@ def g1_report(stories: list[Story], statuses: Mapping[str, str]) -> dict:
                                   all_accepted=all_accepted, all_total=len(all_rows),
                                   passed=complete and rate >= 0.9 and all_accepted >= 36)
     failed = [source for source, stats in per_source.items() if not stats["passed"]]
-    return dict(per_source=per_source, failed_sources=failed, release_shards=not failed,
+    return dict(per_source=per_source, failed_sources=failed, pilot_errors=pilot_errors,
+                release_shards=not failed and not pilot_errors,
                 accepted=sum(stats["accepted"] for stats in per_source.values()),
                 total=sum(stats["total"] for stats in per_source.values()))
 
@@ -364,26 +450,53 @@ def _save(path: Path, payload: dict) -> None:
     temp.replace(path)
 
 
-async def run_canary(out: Path, stories: list[Story], backend: Backend | None) -> dict:
+async def run_canary(
+    out: Path,
+    stories: list[Story],
+    backend: Backend | None,
+    *,
+    concurrency: int = 2,
+) -> dict:
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
     directory = out / "shard_000"
     with shard_logs(directory) as records:
         report_path = out / "shard_000_gate_report.json"
-        statuses = {}
+        statuses: dict[str, str] = {}
         report = g1_report(stories, statuses)
         _save(report_path, report)
         _save(directory / "pilot.json", dict(stories=[s.receipt() for s in stories]))
         if backend is not None:
-            for story in stories:
-                statuses[story.story_id] = await extract_story(directory, records, story, backend)
+            if report["pilot_errors"]:
+                raise ValueError("Invalid pilot list: " + "; ".join(report["pilot_errors"]))
+            sem = asyncio.Semaphore(concurrency)
+            write_lock = asyncio.Lock()
+
+            async def _worker(story: Story) -> None:
+                async with sem:
+                    statuses[story.story_id] = await extract_story(
+                        directory, records, story, backend, write_lock=write_lock
+                    )
+
+            await asyncio.gather(*(_worker(story) for story in stories))
             report = g1_report(stories, statuses)
             report.update(backend.identity())
             _save(report_path, report)
         return report
 
 
-async def run_shard(out: Path, number: int, stories: list[Story], backend: Backend) -> None:
+async def run_shard(
+    out: Path,
+    number: int,
+    stories: list[Story],
+    backend: Backend,
+    *,
+    concurrency: int = 2,
+) -> None:
     if number < 1:
         raise ValueError("Use run_canary for shard_000")
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
     report = json.loads((out / "shard_000_gate_report.json").read_text())
     if report.get("release_shards") is not True or any(
         report.get(k) != v for k, v in backend.identity().items()
@@ -391,8 +504,14 @@ async def run_shard(out: Path, number: int, stories: list[Story], backend: Backe
         raise ValueError("G1 has not passed for this extractor")
     directory = out / f"shard_{number:03}"
     with shard_logs(directory) as records:
-        for story in stories:
-            await extract_story(directory, records, story, backend)
+        sem = asyncio.Semaphore(concurrency)
+        write_lock = asyncio.Lock()
+
+        async def _worker(story: Story) -> None:
+            async with sem:
+                await extract_story(directory, records, story, backend, write_lock=write_lock)
+
+        await asyncio.gather(*(_worker(story) for story in stories))
 
 
 async def main() -> None:
@@ -403,6 +522,7 @@ async def main() -> None:
     parser.add_argument("--backend", choices=("local_openai", "cf_workers_ai", "tinker_free"), default="local_openai")
     parser.add_argument("--model")
     parser.add_argument("--base-url")
+    parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--run", action="store_true", help="Sample; otherwise build the pilot offline")
     args = parser.parse_args()
     if args.run and not args.manifest:
@@ -410,7 +530,7 @@ async def main() -> None:
     stories = build_shard_000(args.data_root, args.manifest)
     async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
         backend = Backend(client, args.backend, base_url=args.base_url, model=args.model) if args.run else None
-        report = await run_canary(args.out, stories, backend)
+        report = await run_canary(args.out, stories, backend, concurrency=args.concurrency)
     print(json.dumps(report))
     if args.run and not report["release_shards"]:
         raise SystemExit(1)

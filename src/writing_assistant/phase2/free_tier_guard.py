@@ -17,9 +17,13 @@ class InfrastructurePause(RuntimeError):
     pass
 
 
+ALLOWED_MODAL_PROFILES = frozenset({"haowjy", "jimmyhaoyao"})
+
+
 def guard_modal_profile() -> None:
-    if os.getenv("MODAL_PROFILE", "").strip().casefold() == "voluma-bio":
-        raise FreeTierGuardError("Forbidden Modal profile")
+    profile = os.getenv("MODAL_PROFILE", "").strip().casefold()
+    if profile not in ALLOWED_MODAL_PROFILES:
+        raise FreeTierGuardError(f"Forbidden or missing Modal profile: {profile or '<unset>'}")
 
 
 def workers_ai_credentials() -> tuple[str, str]:
@@ -81,6 +85,9 @@ def guard_free_tier_sampling(
         @wraps(method)
         def guarded(self, *args, **kwargs):
             bound = signature.bind_partial(self, *args, **kwargs)
+            deployment_sampler = bound.arguments.get("deployment_sampler", kwargs.get("deployment_sampler"))
+            if deployment_sampler is not None:
+                raise FreeTierGuardError("External deployment_sampler is forbidden under free-tier guard")
             path = bound.arguments.get("model_path", kwargs.get("model_path"))
             if "model_path" not in signature.parameters and args and any(
                 p.kind == inspect.Parameter.VAR_POSITIONAL for p in signature.parameters.values()
@@ -90,12 +97,28 @@ def guard_free_tier_sampling(
             return method(self, *args, **kwargs)
         return guarded
 
+    def block_deployment_sampler_for_model(self, *args, **kwargs):
+        raise FreeTierGuardError("Blocked unguarded Fireworks deployment sampler for arbitrary model/URL")
+
     with ExitStack() as stack:
         if client_class is not None:
-            for name in ("create_sampling_client", "create_sampling_client_async", "create_deployment_sampler"):
+            for name in (
+                "create_sampling_client",
+                "create_sampling_client_async",
+                "_create_sampling_client",
+                "create_deployment_sampler",
+            ):
                 method = getattr(client_class, name, None)
                 if method is not None:
                     stack.enter_context(patch.object(client_class, name, wrap(method)))
+            if getattr(client_class, "create_deployment_sampler_for_model", None) is not None:
+                stack.enter_context(
+                    patch.object(
+                        client_class,
+                        "create_deployment_sampler_for_model",
+                        block_deployment_sampler_for_model,
+                    )
+                )
         yield
 
 

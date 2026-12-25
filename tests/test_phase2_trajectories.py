@@ -10,8 +10,8 @@ from pydantic import ValidationError
 from writing_assistant.append_log import read_records
 from writing_assistant.phase2 import trajectory_extractor as ex
 from writing_assistant.phase2.free_tier_guard import (
-    FreeTierGuardError, InfrastructurePause, guard_free_tier_sampling, guard_modal_profile,
-    guard_transfer, validate_url, with_backoff, workers_ai_credentials,
+    ALLOWED_MODAL_PROFILES, FreeTierGuardError, InfrastructurePause, guard_free_tier_sampling,
+    guard_modal_profile, guard_transfer, validate_url, with_backoff, workers_ai_credentials,
 )
 from writing_assistant.phase2.trajectory_schema import (
     CompactArcV1, StoryContextProfile, StoryTrajectoryV1, compute_local_prose_density,
@@ -121,6 +121,48 @@ def test_partial_order_and_overlapping_spans():
     assert arc.beats[1].pacing_profile.beat_word_count == 3
 
 
+@pytest.mark.parametrize(
+    "bad_summary",
+    [
+        "In b01, the fox ran.",
+        "t_page: 0 the fox ran.",
+        "causal_parents: [b00] fox ran.",
+        "foreshadow_setups : [] fox ran.",
+        "t_story_rank: 2 fox ran.",
+    ],
+)
+def test_summary_only_rejects_annotation_leakage(bad_summary):
+    row = raw()
+    row["beats"][1]["summary_only"] = bad_summary
+    res = validate_trajectory(row, TEXT)
+    assert not res.valid and "leakage" in res.error.lower()
+
+
+@pytest.mark.parametrize("field", ["beats_per_1k_words", "latent_velocity", "state_change_rate"])
+def test_rejects_model_supplied_derived_pacing_fields(field):
+    row = raw()
+    row["beats"][0]["pacing_profile"][field] = 1.5
+    res = validate_trajectory(row, TEXT)
+    assert not res.valid and "derived pacing" in res.error.lower()
+
+
+def test_transitive_ancestor_rank_monotonicity():
+    row = raw()
+    # b00(rank=10) -> b01(rank=None) -> b02(rank=2) must be rejected
+    row["beats"][0].update(t_story_rank=10, causal_parents=[])
+    row["beats"][1].update(t_story_rank=None, causal_parents=["b00"])
+    row["beats"][2].update(t_story_rank=2, causal_parents=["b01"])
+    row["beats"][3].update(t_story_rank=12, causal_parents=["b02"])
+    row["beats"][4].update(t_story_rank=15, causal_parents=["b03"])
+    res = validate_trajectory(row, TEXT)
+    assert not res.valid and "story time" in res.error.lower()
+
+    # Valid transitive ordering: b00(rank=2) -> b01(rank=None) -> b02(rank=10)
+    row["beats"][0].update(t_story_rank=2)
+    row["beats"][2].update(t_story_rank=10)
+    assert validate_trajectory(row, TEXT).valid
+
+
 def test_prose_fidelity():
     row = raw()
     row["beats"][0]["pacing_profile"]["prose_density"] = compute_local_prose_density("月。", "zh").model_dump()
@@ -158,11 +200,17 @@ def test_transfer_and_urls():
 
 
 def test_accounts(monkeypatch):
-    monkeypatch.setenv("MODAL_PROFILE", "voluma-bio")
+    assert ALLOWED_MODAL_PROFILES == frozenset({"haowjy", "jimmyhaoyao"})
+    monkeypatch.delenv("MODAL_PROFILE", raising=False)
     with pytest.raises(FreeTierGuardError):
         guard_modal_profile()
-    monkeypatch.setenv("MODAL_PROFILE", "personal")
-    guard_modal_profile()
+    for bad in ("", "   ", "voluma-bio", "personal", "other"):
+        monkeypatch.setenv("MODAL_PROFILE", bad)
+        with pytest.raises(FreeTierGuardError):
+            guard_modal_profile()
+    for allowed in ("haowjy", "jimmyhaoyao", "Haowjy"):
+        monkeypatch.setenv("MODAL_PROFILE", allowed)
+        guard_modal_profile()
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "wrong")
     monkeypatch.delenv("CF_WORKERS_AI_API_TOKEN", raising=False)
     monkeypatch.setenv("CF_WORKERS_AI_ACCOUNT_ID", "abc")
@@ -174,23 +222,43 @@ def test_accounts(monkeypatch):
 
 async def test_checkpoint_ownership_and_sdk_restore():
     class Client:
-        def create_sampling_client(self, base_model, model_path=None):
+        def create_sampling_client(self, base_model, model_path=None, deployment_sampler=None):
             return model_path
 
-        async def create_sampling_client_async(self, model_path=None):
+        async def create_sampling_client_async(self, model_path=None, deployment_sampler=None):
+            return model_path
+
+        def _create_sampling_client(self, model_path=None, deployment_sampler=None):
             return model_path
 
         def create_deployment_sampler(self, model_path=None):
             return model_path
+
+        def create_deployment_sampler_for_model(self, model, url=None):
+            return (model, url)
 
     active = {"step-0"}
     c = Client()
     with guard_free_tier_sampling(Client):
         with pytest.raises(FreeTierGuardError):
             c.create_deployment_sampler("step-0")
+        with pytest.raises(FreeTierGuardError, match="deployment sampler"):
+            c.create_deployment_sampler_for_model("arbitrary-model", url="https://example.com")
     with guard_free_tier_sampling(Client, verify_active_run=active.__contains__):
         assert await c.create_sampling_client_async("step-0") == "step-0"
         assert c.create_sampling_client("base", model_path="step-0") == "step-0"
+        assert c._create_sampling_client(model_path="step-0") == "step-0"
+        # Unconditionally block create_deployment_sampler_for_model even with active run
+        with pytest.raises(FreeTierGuardError, match="deployment sampler"):
+            c.create_deployment_sampler_for_model("step-0")
+        # Reject non-None deployment_sampler BEFORE checking model_path
+        ext_sampler = object()
+        with pytest.raises(FreeTierGuardError, match="deployment_sampler"):
+            c.create_sampling_client("base", model_path="step-0", deployment_sampler=ext_sampler)
+        with pytest.raises(FreeTierGuardError, match="deployment_sampler"):
+            await c.create_sampling_client_async(model_path="step-0", deployment_sampler=ext_sampler)
+        with pytest.raises(FreeTierGuardError, match="deployment_sampler"):
+            c._create_sampling_client(model_path="step-0", deployment_sampler=ext_sampler)
         active.clear()
         for path in (None, "", " ", "expired", "step-0"):
             with pytest.raises(FreeTierGuardError):
@@ -198,8 +266,11 @@ async def test_checkpoint_ownership_and_sdk_restore():
             with pytest.raises(FreeTierGuardError):
                 await c.create_sampling_client_async(model_path=path)
             with pytest.raises(FreeTierGuardError):
+                c._create_sampling_client(model_path=path)
+            with pytest.raises(FreeTierGuardError):
                 c.create_deployment_sampler(path)
     assert c.create_sampling_client("base") is None
+    assert c.create_deployment_sampler_for_model("m", "u") == ("m", "u")
 
 
 def http_error(code):
@@ -343,15 +414,97 @@ async def test_hosted_preflight_and_lifecycle(monkeypatch):
 async def test_release_bound_to_model(tmp_path):
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: None)) as client:
         backend = ex.Backend(client)
-        report = await ex.run_canary(tmp_path, [], backend)
+        with pytest.raises(ValueError, match="Invalid pilot list"):
+            await ex.run_canary(tmp_path, [], backend)
+        report = await ex.run_canary(tmp_path, [], None)
         assert not report["release_shards"]
         with pytest.raises(ValueError, match="G1"):
             await ex.run_shard(tmp_path, 1, [], backend)
-        report.update(release_shards=True)
+        report.update(release_shards=True, **backend.identity())
         (tmp_path / "shard_000_gate_report.json").write_text(json.dumps(report))
         await ex.run_shard(tmp_path, 1, [], backend)
         with pytest.raises(ValueError, match="G1"):
             await ex.run_shard(tmp_path, 2, [], ex.Backend(client, model="changed"))
+
+
+async def test_pilot_validation_enforced_before_sampling_and_release(monkeypatch, tmp_path):
+    def reader(path):
+        for i in range(40):
+            yield dict(record=i, title=f"{path.name}-{i}", plot=TEXT, script=TEXT, chapters=[TEXT],
+                       text=" あらすじ \n" + TEXT + "\n== 줄거리 ==\n" + TEXT)
+
+    for source, (path, _, fidelity) in ex.SOURCES.items():
+        monkeypatch.setitem(ex.SOURCES, source, (path, reader, fidelity))
+    valid_pilot = ex.build_shard_000(tmp_path)
+    all_accepted = {s.story_id: "accepted" for s in valid_pilot}
+    assert ex.g1_report(valid_pilot, all_accepted)["release_shards"]
+
+    # Duplicate franchise across pilot-dev and pilot-eval
+    dup_franchise = list(valid_pilot)
+    dup_franchise[24] = replace(dup_franchise[24], franchise_component_id=dup_franchise[0].franchise_component_id)
+    rep = ex.g1_report(dup_franchise, all_accepted)
+    assert not rep["release_shards"] and rep["pilot_errors"]
+
+    # Wrong g3_overlap count for a source
+    bad_g3 = list(valid_pilot)
+    bad_g3[39] = replace(bad_g3[39], g3_overlap=False)
+    rep_g3 = ex.g1_report(bad_g3, all_accepted)
+    assert not rep_g3["release_shards"] and rep_g3["pilot_errors"]
+
+    # run_canary refuses to sample malformed pilot before making any HTTP call
+    called = False
+
+    def fail_if_called(request):
+        nonlocal called
+        called = True
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as client:
+        with pytest.raises(ValueError, match="Invalid pilot list"):
+            await ex.run_canary(tmp_path / "out", dup_franchise, ex.Backend(client))
+    assert not called
+
+
+async def test_local_openai_json_schema_and_2slot_concurrency(tmp_path):
+    import asyncio
+
+    seen_payloads = []
+    in_flight = 0
+    max_in_flight = 0
+
+    async def sample(request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            seen_payloads.append(json.loads(request.content))
+            await asyncio.sleep(0.02)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"beats": raw()["beats"]})}}]},
+            )
+        finally:
+            in_flight -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client, "local_openai")
+        rf = backend.decoding["response_format"]
+        assert rf["type"] == "json_schema"
+        assert rf["json_schema"]["strict"] is True
+        assert rf["json_schema"]["schema"] == ex.BEATS_WRAPPER_SCHEMA
+        assert rf["json_schema"]["schema"]["type"] == "object"
+        assert rf["json_schema"]["schema"]["additionalProperties"] is False
+        assert "beats_per_1k_words" not in rf["json_schema"]["schema"]["$defs"]["PacingProfile"]["properties"]
+
+        report = dict(release_shards=True, **backend.identity())
+        (tmp_path / "shard_000_gate_report.json").write_text(json.dumps(report))
+        stories = [replace(STORY, story_id=f"s{i}", franchise_component_id=f"f{i}") for i in range(4)]
+        await ex.run_shard(tmp_path, 1, stories, backend, concurrency=2)
+        assert max_in_flight == 2
+        assert len(seen_payloads) == 4
+        assert all(p["response_format"]["type"] == "json_schema" for p in seen_payloads)
+        accepted = list(read_records(tmp_path / "shard_001" / "accepted.jsonl"))
+        assert len(accepted) == 4
 
 
 def test_manifest_excludes_formal_splits(tmp_path, monkeypatch):

@@ -392,6 +392,64 @@ def _key(title):
     return re.sub(r"[\W_]+", "", normalize(title)) or title
 
 
+_GENERIC_CHAR_TOKENS = frozenset(
+    {
+        "the", "a", "an", "of", "mr", "mrs", "ms", "miss", "dr", "sir", "lady", "lord",
+        "king", "queen", "prince", "princess", "captain", "general", "professor",
+        "father", "mother", "brother", "sister", "uncle", "aunt", "old", "young",
+        "little", "big", "man", "woman", "boy", "girl", "child", "narrator",
+        "protagonist", "unknown", "unnamed", "character",
+    }
+)
+_GENERIC_TITLE_WORDS = frozenset(
+    {
+        "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by", "from",
+        "book", "part", "story", "tale", "tales", "life", "love", "time", "home", "man",
+        "woman", "world", "night", "day", "war", "king", "queen", "house", "city", "dark",
+        "light", "dead", "lost", "fire", "blood", "heart", "dream", "star", "moon", "sun",
+        "sea", "game", "song", "road", "last", "first", "new", "old", "red", "blue",
+        "black", "white", "one", "two", "three", "four", "five", "little", "great",
+        "secret", "shadow", "return", "legend", "chronicles", "adventures", "memoirs",
+    }
+)
+_SEQUEL_SUFFIX = re.compile(
+    r"\s+(?:(?:part|book|vol(?:ume)?|episode|chapter|season|series)\s+)?"
+    r"(?:\d+|ii|iii|iv|v|vi|vii|viii|ix|x)$",
+    re.IGNORECASE,
+)
+
+
+def _title_tokens(title: str) -> tuple[str, ...]:
+    return tuple(t for t in re.split(r"[\W_]+", normalize(title)) if t)
+
+
+def _is_anchor_title(tokens: tuple[str, ...]) -> bool:
+    if len(tokens) >= 2:
+        return any(t not in _GENERIC_TITLE_WORDS for t in tokens)
+    return len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] not in _GENERIC_TITLE_WORDS
+
+
+def _multi_word_char_key(name: str) -> str | None:
+    tokens = [t for t in re.split(r"[\W_]+", normalize(name)) if t]
+    if len(tokens) >= 2 and sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2:
+        return " ".join(tokens)
+    return None
+
+
+def _series_stem_tokens(title: str) -> tuple[str, ...] | None:
+    for sep in (":", " - ", " — ", " – "):
+        if sep in title:
+            stem = _title_tokens(title.split(sep, 1)[0])
+            if _is_anchor_title(stem):
+                return stem
+    stripped = _SEQUEL_SUFFIX.sub("", title.strip())
+    if stripped != title.strip():
+        stem = _title_tokens(stripped)
+        if _is_anchor_title(stem):
+            return stem
+    return None
+
+
 class _Components:
     def __init__(self):
         self.parents = {}
@@ -513,12 +571,91 @@ def build_identity_graph(
             ),
             out / "redirect_aliases.parquet",
         )
-        # Keep the first record locator, never a second copy of large page bodies.
-        first = {}
-        ambiguous = set()
+        # Pass 2a: union franchises by shared multi-word character names and series title stems.
         pairs = []
-        characters = {}
         sampled = set()
+        candidate_keys = set()
+        multi_chars = {}
+        seen_works = set()
+        work_entries = []
+        source_titles = defaultdict(dict)
+
+        def _link_candidate(prev_ref, prev_key, ref, key, level):
+            if groups.find(prev_key) != groups.find(key):
+                groups.join(prev_key, key)
+                candidate_keys.update((prev_key, key))
+                pair_id = (prev_ref["source_record_id"], ref["source_id"], ref["title"])
+                if pair_id not in sampled:
+                    sampled.add(pair_id)
+                    pairs.append(
+                        {
+                            "left": prev_ref,
+                            "right": ref,
+                            "level": level,
+                            "match_method": "normalized_title",
+                        }
+                    )
+
+        for node in _json_lines(staged):
+            key = node["franchise_component_id"]
+            ref = {
+                k: node[k]
+                for k in ("source_id", "source_record_id", "title", "character")
+            }
+            work_marker = (node["source_id"], key)
+            if work_marker not in seen_works:
+                seen_works.add(work_marker)
+                tokens = _title_tokens(node["title"])
+                work_entries.append((node["source_id"], node["title"], tokens, key, ref))
+                if tokens:
+                    source_titles[node["source_id"]].setdefault(tokens, (ref, key))
+            if node["character"]:
+                mc = _multi_word_char_key(node["character"])
+                if mc is not None:
+                    prev_ref, prev_key = multi_chars.setdefault(mc, (ref, key))
+                    if (prev_ref["source_id"], prev_ref["title"]) != (
+                        node["source_id"],
+                        node["title"],
+                    ):
+                        _link_candidate(prev_ref, prev_key, ref, key, "character")
+
+        stem_owners = {}
+        for source_id, title, tokens, key, ref in work_entries:
+            titles_map = source_titles[source_id]
+            stem = _series_stem_tokens(title)
+            if stem is not None:
+                if stem in stem_owners:
+                    _link_candidate(*stem_owners[stem], ref, key, "work")
+                else:
+                    stem_owners[stem] = (ref, key)
+                if stem in titles_map:
+                    _link_candidate(*titles_map[stem], ref, key, "work")
+            for k in range(1, len(tokens)):
+                pref = tokens[:k]
+                if pref in titles_map and _is_anchor_title(pref):
+                    _link_candidate(*titles_map[pref], ref, key, "work")
+            if (
+                len(tokens) >= 3
+                and tokens[-2] == "of"
+                and (tokens[-1],) in titles_map
+                and _is_anchor_title((tokens[-1],))
+            ):
+                _link_candidate(*titles_map[(tokens[-1],)], ref, key, "work")
+            for k in range(2, len(tokens)):
+                suff = tokens[-k:]
+                if suff in titles_map and _is_anchor_title(suff):
+                    _link_candidate(*titles_map[suff], ref, key, "work")
+            if ":" in title:
+                right_tokens = _title_tokens(title.split(":", 1)[1])
+                if right_tokens in titles_map and _is_anchor_title(right_tokens):
+                    _link_candidate(*titles_map[right_tokens], ref, key, "work")
+        del multi_chars, seen_works, work_entries, source_titles, stem_owners
+
+        # Pass 2b: mark ambiguous components and propagate candidate status to BOTH
+        # endpoints of every cross-source character link BEFORE 200-pair audit sampling.
+        first = {}
+        ambiguous = {groups.find(k) for k in candidate_keys}
+        characters = {}
         for node in _json_lines(staged):
             key = groups.find(node["franchise_component_id"])
             ref = {
@@ -533,28 +670,36 @@ def build_identity_graph(
                         if _key(prev["title"]) == _key(node["title"])
                         else "redirect_alias"
                     )
-                    pairs.append(
-                        {
-                            "left": prev,
-                            "right": ref,
-                            "level": "work",
-                            "match_method": method,
-                        }
-                    )
+                    pair_id = (prev["source_record_id"], node["source_id"], node["title"])
+                    if pair_id not in sampled:
+                        sampled.add(pair_id)
+                        pairs.append(
+                            {
+                                "left": prev,
+                                "right": ref,
+                                "level": "work",
+                                "match_method": method,
+                            }
+                        )
                 ambiguous.add(key)
             if node["character"]:
-                prev = characters.setdefault(_key(node["character"]), ref)
-                pair_id = prev["source_record_id"], node["source_id"], node["title"]
-                if prev["source_id"] != node["source_id"] and pair_id not in sampled:
-                    sampled.add(pair_id)
-                    pairs.append(
-                        {
-                            "left": prev,
-                            "right": ref,
-                            "level": "character",
-                            "match_method": "normalized_title",
-                        }
-                    )
+                prev_ref, prev_root = characters.setdefault(
+                    _key(node["character"]), (ref, key)
+                )
+                if prev_ref["source_id"] != node["source_id"]:
+                    ambiguous.add(prev_root)
+                    ambiguous.add(key)
+                    pair_id = (prev_ref["source_record_id"], node["source_id"], node["title"])
+                    if pair_id not in sampled:
+                        sampled.add(pair_id)
+                        pairs.append(
+                            {
+                                "left": prev_ref,
+                                "right": ref,
+                                "level": "character",
+                                "match_method": "normalized_title",
+                            }
+                        )
         del first, characters
         with (out / "identity_audit_200.jsonl").open("w") as f:
             for pair in islice(_audit_pairs(pairs), 200):

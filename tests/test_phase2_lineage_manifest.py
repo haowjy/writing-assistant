@@ -265,3 +265,131 @@ def test_transitive_graph_freeze(tmp_path):
     )
     with pytest.raises(LineageViolationError):
         freeze_manifest_v1(table, out_dir=tmp_path, build_track="v5-open")
+
+
+def _write_lifechoice(root, items):
+    lc = root / "en/lifechoice"
+    lc.mkdir(parents=True, exist_ok=True)
+    payload = [
+        [
+            {
+                "book": book,
+                "character_name": char,
+                "input_text": "context",
+                "Character's Choice": "A",
+                "Multiple Choice Question": {
+                    "Motivations": "M",
+                    "Correct Answer": "A",
+                },
+            }
+            for book, char in items
+        ]
+    ]
+    (lc / "data.json").write_text(json.dumps(payload))
+
+
+def test_c2_dune_franchise_same_component_and_split(tmp_path):
+    _write_lifechoice(
+        tmp_path,
+        [
+            ("Dune", "Paul Atreides"),
+            ("Dune Messiah", "Paul Atreides"),
+            ("God Emperor of Dune", "Leto Atreides"),
+            ("Pride and Prejudice", "Elizabeth Bennet"),
+        ],
+    )
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    freeze_manifest_v1(graph, out_dir=tmp_path, build_track="v5-research")
+    rows = {
+        r["title"]: r
+        for r in pq.read_table(tmp_path / "phase2_manifest_v1.parquet").to_pylist()
+    }
+    dune_ids = {
+        rows[t]["franchise_component_id"]
+        for t in ("Dune", "Dune Messiah", "God Emperor of Dune")
+    }
+    dune_splits = {
+        rows[t]["split"] for t in ("Dune", "Dune Messiah", "God Emperor of Dune")
+    }
+    assert len(dune_ids) == 1
+    assert len(dune_splits) == 1
+    assert rows["Pride and Prejudice"]["franchise_component_id"] not in dune_ids
+    for title in ("Dune", "Dune Messiah", "God Emperor of Dune"):
+        assert rows[title]["status"] == "candidate"
+        assert rows[title]["excluded_from_clean_eval"] is True
+        assert rows[title]["split"] not in {"audit-dev", "test"}
+
+
+def test_h1_cross_source_character_link_quarantines_both_endpoints(tmp_path):
+    _write_lifechoice(
+        tmp_path,
+        [
+            ("A Little Life", "Willem Ragnarsson"),
+            ("Unrelated Novel Alpha", "Cassandra"),
+        ],
+    )
+    arc = tmp_path / "en/arcane/sft"
+    arc.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source": ["Synthetic Little Life Spin", "Unrelated Novel Beta"],
+                "meta_data": [
+                    {
+                        "character": "Willem Ragnarsson",
+                        "anchor_phase_idx": 0,
+                        "phase_idx": 0,
+                        "scenario": "s1",
+                    },
+                    {
+                        "character": "Cassandra",
+                        "anchor_phase_idx": 0,
+                        "phase_idx": 0,
+                        "scenario": "s2",
+                    },
+                ],
+            }
+        ),
+        arc / "train.parquet",
+    )
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    graph_rows = pq.read_table(graph).to_pylist()
+    by_title = {r["title"]: r for r in graph_rows}
+
+    # Multi-word character link (Willem Ragnarsson) marks both endpoints candidate
+    assert by_title["A Little Life"]["status"] == "candidate"
+    assert by_title["Synthetic Little Life Spin"]["status"] == "candidate"
+    # Single-word cross-source character link (Cassandra) does NOT union franchises
+    # but STILL marks BOTH endpoints candidate before 200-pair sampling
+    assert (
+        by_title["Unrelated Novel Alpha"]["franchise_component_id"]
+        != by_title["Unrelated Novel Beta"]["franchise_component_id"]
+    )
+    assert by_title["Unrelated Novel Alpha"]["status"] == "candidate"
+    assert by_title["Unrelated Novel Beta"]["status"] == "candidate"
+
+    # Even if m6_splits tries to place any of these works in audit-dev/test,
+    # freeze_manifest_v1 quarantines them out of formal eval.
+    m6 = {
+        by_title["A Little Life"]["work_id"]: "test",
+        by_title["Synthetic Little Life Spin"]["work_id"]: "audit-dev",
+        by_title["Unrelated Novel Alpha"]["work_id"]: "test",
+        by_title["Unrelated Novel Beta"]["work_id"]: "audit-dev",
+    }
+    freeze_manifest_v1(
+        graph, out_dir=tmp_path, build_track="v5-research", m6_splits=m6
+    )
+    frozen = {
+        r["title"]: r
+        for r in pq.read_table(tmp_path / "phase2_manifest_v1.parquet").to_pylist()
+    }
+    for title in (
+        "A Little Life",
+        "Synthetic Little Life Spin",
+        "Unrelated Novel Alpha",
+        "Unrelated Novel Beta",
+    ):
+        assert frozen[title]["excluded_from_clean_eval"] is True
+        assert frozen[title]["split"] not in {"audit-dev", "test"}
