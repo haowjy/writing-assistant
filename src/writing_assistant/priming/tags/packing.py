@@ -1,24 +1,47 @@
 import json
 from pathlib import Path
 
+from ..contract import Receipt
+from .concept_baskets import SCHEMA_VERSION as BASKET_SCHEMA
 from .matrix import file_stamp
 
+ALLOWED_SPLITS = ("train", "loop-dev")
 
-def split_shards(root: Path) -> dict[str, list[Path]]:
+
+def check_input(path: Path, *, split_vocab: bool = False) -> None:
+    resolved = path.resolve()
+    if {"audit-dev", "test"}.intersection(resolved.parts) or (
+        resolved.name == "vocab.json" and not (split_vocab and resolved.parent.name in ALLOWED_SPLITS)
+    ):
+        raise ValueError(f"Anti-leakage violation: forbidden input {resolved}")
+
+
+def split_shards(root: Path, *, descriptions: set[Path] | None = None) -> dict[str, list[Path]]:
     """Discover only packable splits. Plain legacy shards have no publication receipt."""
     receipt = root / "receipt.json"
     checkpoints = root / "checkpoints"
-    matrix = (root / "input.json").exists() or checkpoints.is_dir()
-    baskets = (root / ".concept-baskets").exists() or (root / "descriptions.json").exists()
+    description = root / "descriptions.json"
+    marker = root / ".concept-baskets"
     stamps = None
-    if receipt.exists() or matrix or baskets:
+    matrix_shards = None
+    if any(path.exists() for path in (receipt, marker, description, root / "input.json", checkpoints)):
+        check_input(receipt)
         data = json.loads(receipt.read_text())
-        # Matrix receipts identify upstream inputs; basket receipts stamp outputs.
-        if not matrix:
+        if data.get("schema_version") == BASKET_SCHEMA:
             stamps = data["files"]
+            if descriptions and description.resolve() in descriptions:
+                check_input(description)
+                if file_stamp(description) != stamps.get(description.name):
+                    raise ValueError(f"Receipt mismatch for {description}")
+        else:
+            # Matrix receipts stamp upstream inputs. Each checkpoint publishes one shard per split.
+            Receipt.model_validate(data)
+            if marker.exists():
+                raise ValueError(f"Expected basket receipt: {receipt}")
+            matrix_shards = {f"{path.stem}.jsonl.gz" for path in checkpoints.glob("*.json")}
 
     result = {}
-    for split in ("train", "loop-dev"):
+    for split in ALLOWED_SPLITS:
         directory = root / split
         shards = sorted(directory.glob("*.jsonl.gz")) + sorted(directory.glob("*.jsonl"))
         available = set(shards)
@@ -27,17 +50,20 @@ def split_shards(root: Path) -> dict[str, list[Path]]:
             shard = directory / (name if name.endswith(".gz") else name + ".gz")
             if shard not in available and directory / name not in available:
                 raise FileNotFoundError(f"Missing matrix shard: {shard}")
-        if matrix:
-            for checkpoint in checkpoints.glob("*.json"):
-                shard = directory / f"{checkpoint.stem}.jsonl.gz"
-                if not shard.is_file():
-                    raise FileNotFoundError(f"Missing matrix shard: {shard}")
+        vocab = directory / "vocab.json"
+        if matrix_shards is not None:
+            expected = {directory / name for name in matrix_shards}
+            if missing := expected - available:
+                raise FileNotFoundError(f"Missing matrix shard: {min(missing)}")
+            if extra := available - expected:
+                raise ValueError(f"Unexpected matrix shard: {min(extra)}")
+            if not vocab.is_file():
+                raise FileNotFoundError(f"Missing matrix vocab: {vocab}")
         if not shards and (split == "train" or stamps is not None):
             raise FileNotFoundError(f"No shards found in {directory}")
-        paths = [*shards, directory / "vocab.json"]
+        paths = [*shards, vocab]
         for path in paths:
-            if {"audit-dev", "test"}.intersection(path.resolve().parts):
-                raise ValueError(f"Anti-leakage violation: forbidden input {path}")
+            check_input(path, split_vocab=path == vocab)
         if stamps is not None:
             expected = {name for name in stamps if name.startswith(split + "/")}
             actual = {str(path.relative_to(root)) for path in paths}

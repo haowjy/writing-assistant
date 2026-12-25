@@ -29,10 +29,9 @@ import tarfile
 from typing import Any
 
 from writing_assistant.priming.tags.descriptions import join_registry_glosses
-from writing_assistant.priming.tags.packing import split_shards
+from writing_assistant.priming.tags.packing import ALLOWED_SPLITS, check_input, split_shards
 
 PROTOCOL_VERSION = "tag-reconstruction-v0"
-ALLOWED_SPLITS = frozenset({"train", "loop-dev"})
 SCHEMA_VERSION = "track2-v3"
 
 DATA_ROOT = Path(os.environ.get("WA_DATA", "/data/jimyao/research/writing-assistant"))
@@ -103,16 +102,7 @@ def parse_named_path(spec: str) -> tuple[str, Path]:
     return name, Path(path_str).expanduser().resolve()
 
 
-def _check_input(path: Path, *, split_vocab: bool = False) -> None:
-    resolved = path.resolve()
-    if {"audit-dev", "test"}.intersection(resolved.parts) or (
-        resolved.name == "vocab.json" and not (split_vocab and resolved.parent.name in ALLOWED_SPLITS)
-    ):
-        raise ValueError(f"Anti-leakage violation: forbidden input {resolved}")
-
-
 def _iter_jsonl_rows(path: Path):
-    _check_input(path)
     opener = gzip.open if path.name.endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -132,13 +122,15 @@ def _iter_jsonl_rows(path: Path):
             yield row
 
 
-def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+def _read_source_rows(
+    spec: SourceSpec, descriptions: set[Path],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
     """Read leak-checked train & loop-dev rows plus split-only term labels."""
     train_rows: list[dict[str, Any]] = []
     dev_rows: list[dict[str, Any]] = []
     term_labels: dict[str, str] = {}
 
-    _check_input(spec.path)
+    check_input(spec.path)
     if spec.path.is_file():
         for row in _iter_jsonl_rows(spec.path):
             split = row.get("split")
@@ -156,7 +148,7 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
     if not spec.path.is_dir():
         raise FileNotFoundError(f"Source path not found for {spec.name!r}: {spec.path}")
 
-    for split, shards in split_shards(spec.path).items():
+    for split, shards in split_shards(spec.path, descriptions=descriptions).items():
         split_dir = spec.path / split
         bucket = train_rows if split == "train" else dev_rows
         for shard in shards:
@@ -170,7 +162,6 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
                 bucket.append(row)
         vocab_path = split_dir / "vocab.json"
         if vocab_path.is_file():
-            _check_input(vocab_path, split_vocab=True)
             vocab_data = json.loads(vocab_path.read_text(encoding="utf-8"))
             for tag_id, meta in vocab_data.items():
                 if isinstance(meta, dict) and meta.get("term"):
@@ -181,7 +172,7 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
 
 def _load_descriptions_map(path: Path) -> tuple[dict[str, str], int]:
     """Load tag -> description text from descriptions.json or registry/terms.jsonl."""
-    _check_input(path)
+    check_input(path)
     if path.name.endswith(".jsonl"):
         registry = join_registry_glosses(path)
         return registry["descriptions"], registry["max_words"]
@@ -257,8 +248,9 @@ def pack_v3_bundle(
     dev_only_tags: set[str] = set()
     source_stats: dict[str, dict[str, Any]] = {}
 
+    descriptions = {path.resolve() for path in [descriptions_path, *extra_descriptions.values()] if path}
     for spec in all_sources:
-        raw_train, raw_dev, labels = _read_source_rows(spec)
+        raw_train, raw_dev, labels = _read_source_rows(spec, descriptions)
         for field in ("group", "work"):
             overlap = {r[field] for r in raw_train}.intersection(r[field] for r in raw_dev)
             if overlap:
@@ -388,7 +380,7 @@ def pack_v3_bundle(
     if idea_panel_dir is not None:
         for name in ("labels.tsv", "design.json", "result.json", "README.md"):
             p = idea_panel_dir / name
-            _check_input(p)
+            check_input(p)
             if not p.is_file():
                 raise FileNotFoundError(f"Missing required idea-panel file: {p}")
             disk_entries.append((f"idea-panel/{name}", p))
