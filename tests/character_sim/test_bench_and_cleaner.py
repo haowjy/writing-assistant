@@ -509,3 +509,16 @@ def test_generate_llm_boundary_manifest_resume_and_duplicate_guard(tmp_path: Pat
             heldout_worlds={"world_one"},
             seed=10,
         )
+
+
+def test_eval_resume_binds_arm_and_weights(tmp_path):
+    kwargs = dict(output_dir=tmp_path, scenarios=build_heldout_scenarios()[:1],
+                  adapter=MockAdapter(), compute_readability=False)
+    checkpoint = tmp_path / "router.pt"
+    checkpoint.write_bytes(b"first")
+    evaluate_room_arm(arm_name="isolated_hf_dag", router_checkpoint=checkpoint, **kwargs)
+    with pytest.raises(ValueError, match="evaluation_id"):
+        evaluate_room_arm(arm_name="isolated_hf", **kwargs)
+    checkpoint.write_bytes(b"second")
+    with pytest.raises(ValueError, match="evaluation_id"):
+        evaluate_room_arm(arm_name="isolated_hf_dag", router_checkpoint=checkpoint, **kwargs)

@@ -9,7 +9,7 @@ scheduled events or mixing incompatible model/sampling configs.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -71,11 +71,13 @@ class RunConfig:
     twin: str = "default"
     sampling: SamplingConfig = field(default_factory=SamplingConfig.qwen3_non_thinking)
     max_turns: int = 6
+    evaluation_id: str | None = None
 
     def base_run_key(self, model_id: str) -> dict[str, Any]:
         return {
             "scenario_id": self.scenario_id,
             "scenario_version": self.scenario_version,
+            "evaluation_id": self.evaluation_id,
             "model_id": model_id,
             "arm": self.arm,
             "mode": self.mode,
@@ -459,16 +461,7 @@ class RoomRunner:
                     patch_req.turn = fork_turn
                 apply_transition(twin_base, patch_req)
 
-            twin_config = RunConfig(
-                scenario_id=config.scenario_id,
-                scenario_version=config.scenario_version,
-                arm=config.arm,
-                mode=config.mode,
-                seed=config.seed,
-                twin=twin_name,
-                sampling=config.sampling,
-                max_turns=1,
-            )
+            twin_config = replace(config, twin=twin_name, max_turns=1)
             twin_log = None if log_dir is None else log_dir / f"{config.scenario_id}__{twin_name}.jsonl"
             expected_base_key = twin_config.base_run_key(adapter.model_id)
 

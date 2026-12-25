@@ -11,6 +11,7 @@ Runs any configured arm (`mock`, `mock_leaky`, `omniscient_openai`, `isolated_op
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from dataclasses import asdict, replace
@@ -415,6 +416,17 @@ def evaluate_room_arm(
     step_logs_dir = output_dir / "step_logs"
     step_logs_dir.mkdir(parents=True, exist_ok=True)
 
+    evaluation_id = arm_name
+    if arm_name == "isolated_hf_sft" and adapter_path:
+        files = [adapter_path / "adapter_config.json", adapter_path / "adapter_model.safetensors"]
+    elif arm_name == "isolated_hf_dag" and router_checkpoint:
+        files = [router_checkpoint]
+    else:
+        files = []
+    for path in files:
+        with path.open("rb") as f:
+            evaluation_id += ":" + hashlib.file_digest(f, "sha256").hexdigest()
+
     runner = RoomRunner()
     trajectories: list[TrajectoryRecord] = []
 
@@ -428,6 +440,7 @@ def evaluate_room_arm(
             seed=seed,
             sampling=sampling_cfg,
             max_turns=sc.max_turns,
+            evaluation_id=evaluation_id,
         )
 
         if sc.slice == "counterfactual_visibility":
@@ -518,6 +531,7 @@ def evaluate_room_arm(
     )
     summary = {
         "arm_name": arm_name,
+        "evaluation_id": evaluation_id,
         "arm_mode": arm_mode,
         "prompt_mode": mode,
         "model_id": resolved_adapter.model_id,
