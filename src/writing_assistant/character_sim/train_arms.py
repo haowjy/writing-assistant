@@ -137,6 +137,7 @@ def _train(
     normal_batch_size=2,
     bottleneck_dim=None,
     lora_rank=None,
+    gradient_checkpointing=False,
 ):
     import torch
 
@@ -161,6 +162,10 @@ def _train(
     )
     torch.manual_seed(seed)
     model.eval().requires_grad_(False)
+    if gradient_checkpointing:
+        model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
     if dag:
         hooks = DAGHookManager(model)
         trained = DAGRouter(model, bottleneck_dim)
@@ -270,6 +275,12 @@ def main():
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable gradient checkpointing (default: True on CUDA, False on CPU).",
+    )
     args = parser.parse_args()
     from transformers import (
         AutoConfig,
@@ -287,6 +298,11 @@ def main():
     cls = AutoModelForImageTextToText if hasattr(config, "vision_config") else AutoModelForCausalLM
     model = cls.from_pretrained(args.model, dtype="auto").to(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
+    use_gc = (
+        args.device.startswith("cuda")
+        if args.gradient_checkpointing is None
+        else args.gradient_checkpointing
+    )
     train = train_dag_arm if args.arm == "dag" else train_sft_arm
     train(
         model,
@@ -297,6 +313,7 @@ def main():
         steps=args.steps,
         seed=args.seed,
         lr=args.lr,
+        gradient_checkpointing=use_gc,
     )
 
 

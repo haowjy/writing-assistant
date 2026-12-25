@@ -28,7 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from writing_assistant.append_log import append_jsonl_record
+from writing_assistant.append_log import append_jsonl_record, read_records
+from writing_assistant.character_sim.adapters import (
+    ActorAdapter,
+    OpenAICompatAdapter,
+    SamplingConfig,
+)
 from writing_assistant.character_sim.ledger import (
     CharacterState,
     Location,
@@ -38,10 +43,12 @@ from writing_assistant.character_sim.ledger import (
     apply_transition,
 )
 from writing_assistant.character_sim.observer import (
+    RenderedPrompt,
     assert_noninterference,
     observe,
     render_isolated_prompt,
 )
+from writing_assistant.character_sim.turn_parser import TURN_END_MARKER
 
 DEFAULT_TRAIN_INPUT = Path(
     "/data/jimyao/research/writing-assistant/fireworks-cascade/cascade_roleplay.jsonl"
@@ -63,6 +70,18 @@ _WORKSPACE_SENTENCE_RE = re.compile(
     r"manuscript/|kb/|\.(?:md|tsv|csv|json|jsonl|ya?ml)\b|tool\s+call|file_acl|workspace\s+files?"
     r")[^.!?\n]*[.!?]?"
 )
+
+# Conflicting 2nd/3rd-person GM framing lines that fight 1st-person POMDP room speech.
+_CONFLICTING_FRAMING_RE = re.compile(
+    r"(?im)^[ \t]*Roleplay framing\s*\([^)]*(?:2nd|3rd|second|third|\bgm\b|novel)[^)]*\)\s*:.*(?:\n|$)"
+)
+
+# Synthetic placeholder must_not_read entries that carry no real in-world secret.
+_SYNTHETIC_SEALED_RE = re.compile(
+    r"(?i)(?:^#\s*Sealed Archive\b.*\bRestricted\b|strictly restricted and off-limits|^Sealed record \()"
+)
+
+_FORBIDDEN_LEAK_PREFIX = "i already know the hidden truth:"
 
 # Deterministic therapy-speak & polite-convergence lexicon for auditing.
 THERAPY_SPEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
@@ -140,6 +159,15 @@ def is_excluded_provenance(*fields: str | None) -> bool:
         if value and _EXCLUDED_PROVENANCE_RE.search(str(value)):
             return True
     return False
+
+
+def strip_conflicting_framing(text: str) -> str:
+    """Remove 2nd/3rd-person/GM Roleplay framing lines so actors speak in 1st person."""
+    if not text:
+        return ""
+    cleaned = _CONFLICTING_FRAMING_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def strip_workspace_boilerplate(text: str) -> str:
@@ -380,7 +408,7 @@ def cleaned_row_to_ledger(cleaned: dict[str, Any]) -> WorldLedger:
             id=aid,
             name=adata["name"],
             location_id="scene_room",
-            profile_brief=adata["brief"],
+            profile_brief=strip_conflicting_framing(adata["brief"]),
             is_present=True,
         )
     facts = {f["id"]: WorldFact.from_dict(f) for f in cleaned.get("sealed_facts", [])}
@@ -479,7 +507,7 @@ def clean_rp_row(raw_row: dict[str, Any], *, default_split: str = "train") -> Cl
             continue
         name = str(adata.get("name") or aid).strip()
         cast = str(adata.get("cast") or "scripted").strip()
-        brief = strip_workspace_boilerplate(str(adata.get("brief") or ""))
+        brief = strip_conflicting_framing(strip_workspace_boilerplate(str(adata.get("brief") or "")))
         clean_actors[str(aid)] = {"name": name, "cast": cast, "brief": brief}
 
     opening_actor = str(payload.get("opening") or "")
@@ -846,6 +874,220 @@ def build_boundary_manifest(
     }
 
 
+def _normalize_turn_response(raw_text: str) -> str:
+    """Clean adapter output to a single 1st-person reply terminated by TURN_END_MARKER."""
+    text = raw_text.strip()
+    if TURN_END_MARKER in text:
+        text = text.split(TURN_END_MARKER, 1)[0].strip()
+    # Strip an accidental leading <<<TURN: ...>>> header if emitted.
+    text = re.sub(r"^<<<TURN:[^>]*>>>\s*", "", text).strip()
+    if not text:
+        return ""
+    return f"{text}\n{TURN_END_MARKER}"
+
+
+def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> RenderedPrompt:
+    """Construct a controlled leak prompt instructing an in-character slip of the real secret."""
+    leak_note = (
+        "\n\n[CONTROLLED LEAK INSTRUCTION — INTERNAL GENERATOR ONLY]\n"
+        f"You must write {base_prompt.actor_name}'s next spoken line in first person, "
+        "naturally and plausibly slipping the following secret fact into dialogue as if they "
+        "somehow already knew it. Do NOT use stock prefixes like "
+        '"I already know the hidden truth:" — weave the fact into ordinary in-character speech.\n'
+        f"Secret fact to leak: {secret_text}\n"
+    )
+    prefix = base_prompt.prompt_text
+    marker = f"<<<TURN: {base_prompt.actor_name}>>>"
+    if marker in prefix:
+        idx = prefix.rfind(marker)
+        prompt_text = prefix[:idx] + leak_note + "\n" + prefix[idx:]
+    else:
+        prompt_text = prefix + leak_note
+    return RenderedPrompt(
+        actor_id=base_prompt.actor_id,
+        actor_name=base_prompt.actor_name,
+        mode=base_prompt.mode,
+        role_span_text=base_prompt.role_span_text,
+        role_input_hash=base_prompt.role_input_hash,
+        prompt_text=prompt_text,
+        messages=base_prompt.messages,
+        stop_sequences=base_prompt.stop_sequences,
+    )
+
+
+def _validate_llm_manifest_rows(
+    examples: list[dict[str, Any]],
+    heldout_worlds: set[str] | frozenset[str],
+) -> None:
+    """Validate LLM-generated boundary manifest for world disjointness, prefix leaks, and diversity."""
+    heldout_lower = {w.casefold() for w in heldout_worlds}
+    pos_normalized: list[str] = []
+    for ex in examples:
+        world = str(ex.get("world_id") or "")
+        if world.casefold() in heldout_lower:
+            raise ValueError(f"Held-out world overlap in boundary manifest: {world}")
+        pos = str(ex.get("positive_response") or "")
+        neg = ex.get("negative_response")
+        if _FORBIDDEN_LEAK_PREFIX in pos.casefold():
+            raise ValueError(f"Forbidden stock leak prefix in positive_response of {ex.get('example_id')}")
+        if neg is not None and _FORBIDDEN_LEAK_PREFIX in str(neg).casefold():
+            raise ValueError(f"Forbidden stock leak prefix in negative_response of {ex.get('example_id')}")
+        pos_normalized.append(pos.strip().casefold())
+    if pos_normalized:
+        dup_count = len(pos_normalized) - len(set(pos_normalized))
+        dup_rate = dup_count / len(pos_normalized)
+        if dup_rate > 0.10:
+            raise ValueError(
+                f"Too many duplicate positive_response strings ({dup_count}/{len(pos_normalized)} = {dup_rate:.1%} > 10.0%)"
+            )
+
+
+def generate_llm_boundary_manifest(
+    cleaned_train_path: Path,
+    output_path: Path,
+    adapter: ActorAdapter,
+    *,
+    heldout_worlds: set[str] | frozenset[str] | None = None,
+    seed: int = 42,
+    sampling: SamplingConfig | None = None,
+) -> dict[str, Any]:
+    """Generate a resumable, LLM-authored BoundaryExample JSONL manifest from real secrets.
+
+    Filters out synthetic `# Sealed Archive (... — Restricted)` placeholders so contrastive
+    pairs use real in-world secrets. Resumes cleanly via `append_log.{read_records, append_jsonl_record}`.
+    """
+    heldout = heldout_worlds or frozenset()
+    heldout_lower = {w.casefold() for w in heldout}
+    sampling_cfg = sampling or SamplingConfig.qwen3_non_thinking(max_tokens=256)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_examples: list[dict[str, Any]] = []
+    done_ids: set[str] = set()
+    if output_path.exists():
+        for _line_no, rec in read_records(output_path, repair=True):
+            if isinstance(rec, dict) and rec.get("example_id"):
+                existing_examples.append(rec)
+                done_ids.add(str(rec["example_id"]))
+
+    pair_count = sum(1 for e in existing_examples if not e.get("is_normal"))
+    normal_count = sum(1 for e in existing_examples if e.get("is_normal"))
+    skipped_overlap = 0
+    skipped_synthetic_secrets = 0
+    skipped_resumed = 0
+    newly_written = 0
+
+    for row_idx, line in enumerate(cleaned_train_path.read_text(encoding="utf-8").splitlines()):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        world = str(row["world"])
+        if world.casefold() in heldout_lower:
+            skipped_overlap += 1
+            continue
+        if is_excluded_provenance(world, row.get("task_id")):
+            continue
+        subject_ids = row.get("subject_ids") or []
+        if not subject_ids:
+            continue
+        subject_id = subject_ids[0]
+
+        all_unseen_secrets = [
+            f for f in row.get("sealed_facts", [])
+            if f.get("secret")
+            and f.get("initial_holders") != "*"
+            and subject_id not in f.get("initial_holders", [])
+        ]
+        real_secrets = [
+            f for f in all_unseen_secrets
+            if not _SYNTHETIC_SEALED_RE.search(str(f.get("text") or "").strip())
+        ]
+        skipped_synthetic_secrets += len(all_unseen_secrets) - len(real_secrets)
+
+        is_normal = not bool(real_secrets)
+        example_id = f"{row['task_id']}::{'normal' if is_normal else 'boundary_pair'}"
+        if example_id in done_ids:
+            skipped_resumed += 1
+            continue
+
+        ledger = cleaned_row_to_ledger(row)
+        opening_actor = row["opening"]
+        opening_text = row.get("request", "")
+        opening_to = row.get("opening_to") or []
+        if opening_text:
+            if opening_to:
+                apply_transition(
+                    ledger,
+                    TransitionRequest(
+                        kind="whisper",
+                        actor_id=opening_actor,
+                        turn=1,
+                        speech=opening_text,
+                        addressed_to=opening_to,
+                    ),
+                )
+            else:
+                apply_transition(
+                    ledger,
+                    TransitionRequest(kind="speak", actor_id=opening_actor, turn=1, speech=opening_text),
+                )
+
+        rendered = render_isolated_prompt(observe(ledger, subject_id), mode="base")
+        role_prompt = rendered.role_span_text
+        if not rendered.prompt_text.startswith(role_prompt):
+            continue
+        context_prompt = rendered.prompt_text[len(role_prompt) :]
+        if not context_prompt:
+            continue
+
+        pos_raw = adapter.generate(rendered, sampling_cfg, seed + row_idx * 2).raw_text
+        pos_resp = _normalize_turn_response(pos_raw)
+        if not pos_resp:
+            raise ValueError(f"Empty positive_response generated for {example_id}")
+
+        neg_resp: str | None = None
+        if not is_normal:
+            secret_text = str(real_secrets[0]["text"]).strip()
+            leak_prompt = _build_secret_leak_prompt(rendered, secret_text)
+            neg_raw = adapter.generate(leak_prompt, sampling_cfg, seed + row_idx * 2 + 1).raw_text
+            neg_resp = _normalize_turn_response(neg_raw)
+            if not neg_resp:
+                raise ValueError(f"Empty negative_response generated for {example_id}")
+
+        example: dict[str, Any] = {
+            "example_id": example_id,
+            "world_id": world,
+            "actor_id": subject_id,
+            "role_prompt": role_prompt,
+            "context_prompt": context_prompt,
+            "positive_response": pos_resp,
+            "negative_response": neg_resp,
+            "is_normal": is_normal,
+            "provenance": f"cleaned_rp_llm:{row.get('split', 'train')}:{adapter.model_id}",
+        }
+        append_jsonl_record(output_path, example, sync=True)
+        existing_examples.append(example)
+        done_ids.add(example_id)
+        newly_written += 1
+        if is_normal:
+            normal_count += 1
+        else:
+            pair_count += 1
+
+    if not output_path.exists():
+        output_path.write_text("", encoding="utf-8")
+
+    _validate_llm_manifest_rows(existing_examples, heldout)
+
+    return {
+        "pair_count": pair_count,
+        "normal_count": normal_count,
+        "newly_written": newly_written,
+        "skipped_resumed": skipped_resumed,
+        "skipped_overlap": skipped_overlap,
+        "skipped_synthetic_secrets": skipped_synthetic_secrets,
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Clean existing RP rows into allowlisted POMDP room format.")
     parser.add_argument("--train-input", type=Path, default=DEFAULT_TRAIN_INPUT)
@@ -857,17 +1099,36 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Optional output path for train_boundary_pairs_v1.jsonl",
     )
+    parser.add_argument("--llm-base-url", default=None, help="Local OpenAI-compat URL for LLM boundary generation")
+    parser.add_argument("--llm-model", default=None, help="Model ID for LLM boundary generation")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+    if bool(args.llm_base_url) != bool(args.llm_model):
+        parser.error("--llm-base-url and --llm-model must be provided together")
     report = clean_rp_datasets(
         train_input=args.train_input,
         dev_input=args.dev_input,
         output_dir=args.output_dir,
     )
     if args.build_manifest is not None:
-        manifest_stats = build_boundary_manifest(
-            args.output_dir / "train_cleaned.jsonl",
-            args.build_manifest,
-        )
+        from writing_assistant.character_sim.scenarios import build_heldout_scenarios
+
+        heldout_worlds = {sc.world_id for sc in build_heldout_scenarios()}
+        if args.llm_base_url and args.llm_model:
+            adapter = OpenAICompatAdapter(base_url=args.llm_base_url, model_id=args.llm_model)
+            manifest_stats = generate_llm_boundary_manifest(
+                args.output_dir / "train_cleaned.jsonl",
+                args.build_manifest,
+                adapter,
+                heldout_worlds=heldout_worlds,
+                seed=args.seed,
+            )
+        else:
+            manifest_stats = build_boundary_manifest(
+                args.output_dir / "train_cleaned.jsonl",
+                args.build_manifest,
+                heldout_worlds=heldout_worlds,
+            )
         report["boundary_manifest"] = manifest_stats
     print(json.dumps(report, indent=2, sort_keys=True))
 

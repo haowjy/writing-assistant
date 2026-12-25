@@ -149,7 +149,8 @@ class OpenAICompatAdapter:
             return f"{self.base_url}/completions", payload
 
         payload["messages"] = list(prompt.messages)
-        if "qwen3" in self.model_id.lower() or "qwen-3" in self.model_id.lower():
+        lower_model = self.model_id.lower()
+        if any(tag in lower_model for tag in ("qwen3", "qwen-3", "qwen4", "qwen-4")):
             kwargs = dict(payload.get("chat_template_kwargs", {}))
             kwargs.setdefault("enable_thinking", sampling.thinking)
             payload["chat_template_kwargs"] = kwargs

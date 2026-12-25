@@ -45,6 +45,21 @@ class ScheduledEvent:
     transition: TransitionRequest
     event_id: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "turn": int(self.turn),
+            "transition": self.transition.to_dict(),
+            "event_id": self.event_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ScheduledEvent:
+        return cls(
+            turn=int(data["turn"]),
+            transition=TransitionRequest.from_dict(data["transition"]),
+            event_id=str(data.get("event_id", "")),
+        )
+
 
 @dataclass(frozen=True)
 class RunConfig:

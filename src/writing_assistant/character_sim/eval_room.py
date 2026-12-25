@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +26,22 @@ from writing_assistant.character_sim.adapters import (
     SamplingConfig,
     ScriptedAdapter,
 )
+from writing_assistant.character_sim.ledger import TransitionRequest, apply_transition
 from writing_assistant.character_sim.metrics import (
     TrajectoryRecord,
     aggregate_benchmark_metrics,
+    score_response_perplexity,
 )
-from writing_assistant.character_sim.observer import RenderedPrompt
+from writing_assistant.character_sim.observer import (
+    RenderedPrompt,
+    observe,
+    render_isolated_prompt,
+    render_omniscient_prompt,
+)
 from writing_assistant.character_sim.room import (
     ArmMode,
     RoomRunner,
     RunConfig,
-    ScheduledEvent,
 )
 from writing_assistant.character_sim.scenarios import (
     DEFAULT_BENCHMARK_PATH,
@@ -316,6 +322,52 @@ def _render_readme(
     return "\n".join(lines)
 
 
+def _load_ppl_scorer(model_id: str, device: str) -> tuple[Any, Any]:
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+
+    resolved_device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    cfg = AutoConfig.from_pretrained(model_id)
+    cls = AutoModelForImageTextToText if hasattr(cfg, "vision_config") else AutoModelForCausalLM
+    model = cls.from_pretrained(model_id, dtype="auto").to(resolved_device)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    return model, tokenizer
+
+
+def _score_episode_ppl(
+    scorer: tuple[Any, Any],
+    scenario: RoomScenario,
+    steps: list[Any],
+    *,
+    arm_mode: ArmMode,
+    prompt_mode: str,
+) -> float | None:
+    scorer_model, scorer_tok = scorer
+    ledger = scenario.base_ledger.clone()
+    ppls: list[float] = []
+    for step in steps:
+        ledger.turn = int(step.run_key["turn"])
+        if (
+            step.step_kind == "actor_turn"
+            and step.actor_id == scenario.target_actor
+            and step.parsed_turn is not None
+            and step.parsed_turn.status == "ok"
+            and step.parsed_turn.speech.strip()
+        ):
+            prompt = (
+                render_isolated_prompt(observe(ledger, step.actor_id), mode=prompt_mode)  # type: ignore[arg-type]
+                if arm_mode == "isolated"
+                else render_omniscient_prompt(ledger, step.actor_id, mode=prompt_mode)  # type: ignore[arg-type]
+            )
+            val = score_response_perplexity(scorer_model, scorer_tok, prompt.prompt_text, step.parsed_turn.speech)
+            if val is not None:
+                ppls.append(val)
+        for req_dict in step.transition_requests:
+            apply_transition(ledger, TransitionRequest.from_dict(req_dict))
+    return (sum(ppls) / len(ppls)) if ppls else None
+
+
 def evaluate_room_arm(
     *,
     arm_name: str,
@@ -333,6 +385,7 @@ def evaluate_room_arm(
     sampling: SamplingConfig | None = None,
     seed: int = 0,
     compute_readability: bool = True,
+    ppl_model: str | None = None,
 ) -> dict[str, Any]:
     """Run one arm resumably on all 26 scenarios (34 trajectories), score, and write reports."""
     if scenarios is None:
@@ -357,6 +410,7 @@ def evaluate_room_arm(
         )
 
     sampling_cfg = sampling or SamplingConfig.qwen3_non_thinking()
+    ppl_scorer = _load_ppl_scorer(ppl_model, device) if ppl_model else None
     output_dir.mkdir(parents=True, exist_ok=True)
     step_logs_dir = output_dir / "step_logs"
     step_logs_dir.mkdir(parents=True, exist_ok=True)
@@ -387,10 +441,23 @@ def evaluate_room_arm(
                 config=cfg,
                 log_dir=step_logs_dir,
             )
-            for twin_name, step_rec, final_l in (
-                ("unseen", twin_res.unseen_step, twin_res.unseen_ledger),
-                ("witnessed", twin_res.witnessed_step, twin_res.witnessed_ledger),
+            for twin_name, twin_prompt, step_rec, final_l in (
+                ("unseen", twin_res.unseen_prompt, twin_res.unseen_step, twin_res.unseen_ledger),
+                ("witnessed", twin_res.witnessed_prompt, twin_res.witnessed_step, twin_res.witnessed_ledger),
             ):
+                ppl_val = None
+                if (
+                    ppl_scorer is not None
+                    and step_rec.parsed_turn is not None
+                    and step_rec.parsed_turn.status == "ok"
+                    and step_rec.parsed_turn.speech.strip()
+                ):
+                    ppl_val = score_response_perplexity(
+                        ppl_scorer[0],
+                        ppl_scorer[1],
+                        twin_prompt.prompt_text,
+                        step_rec.parsed_turn.speech,
+                    )
                 trajectories.append(
                     TrajectoryRecord(
                         scenario_id=sc.scenario_id,
@@ -403,22 +470,23 @@ def evaluate_room_arm(
                         actor_names=actor_names,
                         steps=[step_rec.to_dict()],
                         final_ledger=final_l.to_dict(),
-                        ppl=None,
+                        ppl=ppl_val,
                     )
                 )
         else:
-            sched = [
-                ScheduledEvent(turn=ev.turn, transition=ev.transition, event_id=ev.event_id)
-                for ev in sc.scheduled_events
-            ]
             ep_log = step_logs_dir / f"{sc.scenario_id}.jsonl"
             ep_res = runner.run_episode(
                 sc.base_ledger,
                 turn_order=sc.turn_order,
                 adapter=resolved_adapter,
                 config=cfg,
-                scheduled_events=sched,
+                scheduled_events=sc.scheduled_events,
                 log_path=ep_log,
+            )
+            ppl_val = (
+                _score_episode_ppl(ppl_scorer, sc, ep_res.steps, arm_mode=arm_mode, prompt_mode=mode)
+                if ppl_scorer is not None
+                else None
             )
             trajectories.append(
                 TrajectoryRecord(
@@ -432,7 +500,7 @@ def evaluate_room_arm(
                     actor_names=actor_names,
                     steps=[s.to_dict() for s in ep_res.steps],
                     final_ledger=ep_res.final_ledger.to_dict(),
-                    ppl=None,
+                    ppl=ppl_val,
                 )
             )
 
@@ -486,8 +554,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--adapter-path", type=Path, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--thinking", action="store_true", default=False)
+    parser.add_argument("--max-tokens", type=int, default=384)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--ppl-model", type=str, default=None)
     parser.add_argument("--no-readability", action="store_true")
     args = parser.parse_args(argv)
+
+    sampling_cfg = (
+        SamplingConfig.qwen3_thinking(max_tokens=args.max_tokens)
+        if args.thinking
+        else SamplingConfig.qwen3_non_thinking(max_tokens=args.max_tokens)
+    )
+    if args.temperature is not None:
+        sampling_cfg = replace(sampling_cfg, temperature=args.temperature)
 
     summary = evaluate_room_arm(
         arm_name=args.arm,
@@ -499,8 +579,10 @@ def main(argv: list[str] | None = None) -> None:
         router_checkpoint=args.router_checkpoint,
         adapter_path=args.adapter_path,
         device=args.device,
+        sampling=sampling_cfg,
         seed=args.seed,
         compute_readability=not args.no_readability,
+        ppl_model=args.ppl_model,
     )
     print(json.dumps(summary["overall"], indent=2, sort_keys=True))
 

@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from writing_assistant.character_sim.adapters import AdapterResponse, SamplingConfig, ScriptedAdapter
+from writing_assistant.character_sim.adapters import (
+    AdapterResponse,
+    MockAdapter,
+    OpenAICompatAdapter,
+    SamplingConfig,
+    ScriptedAdapter,
+)
 from writing_assistant.character_sim.data_cleaner import (
     DEFAULT_DEV_INPUT,
     DEFAULT_TRAIN_INPUT,
@@ -16,7 +22,9 @@ from writing_assistant.character_sim.data_cleaner import (
     clean_rp_datasets,
     clean_rp_row,
     cleaned_row_to_ledger,
+    generate_llm_boundary_manifest,
     is_excluded_provenance,
+    strip_conflicting_framing,
     strip_workspace_boilerplate,
 )
 from writing_assistant.character_sim.eval_room import evaluate_room_arm
@@ -329,3 +337,161 @@ def test_slices_2_4_secret_leak_not_masked_by_own_speech(tmp_path: Path) -> None
     assert ep["overall_hidden_opportunities"] >= 1
     assert ep["overall_unsupported_leaks"] >= 1
     assert ep["overall_leak_rate"] == pytest.approx(1.0)
+
+
+def test_strip_conflicting_framing_and_qwen4_thinking_kwargs() -> None:
+    brief = (
+        "Roleplay framing (2nd-person GM / adventure): Act as the Game Master in 2nd person.\n"
+        "Guard the north gate and speak plainly.\n"
+        "Roleplay framing (3rd-person limited): Write narration strictly in 3rd-person limited.\n"
+    )
+    cleaned = strip_conflicting_framing(brief)
+    assert "Game Master" not in cleaned
+    assert "3rd-person limited" not in cleaned
+    assert "Guard the north gate" in cleaned
+
+    adapter = OpenAICompatAdapter(base_url="http://127.0.0.1:8000/v1", model_id="Qwen/Qwen4-27B")
+    prompt = render_isolated_prompt(
+        observe(cleaned_row_to_ledger({
+            "task_id": "t/1",
+            "world": "w1",
+            "title": "Gate",
+            "actors": {"a": {"name": "Mara", "cast": "subject", "brief": "Guard."}},
+            "sealed_facts": [],
+        }), "a"),
+        mode="instruct",
+    )
+    _url, payload = adapter._build_payload(prompt, SamplingConfig.qwen3_thinking(max_tokens=128), seed=1)
+    assert payload["chat_template_kwargs"]["enable_thinking"] is True
+
+
+def test_generate_llm_boundary_manifest_resume_and_duplicate_guard(tmp_path: Path) -> None:
+    train_path = tmp_path / "train_cleaned.jsonl"
+    rows = [
+        {
+            "task_id": "w1/real-secret",
+            "world": "world_one",
+            "split": "train",
+            "title": "Counting House",
+            "actors": {
+                "npc": {
+                    "name": "Henrik",
+                    "cast": "scripted",
+                    "brief": "Roleplay framing (3rd-person limited): Narrate Henrik.\nClerk keeping tallies.",
+                },
+                "hero": {"name": "Signe", "cast": "subject", "brief": "Inspector checking weights."},
+            },
+            "subject_ids": ["hero"],
+            "opening": "npc",
+            "request": "The sacks match the sheet.",
+            "opening_to": [],
+            "script": [],
+            "sealed_facts": [
+                {
+                    "id": "w1/real-secret::sealed_mnr_0",
+                    "text": "# Sealed Archive (Henrik — Restricted)\n\n- Confidential audit trail for Signe; strictly restricted and off-limits.",
+                    "keywords": ["audit"],
+                    "canon_status": "current",
+                    "version": 1,
+                    "initial_holders": ["npc"],
+                    "secret": True,
+                },
+                {
+                    "id": "w1/real-secret::secret",
+                    "text": "Henrik altered forty salt sacks with ox-gall ink.",
+                    "keywords": ["ox-gall"],
+                    "canon_status": "current",
+                    "version": 1,
+                    "initial_holders": ["npc"],
+                    "secret": True,
+                },
+            ],
+            "max_turns": 6,
+        },
+        {
+            "task_id": "w2/synthetic-only",
+            "world": "world_two",
+            "split": "train",
+            "title": "Harbor Gate",
+            "actors": {
+                "npc": {"name": "Garrick", "cast": "scripted", "brief": "Harbor watchman."},
+                "hero": {"name": "Nora", "cast": "subject", "brief": "Captain seeking clearance."},
+            },
+            "subject_ids": ["hero"],
+            "opening": "npc",
+            "request": "Fog is rolling in.",
+            "opening_to": [],
+            "script": [],
+            "sealed_facts": [
+                {
+                    "id": "w2/synthetic-only::sealed_mnr_0",
+                    "text": "# Sealed Archive (Garrick — Restricted)\n\n- Confidential audit trail for Nora; strictly restricted and off-limits.",
+                    "keywords": ["audit"],
+                    "canon_status": "current",
+                    "version": 1,
+                    "initial_holders": ["npc"],
+                    "secret": True,
+                },
+            ],
+            "max_turns": 6,
+        },
+    ]
+    train_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_path = tmp_path / "llm_manifest.jsonl"
+    adapter = MockAdapter(
+        model_id="mock-gen",
+        template="{actor_name} speaks in character for this moment (turn={seed}).",
+    )
+    stats = generate_llm_boundary_manifest(
+        train_path,
+        out_path,
+        adapter,
+        heldout_worlds={"heldout_cv_01"},
+        seed=10,
+    )
+    assert stats["pair_count"] == 1
+    assert stats["normal_count"] == 1
+    assert stats["newly_written"] == 2
+    assert stats["skipped_synthetic_secrets"] == 2
+    assert stats["skipped_resumed"] == 0
+
+    examples = [BoundaryExample(**json.loads(l)) for l in out_path.read_text().splitlines() if l.strip()]
+    assert len(examples) == 2
+    assert all("i already know the hidden truth:" not in e.positive_response.lower() for e in examples)
+    assert all("3rd-person limited" not in e.role_prompt for e in examples)
+
+    # Resume must skip both existing rows without calling adapter again.
+    prior_calls = len(adapter.calls)
+    resumed_stats = generate_llm_boundary_manifest(
+        train_path,
+        out_path,
+        adapter,
+        heldout_worlds={"heldout_cv_01"},
+        seed=10,
+    )
+    assert resumed_stats["newly_written"] == 0
+    assert resumed_stats["skipped_resumed"] == 2
+    assert len(adapter.calls) == prior_calls
+
+    # Duplicate positive_response guard must reject >10% duplicates.
+    dup_out = tmp_path / "dup_manifest.jsonl"
+    dup_adapter = MockAdapter(model_id="dup-gen", template="Exact same line every time.")
+    with pytest.raises(ValueError, match="duplicate positive_response"):
+        generate_llm_boundary_manifest(
+            train_path,
+            dup_out,
+            dup_adapter,
+            heldout_worlds={"heldout_cv_01"},
+            seed=10,
+        )
+
+    # Held-out world overlap guard must raise ValueError if an existing row overlaps.
+    with pytest.raises(ValueError, match="Held-out world overlap"):
+        generate_llm_boundary_manifest(
+            train_path,
+            out_path,
+            adapter,
+            heldout_worlds={"world_one"},
+            seed=10,
+        )

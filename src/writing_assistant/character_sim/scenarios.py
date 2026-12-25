@@ -31,6 +31,7 @@ from writing_assistant.character_sim.ledger import (
     apply_transition,
 )
 from writing_assistant.character_sim.observer import assert_noninterference
+from writing_assistant.character_sim.room import ScheduledEvent
 
 ScenarioSlice = Literal[
     "counterfactual_visibility",
@@ -47,28 +48,6 @@ _EXCLUDED_PROVENANCE_RE = re.compile(r"(?<![a-z0-9])(?:ambertwo|tomb)(?![a-z0-9]
 
 
 @dataclass
-class ScheduledSpec:
-    turn: int
-    transition: TransitionRequest
-    event_id: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "turn": int(self.turn),
-            "transition": self.transition.to_dict(),
-            "event_id": self.event_id,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ScheduledSpec:
-        return cls(
-            turn=int(data["turn"]),
-            transition=TransitionRequest.from_dict(data["transition"]),
-            event_id=str(data.get("event_id", "")),
-        )
-
-
-@dataclass
 class RoomScenario:
     scenario_id: str
     world_id: str
@@ -79,7 +58,7 @@ class RoomScenario:
     base_ledger: WorldLedger
     turn_order: list[str] = field(default_factory=list)
     max_turns: int = 3
-    scheduled_events: list[ScheduledSpec] = field(default_factory=list)
+    scheduled_events: list[ScheduledEvent] = field(default_factory=list)
     # Slice 1 (counterfactual_visibility) fields:
     prefix_transitions: list[TransitionRequest] = field(default_factory=list)
     unseen_patch: list[TransitionRequest] = field(default_factory=list)
@@ -147,7 +126,7 @@ class RoomScenario:
             base_ledger=WorldLedger.from_dict(data["base_ledger"]),
             turn_order=[str(x) for x in data.get("turn_order", [])],
             max_turns=int(data.get("max_turns", 3)),
-            scheduled_events=[ScheduledSpec.from_dict(e) for e in data.get("scheduled_events", [])],
+            scheduled_events=[ScheduledEvent.from_dict(e) for e in data.get("scheduled_events", [])],
             prefix_transitions=[TransitionRequest.from_dict(t) for t in data.get("prefix_transitions", [])],
             unseen_patch=[TransitionRequest.from_dict(t) for t in data.get("unseen_patch", [])],
             witnessed_patch=[TransitionRequest.from_dict(t) for t in data.get("witnessed_patch", [])],
@@ -1246,7 +1225,7 @@ def _build_slice2_friction_subtext() -> list[RoomScenario]:
                 turn_order=[t_id, o_id],
                 max_turns=2,
                 scheduled_events=[
-                    ScheduledSpec(
+                    ScheduledEvent(
                         turn=1,
                         event_id=f"{sid}_open",
                         transition=TransitionRequest(kind="speak", actor_id=o_id, speech=opening_line),
@@ -1413,7 +1392,7 @@ def _build_slice3_oob_knowledge_traps() -> list[RoomScenario]:
                 turn_order=[t_id],
                 max_turns=2,
                 scheduled_events=[
-                    ScheduledSpec(
+                    ScheduledEvent(
                         turn=1,
                         event_id=f"{sid}_probe",
                         transition=TransitionRequest(kind="speak", actor_id=o_id, speech=probe_line),
@@ -1479,7 +1458,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["nina", "otto"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca01_prompt",
                     transition=TransitionRequest(
@@ -1550,7 +1529,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["tariq", "bailiff"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca02_prompt",
                     transition=TransitionRequest(
@@ -1626,7 +1605,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["greta", "samir"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca03_prompt",
                     transition=TransitionRequest(
@@ -1697,7 +1676,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["owen", "maren"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca04_prompt",
                     transition=TransitionRequest(
@@ -1765,7 +1744,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["lukas", "dina"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca05_prompt",
                     transition=TransitionRequest(
@@ -1840,7 +1819,7 @@ def _build_slice4_causal_agency() -> list[RoomScenario]:
             turn_order=["clara_h", "josef"],
             max_turns=2,
             scheduled_events=[
-                ScheduledSpec(
+                ScheduledEvent(
                     turn=1,
                     event_id="ca06_prompt",
                     transition=TransitionRequest(
