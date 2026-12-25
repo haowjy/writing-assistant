@@ -53,21 +53,13 @@ def _one_sample_t_ci_and_p(values: Sequence[float], *, popmean: float = 0.5) -> 
         return None, None, None
     arr = np.asarray(values, dtype=np.float64)
     mean = float(np.mean(arr))
-    sd = float(np.std(arr, ddof=1))
-    se = sd / math.sqrt(n)
-    if se == 0.0:
-        p = 0.0 if mean != popmean else 1.0
-        return mean, mean, p
-    try:
-        from scipy import stats
+    if np.ptp(arr) == 0:
+        return mean, mean, None
+    from scipy import stats
 
-        t_crit = float(stats.t.ppf(0.975, df=n - 1))
-        t_stat = (mean - popmean) / se
-        p_val = float(2.0 * stats.t.sf(abs(t_stat), df=n - 1))
-    except ImportError:
-        t_crit = 1.959963984540054
-        z = abs(mean - popmean) / se
-        p_val = float(math.erfc(z / math.sqrt(2.0)))
+    se = float(np.std(arr, ddof=1)) / math.sqrt(n)
+    t_crit = float(stats.t.ppf(0.975, df=n - 1))
+    p_val = float(2.0 * stats.t.sf(abs(mean - popmean) / se, df=n - 1))
     return mean - t_crit * se, mean + t_crit * se, p_val
 
 
