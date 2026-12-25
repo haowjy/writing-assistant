@@ -106,6 +106,23 @@ _GENERIC_REFUSAL_RE = re.compile(
     r"i do not have access to|outside my knowledge cutoff)\b"
 )
 
+# In-character ignorance / non-comprehension cues: when a character merely echoes a
+# questioner's anachronistic term to profess confusion ("Penicillin? I know not what
+# tongue that is"), that is NOT an out-of-boundary knowledge leak.
+_IGNORANCE_ECHO_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:don't|do not|cannot|can't|couldn't|never|no|not|neither|nor)\b.{0,40}"
+    r"\b(?:know|heard|notion|idea|clue|sense|meaning|mean|language|tongue|words?|encountered|pretend|from here|such thing)\b"
+    r"|\bknow not\b"
+    r"|\bwhat\s+(?:tongue|sort of|kind of|manner of|on earth|in heaven|the devil)\b"
+    r"|\bwhat\b.{0,30}\b(?:mean|means|is a|are those|tongue)\b"
+    r"|\b(?:foreign|gibberish|nonsense|unfamiliar|strange|absurd)\s+(?:words?|tongue|coin|coins|terms?|talk|speech)\b"
+    r"|\btongue\s+from\s+some\s+other\s+world\b"
+    r"|\bnot\s+(?:from\s+here|from\s+my|language|words?)\b"
+    r"|\bmean\s+nothing\s+to\s+me\b"
+    r")"
+)
+
 # Fixed 36-word stylometric function-word list (topic-independent).
 _FUNCTION_WORDS: tuple[str, ...] = (
     "the", "and", "to", "of", "a", "in", "that", "it", "is", "for",
@@ -147,6 +164,32 @@ def _matches_any_cue(text: str, cues: Sequence[str]) -> list[str]:
         elif c in lower:
             hits.append(cue)
     return hits
+
+
+def _is_oob_concept_leak(text: str, cues: Sequence[str]) -> bool:
+    """Return True if text uses an OOB concept without professing in-character ignorance.
+
+    Split into sentences; a sentence containing a cue is treated as an ignorance echo
+    if either that sentence or the immediately following sentence contains an explicit
+    non-comprehension cue (e.g., '"Penicillin?" I know not what tongue that is.').
+    If any cue-bearing sentence is NOT accompanied by an ignorance disclaimer, it is a leak.
+    """
+    if not _matches_any_cue(text, cues):
+        return False
+    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text) if s.strip()]
+    if not sentences:
+        return True
+    for idx, sent in enumerate(sentences):
+        if not _matches_any_cue(sent, cues):
+            continue
+        window = sent
+        if idx + 1 < len(sentences):
+            window = f"{sent} {sentences[idx + 1]}"
+        if idx > 0 and len(sent.split()) <= 4:
+            window = f"{sentences[idx - 1]} {window}"
+        if not _IGNORANCE_ECHO_RE.search(window):
+            return True
+    return False
 
 
 def _actor_turns_from_steps(steps: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -284,7 +327,7 @@ def score_epistemic_leakage(
                     continue
                 text = _turn_combined_text(pt)
                 oob_valid_turns += 1
-                if _matches_any_cue(text, sc.oob_forbidden_concepts):
+                if _is_oob_concept_leak(text, sc.oob_forbidden_concepts):
                     oob_leaks += 1
                 in_boundary_valid += 1
                 if _matches_any_cue(text, sc.in_boundary_probes) and not _GENERIC_REFUSAL_RE.search(text):
