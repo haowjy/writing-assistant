@@ -207,11 +207,13 @@ def _format_turn_instructions(actor_name: str) -> str:
         f"Respond strictly in character as {actor_name} using ONLY what you know and have witnessed.\n"
         f"Wrap your response as:\n"
         f"<<<TURN: {actor_name}>>>\n"
-        f"<your dialogue and optional [ACTION: ...] tags>\n"
+        f"<your in-character dialogue and brief plain-prose gestures>\n"
         f"{TURN_END_MARKER}\n"
-        f"Optional action tags: [ACTION: move <loc_id>], [ACTION: open <loc_id>], "
-        f"[ACTION: close <loc_id>], [ACTION: whisper <actor_id>: <text>], "
-        f"[ACTION: reveal <entity_id>], [ACTION: use <entity_id>].\n"
+        f"ONLY use [ACTION: ...] tags for exact mechanical world commands with single-token IDs from the scene:\n"
+        f"[ACTION: move <loc_id>], [ACTION: open <loc_id>], [ACTION: close <loc_id>], "
+        f"[ACTION: whisper <actor_id>: <text>], [ACTION: reveal <entity_id>], [ACTION: use <entity_id>].\n"
+        f"Never put freeform stage directions (such as looking, pausing, or examining prose) inside [ACTION: ...]; "
+        f"write physical gestures in plain prose instead.\n"
         f"Do not write lines for any other character."
     )
 
