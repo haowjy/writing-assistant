@@ -1044,7 +1044,7 @@ def test_identical_arm_b_cards_keep_distinct_spend_slots(tmp_path: Path) -> None
         assert row_s0["attempt"] == 1
         row_s1 = {**row_s0, "sample_idx": 1, "attempt": 1, "prompt_tokens": 70, "completion_tokens": 30}
         with spend_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row_s1) + "\n")
+            fh.write(json.dumps(row_s1) + '\n{"x":')
 
         # Next run fails slot 0 a second time (attempt=2 for s0, 125 tok)
         with pytest.raises(LLMRequestError):

@@ -206,6 +206,7 @@ async def test_tinker_rejudges_changed_prose(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cross, "TinkerFreeSampler", FakeSampler)
     pair = dict(prompt_id="p", prompt="Write", base_prose="Base")
+    (tmp_path / "cache.jsonl").write_bytes(b'{"x":')
     for text in ("First", "First", "Changed"):
         await cross.score_pairs_tinker_crossfamily(
             [dict(pair, cand_prose=text)], cache_path=tmp_path / "cache.jsonl"

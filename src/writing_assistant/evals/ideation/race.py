@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from writing_assistant.append_log import read_records
 from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import (
     IdeationClient,
@@ -582,64 +582,19 @@ def _spend_row_key(row: dict[str, Any]) -> tuple[str, str, str, str, int, int]:
 
 def _load_spend_ledger(path: Path, *, truncate_corrupt_tail: bool = True) -> list[dict[str, Any]]:
     """Load append-only failed-attempt spend entries without collapsing retries."""
-    if not path.exists():
-        return []
-    raw_bytes = path.read_bytes()
-    if not raw_bytes:
-        return []
-
-    lines = raw_bytes.splitlines(keepends=True)
     entries: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str, int]] = set()
-    valid_end_offset = 0
-    cursor = 0
-    had_corrupt_tail = False
-
-    for idx, line_bytes in enumerate(lines):
-        is_last = idx == len(lines) - 1
-        stripped = line_bytes.strip()
-        if not stripped:
-            cursor += len(line_bytes)
-            valid_end_offset = cursor
-            continue
-        try:
-            row = json.loads(stripped.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(f"Corrupt JSONL line {idx + 1} in {path}: {exc}") from exc
-
+    for number, row in read_records(path, repair=truncate_corrupt_tail):
         if not isinstance(row, dict):
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(f"Expected JSON object on line {idx + 1} in {path}")
-
+            raise ValueError(f"Expected JSON object on line {number} in {path}")
         required = ("id", "arm", "sample_idx", "config_hash", "stage", "attempt")
         missing = [k for k in required if k not in row]
         if missing:
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(f"Missing spend key fields {missing} on line {idx + 1} in {path}")
-
+            raise ValueError(f"Missing spend key fields {missing} on line {number} in {path}")
         dedup_key = _spend_row_key(row)
         if dedup_key not in seen:
             seen.add(dedup_key)
             entries.append(row)
-        cursor += len(line_bytes)
-        valid_end_offset = cursor
-
-    if had_corrupt_tail and truncate_corrupt_tail:
-        with path.open("r+b") as fh:
-            fh.truncate(valid_end_offset)
-            fh.flush()
-            os.fsync(fh.fileno())
-    elif truncate_corrupt_tail and not raw_bytes.endswith(b"\n"):
-        with path.open("ab") as fh:
-            fh.write(b"\n")
-
     return entries
 
 

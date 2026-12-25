@@ -234,11 +234,14 @@ def test_four_way_consensus_rejects_flips_and_disagreements():
 
 def test_cache_resume_and_rollout_validation(tmp_path: Path):
     cache_path = tmp_path / "rollouts_cache.jsonl"
+    cache_path.write_bytes(b'{"x":')
+    assert load_jsonl_cache(cache_path, "rollout_key") == {}
     append_jsonl_record(cache_path, {"rollout_key": "k1", "ok": False, "content": ""})
     append_jsonl_record(cache_path, {"rollout_key": "k1", "ok": True, "content": "recovered"})
     append_jsonl_record(cache_path, {"rollout_key": "k2", "ok": True, "content": "second"})
 
     loaded = load_jsonl_cache(cache_path, "rollout_key")
+    assert [json.loads(line)["ok"] for line in cache_path.read_text().splitlines()] == [False, True, True]
     assert set(loaded.keys()) == {"k1", "k2"}
     assert loaded["k1"]["ok"] is True
     assert loaded["k1"]["content"] == "recovered"

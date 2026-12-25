@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from writing_assistant.append_log import append_jsonl_record, read_records
+
 
 def assert_not_fireworks(base_url: str) -> None:
     """Fail-closed guard refusing any Fireworks API endpoint."""
@@ -50,73 +52,16 @@ def load_jsonl_checkpoint(
     *,
     truncate_corrupt_tail: bool = True,
 ) -> dict[tuple[str, str, int, str], dict[str, Any]]:
-    """Load a resumable JSONL checkpoint keyed by (id, arm, sample_idx, config_hash).
-
-    If the final line is truncated/corrupt JSON (e.g. from an interrupted write),
-    skips it and optionally truncates the file back to the last valid newline.
-    Mid-file corruption raises ValueError so silent data loss cannot occur.
-    """
-    if not path.exists():
-        return {}
-
+    """Load a checkpoint, preparing it for append unless read-only."""
     records: dict[tuple[str, str, int, str], dict[str, Any]] = {}
-    raw_bytes = path.read_bytes()
-    if not raw_bytes:
-        return {}
-
-    lines = raw_bytes.splitlines(keepends=True)
-    valid_end_offset = 0
-    cursor = 0
-    had_corrupt_tail = False
-
-    for idx, line_bytes in enumerate(lines):
-        is_last = idx == len(lines) - 1
-        stripped = line_bytes.strip()
-        if not stripped:
-            cursor += len(line_bytes)
-            valid_end_offset = cursor
-            continue
-        try:
-            row = json.loads(stripped.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(
-                f"Corrupt JSONL line {idx + 1} in {path}: {exc}"
-            ) from exc
-
+    for number, row in read_records(path, repair=truncate_corrupt_tail):
         if not isinstance(row, dict):
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(f"Expected JSON object on line {idx + 1} in {path}")
-
+            raise ValueError(f"Expected JSON object on line {number} in {path}")
         missing = [k for k in ("id", "arm", "sample_idx", "config_hash") if k not in row]
         if missing:
-            if is_last:
-                had_corrupt_tail = True
-                break
-            raise ValueError(
-                f"Missing checkpoint key fields {missing} on line {idx + 1} in {path}"
-            )
-
+            raise ValueError(f"Missing checkpoint key fields {missing} on line {number} in {path}")
         key = checkpoint_key(row["id"], row["arm"], row["sample_idx"], row["config_hash"])
         records[key] = row
-        cursor += len(line_bytes)
-        valid_end_offset = cursor
-
-    if had_corrupt_tail and truncate_corrupt_tail:
-        with path.open("r+b") as fh:
-            fh.truncate(valid_end_offset)
-            fh.flush()
-            os.fsync(fh.fileno())
-
-    elif truncate_corrupt_tail and not raw_bytes.endswith(b"\n"):
-        # A crash can leave a complete object without its record separator.
-        with path.open("ab") as fh:
-            fh.write(b"\n")
-
     return records
 
 
@@ -126,12 +71,7 @@ def append_jsonl_checkpoint(path: Path, row: dict[str, Any]) -> None:
     if missing:
         raise ValueError(f"Checkpoint row missing required key fields: {missing}")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(row, ensure_ascii=False) + "\n"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
+    append_jsonl_record(path, row, sync=True)
 
 
 def atomic_write_text(path: Path, content: str) -> None:

@@ -161,7 +161,7 @@ def test_resumable_jsonl_checkpoint_recovers_corrupt_tail(tmp_path: Path) -> Non
 
     # Simulate crash mid-write on final line
     with ckpt.open("ab") as fh:
-        fh.write(b'{"id": "p1", "arm": "direct", "sample_idx": 2, "config_ha')
+        fh.write(b'{"x":')
 
     loaded = load_jsonl_checkpoint(ckpt, truncate_corrupt_tail=True)
     assert len(loaded) == 2
@@ -516,3 +516,14 @@ def test_embedding_client_does_not_forward_chat_secret_to_separate_host(monkeypa
     )
     split_client.embed_texts(["hello"])
     assert seen[0][1].get("Authorization") == "Bearer embed-only-token"
+
+
+def test_incomplete_schema_is_not_a_torn_record(tmp_path):
+    from writing_assistant.evals.ideation.race import _load_spend_ledger
+
+    path = tmp_path / "log.jsonl"
+    for load in (load_jsonl_checkpoint, _load_spend_ledger):
+        path.write_bytes(b'{"x":1}')
+        with pytest.raises(ValueError, match="Missing"):
+            load(path)
+        assert json.loads(path.read_bytes()) == {"x": 1}
