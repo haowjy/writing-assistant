@@ -1,0 +1,335 @@
+import json
+from collections import Counter
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from writing_assistant.append_log import read_records
+from writing_assistant.phase2 import trajectory_extractor as ex
+from writing_assistant.phase2.free_tier_guard import (
+    FreeTierGuardError, InfrastructurePause, guard_free_tier_sampling, guard_modal_profile,
+    guard_transfer, validate_url, with_backoff, workers_ai_credentials,
+)
+from writing_assistant.phase2.trajectory_schema import (
+    CompactArcV1, StoryTrajectoryV1, compute_local_prose_density, validate_trajectory,
+)
+
+TEXT = "A fox ran. " * 40
+STORY = ex.Story("wikiplots", "story", "franchise", TEXT, ex.DATASET_LINEAGE_REGISTRY["en/wikiplots"],
+                 "pilot-eval", True)
+
+
+def raw(n=5):
+    beats = [
+        dict(beat_id=f"b{i:02}", t_page=i, referenced_event_id=f"e{i}", t_story_rank=i,
+             temporal_rel="sequential" if i else None, causal_parents=[f"b{i-1:02}"] if i else [],
+             foreshadow_setups=["b00"] if i else [], summary_only="A fox ran.",
+             evidence_spans=[[11*i, 11*i+10]], concept_tags=[], active_char_ids=[],
+             dramatic_state=dict(tension=i % 5 + 1, stakes_scope="personal", valence_shift="negative",
+                                 revelation_kind="none", agency_driver="world_event"),
+             pacing_profile=dict(duration_mode="scene", story_duration_bucket="minutes",
+                                 litvista_anchor_kind=None, beat_word_count=500))
+        for i in range(n)
+    ]
+    return dict(**STORY.metadata(), extractor_provenance="local", beats=beats)
+
+
+@pytest.mark.parametrize("n,length,expected", [(3, 300, CompactArcV1), (4, 400, CompactArcV1),
+                                               (5, 299, CompactArcV1), (5, 300, StoryTrajectoryV1),
+                                               (24, 400, StoryTrajectoryV1)])
+def test_routes_and_gates(n, length, expected):
+    result = validate_trajectory(json.dumps(raw(n)), TEXT[:length])
+    assert result.valid and isinstance(result.trajectory, expected)
+    assert validate_trajectory(result.trajectory, TEXT[:length]) == result
+    assert all(b.pacing_profile.beat_word_count == 3 and b.pacing_profile.prose_density is None
+               for b in result.trajectory.beats)
+
+
+@pytest.mark.parametrize("n,length", [(2, 400), (25, 400), (6, 299)])
+def test_no_padding(n, length):
+    assert not validate_trajectory(raw(n), TEXT[:length]).valid
+
+
+@pytest.mark.parametrize("i,change", [
+    (1, {"t_page": "1"}), (0, {"extra": None}), (0, {"summary_only": " "}),
+    (1, {"beat_id": "b00"}), (1, {"t_page": 2}),
+    (0, {"temporal_rel": "flashback"}), (1, {"temporal_rel": None}),
+    (1, {"causal_parents": ["b88"]}), (1, {"foreshadow_setups": ["b99"]}),
+    (4, {"causal_parents": ["b00", "b01", "b02", "b03"]}),
+    (1, {"t_story_rank": 0}), (1, {"t_story_rank": -1}),
+    (1, {"foreshadow_setups": ["b01"]}), (1, {"foreshadow_setups": ["b02"]}),
+    (1, {"evidence_spans": []}), (1, {"evidence_spans": [[-1, 1]]}),
+    (1, {"evidence_spans": [[0, 0]]}), (1, {"evidence_spans": [[0, len(TEXT)+1]]}),
+])
+def test_invalid_beat(i, change):
+    row = raw()
+    row["beats"][i].update(change)
+    assert not validate_trajectory(row, TEXT).valid
+
+
+def test_partial_order_and_overlapping_spans():
+    row = raw()
+    row["beats"][0].update(causal_parents=["b02"], t_story_rank=None)
+    assert "cycle" in validate_trajectory(row, TEXT).error
+    row["beats"][1].update(causal_parents=[], temporal_rel="flashback", evidence_spans=[[0, 5], [2, 10]])
+    arc = validate_trajectory(row, TEXT).trajectory
+    assert arc.beats[1].pacing_profile.beat_word_count == 3
+
+
+def test_prose_fidelity():
+    row = raw()
+    row["beats"][0]["pacing_profile"]["prose_density"] = compute_local_prose_density("月。", "zh").model_dump()
+    with pytest.raises(ValidationError, match="plot_summary"):
+        StoryTrajectoryV1.model_validate_json(json.dumps(row))
+    assert not validate_trajectory(row, TEXT).valid
+    row.update(prose_fidelity="original_prose", source_id="webnovelbench", language="zh")
+    assert not validate_trajectory(row, TEXT).valid
+    row.update(coverage_scope="chapter_window")
+    assert validate_trajectory(row, "月光落在地上。" * 50).trajectory.beats[1].pacing_profile.prose_density
+
+
+@pytest.mark.parametrize("text,language,xml,ratio", [
+    ('He said, “Go now!”', "en", False, 0.5), ("月。「你好！」", "zh", False, 2/3),
+    ("月。「雪」", "ja", False, 0.5), ("달 “별”", "ko", False, 0.5),
+    ("<character>Joe</character><dialogue>Go now!</dialogue>", "en", True, 2/3),
+])
+def test_density(text, language, xml, ratio):
+    density = compute_local_prose_density(text, language, xml)
+    assert density.gzip_ratio > 0 and 0 < density.lexical_density <= 1
+    assert density.dialogue_ratio == pytest.approx(ratio)
+    assert density.sent_len_cv == pytest.approx(density.sent_len_std / density.sent_len_mean)
+    assert density.small_lm_surprisal_mean is density.small_lm_surprisal_std is None
+
+
+def test_transfer_and_urls():
+    for host in ("127.0.0.1", "localhost"):
+        guard_transfer("local_openai", f"http://{host}:18086/v1", set())
+    with pytest.raises(FreeTierGuardError):
+        validate_url("https://API.FIREWORKS.AI./inference/v1/chat/completions")
+    for backend, url in [("local_openai", "http://localhost.example/v1"), ("fireworks_free", ex.LOCAL_URL)]:
+        with pytest.raises(FreeTierGuardError):
+            guard_transfer(backend, url, {"local_research"})
+        guard_transfer(backend, url, {"external_hosted_processing"})
+
+
+def test_accounts(monkeypatch):
+    monkeypatch.setenv("MODAL_PROFILE", "voluma-bio")
+    with pytest.raises(FreeTierGuardError):
+        guard_modal_profile()
+    monkeypatch.setenv("MODAL_PROFILE", "personal")
+    guard_modal_profile()
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "wrong")
+    monkeypatch.delenv("CF_WORKERS_AI_API_TOKEN", raising=False)
+    monkeypatch.setenv("CF_WORKERS_AI_ACCOUNT_ID", "abc")
+    with pytest.raises(FreeTierGuardError):
+        workers_ai_credentials()
+    monkeypatch.setenv("CF_WORKERS_AI_API_TOKEN", "dedicated")
+    assert workers_ai_credentials() == ("abc", "dedicated")
+
+
+async def test_checkpoint_ownership_and_sdk_restore():
+    class Client:
+        def create_sampling_client(self, base_model, model_path=None):
+            return model_path
+
+        async def create_sampling_client_async(self, model_path=None):
+            return model_path
+
+        def create_deployment_sampler(self, model_path=None):
+            return model_path
+
+    active = {"step-0"}
+    c = Client()
+    with guard_free_tier_sampling(Client):
+        with pytest.raises(FreeTierGuardError):
+            c.create_deployment_sampler("step-0")
+    with guard_free_tier_sampling(Client, verify_active_run=active.__contains__):
+        assert await c.create_sampling_client_async("step-0") == "step-0"
+        assert c.create_sampling_client("base", model_path="step-0") == "step-0"
+        active.clear()
+        for path in (None, "", " ", "expired", "step-0"):
+            with pytest.raises(FreeTierGuardError):
+                c.create_sampling_client("base", path)
+            with pytest.raises(FreeTierGuardError):
+                await c.create_sampling_client_async(model_path=path)
+            with pytest.raises(FreeTierGuardError):
+                c.create_deployment_sampler(path)
+    assert c.create_sampling_client("base") is None
+
+
+def http_error(code):
+    response = httpx.Response(code, request=httpx.Request("POST", ex.LOCAL_URL))
+    return httpx.HTTPStatusError("failure", request=response.request, response=response)
+
+
+@pytest.mark.parametrize("code", [401, 402, 403, 412])
+async def test_fatal(code):
+    sample = AsyncMock(side_effect=[http_error(code), "paid"])
+    with pytest.raises(FreeTierGuardError, match=str(code)):
+        await with_backoff(sample, sleep=AsyncMock())
+    assert sample.await_count == 1
+
+
+async def test_pause():
+    sleep = AsyncMock()
+    failures = [http_error(429), http_error(503), httpx.ReadTimeout("timeout"), ConnectionError()]
+    with pytest.raises(InfrastructurePause):
+        await with_backoff(AsyncMock(side_effect=failures), sleep=sleep)
+    assert [c.args[0] for c in sleep.await_args_list] == [1, 2, 4]
+    assert await with_backoff(AsyncMock(side_effect=[http_error(500), "ok"]), sleep=sleep) == "ok"
+
+
+def test_key():
+    args = ("a", "bc", "content", "story", "model", "prompt", "schema")
+    key = ex.dedup_key(*args, {"a": 1, "b": 2})
+    assert key == ex.dedup_key(*args, {"b": 2, "a": 1})
+    assert key != ex.dedup_key("ab", "c", *args[2:], {"a": 1, "b": 2})
+    assert key != ex.dedup_key(*args, {"a": 2, "b": 1})
+
+
+@pytest.mark.parametrize("status", ["accepted", "rejected"])
+async def test_resume_after_kill(tmp_path, status):
+    answers = iter(["bad", 402, json.dumps(raw()["beats"]) if status == "accepted" else "bad"])
+
+    def sample(request):
+        assert str(request.url) == ex.LOCAL_URL + "/chat/completions"
+        answer = next(answers)
+        return (httpx.Response(answer) if isinstance(answer, int) else
+                httpx.Response(200, json={"choices": [{"message": {"content": answer}}]}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client)
+        with ex.shard_logs(tmp_path) as records:
+            with pytest.raises(BlockingIOError), ex.shard_logs(tmp_path):
+                pass
+            with pytest.raises(FreeTierGuardError):
+                await ex.extract_story(tmp_path, records, STORY, backend)
+        with ex.shard_logs(tmp_path) as records:
+            assert await ex.extract_story(tmp_path, records, STORY, backend) == status
+        for name in ["accepted", "rejected", "audit"]:
+            with (tmp_path / f"{name}.jsonl").open("ab") as f:
+                f.write(b'{"torn":')
+        with ex.shard_logs(tmp_path) as records:
+            assert await ex.extract_story(tmp_path, records, STORY, backend) == status
+        [(number, result)] = read_records(tmp_path / f"{status}.jsonl")
+        assert number == 1 and result["attempt"] == 2
+
+
+def test_g3():
+    arc = validate_trajectory(raw(), TEXT).trajectory
+    assert ex.evaluate_g3_overlap(arc, arc)["passed"]
+    row = raw()
+    for beat in row["beats"]:
+        beat["dramatic_state"]["tension"] = 6 - beat["dramatic_state"]["tension"]
+    row["beats"][0]["evidence_spans"] = [[200, 210]]
+    metrics = ex.evaluate_g3_overlap(arc, validate_trajectory(row, TEXT).trajectory)
+    assert metrics["alignment_f1"] == 0.8
+    assert metrics["tension_spearman"] == pytest.approx(-1)
+    assert not metrics["passed"]
+
+
+def test_doubao():
+    row = dict(novel_info=["<主要情节>月</主要情节>"], novel_score=[
+        "<主要人物及其对白>雪</主要人物及其对白><评分结果>好</评分结果>"])
+    assert ex.parse_webnovelbench_doubao_candidates(row) == dict(
+        coverage_scope="chapter_window", extractor_provenance="webnovelbench_doubao_candidate",
+        主要情节=[["月"]], 主要人物及其对白=[["雪"]], 评分结果=[["好"]])
+    with pytest.raises(ValueError):
+        ex.parse_webnovelbench_doubao_candidates(row, build_track="v5-open")
+
+
+def test_pilot_and_g1(monkeypatch, tmp_path):
+    def reader(path):
+        for i in range(40):
+            yield dict(record=i, title=f"{path.name}-{i}", plot=TEXT, script=TEXT, chapters=[TEXT],
+                       text=" あらすじ \n" + TEXT + "\n== 줄거리 ==\n" + TEXT)
+
+    for source, (path, _, fidelity) in ex.SOURCES.items():
+        monkeypatch.setitem(ex.SOURCES, source, (path, reader, fidelity))
+    pilot = ex.build_shard_000(tmp_path)
+    assert pilot == ex.build_shard_000(tmp_path)
+    assert len({s.franchise_component_id for s in pilot}) == 200
+    assert Counter(s.split for s in pilot) == {"pilot-dev": 120, "pilot-eval": 80}
+    assert Counter(s.source_id for s in pilot if s.g3_overlap) == dict.fromkeys(ex.SOURCES, 8)
+    statuses = {s.story_id: "accepted" for s in pilot}
+    statuses[pilot[-1].story_id] = "rejected"
+    assert ex.g1_report(pilot, statuses)["release_shards"]
+    statuses[pilot[-2].story_id] = "rejected"
+    report = ex.g1_report(pilot, statuses)
+    assert not report["release_shards"] and report["failed_sources"] == ["namuwiki"]
+
+
+async def test_hosted_preflight_and_lifecycle(monkeypatch):
+    monkeypatch.setenv("FIREWORKS_API_KEY", "unit")
+    monkeypatch.setenv("CF_WORKERS_AI_ACCOUNT_ID", "abc")
+    monkeypatch.setenv("CF_WORKERS_AI_API_TOKEN", "cf")
+    active = {"step-0"}
+    allowed = replace(STORY, lineage=STORY.lineage.model_copy(
+        update={"permitted_uses": frozenset({"external_hosted_processing"})}))
+    requests = []
+
+    def sample(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        with pytest.raises(FreeTierGuardError):
+            ex.Backend(client, base_url="http://example.org")
+        with pytest.raises(FreeTierGuardError):
+            ex.Backend(client, "fireworks_free", base_url="https://api.fireworks.ai/inference/v1",
+                       model_path="step-0", verify_active_run=active.__contains__)
+        cf = ex.Backend(client, "cf_workers_ai")
+        fw = ex.Backend(client, "fireworks_free", base_url="https://run.fireworks.ai/v1",
+                        model_path="step-0", verify_active_run=active.__contains__)
+        for backend in (cf, fw, ex.Backend(client, "tinker_free")):
+            with pytest.raises(FreeTierGuardError):
+                await backend.sample(STORY, [])
+        assert not requests
+        assert await cf.sample(allowed, []) == "ok"
+        assert requests[-1].headers["Authorization"] == "Bearer cf"
+        assert await fw.sample(allowed, []) == "ok"
+        assert json.loads(requests[-1].content)["model"] == "step-0"
+        active.clear()
+        with pytest.raises(FreeTierGuardError):
+            await fw.sample(allowed, [])
+        assert len(requests) == 2
+
+
+async def test_release_bound_to_model(tmp_path):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: None)) as client:
+        backend = ex.Backend(client)
+        report = await ex.run_canary(tmp_path, [], backend)
+        assert not report["release_shards"]
+        with pytest.raises(ValueError, match="G1"):
+            await ex.run_shard(tmp_path, 1, [], backend)
+        report.update(release_shards=True)
+        (tmp_path / "shard_000_gate_report.json").write_text(json.dumps(report))
+        await ex.run_shard(tmp_path, 1, [], backend)
+        with pytest.raises(ValueError, match="G1"):
+            await ex.run_shard(tmp_path, 2, [], ex.Backend(client, model="changed"))
+
+
+def test_manifest_excludes_formal_splits(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def reader(path):
+        for i in range(44):
+            yield dict(record=i, title=str(i), plot=TEXT)
+
+    monkeypatch.setattr(ex, "SOURCES", {"wikiplots": ("en/wikiplots", reader, "plot_summary")})
+    rows = [
+        dict(source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+             franchise_component_id=str(max(3, i)),
+             split=["test", "audit-dev", None][i] if i < 3 else "train")
+        for i, row in enumerate(reader(None))
+    ]
+    rows[4]["franchise_component_id"] = "3"
+    manifest = tmp_path / "manifest.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), manifest)
+    pilot = ex.build_shard_000(tmp_path, manifest)
+    assert len(set(s.franchise_component_id for s in pilot)) == 40
+    assert all(int(s.story_id.split(":")[-1]) not in {0, 1, 2, 4} for s in pilot)
