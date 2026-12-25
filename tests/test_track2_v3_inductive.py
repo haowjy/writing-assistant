@@ -702,7 +702,7 @@ def test_v31_rejects_invalid_power(monkeypatch: pytest.MonkeyPatch, power: str) 
 
 def test_v3_inference_contract(tmp_path: Path, run_v3, monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
-    from writing_assistant.priming.tags.steering import JEPACatalog, load_jepa_checkpoint
+    from writing_assistant.priming.tags.steering import load_jepa_checkpoint
 
     run = tmp_path / "run"
     ns = run_v3(run)
@@ -723,11 +723,10 @@ def test_v3_inference_contract(tmp_path: Path, run_v3, monkeypatch: pytest.Monke
 
     catalog = load()
     assert catalog.num_heads == 2
-    reference = JEPACatalog(
-        state_dict=catalog.state_dict, tag_ids=ns["RANKED_TAGS"], terms=catalog.terms,
-        support=catalog.support, desc_matrix=ns["DESC_MATRIX"], desc_mask=ns["DESC_MASK"], num_heads=2,
-    )
-    assert np.linalg.norm(catalog.encode_context([0, 1, 2]) - reference.encode_context([0, 1, 2])) == 0
+    with torch.no_grad():
+        reference = ns["MODEL"].eval().encode_context(torch.tensor([[1, 2, 3]]))
+    expected = torch.nn.functional.normalize(reference, dim=-1)[0].numpy()
+    np.testing.assert_allclose(catalog.encode_context([0, 1, 2]), expected, atol=1e-6)
     excluded = {tag for tag, label in ns["IDEA_PANEL"]["labels"].items() if label == "not-idea"}
     assert len(excluded) == 2
     namespaced = {"tvtropes:" + tag for tag in excluded}
