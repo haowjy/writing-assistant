@@ -24,6 +24,7 @@ ALLOWED = {
     "evals": {"append_log", "judges"},
     "core2": {"judges", "evals"},
     "phase2": {"append_log", "evals", "judges", "priming"},
+    "character_sim": {"append_log", "episode", "llm", "judges"},
 }
 # Leaves inside a layer: a module only its layer's entry point imports. `cli/view.py` reads
 # runs through the run loader and `report`'s aggregation (one reading of a run, not two),
@@ -64,6 +65,55 @@ def test_what_plays_or_grows_a_world_imports_no_judging():
         if any(src == name or (name.endswith("/") and src.startswith(name)) for name in PLAYS):
             bad += [f"{src} -> {'.'.join(target)}" for target in _imports(path) if any(target[:len(j)] == j for j in JUDGING)]
     assert not bad, "play importing judging:\n" + "\n".join(bad)
+
+
+CHARACTER_SIM_PLAY = ("ledger", "observer", "turn_parser", "adapters", "room", "dag_router")
+CHARACTER_SIM_FORBIDDEN_TARGETS = (
+    ("judges",),
+    ("evals",),
+    ("character_sim", "metrics"),
+    ("character_sim", "eval_room"),
+)
+
+
+def test_character_sim_play_vs_scoring_separation():
+    """Gameplay modules in character_sim must not reach judging/scoring directly or transitively."""
+    graph: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    for path in sorted(PKG.rglob("*.py")):
+        parts = path.relative_to(PKG).with_suffix("").parts
+        key = parts[:-1] if parts[-1] == "__init__" else parts
+        graph[key] = _imports(path)
+
+    bad = []
+    for mod in CHARACTER_SIM_PLAY:
+        start = ("character_sim", mod)
+        if start not in graph:
+            continue
+        seen: set[tuple[str, ...]] = {start}
+        stack: list[tuple[tuple[str, ...], list[tuple[str, ...]]]] = [(start, [start])]
+        while stack:
+            node, chain = stack.pop()
+            for target in graph.get(node, ()):
+                if any(target[: len(f)] == f for f in CHARACTER_SIM_FORBIDDEN_TARGETS):
+                    chain_str = " -> ".join(".".join(c) for c in [*chain, target])
+                    bad.append(chain_str)
+                    continue
+                if target not in seen and target in graph:
+                    seen.add(target)
+                    stack.append((target, [*chain, target]))
+
+    adapters_key = ("character_sim", "adapters")
+    if adapters_key in graph:
+        for target in graph[adapters_key]:
+            if target[:2] == ("character_sim", "ledger"):
+                bad.append("character_sim.adapters -> character_sim.ledger (adapters take RenderedPrompt only)")
+
+    for stdlib_mod in ("ledger", "turn_parser"):
+        key = ("character_sim", stdlib_mod)
+        if key in graph and graph[key]:
+            bad.extend(f"character_sim.{stdlib_mod} -> {'.'.join(t)} (must be stdlib-only)" for t in graph[key])
+
+    assert not bad, "character_sim play/scoring layering violation:\n" + "\n".join(bad)
 
 
 def test_single_top_level_package():
