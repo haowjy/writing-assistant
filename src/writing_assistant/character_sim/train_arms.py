@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -93,6 +95,7 @@ def response_nll(model, prompt, response):
     return torch.nn.functional.cross_entropy(logits[0].float(), ids[0, len(prompt) :])
 
 
+@contextmanager
 def _dag_losses(model, tokenizer, router, hooks, row):
     import torch
 
@@ -102,17 +105,19 @@ def _dag_losses(model, tokenizer, router, hooks, row):
             baseline = response_nll(model, row.prompt, row.positive)
         with hooks.active(gates):
             gated = response_nll(model, row.prompt, row.positive)
-        normal = normal_hinge(gated, baseline)
-        return {"total": normal, "normal": normal}
+            normal = normal_hinge(gated, baseline)
+            yield {"total": normal, "normal": normal}
+        return
     with hooks.active(gates):
         pos = response_nll(model, row.prompt, row.positive)
         neg = response_nll(model, row.prompt, row.negative)
-    return vars(compute_dag_loss(pos, neg, gates))
+        yield vars(compute_dag_loss(pos, neg, gates))
 
 
+@contextmanager
 def _sft_losses(model, row):
     loss = response_nll(model, row.prompt, row.positive)
-    return {"total": loss, "normal" if row.negative is None else "pos": loss}
+    yield {"total": loss, "normal" if row.negative is None else "pos": loss}
 
 
 def train_dag_arm(model, tokenizer, manifest, *, bottleneck_dim=256, **kwargs):
@@ -162,10 +167,6 @@ def _train(
     )
     torch.manual_seed(seed)
     model.eval().requires_grad_(False)
-    if gradient_checkpointing:
-        model.gradient_checkpointing_enable()
-        if hasattr(model, "enable_input_require_grads"):
-            model.enable_input_require_grads()
     if dag:
         hooks = DAGHookManager(model)
         trained = DAGRouter(model, bottleneck_dim)
@@ -186,6 +187,9 @@ def _train(
         )
         objective = partial(_sft_losses, trained)
 
+    if gradient_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.train()
     out = Path(output_dir)
     try:
         counts = _fit(trained, objective, pairs, normals, out, steps, identity)
@@ -237,13 +241,16 @@ def _fit(trained, objective, pairs, normals, out, steps, identity):
         ]:
             for row in rows:
                 counts[group + "_tokens"] += len(row.positive)
-                terms = objective(row)
-                if "neg" in terms:
-                    counts["negative_tokens"] += len(row.negative)
-                (terms["total"] / len(rows)).backward()
-                for name, value in terms.items():
-                    totals[name] += value.detach() / len(rows)
+                # Checkpoint recomputation must see the same gates as the forward pass.
+                with objective(row) as terms:
+                    if "neg" in terms:
+                        counts["negative_tokens"] += len(row.negative)
+                    (terms["total"] / len(rows)).backward()
+                    for name, value in terms.items():
+                        totals[name] += value.detach() / len(rows)
         losses = {key: float(value) for key, value in totals.items()}
+        if not all(map(math.isfinite, losses.values())):
+            raise FloatingPointError(f"Non-finite losses at step {step}: {losses}")
         optimizer.step()
         counts["steps"] += 1
         pending = checkpoint.with_suffix(".tmp")

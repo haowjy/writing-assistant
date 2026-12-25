@@ -218,6 +218,7 @@ def test_matched_training_and_resume(model, tmp_path):
             output_dir=tmp_path / arm,
             heldout_worlds=["other"],
             steps=steps,
+            gradient_checkpointing=arm != "direct",
         )
 
     dag = train(train_dag_arm, "dag")
