@@ -461,3 +461,319 @@ def test_h1_three_works_sharing_character_mark_all_three_candidate(tmp_path):
         "Cross Source Novel Three",
     ):
         assert by_title[title]["status"] == "candidate"
+
+
+def test_wiki_namespaces_disambiguation_and_generic_headings_excluded(tmp_path):
+    moe = tmp_path / "zh/moegirlpedia-clean-2025-10"
+    moe.mkdir(parents=True)
+    moe_rows = [
+        {"title": "User talk：Matteo123456", "text": "discussion"},
+        {"title": "User talk：Sansaji", "text": "discussion"},
+        {"title": "Template：YoutubeLink", "text": "template"},
+        {"title": "Template：YoutubeLink／doc", "text": "template doc"},
+        {"title": "Category：××", "text": "category"},
+        {"title": "Category：习习配音角色", "text": "category"},
+        {"title": "For you_多义词1", "text": "disambig"},
+        {"title": "Only for you_多义词1", "text": "disambig"},
+    ]
+    (moe / "clean.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in moe_rows) + "\n")
+
+    ko = tmp_path / "ko/namuwiki-20210301"
+    ko.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "title": ["애니메이션", "애니메이션/1998년 7월"],
+                "text": ["[[분류:애니메이션]]", "[[분류:애니메이션]]"],
+            }
+        ),
+        ko / "namuwiki_20210301.parquet",
+    )
+
+    tv = tmp_path / "en/tvtropes-june2012/Characters"
+    tv.mkdir(parents=True)
+    (tv / "Characters.TheSopranos@action=source").write_text(
+        "<body>[[folder: FBI]]<br/>agents<br/>[[folder: Allies]]<br/>friends<br/>[[folder: USER]]<br/>u</body>"
+    )
+    (tv / "Characters.TwinPeaks@action=source").write_text(
+        "<body>[[folder: FBI]]<br/>agents<br/>[[folder: Allies]]<br/>friends<br/>[[folder: Anon]]<br/>a</body>"
+    )
+    (tv / "Characters.DisneyHeroes@action=source").write_text(
+        "<body>[[folder: Jim Hawkins]]<br/>   </body>"
+    )
+    (tv / "Characters.TreasureIsland@action=source").write_text(
+        "<body>[[folder: Jim Hawkins]]<br/>Cabin boy protagonist.</body>"
+    )
+
+    graph = tmp_path / "identity_graph.parquet"
+    info = build_identity_graph(tmp_path, graph, build_track="v5-research")
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    assert edges == []
+    assert info["verified_edge_count"] == 0
+    assert (tmp_path / "identity_audit_200.jsonl").read_text().strip() == ""
+
+
+def test_local_redirects_never_leak_across_wikis(tmp_path):
+    ko = tmp_path / "ko/namuwiki-20210301"
+    ko.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "title": [
+                    "RA",
+                    "RomanticallyApocalyptic",
+                    "로맨티컬리 아포칼립틱",
+                    "VILA",
+                    "Cranky",
+                ],
+                "text": [
+                    "#redirect 로맨티컬리 아포칼립틱",
+                    "#redirect 로맨티컬리 아포칼립틱",
+                    "[[분류:만화]]",
+                    "#redirect Cranky",
+                    "[[분류:게임]]",
+                ],
+            }
+        ),
+        ko / "namuwiki_20210301.parquet",
+    )
+
+    moe = tmp_path / "zh/moegirlpedia-clean-2025-10"
+    moe.mkdir(parents=True)
+    (moe / "clean.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"title": "RA", "text": "Rare Atom esports club"}),
+                json.dumps({"title": "Vila", "text": "Chinese voice actor"}),
+            ]
+        )
+        + "\n"
+    )
+
+    tv = tmp_path / "en/tvtropes-june2012/Characters"
+    tv.mkdir(parents=True)
+    (tv / "Characters.RomanticallyApocalyptic@action=source").write_text(
+        "<body>[[folder: Zee Captain]]<br/>post-apocalyptic comic</body>"
+    )
+    (tv / "Characters.Cranky@action=source").write_text(
+        "<body>[[folder: Composer]]<br/>music</body>"
+    )
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    rows = {
+        (r["source_id"], r["title"]): r
+        for r in pq.read_table(graph).to_pylist()
+    }
+    assert (
+        rows[("zh/moegirlpedia-clean-2025-10", "RA")]["franchise_component_id"]
+        != rows[("en/tvtropes-june2012", "RomanticallyApocalyptic")]["franchise_component_id"]
+    )
+    assert (
+        rows[("zh/moegirlpedia-clean-2025-10", "RA")]["franchise_component_id"]
+        != rows[("ko/namuwiki-20210301", "로맨티컬리 아포칼립틱")]["franchise_component_id"]
+    )
+    assert (
+        rows[("zh/moegirlpedia-clean-2025-10", "Vila")]["franchise_component_id"]
+        != rows[("en/tvtropes-june2012", "Cranky")]["franchise_component_id"]
+    )
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    assert edges == []
+
+
+def test_year_number_and_prefix_collisions_excluded_from_verified_positives(tmp_path):
+    wp = tmp_path / "en/wikiplots"
+    wp.mkdir(parents=True)
+    titles = [
+        "2002 (film)",
+        "Swept Away (2002 film)",
+        "1920 (film)",
+        "The Woman and the Puppet (1920 film)",
+        "Absolute 100",
+        "Absolute 5",
+        "Rule 18",
+        "Rule 34",
+        "Jackie",
+        "Jackie Brown",
+    ]
+    (wp / "titles").write_text("\n".join(titles) + "\n")
+    (wp / "plots").write_text("\n".join(f"Plot for {t}.\n<EOS>" for t in titles) + "\n")
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-open")
+    by_title = {r["title"]: r for r in pq.read_table(graph).to_pylist()}
+    assert (
+        by_title["2002 (film)"]["franchise_component_id"]
+        != by_title["Swept Away (2002 film)"]["franchise_component_id"]
+    )
+    assert (
+        by_title["1920 (film)"]["franchise_component_id"]
+        != by_title["The Woman and the Puppet (1920 film)"]["franchise_component_id"]
+    )
+    assert (
+        by_title["Absolute 100"]["franchise_component_id"]
+        != by_title["Absolute 5"]["franchise_component_id"]
+    )
+    assert (
+        by_title["Rule 18"]["franchise_component_id"]
+        != by_title["Rule 34"]["franchise_component_id"]
+    )
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    assert edges == []
+
+
+def test_character_verified_edges_require_same_verified_work_and_no_first_name_collisions(tmp_path):
+    _write_lifechoice(
+        tmp_path,
+        [
+            ("Great Expectations", "Estella"),
+            ("Tom Lake", "Emily Nelson"),
+            ("Pride and Prejudice", "Elizabeth Bennet"),
+        ],
+    )
+    arc = tmp_path / "en/arcane/sft"
+    arc.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source": ["SuikodenIII", "A Simple Favor", "Pride and Prejudice"],
+                "meta_data": [
+                    {"character": "Estella", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s1"},
+                    {"character": "Emily Nelson", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s2"},
+                    {"character": "Elizabeth Bennet", "anchor_phase_idx": 0, "phase_idx": 0, "scenario": "s3"},
+                ],
+            }
+        ),
+        arc / "train.parquet",
+    )
+
+    graph = tmp_path / "identity_graph.parquet"
+    info = build_identity_graph(tmp_path, graph, build_track="v5-open")
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    assert len(edges) == 2
+    assert info["verified_edge_count"] == 2
+
+    work_edges = [e for e in edges if e["level"] == "work"]
+    char_edges = [e for e in edges if e["level"] == "character"]
+    assert len(work_edges) == 1
+    assert work_edges[0]["left_title"] == work_edges[0]["right_title"] == "Pride and Prejudice"
+    assert work_edges[0]["evidence_rule"] == "exact_compatible_work_title"
+    assert len(char_edges) == 1
+    assert char_edges[0]["left_character"] == char_edges[0]["right_character"] == "Elizabeth Bennet"
+    assert char_edges[0]["evidence_rule"] == "same_verified_work_exact_character"
+    assert (
+        char_edges[0]["left_franchise_component_id"]
+        == char_edges[0]["right_franchise_component_id"]
+    )
+
+    audit_rows = [
+        json.loads(line)
+        for line in (tmp_path / "identity_audit_200.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(audit_rows) == 2
+    assert all(r["status"] == "verified" for r in audit_rows)
+
+
+def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_path):
+    # 1. End-to-end verified EN-JA interwiki pair produces real measured count (not hard-coded 0).
+    wp = tmp_path / "en/wikiplots"
+    wp.mkdir(parents=True)
+    (wp / "titles").write_text("Spirited Away\n")
+    (wp / "plots").write_text("Chihiro enters the spirit world.\n<EOS>\n")
+
+    ja = tmp_path / "ja/jawiki-fiction-2025-06"
+    ja.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1],
+                "title": ["千と千尋の神隠し"],
+                "text": ["あらすじ [[en:Spirited Away]]"],
+                "categories": ["2001年の映画 | 日本のアニメ映画"],
+            }
+        ),
+        ja / "jawiki-fiction.parquet",
+    )
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-open")
+    edges = pq.read_table(tmp_path / "verified_positive_edges.parquet").to_pylist()
+    assert len(edges) == 1
+    assert edges[0]["lang_pair"] == "en-ja"
+    assert edges[0]["evidence_rule"] == "verified_interwiki"
+
+    out_e2e = tmp_path / "e2e_out"
+    manifest_info = freeze_manifest_v1(graph, out_dir=out_e2e, build_track="v5-open")
+    assert manifest_info["verified_edge_count"] == 1
+    assert manifest_info["verified_xling_edge_count"] == 1
+    ft_e2e = json.loads((out_e2e / "feasibility_table.json").read_text())
+    assert sum(ft_e2e["Suite 4"][s] for s in PHASE2_EDGES) == 1
+    assert sum(ft_e2e["Suite 4 (en-ja)"][s] for s in PHASE2_EDGES) == 1
+    assert ft_e2e["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
+    assert "BLOCKED (verified_pairs < 30)" in (out_e2e / "feasibility_table.md").read_text()
+
+    # 2. Enforce BOTH >= 30 verified pairs/split AND >= 95% audit precision.
+    m6 = {f"fc-{s}-{i}": s for s in ("audit-dev", "test") for i in range(30)}
+    synth_rows = [
+        {
+            "source_id": "en/wikiplots",
+            "franchise_component_id": fc,
+            "work_id": fc,
+            "status": "verified",
+        }
+        for fc in m6
+    ]
+    synth_edges = [
+        {
+            "left_record_id": f"en:{fc}",
+            "right_record_id": f"ja:{fc}",
+            "left_source_id": "en/wikiplots",
+            "right_source_id": "ja/jawiki-fiction-2025-06",
+            "left_lang": "en",
+            "right_lang": "ja",
+            "lang_pair": "en-ja",
+            "left_franchise_component_id": fc,
+            "right_franchise_component_id": fc,
+            "level": "character",
+            "evidence_rule": "shared_character_qid",
+            "status": "verified",
+            "confidence": 1.0,
+        }
+        for fc in m6
+    ]
+
+    for precision, expected_gate in (
+        (None, "BLOCKED (audit_pending)"),
+        (0.94, "BLOCKED (audit_precision < 0.95)"),
+        (0.95, "FEASIBLE (Primary Promotion Gate)"),
+    ):
+        case_dir = tmp_path / f"gate_{precision}"
+        freeze_manifest_v1(
+            synth_rows,
+            m6_splits=m6,
+            out_dir=case_dir,
+            build_track="v5-open",
+            verified_edges=synth_edges,
+            audit_precision=precision,
+        )
+        ft = json.loads((case_dir / "feasibility_table.json").read_text())
+        assert ft["Suite 4"]["audit-dev"] == 30
+        assert ft["Suite 4"]["test"] == 30
+        assert ft["Suite 4"]["classification"] == expected_gate
+        assert ft["Suite 4 (en-ja)"]["classification"] == expected_gate
+
+    # Fewer than 30 in test stays BLOCKED even with 0.99 precision.
+    short_dir = tmp_path / "gate_short"
+    freeze_manifest_v1(
+        synth_rows,
+        m6_splits=m6,
+        out_dir=short_dir,
+        build_track="v5-open",
+        verified_edges=synth_edges[:-1],
+        audit_precision=0.99,
+    )
+    ft_short = json.loads((short_dir / "feasibility_table.json").read_text())
+    assert ft_short["Suite 4"]["audit-dev"] == 30
+    assert ft_short["Suite 4"]["test"] == 29
+    assert ft_short["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"

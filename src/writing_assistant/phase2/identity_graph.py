@@ -392,6 +392,203 @@ def _key(title):
     return re.sub(r"[\W_]+", "", normalize(title)) or title
 
 
+def _source_lang(source_id: str) -> str:
+    return source_id.partition("/")[0]
+
+
+_WIKI_NAMESPACE_RE = re.compile(
+    r"^\s*(?:"
+    r"template|category|user(?:\s+talk)?|file|help|wikipedia|portal|special|module|talk|"
+    r"mediawiki|draft|project|image|timedtext|book|topic|thread|widget|"
+    r"分类|模板|用户|用户讨论|模板讨论|分类讨论|讨论|文件|帮助|特殊|模块|萌娘百科(?:讨论)?|"
+    r"틀|분류|사용자|파일|도움말|특수|모듈|토론|"
+    r"ウィキペディア|カテゴリ|テンプレート|利用者|ファイル|ヘルプ|特別|モジュール|ノート"
+    r")\s*[:：]",
+    re.IGNORECASE,
+)
+_DISAMBIG_OR_LIST_RE = re.compile(
+    r"_多义词\d*"
+    r"|\((?:disambiguation|曖昧さ回避|동음이의어?|消歧义)\)"
+    r"|（(?:曖昧さ回避|消歧义)）"
+    r"|/\d{4}년(?:\s*\d{1,2}월)?"
+    r"|(?:[/／])(?:doc|sandbox)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_QUALIFIER_RE = re.compile(r"\s*[(\（]([^()（）]+)[)\）]\s*$")
+_INTERWIKI_RE = re.compile(r"\[\[(en|ja|ko|zh):([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]]*)?\]\]")
+_CJK_HANGUL_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_NON_WORK_TEXT_RE = re.compile(
+    r"\{\{\s*(?:disambig|disambiguation|消歧义|歌曲信息|音乐信息|单曲信息|专辑信息|乐队信息|公司信息|软件信息|Infobox\s+(?:song|single|album|band|musical artist|company|software|programming language))"
+    r"|\[\[(?:分类|분류|Category)\s*[:：]\s*[^\]]*(?:消歧义|동음이의|歌曲|单曲|专辑|音乐|乐队|偶像组合|公司|企业|软件|编程语言|기업|소프트웨어|노래|음반|음악\s*그룹|曲|シングル|アルバム|バンド|ソフトウェア)",
+    re.IGNORECASE,
+)
+_GENERIC_GENRE_OR_INDEX_TITLES = frozenset(
+    {
+        "literature", "anime", "manga", "film", "movie", "novel", "game", "tv",
+        "television", "music", "song", "template", "user", "category", "mud",
+        "애니메이션", "魔法少女", "动画", "漫画", "小说", "游戏", "电影",
+    }
+)
+_GENERIC_CHAR_HEADINGS = frozenset(
+    {
+        "fbi", "cia", "nsa", "kgb", "mi6", "swat", "nypd", "lapd", "un", "nato",
+        "allies", "axis", "user", "anon", "anonymous", "other", "others", "misc",
+        "miscellaneous", "minor", "minor characters", "supporting",
+        "supporting characters", "main", "main characters", "villains",
+        "antagonists", "protagonists", "heroes", "humans", "aliens", "monsters",
+        "gods", "demons", "angels", "robots", "animals", "creatures", "factions",
+        "organizations", "groups", "teams", "staff", "cast", "crew", "police",
+        "military", "army", "navy", "government", "citizens", "civilians",
+        "students", "teachers", "family", "friends", "enemies", "extras",
+        "cameos", "guests", "narrator", "player", "self", "you", "everyone",
+        "nobody", "unknown", "unnamed", "tbd", "na", "the misfits",
+    }
+)
+_SOURCE_DEFAULT_MEDIUM = {
+    "en/moviesum": "film",
+    "en/lifechoice": "novel",
+    "en/arcane": "novel",
+    "zh/charactereval": "novel",
+    "zh/webnovelbench": "novel",
+}
+_QUALIFIER_MEDIUM_MAP = (
+    (re.compile(r"\b(?:company|corporation|studio|developer|publisher|software|library|programming language|band|idol|singer|musician|actor|voice actor|concert|broadcast|esports|genre)\b|게임\s*회사|회사|기업|방송사|소프트웨어|가수|밴드|성우|노래|음반|曲|シングル|アルバム|バンド|企業|ソフトウェア|声優|公司|软件|乐队|组合|歌曲|单曲|专辑|声优|配音", re.IGNORECASE), "non_work"),
+    (re.compile(r"\b(?:song|single|album|soundtrack|ost|theme)\b", re.IGNORECASE), "non_work"),
+    (re.compile(r"\b(?:film|movie)\b|映画|영화|电影", re.IGNORECASE), "film"),
+    (re.compile(r"\b(?:novel|book|novella|light novel|short story)\b|小説|ライトノベル|소설|小说|轻小说", re.IGNORECASE), "novel"),
+    (re.compile(r"\b(?:tv series|television|drama|miniseries|sitcom)\b|テレビドラマ|드라마|电视剧", re.IGNORECASE), "tv"),
+    (re.compile(r"\b(?:anime|ova)\b|アニメ|애니메이션|动画", re.IGNORECASE), "anime"),
+    (re.compile(r"\b(?:manga|manhwa|webtoon|comic|comics|graphic novel)\b|漫画|만화|웹툰|漫画", re.IGNORECASE), "comic"),
+    (re.compile(r"\b(?:video game|game|visual novel)\b|ゲーム|게임|游戏", re.IGNORECASE), "game"),
+    (re.compile(r"\b(?:play|musical|stage)\b|戯曲|연극", re.IGNORECASE), "play"),
+)
+_JAWIKI_MEDIUM_MAP = {
+    "映画": "film",
+    "小説": "novel",
+    "ライトノベル": "novel",
+    "絵本": "novel",
+    "漫画": "comic",
+    "アニメ": "anime",
+    "ゲーム": "game",
+    "テレビドラマ": "tv",
+    "戯曲": "play",
+}
+
+
+def _parse_title_qualifiers(title: str) -> tuple[str, str | None, int | None]:
+    """Separate trailing parenthetical medium/year qualifiers while preserving core title numbers."""
+    stripped = title.strip()
+    match = _TRAILING_QUALIFIER_RE.search(stripped)
+    if not match:
+        return stripped, None, None
+    qual = match.group(1).strip()
+    year_match = re.search(r"\b(1[89]\d{2}|20\d{2})\b", qual)
+    qual_year = int(year_match.group(1)) if year_match else None
+    qual_medium = None
+    for pattern, medium in _QUALIFIER_MEDIUM_MAP:
+        if pattern.search(qual):
+            qual_medium = medium
+            break
+    if qual_medium is None and qual_year is None:
+        return stripped, None, None
+    core = stripped[: match.start()].strip()
+    if not core:
+        return stripped, qual_medium, qual_year
+    return core, qual_medium, qual_year
+
+
+def _is_excluded_wiki_page(title: str, text: str = "") -> bool:
+    if _WIKI_NAMESPACE_RE.match(title) or _DISAMBIG_OR_LIST_RE.search(title):
+        return True
+    if normalize(title) in _GENERIC_GENRE_OR_INDEX_TITLES:
+        return True
+    if text and _NON_WORK_TEXT_RE.search(text[:4000]):
+        return True
+    return False
+
+
+def _infer_medium(source_id: str, row: dict, qual_medium: str | None) -> str | None:
+    if qual_medium is not None:
+        return qual_medium
+    if source_id in _SOURCE_DEFAULT_MEDIUM:
+        return _SOURCE_DEFAULT_MEDIUM[source_id]
+    if source_id == "ja/jawiki-fiction-2025-06":
+        return _JAWIKI_MEDIUM_MAP.get(row.get("medium"))
+    return None
+
+
+def _compatible_media(m1: str | None, m2: str | None) -> bool:
+    if m1 == "non_work" or m2 == "non_work":
+        return False
+    if m1 is not None and m2 is not None and m1 != m2:
+        return False
+    return True
+
+
+def _is_eligible_verified_work_title(core_title: str) -> bool:
+    norm = normalize(core_title)
+    if not norm or norm in _GENERIC_GENRE_OR_INDEX_TITLES:
+        return False
+    if _WIKI_NAMESPACE_RE.match(core_title) or _DISAMBIG_OR_LIST_RE.search(core_title):
+        return False
+    tokens = _title_tokens(core_title)
+    if not tokens or all(t.isdecimal() for t in tokens):
+        return False
+    cjk_chars = _CJK_HANGUL_RE.findall(norm)
+    if cjk_chars:
+        return len(cjk_chars) >= 3
+    if len(tokens) < 2:
+        return False
+    if not any(t not in _GENERIC_TITLE_WORDS and not t.isdecimal() for t in tokens):
+        return False
+    return sum(len(t) for t in tokens) >= 8
+
+
+def _is_valid_verified_character(name: str | None, is_empty_stub: bool) -> bool:
+    if not name or is_empty_stub:
+        return False
+    if _WIKI_NAMESPACE_RE.match(name) or _DISAMBIG_OR_LIST_RE.search(name):
+        return False
+    norm = normalize(name)
+    if not norm or norm in _GENERIC_CHAR_HEADINGS:
+        return False
+    tokens = [t for t in re.split(r"[\W_]+", norm) if t]
+    if not tokens or " ".join(tokens) in _GENERIC_CHAR_HEADINGS:
+        return False
+    cjk_chars = _CJK_HANGUL_RE.findall(norm)
+    if cjk_chars:
+        return len(cjk_chars) >= 2
+    if len(tokens) >= 2:
+        return sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2
+    tok = tokens[0]
+    return (
+        len(tok) >= 7
+        and tok.isalpha()
+        and tok not in _GENERIC_CHAR_TOKENS
+        and tok not in _COMMON_FIRST_NAMES
+        and tok not in _GENERIC_TITLE_WORDS
+        and tok not in _GENERIC_CHAR_HEADINGS
+    )
+
+
+def _extract_interwiki_links(row: dict) -> list[tuple[str, str]]:
+    links: list[tuple[str, str]] = []
+    raw = row.get("interwiki_links")
+    if isinstance(raw, dict):
+        for lang, target in raw.items():
+            if lang and target:
+                links.append((str(lang).lower(), str(target).strip()))
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[0] and item[1]:
+                links.append((str(item[0]).lower(), str(item[1]).strip()))
+    text = row.get("text")
+    if isinstance(text, str) and "[[" in text:
+        for lang, target in _INTERWIKI_RE.findall(text):
+            links.append((lang.lower(), target.strip()))
+    return links
+
+
 _GENERIC_CHAR_TOKENS = frozenset(
     {
         "the", "a", "an", "of", "mr", "mrs", "ms", "miss", "dr", "sir", "lady", "lord",
@@ -410,11 +607,12 @@ _GENERIC_TITLE_WORDS = frozenset(
         "sea", "game", "song", "road", "last", "first", "new", "old", "red", "blue",
         "black", "white", "one", "two", "three", "four", "five", "little", "great",
         "secret", "shadow", "return", "legend", "chronicles", "adventures", "memoirs",
+        "film", "movie", "novel", "series", "season", "episode", "after", "before",
     }
 )
 _SEQUEL_SUFFIX = re.compile(
-    r"\s+(?:(?:part|book|vol(?:ume)?|episode|chapter|season|series)\s+)?"
-    r"(?:\d+|ii|iii|iv|v|vi|vii|viii|ix|x)$",
+    r"\s+(?:(?:part|book|vol(?:ume)?|episode|chapter|season|series)\s+\d+"
+    r"|[2-9]|ii|iii|iv|v|vi|vii|viii|ix|x)$",
     re.IGNORECASE,
 )
 
@@ -424,9 +622,16 @@ def _title_tokens(title: str) -> tuple[str, ...]:
 
 
 def _is_anchor_title(tokens: tuple[str, ...]) -> bool:
+    if not tokens or all(t.isdecimal() or t in _GENERIC_TITLE_WORDS for t in tokens):
+        return False
     if len(tokens) >= 2:
-        return any(t not in _GENERIC_TITLE_WORDS for t in tokens)
-    return len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] not in _GENERIC_TITLE_WORDS
+        return any(t not in _GENERIC_TITLE_WORDS and not t.isdecimal() for t in tokens)
+    return (
+        len(tokens) == 1
+        and len(tokens[0]) >= 4
+        and not tokens[0].isdecimal()
+        and tokens[0] not in _GENERIC_TITLE_WORDS
+    )
 
 
 _COMMON_FIRST_NAMES = frozenset(
@@ -444,7 +649,14 @@ _COMMON_FIRST_NAMES = frozenset(
 
 
 def _distinctive_char_key(name: str) -> str | None:
-    tokens = [t for t in re.split(r"[\W_]+", normalize(name)) if t]
+    if _WIKI_NAMESPACE_RE.match(name) or _DISAMBIG_OR_LIST_RE.search(name):
+        return None
+    norm = normalize(name)
+    if norm in _GENERIC_CHAR_HEADINGS:
+        return None
+    tokens = [t for t in re.split(r"[\W_]+", norm) if t]
+    if not tokens or " ".join(tokens) in _GENERIC_CHAR_HEADINGS:
+        return None
     if len(tokens) >= 2 and sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2:
         return " ".join(tokens)
     if len(tokens) == 1:
@@ -455,19 +667,21 @@ def _distinctive_char_key(name: str) -> str | None:
             and tok not in _GENERIC_CHAR_TOKENS
             and tok not in _COMMON_FIRST_NAMES
             and tok not in _GENERIC_TITLE_WORDS
+            and tok not in _GENERIC_CHAR_HEADINGS
         ):
             return tok
     return None
 
 
 def _series_stem_tokens(title: str) -> tuple[str, ...] | None:
+    core, _, _ = _parse_title_qualifiers(title)
     for sep in (":", " - ", " — ", " – "):
-        if sep in title:
-            stem = _title_tokens(title.split(sep, 1)[0])
+        if sep in core:
+            stem = _title_tokens(core.split(sep, 1)[0])
             if _is_anchor_title(stem):
                 return stem
-    stripped = _SEQUEL_SUFFIX.sub("", title.strip())
-    if stripped != title.strip():
+    stripped = _SEQUEL_SUFFIX.sub("", core.strip())
+    if stripped != core.strip():
         stem = _title_tokens(stripped)
         if _is_anchor_title(stem):
             return stem
@@ -495,7 +709,8 @@ class _Components:
 def _node(source, row):
     title = row["title"]
     character = row.get("character")
-    work = f"{source}:{row.get('imdb_id') or title}"
+    native_id = row.get("imdb_id") or title
+    work = f"{source}:{native_id}"
     return IdentityNode(
         source_id=source,
         source_record_id=source_record_id(source, row),
@@ -506,7 +721,8 @@ def _node(source, row):
         if character
         else None,
         adaptation_id=None,
-        franchise_component_id=_key(title),
+        # Key initial component strictly by (source_id, native_id) — never global title.
+        franchise_component_id=work,
         source_wiki_language=source[:2] if source in _DATES or source == _OLD else None,
         snapshot_date=_DATES.get(source, "2026-12-25"),
         original_language=row.get("original_language"),
@@ -520,20 +736,97 @@ def _node(source, row):
     )
 
 
-def _audit_pairs(pairs):
+def _staged_record(source: str, row: dict) -> dict:
+    node = _node(source, row).model_dump()
+    title = row["title"]
+    text = row.get("text") or ""
+    core_title, qual_medium, qual_year = _parse_title_qualifiers(title)
+    medium = _infer_medium(source, row, qual_medium)
+    is_excluded = _is_excluded_wiki_page(title, text) or medium == "non_work"
+    is_empty_stub = bool(
+        row.get("character") is not None
+        and "text" in row
+        and not str(text).strip()
+    )
+    imdb_raw = row.get("imdb_id")
+    imdb_id = str(imdb_raw).strip().lower() if imdb_raw else None
+    if imdb_id and not re.fullmatch(r"tt\d+", imdb_id):
+        imdb_id = None
+    work_qid_raw = row.get("work_qid") or row.get("qid")
+    work_qid = str(work_qid_raw).strip().upper() if work_qid_raw else None
+    if work_qid and not re.fullmatch(r"Q\d+", work_qid):
+        work_qid = None
+    char_qid_raw = row.get("character_qid")
+    char_qid = str(char_qid_raw).strip().upper() if char_qid_raw else None
+    if char_qid and not re.fullmatch(r"Q\d+", char_qid):
+        char_qid = None
+    year = row.get("publication_year") or qual_year
+    node["_meta"] = {
+        "core_title": core_title,
+        "core_key": _key(core_title),
+        "title_key": _key(title),
+        "medium": medium,
+        "year": year,
+        "is_excluded": is_excluded,
+        "is_empty_stub": is_empty_stub,
+        "imdb_id": imdb_id,
+        "work_qid": work_qid,
+        "char_qid": char_qid,
+        "interwiki": _extract_interwiki_links(row),
+    }
+    return node
+
+
+_VERIFIED_EDGE_SCHEMA = pa.schema(
+    [
+        ("left_record_id", pa.string()),
+        ("right_record_id", pa.string()),
+        ("left_source_id", pa.string()),
+        ("right_source_id", pa.string()),
+        ("left_lang", pa.string()),
+        ("right_lang", pa.string()),
+        ("lang_pair", pa.string()),
+        ("left_title", pa.string()),
+        ("right_title", pa.string()),
+        ("left_character", pa.string()),
+        ("right_character", pa.string()),
+        ("left_franchise_component_id", pa.string()),
+        ("right_franchise_component_id", pa.string()),
+        ("level", pa.string()),
+        ("evidence_rule", pa.string()),
+        ("match_method", pa.string()),
+        ("status", pa.string()),
+        ("confidence", pa.float64()),
+    ]
+)
+
+_EVIDENCE_METHOD_MAP = {
+    "shared_imdb_id": "exact_qid",
+    "shared_qid": "exact_qid",
+    "verified_interwiki": "interwiki",
+    "exact_compatible_work_title": "normalized_title",
+    "shared_character_qid": "exact_qid",
+    "verified_character_interwiki": "interwiki",
+    "same_verified_work_exact_character": "normalized_title",
+}
+
+
+def _audit_pairs(edges):
     strata = defaultdict(list)
-    for pair in pairs:
-        strata[
-            (pair["left"]["source_id"], pair["right"]["source_id"], pair["level"])
-        ].append(pair)
+    for edge in edges:
+        strata[(edge["lang_pair"], edge["level"], edge["evidence_rule"])].append(edge)
     for group in strata.values():
         group.sort(
-            key=lambda p: sha256(
-                p["left"]["source_record_id"] + p["right"]["source_record_id"]
+            key=lambda e: sha256(
+                e["left_record_id"] + "|" + e["right_record_id"] + "|" + e["level"]
             )
         )
     for batch in zip_longest(*(strata[k] for k in sorted(strata))):
         yield from filter(None, batch)
+
+
+def _canonical_edge_key(level: str, left_id: str, right_id: str) -> tuple[str, str, str]:
+    return (level, left_id, right_id) if left_id <= right_id else (level, right_id, left_id)
 
 
 def build_identity_graph(
@@ -563,6 +856,7 @@ def build_identity_graph(
         raise ValueError("separate output directories required for each track")
     groups = _Components()
     aliases = []
+    scoped_redirects: dict[str, list[tuple[str, str]]] = defaultdict(list)
     schema = pa.schema(
         [
             (
@@ -584,10 +878,14 @@ def build_identity_graph(
         with staged.open("w") as f:
             for source, row in _records(data_root, sources, max_rows_per_source):
                 if "alias" in row:
-                    aliases.append(row)
-                    groups.join(_key(row["alias"]), _key(row["target"].split("#")[0]))
+                    aliases.append({"alias": row["alias"], "target": row["target"]})
+                    target_title = row["target"].split("#", 1)[0].strip()
+                    if not _is_excluded_wiki_page(row["alias"]) and not _is_excluded_wiki_page(target_title):
+                        scoped_redirects[source].append(
+                            (_key(row["alias"]), _key(target_title))
+                        )
                 else:
-                    print(_node(source, row).model_dump_json(), file=f)
+                    print(json.dumps(_staged_record(source, row), ensure_ascii=False), file=f)
         pq.write_table(
             pa.Table.from_pylist(
                 aliases,
@@ -595,149 +893,407 @@ def build_identity_graph(
             ),
             out / "redirect_aliases.parquet",
         )
-        # Pass 2a: union franchises by shared multi-word character names and series title stems.
-        pairs = []
-        sampled = set()
-        candidate_keys = set()
-        multi_chars = {}
-        seen_works = set()
+
+        # Pass 1: collect lightweight work/character indexes and scope local redirects inside their own wiki.
+        source_title_work: dict[tuple[str, str], str] = {}
+        work_rep: dict[str, dict] = {}
+        imdb_works: dict[str, list[dict]] = defaultdict(list)
+        qid_works: dict[str, list[dict]] = defaultdict(list)
+        lang_title_works: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        exact_core_works: dict[str, list[dict]] = defaultdict(list)
+        split_core_works: dict[str, list[tuple[str, str]]] = defaultdict(list)
         work_entries = []
         source_titles = defaultdict(dict)
+        distinctive_char_nodes: dict[str, list[tuple[dict, str]]] = defaultdict(list)
+        char_qid_nodes: dict[str, list[dict]] = defaultdict(list)
+        char_work_nodes: dict[str, list[dict]] = defaultdict(list)
+        lang_char_nodes: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        seen_works = set()
 
-        def _link_candidate(prev_ref, prev_key, ref, key, level):
+        for node in _json_lines(staged):
+            meta = node["_meta"]
+            source_id = node["source_id"]
+            work_id = node["work_id"]
+            key = node["franchise_component_id"]
+            ref = {
+                "source_id": source_id,
+                "source_record_id": node["source_record_id"],
+                "title": node["title"],
+                "character": node["character"],
+                "work_id": work_id,
+                "key": key,
+                "lang": _source_lang(source_id),
+                "core_title": meta["core_title"],
+                "core_key": meta["core_key"],
+                "medium": meta["medium"],
+                "year": meta["year"],
+                "is_excluded": meta["is_excluded"],
+                "is_empty_stub": meta["is_empty_stub"],
+                "interwiki": meta["interwiki"],
+            }
+            if work_id not in seen_works:
+                seen_works.add(work_id)
+                work_rep[work_id] = ref
+                if not meta["is_excluded"]:
+                    source_title_work.setdefault((source_id, meta["title_key"]), work_id)
+                    tokens = _title_tokens(meta["core_title"])
+                    work_entries.append((source_id, node["title"], meta["core_title"], tokens, key, ref))
+                    if tokens and _is_anchor_title(tokens):
+                        source_titles[source_id].setdefault(tokens, (ref, key))
+                        split_core_works[meta["core_key"]].append((source_id, key))
+                    if meta["imdb_id"]:
+                        imdb_works[meta["imdb_id"]].append(ref)
+                    if meta["work_qid"]:
+                        qid_works[meta["work_qid"]].append(ref)
+                    lang_title_works[(ref["lang"], meta["title_key"])].append(ref)
+                    if _is_eligible_verified_work_title(meta["core_title"]):
+                        exact_core_works[meta["core_key"]].append(ref)
+
+            if node["character"]:
+                if not meta["is_excluded"]:
+                    dc = _distinctive_char_key(node["character"])
+                    if dc is not None:
+                        distinctive_char_nodes[dc].append((ref, key))
+                if not meta["is_excluded"] and _is_valid_verified_character(
+                    node["character"], meta["is_empty_stub"]
+                ):
+                    if meta["char_qid"]:
+                        char_qid_nodes[meta["char_qid"]].append(ref)
+                    char_work_nodes[work_id].append(ref)
+                    lang_char_nodes[(ref["lang"], _key(node["character"]))].append(ref)
+
+        # Scope redirects strictly inside their own wiki: NEVER export a local alias globally.
+        redirect_joined_keys = set()
+        for source_id, pairs_in_wiki in scoped_redirects.items():
+            for alias_key, target_key in pairs_in_wiki:
+                alias_work = source_title_work.get((source_id, alias_key))
+                target_work = source_title_work.get((source_id, target_key))
+                if alias_work and target_work and alias_work != target_work:
+                    groups.join(alias_work, target_work)
+                    redirect_joined_keys.update((alias_work, target_work))
+
+        # Pass 2 (Verified Positive Work Edges): direct high-precision evidence ONLY.
+        verified_edge_map: dict[tuple[str, str, str], dict] = {}
+        verified_work_pairs: set[tuple[str, str]] = set()
+
+        def _record_verified_edge(
+            left: dict,
+            right: dict,
+            level: Literal["work", "character"],
+            evidence_rule: str,
+            confidence: float,
+        ):
+            if left["source_record_id"] == right["source_record_id"]:
+                return
+            a, b = (
+                (left, right)
+                if left["source_record_id"] < right["source_record_id"]
+                else (right, left)
+            )
+            edge_key = _canonical_edge_key(level, a["source_record_id"], b["source_record_id"])
+            existing = verified_edge_map.get(edge_key)
+            if existing is not None and existing["confidence"] >= confidence:
+                return
+            lang_pair = "-".join(sorted((a["lang"], b["lang"])))
+            verified_edge_map[edge_key] = {
+                "left_record_id": a["source_record_id"],
+                "right_record_id": b["source_record_id"],
+                "left_source_id": a["source_id"],
+                "right_source_id": b["source_id"],
+                "left_lang": a["lang"],
+                "right_lang": b["lang"],
+                "lang_pair": lang_pair,
+                "left_title": a["title"],
+                "right_title": b["title"],
+                "left_character": a["character"],
+                "right_character": b["character"],
+                "left_work_id": a["work_id"],
+                "right_work_id": b["work_id"],
+                "left_key": a["key"],
+                "right_key": b["key"],
+                "level": level,
+                "evidence_rule": evidence_rule,
+                "match_method": _EVIDENCE_METHOD_MAP[evidence_rule],
+                "status": "verified",
+                "confidence": confidence,
+            }
+            if level == "work":
+                w1, w2 = sorted((a["work_id"], b["work_id"]))
+                verified_work_pairs.add((w1, w2))
+                groups.join(a["key"], b["key"])
+
+        for bucket in imdb_works.values():
+            for i in range(len(bucket)):
+                for j in range(i + 1, len(bucket)):
+                    if bucket[i]["work_id"] != bucket[j]["work_id"]:
+                        _record_verified_edge(bucket[i], bucket[j], "work", "shared_imdb_id", 1.0)
+
+        for bucket in qid_works.values():
+            for i in range(len(bucket)):
+                for j in range(i + 1, len(bucket)):
+                    if bucket[i]["work_id"] != bucket[j]["work_id"]:
+                        _record_verified_edge(bucket[i], bucket[j], "work", "shared_qid", 1.0)
+
+        # Interwiki links between valid works.
+        wikitext_sources = {"ja/jawiki-fiction-2025-06", "ko/namuwiki-20210301", _RAW, _OLD}
+        for ref in work_rep.values():
+            if ref["is_excluded"] or not ref["interwiki"]:
+                continue
+            for target_lang, target_title in ref["interwiki"]:
+                if target_lang == ref["lang"]:
+                    continue
+                for other in lang_title_works.get((target_lang, _key(target_title)), ()):
+                    if other["is_excluded"] or other["work_id"] == ref["work_id"]:
+                        continue
+                    if not _compatible_media(ref["medium"], other["medium"]):
+                        continue
+                    other_links_back = any(
+                        tl == ref["lang"] and _key(tt) == _key(ref["title"])
+                        for tl, tt in other["interwiki"]
+                    )
+                    if other_links_back or other["source_id"] not in wikitext_sources:
+                        _record_verified_edge(ref, other, "work", "verified_interwiki", 0.98)
+
+        # Exact compatible work title across distinct sources.
+        for bucket in exact_core_works.values():
+            if len(bucket) < 2:
+                continue
+            for i in range(len(bucket)):
+                for j in range(i + 1, len(bucket)):
+                    a, b = bucket[i], bucket[j]
+                    if a["source_id"] == b["source_id"]:
+                        continue
+                    if not _compatible_media(a["medium"], b["medium"]):
+                        continue
+                    if (
+                        a["year"] is not None
+                        and b["year"] is not None
+                        and abs(a["year"] - b["year"]) > 2
+                    ):
+                        continue
+                    _record_verified_edge(a, b, "work", "exact_compatible_work_title", 0.95)
+
+        # Pass 2a (Split-protection ONLY): conservative franchise unioning.
+        # NEVER adds edges to verified_positive_edges!
+        candidate_keys = set(redirect_joined_keys)
+
+        def _link_split_candidate(prev_key: str, key: str):
             if groups.find(prev_key) != groups.find(key):
                 groups.join(prev_key, key)
                 candidate_keys.update((prev_key, key))
-                pair_id = (prev_ref["source_record_id"], ref["source_id"], ref["title"])
-                if pair_id not in sampled:
-                    sampled.add(pair_id)
-                    pairs.append(
-                        {
-                            "left": prev_ref,
-                            "right": ref,
-                            "level": level,
-                            "match_method": "normalized_title",
-                        }
-                    )
 
-        for node in _json_lines(staged):
-            key = node["franchise_component_id"]
-            ref = {
-                k: node[k]
-                for k in ("source_id", "source_record_id", "title", "character")
-            }
-            work_marker = (node["source_id"], key)
-            if work_marker not in seen_works:
-                seen_works.add(work_marker)
-                tokens = _title_tokens(node["title"])
-                work_entries.append((node["source_id"], node["title"], tokens, key, ref))
-                if tokens:
-                    source_titles[node["source_id"]].setdefault(tokens, (ref, key))
-            if node["character"]:
-                dc = _distinctive_char_key(node["character"])
-                if dc is not None:
-                    prev_ref, prev_key = multi_chars.setdefault(dc, (ref, key))
-                    if (prev_ref["source_id"], prev_ref["title"]) != (
-                        node["source_id"],
-                        node["title"],
-                    ):
-                        _link_candidate(prev_ref, prev_key, ref, key, "character")
+        # Conservative split-protection: identical non-numeric anchor core titles across sources.
+        for items in split_core_works.values():
+            if len(items) >= 2:
+                _, first_key = items[0]
+                for _, other_key in items[1:]:
+                    if groups.find(first_key) != groups.find(other_key):
+                        _link_split_candidate(first_key, other_key)
+
+        # Distinctive character names across different components (split-protection ONLY).
+        for items in distinctive_char_nodes.values():
+            if len(items) >= 2:
+                _, first_key = items[0]
+                for _, other_key in items[1:]:
+                    if groups.find(first_key) != groups.find(other_key):
+                        _link_split_candidate(first_key, other_key)
 
         stem_owners = {}
-        for source_id, title, tokens, key, ref in work_entries:
+        for source_id, title, core_title, tokens, key, ref in work_entries:
             titles_map = source_titles[source_id]
             stem = _series_stem_tokens(title)
             if stem is not None:
                 if stem in stem_owners:
-                    _link_candidate(*stem_owners[stem], ref, key, "work")
+                    _link_split_candidate(stem_owners[stem][1], key)
                 else:
                     stem_owners[stem] = (ref, key)
                 if stem in titles_map:
-                    _link_candidate(*titles_map[stem], ref, key, "work")
+                    _link_split_candidate(titles_map[stem][1], key)
             for k in range(1, len(tokens)):
                 pref = tokens[:k]
                 if pref in titles_map and _is_anchor_title(pref):
-                    _link_candidate(*titles_map[pref], ref, key, "work")
+                    _link_split_candidate(titles_map[pref][1], key)
             if (
                 len(tokens) >= 3
                 and tokens[-2] == "of"
                 and (tokens[-1],) in titles_map
                 and _is_anchor_title((tokens[-1],))
             ):
-                _link_candidate(*titles_map[(tokens[-1],)], ref, key, "work")
+                _link_split_candidate(titles_map[(tokens[-1],)][1], key)
             for k in range(2, len(tokens)):
                 suff = tokens[-k:]
                 if suff in titles_map and _is_anchor_title(suff):
-                    _link_candidate(*titles_map[suff], ref, key, "work")
-            if ":" in title:
-                right_tokens = _title_tokens(title.split(":", 1)[1])
+                    _link_split_candidate(titles_map[suff][1], key)
+            if ":" in core_title:
+                right_tokens = _title_tokens(core_title.split(":", 1)[1])
                 if right_tokens in titles_map and _is_anchor_title(right_tokens):
-                    _link_candidate(*titles_map[right_tokens], ref, key, "work")
-        del multi_chars, seen_works, work_entries, source_titles, stem_owners
+                    _link_split_candidate(titles_map[right_tokens][1], key)
 
-        # Pass 2b: mark ambiguous components and propagate candidate status to ALL
-        # participating endpoints of every shared character name BEFORE 200-pair audit sampling.
-        first = {}
+        # Pass 2b (Split-protection quarantine): mark ambiguous components when the
+        # same character name appears across distinct franchise components.
         ambiguous = {groups.find(k) for k in candidate_keys}
-        char_works: dict[str, dict[tuple[str, str], tuple[dict, str]]] = defaultdict(dict)
+        char_roots: dict[str, set[str]] = defaultdict(set)
         for node in _json_lines(staged):
-            key = groups.find(node["franchise_component_id"])
-            ref = {
-                k: node[k]
-                for k in ("source_id", "source_record_id", "title", "character")
-            }
-            prev = first.setdefault(key, ref)
-            if (prev["source_id"], prev["title"]) != (node["source_id"], node["title"]):
-                if key not in ambiguous and prev["source_id"] != node["source_id"]:
-                    method = (
-                        "normalized_title"
-                        if _key(prev["title"]) == _key(node["title"])
-                        else "redirect_alias"
-                    )
-                    pair_id = (prev["source_record_id"], node["source_id"], node["title"])
-                    if pair_id not in sampled:
-                        sampled.add(pair_id)
-                        pairs.append(
-                            {
-                                "left": prev,
-                                "right": ref,
-                                "level": "work",
-                                "match_method": method,
-                            }
-                        )
-                ambiguous.add(key)
-            if node["character"]:
-                char_works[_key(node["character"])].setdefault(
-                    (node["source_id"], node["title"]), (ref, key)
+            if (
+                node["character"]
+                and not node["_meta"]["is_excluded"]
+                and normalize(node["character"]) not in _GENERIC_CHAR_HEADINGS
+                and not _WIKI_NAMESPACE_RE.match(node["character"])
+                and not _DISAMBIG_OR_LIST_RE.search(node["character"])
+            ):
+                char_roots[_key(node["character"])].add(
+                    groups.find(node["franchise_component_id"])
                 )
-        for entries in char_works.values():
-            if len(entries) >= 2:
-                participants = list(entries.values())
-                for _, root in participants:
-                    ambiguous.add(root)
-                first_ref, _ = participants[0]
-                for other_ref, _ in participants[1:]:
-                    pair_id = (
-                        first_ref["source_record_id"],
-                        other_ref["source_id"],
-                        other_ref["title"],
-                    )
-                    if pair_id not in sampled:
-                        sampled.add(pair_id)
-                        pairs.append(
-                            {
-                                "left": first_ref,
-                                "right": other_ref,
-                                "level": "character",
-                                "match_method": "normalized_title",
-                            }
+        for roots in char_roots.values():
+            if len(roots) >= 2:
+                ambiguous.update(roots)
+        del char_roots
+
+        # Pass 2c (Verified Positive Character Edges): strictly same verified work/franchise
+        # or shared character QID / reciprocal interwiki within the same franchise_component_id.
+        def _same_component(a: dict, b: dict) -> bool:
+            return groups.find(a["key"]) == groups.find(b["key"])
+
+        def _same_verified_work(a: dict, b: dict) -> bool:
+            if a["work_id"] == b["work_id"]:
+                return True
+            w1, w2 = sorted((a["work_id"], b["work_id"]))
+            return (w1, w2) in verified_work_pairs
+
+        # 1. Shared character QID (must belong to same franchise component).
+        for bucket in char_qid_nodes.values():
+            if len(bucket) < 2:
+                continue
+            for i in range(len(bucket)):
+                for j in range(i + 1, len(bucket)):
+                    a, b = bucket[i], bucket[j]
+                    if _same_component(a, b):
+                        _record_verified_edge(a, b, "character", "shared_character_qid", 1.0)
+
+        # 2. Reciprocal character interwiki within same verified work/franchise.
+        for nodes_in_work in char_work_nodes.values():
+            for ref in nodes_in_work:
+                if not ref["interwiki"]:
+                    continue
+                for target_lang, target_name in ref["interwiki"]:
+                    if target_lang == ref["lang"]:
+                        continue
+                    for other in lang_char_nodes.get((target_lang, _key(target_name)), ()):
+                        if not _same_component(ref, other) or not _same_verified_work(ref, other):
+                            continue
+                        other_links_back = any(
+                            tl == ref["lang"] and _key(tt) == _key(ref["character"])
+                            for tl, tt in other["interwiki"]
                         )
-        del first, char_works
+                        if other_links_back:
+                            _record_verified_edge(
+                                ref, other, "character", "verified_character_interwiki", 0.98
+                            )
+
+        # 3. Exact normalized character name strictly within the same verified work.
+        for w1, w2 in sorted(verified_work_pairs):
+            left_chars = char_work_nodes.get(w1, ())
+            right_chars = char_work_nodes.get(w2, ())
+            if not left_chars or not right_chars:
+                continue
+            right_by_name = defaultdict(list)
+            for r in right_chars:
+                right_by_name[_key(r["character"])].append(r)
+            for l in left_chars:
+                for r in right_by_name.get(_key(l["character"]), ()):
+                    if _same_component(l, r):
+                        _record_verified_edge(
+                            l, r, "character", "same_verified_work_exact_character", 0.95
+                        )
+
+        del (
+            distinctive_char_nodes,
+            seen_works,
+            work_entries,
+            source_titles,
+            stem_owners,
+            source_title_work,
+            work_rep,
+            imdb_works,
+            qid_works,
+            lang_title_works,
+            exact_core_works,
+            split_core_works,
+            char_qid_nodes,
+            char_work_nodes,
+            lang_char_nodes,
+        )
+
+        # Finalize verified positive edges with resolved franchise_component_id.
+        verified_edges = []
+        verified_node_ids: dict[str, tuple[str, float]] = {}
+        for edge in verified_edge_map.values():
+            left_fc = "franchise:" + sha256(groups.find(edge["left_key"]))
+            right_fc = "franchise:" + sha256(groups.find(edge["right_key"]))
+            if edge["level"] == "character" and left_fc != right_fc:
+                continue
+            row_out = {
+                "left_record_id": edge["left_record_id"],
+                "right_record_id": edge["right_record_id"],
+                "left_source_id": edge["left_source_id"],
+                "right_source_id": edge["right_source_id"],
+                "left_lang": edge["left_lang"],
+                "right_lang": edge["right_lang"],
+                "lang_pair": edge["lang_pair"],
+                "left_title": edge["left_title"],
+                "right_title": edge["right_title"],
+                "left_character": edge["left_character"],
+                "right_character": edge["right_character"],
+                "left_franchise_component_id": left_fc,
+                "right_franchise_component_id": right_fc,
+                "level": edge["level"],
+                "evidence_rule": edge["evidence_rule"],
+                "match_method": edge["match_method"],
+                "status": "verified",
+                "confidence": edge["confidence"],
+            }
+            verified_edges.append(row_out)
+            for rid in (edge["left_record_id"], edge["right_record_id"]):
+                prev = verified_node_ids.get(rid)
+                if prev is None or edge["confidence"] > prev[1]:
+                    verified_node_ids[rid] = (edge["match_method"], edge["confidence"])
+
+        verified_edges.sort(
+            key=lambda e: (e["level"], e["left_record_id"], e["right_record_id"])
+        )
+        pq.write_table(
+            pa.Table.from_pylist(verified_edges, schema=_VERIFIED_EDGE_SCHEMA),
+            out / "verified_positive_edges.parquet",
+        )
+
+        # Sample up to 200 direct verified positive edges for the precision audit.
+        audit_sample = list(islice(_audit_pairs(verified_edges), 200))
         with (out / "identity_audit_200.jsonl").open("w") as f:
-            for pair in islice(_audit_pairs(pairs), 200):
+            for edge in audit_sample:
                 print(
                     json.dumps(
-                        dict(**pair, status="candidate", confidence=0.5),
+                        {
+                            "left": {
+                                "source_id": edge["left_source_id"],
+                                "source_record_id": edge["left_record_id"],
+                                "title": edge["left_title"],
+                                "character": edge["left_character"],
+                                "franchise_component_id": edge["left_franchise_component_id"],
+                            },
+                            "right": {
+                                "source_id": edge["right_source_id"],
+                                "source_record_id": edge["right_record_id"],
+                                "title": edge["right_title"],
+                                "character": edge["right_character"],
+                                "franchise_component_id": edge["right_franchise_component_id"],
+                            },
+                            "lang_pair": edge["lang_pair"],
+                            "level": edge["level"],
+                            "evidence_rule": edge["evidence_rule"],
+                            "match_method": edge["match_method"],
+                            "status": edge["status"],
+                            "confidence": edge["confidence"],
+                        },
                         ensure_ascii=False,
                     ),
                     file=f,
@@ -745,15 +1301,24 @@ def build_identity_graph(
 
         def resolved():
             for node in _json_lines(staged):
+                node.pop("_meta", None)
                 key = node["franchise_component_id"]
                 root = groups.find(key)
                 if root in ambiguous:
                     link = IdentityLink(
                         match_method="redirect_alias"
-                        if key != root
+                        if key in redirect_joined_keys
                         else "normalized_title",
                         confidence=0.5,
                         status="candidate",
+                    )
+                    node.update(link.model_dump())
+                elif node["source_record_id"] in verified_node_ids:
+                    method, conf = verified_node_ids[node["source_record_id"]]
+                    link = IdentityLink(
+                        match_method=method,
+                        confidence=conf,
+                        status="verified",
                     )
                     node.update(link.model_dump())
                 elif node["source_id"] in {_RAW, _CLEAN, _OLD, "ko/namuwiki-20210301"}:
@@ -774,13 +1339,26 @@ def build_identity_graph(
                 writer.write_table(pa.Table.from_pylist(batch, schema=schema))
     digest = file_sha256(out_parquet)
     info = receipt("identity_graph", digest, sources, build_track)
+    verified_work_count = sum(1 for e in verified_edges if e["level"] == "work")
+    verified_char_count = sum(1 for e in verified_edges if e["level"] == "character")
+    verified_xling_count = sum(
+        1 for e in verified_edges if e["left_lang"] != e["right_lang"]
+    )
     info.update(
         max_rows_per_source=max_rows_per_source,
         xling_authorized=False,
-        audit_pairs=min(200, len(pairs)),
+        verified_edge_count=len(verified_edges),
+        verified_work_edge_count=verified_work_count,
+        verified_character_edge_count=verified_char_count,
+        verified_xling_edge_count=verified_xling_count,
+        audit_pairs=len(audit_sample),
     )
     info["sidecars"] = {}
-    for filename in ("redirect_aliases.parquet", "identity_audit_200.jsonl"):
+    for filename in (
+        "redirect_aliases.parquet",
+        "verified_positive_edges.parquet",
+        "identity_audit_200.jsonl",
+    ):
         side_digest = file_sha256(out / filename)
         info["sidecars"][filename] = receipt(
             filename, side_digest, sources, build_track
