@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+torch = pytest.importorskip("torch")
+
 from writing_assistant.phase2 import (
     VARIANT_NAMES,
     AblationConfig,
@@ -16,6 +18,7 @@ from writing_assistant.phase2 import (
     LRC2StreamVariant,
     MacroEarlyStopper,
     build_ablation_model,
+    build_synthetic_ablation_dataset,
     compute_macro_source_metric,
     evaluate_ablation_decision,
     has_per_id_residual_table,
@@ -39,7 +42,6 @@ def _load_cli_module():
 
 
 def test_four_variants_build_parameter_budget_no_residual_tables_and_forward_backward():
-    torch = pytest.importorskip("torch")
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -92,8 +94,6 @@ def test_four_variants_build_parameter_budget_no_residual_tables_and_forward_bac
 
 
 def test_macro_source_stratified_early_stopping_equal_weight_on_90_10_skew():
-    torch = pytest.importorskip("torch")
-
     # 90 examples from dominant_src (loss 0.2) + 10 examples from minority_src (loss 2.0)
     # Weighted mean would be 0.38; unweighted macro mean MUST be (0.2 + 2.0) / 2 = 1.10
     scores_ep1 = [0.2] * 90 + [2.0] * 10
@@ -120,7 +120,6 @@ def test_macro_source_stratified_early_stopping_equal_weight_on_90_10_skew():
 
 
 def test_flat_512_steering_fits_strictly_on_dev_never_eval():
-    torch = pytest.importorskip("torch")
     torch.manual_seed(0)
     model = Flat512TCLeWMVariant(d_0=32)
     dev_e0 = torch.randn(16, len(ALL_SLOT_NAMES), 32)
@@ -151,7 +150,6 @@ def test_flat_512_steering_fits_strictly_on_dev_never_eval():
 
 
 def test_cli_synthetic_mode_end_to_end(tmp_path: Path):
-    pytest.importorskip("torch")
     cli = _load_cli_module()
     out_dir = tmp_path / "ablation_out"
     rc = cli.main([
@@ -185,10 +183,13 @@ def test_cli_synthetic_mode_end_to_end(tmp_path: Path):
         assert v["budget_report"]["best_epoch"] >= 1
         assert v["budget_report"]["has_per_id_residual_table"] is False
         lk = v["franchise_leakage_invariance"]
+        assert lk["status"] == "ok"
         assert 0.0 <= lk["probe_accuracy"] <= 1.0
         assert 0.0 <= lk["franchise_leakage_acc"] <= 1.0
+        assert 0.0 <= lk["source_leakage_acc"] <= 1.0
         assert 0.0 <= lk["setting_leakage_acc"] <= 1.0
-        assert lk["franchise_probe_target"] == "source_id"
+        assert lk["franchise_probe_target"] == "franchise_id"
+        assert lk["n_eligible_franchise_queries"] > 0
         sw = v["counterfactual_swap_transfer"]
         assert "swap_transfer_score" in sw
         assert "wrong_target_control" in sw
@@ -231,7 +232,6 @@ def _write_trajectories_jsonl(path: Path, license_tier: str) -> None:
 
 
 def test_trajectories_rejects_quarantine_and_propagates_lineage(tmp_path: Path):
-    pytest.importorskip("torch")
     # 1. Fail-closed on C_quarantine
     quarantine_path = tmp_path / "quarantine.jsonl"
     _write_trajectories_jsonl(quarantine_path, "C_quarantine")
@@ -328,7 +328,6 @@ def test_c3_canonical_lineage_rejects_relabeled_quarantine_even_short_and_unknow
 
 
 def test_h7_lrc_2stream_zero_sensitivity_in_free_residual_when_world_masked():
-    torch = pytest.importorskip("torch")
     torch.manual_seed(7)
     model = LRC2StreamVariant(d_0=32)
     model.eval()
@@ -361,7 +360,6 @@ def test_h7_lrc_2stream_zero_sensitivity_in_free_residual_when_world_masked():
 
 
 def test_m8_reversing_trajectory_input_order_gives_identical_energy_score_lift(tmp_path: Path):
-    pytest.importorskip("torch")
     fwd_path = tmp_path / "fwd.jsonl"
     rev_path = tmp_path / "rev.jsonl"
 
@@ -408,7 +406,6 @@ def test_m8_reversing_trajectory_input_order_gives_identical_energy_score_lift(t
 
 
 def test_m9_zero_eligible_queries_marks_dynamics_unavailable_not_zero():
-    pytest.importorskip("torch")
     cfg = AblationConfig(
         d_0=32,
         num_characters=48,
@@ -436,14 +433,47 @@ def test_m9_zero_eligible_queries_marks_dynamics_unavailable_not_zero():
     assert "N/A" in md
 
 
-def test_m10_import_identity_graph_succeeds_without_torch(monkeypatch: pytest.MonkeyPatch):
-    # Block torch and clear cached phase2 modules so importing identity_graph tests phase2/__init__.py
-    monkeypatch.setitem(sys.modules, "torch", None)
-    for mod_name in list(sys.modules):
-        if mod_name == "writing_assistant.phase2" or mod_name.startswith("writing_assistant.phase2."):
-            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+def test_h5_dataset_preserves_disjoint_franchise_ids_for_eval_nn_probe():
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=12, d_0=32, seed=42)
+    assert len(ds.franchise_ids) == 48
+    assert ds.train_franchise_ids and ds.dev_franchise_ids and ds.eval_franchise_ids
+    assert set(ds.train_franchise_ids).isdisjoint(ds.dev_franchise_ids)
+    assert set(ds.train_franchise_ids).isdisjoint(ds.eval_franchise_ids)
+    assert set(ds.dev_franchise_ids).isdisjoint(ds.eval_franchise_ids)
+    assert len(ds.train_franchise_ids) + len(ds.dev_franchise_ids) + len(ds.eval_franchise_ids) == 48
 
-    import importlib
 
-    ig = importlib.import_module("writing_assistant.phase2.identity_graph")
-    assert hasattr(ig, "read_wikiplots")
+def test_m9_zero_representation_update_steps_withholds_verdict_and_warns():
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=12,
+        epochs=2,
+        dynamics_epochs=1,
+        batch_size=3,  # < min batch size (4) => zero representation update steps
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6", "flat_512_tclewm"),
+    )
+    report = run_ablation_suite(cfg)
+    for vname in cfg.variants:
+        v = report["variants"][vname]
+        assert v["training"]["status"] == "unavailable"
+        assert v["training"]["representation_update_steps"] == 0
+        assert v["training"]["best_epoch"] is None
+        assert v["budget_report"]["best_epoch"] is None
+        assert v["budget_report"]["representation_update_steps"] == 0
+        assert v["counterfactual_swap_transfer"]["status"] == "unavailable"
+        assert v["counterfactual_swap_transfer"]["swap_transfer_score"] is None
+        assert v["franchise_leakage_invariance"]["status"] == "unavailable"
+        assert v["franchise_leakage_invariance"]["franchise_leakage_acc"] is None
+
+    decision = report["decision"]
+    assert decision["verdict"] == "unavailable"
+    assert decision["recommended_variant"] is None
+    assert decision["slot_model_justified"] is None
+    assert set(decision["representation_unavailable_variants"]) == set(cfg.variants)
+    assert decision["warnings"]
+    md = render_ablation_summary_md(report)
+    assert "N/A" in md
+    assert "unavailable" in md

@@ -449,6 +449,16 @@ _GENERIC_CHAR_HEADINGS = frozenset(
         "nobody", "unknown", "unnamed", "tbd", "na", "the misfits",
     }
 )
+_NON_WIKI_FICTION_SOURCES = frozenset(
+    {
+        "en/wikiplots",
+        "en/moviesum",
+        "en/lifechoice",
+        "en/arcane",
+        "zh/charactereval",
+        "zh/webnovelbench",
+    }
+)
 _SOURCE_DEFAULT_MEDIUM = {
     "en/moviesum": "film",
     "en/lifechoice": "novel",
@@ -502,10 +512,12 @@ def _parse_title_qualifiers(title: str) -> tuple[str, str | None, int | None]:
     return core, qual_medium, qual_year
 
 
-def _is_excluded_wiki_page(title: str, text: str = "") -> bool:
+def _is_excluded_wiki_page(
+    title: str, text: str = "", *, is_affirmative_work: bool = False
+) -> bool:
     if _WIKI_NAMESPACE_RE.match(title) or _DISAMBIG_OR_LIST_RE.search(title):
         return True
-    if normalize(title) in _GENERIC_GENRE_OR_INDEX_TITLES:
+    if not is_affirmative_work and normalize(title) in _GENERIC_GENRE_OR_INDEX_TITLES:
         return True
     if text and _NON_WORK_TEXT_RE.search(text[:4000]):
         return True
@@ -624,15 +636,24 @@ def _title_tokens(title: str) -> tuple[str, ...]:
 
 
 def _is_anchor_title(tokens: tuple[str, ...]) -> bool:
-    if not tokens or all(t.isdecimal() or t in _GENERIC_TITLE_WORDS for t in tokens):
+    if not tokens or all(
+        t.isdecimal() or t in _GENERIC_TITLE_WORDS or t in _GENERIC_GENRE_OR_INDEX_TITLES
+        for t in tokens
+    ):
         return False
     if len(tokens) >= 2:
-        return any(t not in _GENERIC_TITLE_WORDS and not t.isdecimal() for t in tokens)
+        return any(
+            t not in _GENERIC_TITLE_WORDS
+            and t not in _GENERIC_GENRE_OR_INDEX_TITLES
+            and not t.isdecimal()
+            for t in tokens
+        )
     return (
         len(tokens) == 1
         and len(tokens[0]) >= 4
         and not tokens[0].isdecimal()
         and tokens[0] not in _GENERIC_TITLE_WORDS
+        and tokens[0] not in _GENERIC_GENRE_OR_INDEX_TITLES
     )
 
 
@@ -748,13 +769,6 @@ def _staged_record(source: str, row: dict) -> dict:
     text = row.get("text") or ""
     core_title, qual_medium, qual_year = _parse_title_qualifiers(title)
     medium = _infer_medium(source, row, qual_medium)
-    is_excluded = _is_excluded_wiki_page(title, text) or medium == "non_work"
-    is_redirect = _is_redirect_text(text)
-    is_empty_stub = bool(
-        row.get("character") is not None
-        and "text" in row
-        and not str(text).strip()
-    )
     imdb_raw = row.get("imdb_id")
     imdb_id = str(imdb_raw).strip().lower() if imdb_raw else None
     if imdb_id and not re.fullmatch(r"tt\d+", imdb_id):
@@ -768,12 +782,29 @@ def _staged_record(source: str, row: dict) -> dict:
     if char_qid and not re.fullmatch(r"Q\d+", char_qid):
         char_qid = None
     year = row.get("publication_year") or qual_year
+    is_affirmative_work = medium != "non_work" and (
+        year is not None
+        or imdb_id is not None
+        or medium is not None
+        or source in _NON_WIKI_FICTION_SOURCES
+    )
+    is_excluded = (
+        _is_excluded_wiki_page(title, text, is_affirmative_work=is_affirmative_work)
+        or medium == "non_work"
+    )
+    is_redirect = _is_redirect_text(text)
+    is_empty_stub = bool(
+        row.get("character") is not None
+        and "text" in row
+        and not str(text).strip()
+    )
     node["_meta"] = {
         "core_title": core_title,
         "core_key": _key(core_title),
         "title_key": _key(title),
         "medium": medium,
         "year": year,
+        "is_affirmative_work": is_affirmative_work,
         "is_excluded": is_excluded,
         "is_redirect": is_redirect,
         "is_empty_stub": is_empty_stub,
@@ -954,9 +985,9 @@ def build_identity_graph(
                     work_entries.append((source_id, node["title"], meta["core_title"], tokens, key, ref))
                     if tokens and _is_anchor_title(tokens):
                         source_titles[source_id].setdefault(tokens, (ref, key))
-                    if (
-                        meta["core_key"]
-                        and normalize(meta["core_title"]) not in _GENERIC_GENRE_OR_INDEX_TITLES
+                    if meta["core_key"] and (
+                        normalize(meta["core_title"]) not in _GENERIC_GENRE_OR_INDEX_TITLES
+                        or meta["is_affirmative_work"]
                     ):
                         all_core_works[meta["core_key"]].append(ref)
                 if is_canonical:

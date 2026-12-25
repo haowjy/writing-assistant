@@ -1,4 +1,6 @@
+import importlib
 import json
+import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -760,6 +762,7 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
                 "source_record_id": f"en:{fc}",
                 "franchise_component_id": fc,
                 "work_id": f"en:{fc}",
+                "character_entity_id": f"char:en:{fc}",
                 "status": status,
             }
         )
@@ -769,6 +772,7 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
                 "source_record_id": f"ja:{fc}",
                 "franchise_component_id": fc,
                 "work_id": f"ja:{fc}",
+                "character_entity_id": f"char:ja:{fc}",
                 "status": status,
             }
         )
@@ -913,6 +917,78 @@ def test_suite4_feasibility_measures_real_verified_xling_counts_and_gates(tmp_pa
     assert ft_short["Suite 4"]["test"] == 29
     assert ft_short["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
 
+    # C1 negative test: 30 level=="character" edges whose endpoints have null character_entity_id
+    # MUST produce 0 Suite 4 count (BLOCKED), and cross-franchise character edges are rejected.
+    null_char_rows = [
+        {**r, "character_entity_id": None}
+        for r in synth_rows
+    ]
+    null_char_dir = tmp_path / "gate_null_char"
+    freeze_manifest_v1(
+        null_char_rows,
+        m6_splits=m6,
+        out_dir=null_char_dir,
+        build_track="v5-open",
+        verified_edges=synth_edges,
+        audit_precision=0.99,
+    )
+    ft_null = json.loads((null_char_dir / "feasibility_table.json").read_text())
+    assert ft_null["Suite 4"]["audit-dev"] == 0
+    assert ft_null["Suite 4"]["test"] == 0
+    assert ft_null["Suite 4"]["classification"] == "BLOCKED (verified_pairs < 30)"
+
+    # Cross-franchise character edges and duplicate (left_char_id, right_char_id) across distinct records
+    cross_fc_edge = {
+        "left_record_id": "en:fc-test-0",
+        "right_record_id": "ja:fc-test-1",
+        "left_source_id": "en/wikiplots",
+        "right_source_id": "ja/jawiki-fiction-2025-06",
+        "left_lang": "en",
+        "right_lang": "ja",
+        "lang_pair": "en-ja",
+        "level": "character",
+        "evidence_rule": "shared_character_qid",
+        "status": "verified",
+        "confidence": 1.0,
+    }
+    dup_char_rows = synth_rows + [
+        {
+            "source_id": "en/wikiplots",
+            "source_record_id": "en:fc-test-0:dup",
+            "franchise_component_id": "fc-test-0",
+            "work_id": "en:fc-test-0",
+            "character_entity_id": "char:en:fc-test-0",
+            "status": "verified",
+        }
+    ]
+    dup_char_edge = {
+        "left_record_id": "en:fc-test-0:dup",
+        "right_record_id": "ja:fc-test-0",
+        "left_source_id": "en/wikiplots",
+        "right_source_id": "ja/jawiki-fiction-2025-06",
+        "left_lang": "en",
+        "right_lang": "ja",
+        "lang_pair": "en-ja",
+        "left_franchise_component_id": "fc-test-0",
+        "right_franchise_component_id": "fc-test-0",
+        "level": "character",
+        "evidence_rule": "shared_character_qid",
+        "status": "verified",
+        "confidence": 1.0,
+    }
+    dedup_dir = tmp_path / "gate_dedup"
+    freeze_manifest_v1(
+        dup_char_rows,
+        m6_splits=m6,
+        out_dir=dedup_dir,
+        build_track="v5-open",
+        verified_edges=synth_edges + [cross_fc_edge, dup_char_edge],
+        audit_precision=0.99,
+    )
+    ft_dedup = json.loads((dedup_dir / "feasibility_table.json").read_text())
+    assert ft_dedup["Suite 4"]["audit-dev"] == 30
+    assert ft_dedup["Suite 4"]["test"] == 30
+
 
 def test_c2_short_and_generic_film_titles_same_component_and_split(tmp_path):
     wp = tmp_path / "en/wikiplots"
@@ -1029,3 +1105,46 @@ def test_h4_cross_language_title_medium_none_talk_archive_and_redirects_excluded
     )
     assert by_source_title[("en/lifechoice", "The Long Way Home")]["status"] == "candidate"
     assert by_source_title[("ja/jawiki-fiction-2025-06", "The Long Way Home")]["status"] == "candidate"
+
+
+def test_c2_affirmative_genre_titled_films_share_component_and_split(tmp_path):
+    wp = tmp_path / "en/wikiplots"
+    wp.mkdir(parents=True)
+    wp_titles = ["Anime (2011 film)", "Movie (2011 film)"]
+    (wp / "titles").write_text("\n".join(wp_titles) + "\n")
+    (wp / "plots").write_text("\n".join(f"Plot for {t}.\n<EOS>" for t in wp_titles) + "\n")
+
+    ms = tmp_path / "en/moviesum"
+    ms.mkdir(parents=True)
+    ms_rows = [
+        {"movie_name": "Anime_2011", "imdb_id": "tt1234565", "script": "<scene><dialogue>Anime</dialogue></scene>"},
+        {"movie_name": "Movie_2011", "imdb_id": "tt1234568", "script": "<scene><dialogue>Movie</dialogue></scene>"},
+    ]
+    (ms / "train.jsonl").write_text("\n".join(json.dumps(r) for r in ms_rows) + "\n")
+
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    freeze_manifest_v1(graph, out_dir=tmp_path, build_track="v5-research")
+    rows = {
+        (r["source_id"], r["title"]): r
+        for r in pq.read_table(tmp_path / "phase2_manifest_v1.parquet").to_pylist()
+    }
+    for wp_title, ms_title in (
+        ("Anime (2011 film)", "Anime"),
+        ("Movie (2011 film)", "Movie"),
+    ):
+        left = rows[("en/wikiplots", wp_title)]
+        right = rows[("en/moviesum", ms_title)]
+        assert left["franchise_component_id"] == right["franchise_component_id"]
+        assert left["split"] == right["split"]
+
+
+def test_m10_import_identity_graph_succeeds_without_torch(monkeypatch: pytest.MonkeyPatch):
+    # Block torch and clear cached phase2 modules so importing identity_graph tests phase2/__init__.py
+    monkeypatch.setitem(sys.modules, "torch", None)
+    for mod_name in list(sys.modules):
+        if mod_name == "writing_assistant.phase2" or mod_name.startswith("writing_assistant.phase2."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    ig = importlib.import_module("writing_assistant.phase2.identity_graph")
+    assert hasattr(ig, "read_wikiplots")

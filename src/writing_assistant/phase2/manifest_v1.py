@@ -89,7 +89,7 @@ def _feasibility(
     out_dir,
     *,
     verified_edges: list[dict] | None = None,
-    record_meta: dict[str, tuple[str, str]] | None = None,
+    record_meta: dict[str, tuple[str, str, str | None]] | None = None,
     audit_precision: float | None = None,
 ):
     table = {}
@@ -132,8 +132,8 @@ def _feasibility(
             continue
         if record_meta is None or left_id not in record_meta or right_id not in record_meta:
             continue
-        left_fc, left_source = record_meta[left_id]
-        right_fc, right_source = record_meta[right_id]
+        left_fc, left_source, left_char_id = record_meta[left_id]
+        right_fc, right_source, right_char_id = record_meta[right_id]
         edge_lfc = edge.get("left_franchise_component_id")
         edge_rfc = edge.get("right_franchise_component_id")
         if (edge_lfc and edge_lfc != left_fc) or (edge_rfc and edge_rfc != right_fc):
@@ -150,15 +150,24 @@ def _feasibility(
             continue
         if l_excl or r_excl:
             continue
-        pair_key = (left_id, right_id) if left_id < right_id else (right_id, left_id)
         if level == "character":
-            if pair_key in seen_suite4_pairs:
+            if not left_char_id or not right_char_id:
                 continue
-            seen_suite4_pairs.add(pair_key)
+            if left_fc != right_fc:
+                continue
+            char_pair_key = (
+                (left_char_id, right_char_id)
+                if left_char_id < right_char_id
+                else (right_char_id, left_char_id)
+            )
+            if char_pair_key in seen_suite4_pairs:
+                continue
+            seen_suite4_pairs.add(char_pair_key)
             lang_pair = "-".join(sorted((left_lang, right_lang)))
             suite4_overall[l_split] += 1
             suite4_by_lang[lang_pair][l_split] += 1
         else:
+            pair_key = (left_id, right_id) if left_id < right_id else (right_id, left_id)
             if pair_key in seen_work_xling_pairs:
                 continue
             seen_work_xling_pairs.add(pair_key)
@@ -262,7 +271,7 @@ def freeze_manifest_v1(
         for rid in (edge.get("left_record_id"), edge.get("right_record_id"))
         if rid
     }
-    record_meta: dict[str, tuple[str, str]] = {}
+    record_meta: dict[str, tuple[str, str, str | None]] = {}
     groups = defaultdict(set)
     inherited = defaultdict(set)
     uncertain = set()
@@ -284,7 +293,9 @@ def freeze_manifest_v1(
             components.add(key)
             rec_id = row.get("source_record_id")
             if rec_id is not None and str(rec_id) in edge_record_ids:
-                record_meta[str(rec_id)] = (key, source)
+                raw_char_id = row.get("character_entity_id")
+                char_id = str(raw_char_id).strip() if raw_char_id is not None else ""
+                record_meta[str(rec_id)] = (key, source, char_id or None)
             groups[source].add(key)
             for suite in _SUITES.get(source, ()):
                 if suite != "1-Ext" or build_track == "v5-research":

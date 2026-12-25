@@ -15,7 +15,7 @@ per-ID residual tables):
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -1208,6 +1208,10 @@ class AblationDataset:
     e0: np.ndarray  # [N, 11, d_0] float32
     valid_mask: np.ndarray  # [N, 11] bool
     sources: list[str]
+    franchise_ids: list[str]
+    train_franchise_ids: list[str]
+    dev_franchise_ids: list[str]
+    eval_franchise_ids: list[str]
     setting_labels: np.ndarray  # [N] int64
     archetype_labels: np.ndarray  # [N] int64
     splits: list[Literal["train", "dev", "eval"]]
@@ -1382,7 +1386,7 @@ def build_synthetic_ablation_dataset(
     """Build a franchise-disjoint train/dev/eval 11-slot dataset + trajectories for ablations."""
     rng = random.Random(seed)
     chars_per_setting = max(3, num_characters // len(SETTINGS))
-    franchises_per_setting = max(3, min(chars_per_setting, max(6, chars_per_setting // 2)))
+    franchises_per_setting = max(3, chars_per_setting // 2)
     franchises_by_setting: dict[int, list[str]] = defaultdict(list)
     for si in range(len(SETTINGS)):
         for fi in range(franchises_per_setting):
@@ -1408,6 +1412,7 @@ def build_synthetic_ablation_dataset(
     e0_rows: list[np.ndarray] = []
     valid_rows: list[list[bool]] = []
     sources: list[str] = []
+    franchise_ids: list[str] = []
     setting_labels: list[int] = []
     archetype_labels: list[int] = []
     splits: list[Literal["train", "dev", "eval"]] = []
@@ -1499,6 +1504,7 @@ def build_synthetic_ablation_dataset(
         e0_rows.append(row_vecs)
         valid_rows.append(row_valid)
         sources.append(src_id)
+        franchise_ids.append(franchise_id)
         setting_labels.append(s_idx)
         archetype_labels.append(a_idx)
         splits.append(split_by_franchise[franchise_id])
@@ -1525,10 +1531,18 @@ def build_synthetic_ablation_dataset(
         traj_sources = ("synthetic",)
         traj_sha = None
 
+    train_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "train"]
+    dev_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "dev"]
+    eval_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "eval"]
+
     return AblationDataset(
         e0=np.stack(e0_rows, axis=0).astype(np.float32),
         valid_mask=np.asarray(valid_rows, dtype=bool),
         sources=sources,
+        franchise_ids=franchise_ids,
+        train_franchise_ids=train_franchise_ids,
+        dev_franchise_ids=dev_franchise_ids,
+        eval_franchise_ids=eval_franchise_ids,
         setting_labels=np.asarray(setting_labels, dtype=np.int64),
         archetype_labels=np.asarray(archetype_labels, dtype=np.int64),
         splits=splits,
@@ -1659,6 +1673,7 @@ def _train_representation(
     gen = torch.Generator(device=device).manual_seed(cfg.seed + seed_offset)
     stopper = MacroEarlyStopper(patience=cfg.patience)
     t_start = time.perf_counter()
+    representation_update_steps = 0
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -1678,7 +1693,11 @@ def _train_representation(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
             model.update_ema(decay=cfg.ema_decay)
+            representation_update_steps += 1
             batch_losses.append(float(loss.item()))
+
+        if not batch_losses:
+            continue
 
         model.eval()
         with torch.no_grad():
@@ -1689,12 +1708,31 @@ def _train_representation(
             epoch,
             per_source,
             model,
-            train_loss=float(np.mean(batch_losses)) if batch_losses else 0.0,
+            train_loss=float(np.mean(batch_losses)),
         )
         if should_stop:
             break
 
     total_sec = time.perf_counter() - t_start
+    if representation_update_steps == 0:
+        model.eval()
+        return {
+            "status": "unavailable",
+            "unavailable_reason": (
+                f"zero representation update steps "
+                f"(train_rows={len(e0_tr)}, batch_size={cfg.batch_size}, min_batch_size=4)"
+            ),
+            "representation_update_steps": 0,
+            "best_epoch": None,
+            "epochs_run": 0,
+            "best_macro_val_loss": None,
+            "best_val_loss_by_source": {},
+            "early_stopping_criterion": "macro_unweighted_mean_across_sources",
+            "epoch_seconds": 0.0,
+            "total_train_seconds": total_sec,
+            "steering_fit": None,
+        }
+
     if stopper.best_state is not None:
         model.load_state_dict(stopper.best_state)
     model.eval()
@@ -1707,6 +1745,9 @@ def _train_representation(
 
     epochs_run = len(stopper.history)
     return {
+        "status": "ok",
+        "unavailable_reason": None,
+        "representation_update_steps": representation_update_steps,
         "best_epoch": stopper.best_epoch,
         "epochs_run": epochs_run,
         "best_macro_val_loss": stopper.best_macro,
@@ -1942,19 +1983,39 @@ def _evaluate_heldout_representation(
     v_ev = torch.as_tensor(ds.valid_mask[eval_idx], device=device)
     y_ev = torch.as_tensor(ds.setting_labels[eval_idx], device=device)
 
-    # 1. Genuine franchise/source leakage probe + separate setting leakage diagnostic (dev -> eval)
+    # 1. Genuine franchise-ID 1-NN leakage probe on disjoint held-out eval franchises,
+    #    plus separate source_id and setting_genre leakage diagnostics (dev -> eval).
     dev_enc = model.encode(e0_dev, v_dev)
     ev_enc = model.encode(e0_ev, v_ev)
+
+    eval_fids = ds.eval_franchise_ids
+    fid_counts = Counter(eval_fids)
+    n_eval = len(eval_fids)
+    eligible_idx = [i for i, f in enumerate(eval_fids) if fid_counts[f] >= 2] if n_eval >= 2 else []
+    if eligible_idx:
+        z_ev = F.normalize(ev_enc["non_world"].float(), dim=-1)
+        sim = z_ev @ z_ev.T
+        sim.fill_diagonal_(-float("inf"))
+        hits = sum(
+            1 for i in eligible_idx if eval_fids[int(sim[i].argmax().item())] == eval_fids[i]
+        )
+        franchise_leakage_acc = hits / len(eligible_idx)
+        franchise_chance = float(
+            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_eval - 1) for i in eligible_idx])
+        )
+    else:
+        franchise_leakage_acc = 0.0
+        franchise_chance = 0.0
 
     unique_sources = sorted(set(ds.sources))
     src_to_id = {src: i for i, src in enumerate(unique_sources)}
     src_dev = torch.tensor([src_to_id[ds.sources[i]] for i in dev_idx], device=device, dtype=torch.long)
     src_ev = torch.tensor([src_to_id[ds.sources[i]] for i in eval_idx], device=device, dtype=torch.long)
 
-    franchise_leakage_acc = setting_leakage_probe(
+    source_leakage_acc = setting_leakage_probe(
         dev_enc["non_world"], src_dev, ev_enc["non_world"], src_ev
     )
-    franchise_chance = 1.0 / max(1, len(unique_sources))
+    source_chance = 1.0 / max(1, len(unique_sources))
 
     setting_leakage_acc = setting_leakage_probe(
         dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev
@@ -1962,10 +2023,16 @@ def _evaluate_heldout_representation(
     setting_chance = 1.0 / len(SETTINGS)
 
     leakage_metrics = {
+        "status": "ok",
+        "unavailable_reason": None,
         "probe_accuracy": float(franchise_leakage_acc),
         "franchise_leakage_acc": float(franchise_leakage_acc),
         "franchise_chance_accuracy": float(franchise_chance),
-        "franchise_probe_target": "source_id",
+        "franchise_probe_target": "franchise_id",
+        "franchise_probe_method": "same_franchise_1nn_cosine",
+        "n_eligible_franchise_queries": len(eligible_idx),
+        "source_leakage_acc": float(source_leakage_acc),
+        "source_chance_accuracy": float(source_chance),
         "setting_leakage_acc": float(setting_leakage_acc),
         "setting_chance_accuracy": float(setting_chance),
         "chance_accuracy": float(franchise_chance),
@@ -2034,6 +2101,8 @@ def _evaluate_heldout_representation(
     non_target_leak = float(max(0.0, 1.0 - non_target_pres))
     controlled_gain = max(0.0, min(target_alignment_gain, wrong_target_control))
     swap_metrics = {
+        "status": "ok",
+        "unavailable_reason": None,
         "target_shift_magnitude": target_shift,
         "target_alignment_before": target_align_before,
         "target_alignment_after": target_align_after,
@@ -2063,8 +2132,30 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
         lk = variant_results[name]["franchise_leakage_invariance"]
         return float(lk.get("franchise_leakage_acc", lk["probe_accuracy"]))
 
+    representation_unavailable: list[str] = []
     dynamics_unavailable: list[str] = []
     for name, res in variant_results.items():
+        tr = res.get("training")
+        sw = res.get("counterfactual_swap_transfer")
+        lk = res.get("franchise_leakage_invariance")
+        if (
+            (
+                isinstance(tr, dict)
+                and (tr.get("status") == "unavailable" or tr.get("representation_update_steps") == 0)
+            )
+            or (
+                isinstance(sw, dict)
+                and (sw.get("status") == "unavailable" or sw.get("swap_transfer_score") is None)
+            )
+            or (
+                isinstance(lk, dict)
+                and (
+                    lk.get("status") == "unavailable"
+                    or lk.get("franchise_leakage_acc", lk.get("probe_accuracy")) is None
+                )
+            )
+        ):
+            representation_unavailable.append(name)
         dy = res.get("dynamics_forecast_lift")
         if isinstance(dy, dict) and (
             dy.get("status") == "unavailable"
@@ -2075,11 +2166,33 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
             dynamics_unavailable.append(name)
 
     warnings: list[str] = []
+    if representation_unavailable:
+        warnings.append(
+            f"Representation training unavailable (zero update steps) for variants: "
+            f"{', '.join(representation_unavailable)}; architecture recommendation withheld."
+        )
     if dynamics_unavailable:
         warnings.append(
             f"Dynamics forecast metrics unavailable (zero update steps or zero eligible queries) "
             f"for variants: {', '.join(dynamics_unavailable)}."
         )
+
+    if representation_unavailable:
+        return {
+            "verdict": "unavailable",
+            "recommended_variant": None,
+            "slot_model_justified": None,
+            "winning_slot_variant": None,
+            "winning_baseline_if_not_justified": None,
+            "slot_checks": {},
+            "representation_unavailable_variants": representation_unavailable,
+            "dynamics_unavailable_variants": dynamics_unavailable,
+            "warnings": warnings,
+            "recommendation": (
+                f"Withheld: representation training unavailable (zero update steps) for "
+                f"{', '.join(representation_unavailable)}. [WARNING: {' '.join(warnings)}]"
+            ),
+        }
 
     best_base_swap = max((_swap_score(b) for b in present_baselines), default=0.0)
     best_base_leak = min((_leak_acc(b) for b in present_baselines), default=1.0)
@@ -2104,10 +2217,13 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
     if passing_slots:
         winner = max(passing_slots, key=lambda n: (_swap_score(n), -_leak_acc(n)))
         return {
+            "verdict": "slots_justified",
+            "recommended_variant": winner,
             "slot_model_justified": True,
             "winning_slot_variant": winner,
             "winning_baseline_if_not_justified": None,
             "slot_checks": checks,
+            "representation_unavailable_variants": [],
             "dynamics_unavailable_variants": dynamics_unavailable,
             "warnings": warnings,
             "recommendation": (
@@ -2122,10 +2238,13 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
         else None
     )
     return {
+        "verdict": "baseline_preferred",
+        "recommended_variant": best_baseline,
         "slot_model_justified": False,
         "winning_slot_variant": None,
         "winning_baseline_if_not_justified": best_baseline,
         "slot_checks": checks,
+        "representation_unavailable_variants": [],
         "dynamics_unavailable_variants": dynamics_unavailable,
         "warnings": warnings,
         "recommendation": (
@@ -2166,7 +2285,44 @@ def run_ablation_suite(
             raise RuntimeError(f"Variant {variant!r} violates zero per-ID residual table guardrail")
 
         train_info = _train_representation(model, ds, cfg, device, seed_offset=0)
-        swap_metrics, leakage_metrics = _evaluate_heldout_representation(model, ds, device)
+        if train_info["representation_update_steps"] == 0:
+            reason = train_info["unavailable_reason"]
+            swap_metrics = {
+                "status": "unavailable",
+                "unavailable_reason": reason,
+                "target_shift_magnitude": None,
+                "target_alignment_before": None,
+                "target_alignment_after": None,
+                "target_alignment_gain": None,
+                "wrong_target_alignment_before": None,
+                "wrong_target_alignment_after": None,
+                "wrong_target_alignment_gain": None,
+                "wrong_target_control": None,
+                "non_target_preservation": None,
+                "non_target_leakage": None,
+                "swap_transfer_score": None,
+                "n_swaps": 0,
+            }
+            leakage_metrics = {
+                "status": "unavailable",
+                "unavailable_reason": reason,
+                "probe_accuracy": None,
+                "franchise_leakage_acc": None,
+                "franchise_chance_accuracy": None,
+                "franchise_probe_target": "franchise_id",
+                "franchise_probe_method": "same_franchise_1nn_cosine",
+                "n_eligible_franchise_queries": 0,
+                "source_leakage_acc": None,
+                "source_chance_accuracy": None,
+                "setting_leakage_acc": None,
+                "setting_chance_accuracy": None,
+                "chance_accuracy": None,
+                "excess_over_chance": None,
+                "n_dev_fit": 0,
+                "n_eval": 0,
+            }
+        else:
+            swap_metrics, leakage_metrics = _evaluate_heldout_representation(model, ds, device)
         dynamics_metrics = _train_and_eval_dynamics(
             model, ds.trajectories, cfg, device, seed_offset=0
         )
@@ -2177,6 +2333,8 @@ def run_ablation_suite(
             "total_train_seconds": train_info["total_train_seconds"],
             "best_epoch": train_info["best_epoch"],
             "epochs_run": train_info["epochs_run"],
+            "representation_update_steps": train_info["representation_update_steps"],
+            "representation_status": train_info["status"],
             "has_per_id_residual_table": False,
         }
         variant_results[variant] = {
@@ -2231,11 +2389,14 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
         sw = res["counterfactual_swap_transfer"]
         lk = res["franchise_leakage_invariance"]
         dy = res["dynamics_forecast_lift"]
+        best_ep_str = "N/A" if b["best_epoch"] is None else f"{b['best_epoch']}/{b['epochs_run']}"
         lines.append(
-            f"| `{name}` | {b['parameter_count']:,} | {b['best_epoch']}/{b['epochs_run']} "
-            f"| {b['epoch_seconds']:.2f}s | {sw['wrong_target_control']:+.3f} "
-            f"| {sw['non_target_preservation']:.3f} | {sw['swap_transfer_score']:.3f} "
-            f"| {lk['franchise_leakage_acc']:.3f} | {lk['setting_leakage_acc']:.3f} "
+            f"| `{name}` | {b['parameter_count']:,} | {best_ep_str} "
+            f"| {b['epoch_seconds']:.2f}s | {_fmt_optional_float(sw['wrong_target_control'], '+.3f')} "
+            f"| {_fmt_optional_float(sw['non_target_preservation'], '.3f')} "
+            f"| {_fmt_optional_float(sw['swap_transfer_score'], '.3f')} "
+            f"| {_fmt_optional_float(lk['franchise_leakage_acc'], '.3f')} "
+            f"| {_fmt_optional_float(lk['setting_leakage_acc'], '.3f')} "
             f"| {_fmt_optional_float(dy['energy_score_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['cosine_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['recall_at_10'], '.3f')} |"
@@ -2244,6 +2405,8 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
         "",
         "## Decision Rule Verdict",
         "",
+        f"- **Verdict:** `{decision.get('verdict', 'ok')}`",
+        f"- **Recommended variant:** `{decision.get('recommended_variant')}`",
         f"- **Slot model justified:** `{decision['slot_model_justified']}`",
         f"- **Winning slot variant:** `{decision['winning_slot_variant']}`",
         f"- **Winning baseline (if not justified):** `{decision['winning_baseline_if_not_justified']}`",
