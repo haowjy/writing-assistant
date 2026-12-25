@@ -106,6 +106,7 @@ class IdeationClient(Protocol):
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         ...
 
@@ -114,6 +115,7 @@ class IdeationClient(Protocol):
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         ...
 
@@ -123,6 +125,7 @@ class IdeationClient(Protocol):
         *,
         stop: list[str] | None = None,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         ...
 
@@ -249,7 +252,8 @@ class IdeationLLMClient:
             return resp.json()
 
     def _complete(
-        self, path: str, payload: dict[str, Any], *, json_mode: bool = False, task_tag: str
+        self, path: str, payload: dict[str, Any], *, json_mode: bool = False, task_tag: str,
+        on_retry: Callable[[LLMRequestError], None] | None,
     ) -> LLMResponse:
         start = time.monotonic()
         prompt_tokens = completion_tokens = thinking_chars = 0
@@ -293,6 +297,16 @@ class IdeationLLMClient:
                         parsed_json=parsed,
                     )
             if attempt < self.max_retries:
+                if on_retry is not None and (prompt_tokens or completion_tokens):
+                    # The caller checkpoints this attempt; don't charge it again on return.
+                    on_retry(LLMRequestError(
+                        f"Attempt {attempt} failed for {task_tag}: {last_err}",
+                        usage={"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+                        latency_s=time.monotonic() - start,
+                        thinking_chars=thinking_chars,
+                    ))
+                    prompt_tokens = completion_tokens = thinking_chars = 0
+                    start = time.monotonic()
                 time.sleep(self.retry_backoff_s * attempt)
         raise LLMRequestError(
             f"Call failed for {task_tag or 'request'} after {self.max_retries} attempts: {last_err}",
@@ -305,25 +319,28 @@ class IdeationLLMClient:
         ) from last_err
 
     def complete_text(
-        self, messages: list[dict[str, str]], *, task_tag: str = ""
+        self, messages: list[dict[str, str]], *, task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         payload = self._build_chat_payload(messages, json_mode=False)
-        return self._complete("/chat/completions", payload, task_tag=task_tag)
+        return self._complete("/chat/completions", payload, task_tag=task_tag, on_retry=on_retry)
 
     def complete_json(
-        self, messages: list[dict[str, str]], *, task_tag: str = ""
+        self, messages: list[dict[str, str]], *, task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         payload = self._build_chat_payload(messages, json_mode=True)
-        return self._complete("/chat/completions", payload, json_mode=True, task_tag=task_tag)
+        return self._complete("/chat/completions", payload, json_mode=True, task_tag=task_tag, on_retry=on_retry)
 
     def complete_raw(
-        self, prompt: str, *, stop: list[str] | None = None, task_tag: str = ""
+        self, prompt: str, *, stop: list[str] | None = None, task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         """Continue a raw text prompt with no chat template (for pre-RLHF base models)."""
         payload = {**self._sampling_payload(), "prompt": prompt}
         if stop:
             payload["stop"] = stop
-        return self._complete("/completions", payload, task_tag=task_tag)
+        return self._complete("/completions", payload, task_tag=task_tag, on_retry=on_retry)
 
     def embed_texts(self, texts: list[str], *, batch_size: int = 32) -> np.ndarray:
         """Fetch unit L2-normalized embeddings; raises on zero or non-finite vectors."""
@@ -418,6 +435,7 @@ class MockIdeationClient:
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         self.text_calls.append({"messages": messages, "task_tag": task_tag})
         if self._text_fn is not None:
@@ -440,6 +458,7 @@ class MockIdeationClient:
         messages: list[dict[str, str]],
         *,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         self.json_calls.append({"messages": messages, "task_tag": task_tag})
         if self._json_fn is not None:
@@ -462,6 +481,7 @@ class MockIdeationClient:
         *,
         stop: list[str] | None = None,
         task_tag: str = "",
+        on_retry: Callable[[LLMRequestError], None] | None = None,
     ) -> LLMResponse:
         self.raw_calls.append({"prompt": prompt, "stop": stop, "task_tag": task_tag})
         if self._raw_fn is not None:

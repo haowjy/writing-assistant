@@ -336,6 +336,10 @@ def test_phase2_pipeline_accept_reject_abstain_order_swap_and_normalize(tmp_path
     assert m["swap_consistent_precision"] == pytest.approx(0.5)  # p2_mix_01 consistent, p2_mix_02 flipped
     assert report["normalizer_usage"]["n_calls"] == 20
     assert report["pruner_usage"]["n_calls"] == 10
+    assert report["pruner_usage"]["mean_completion_tokens"] == 24
+    assert report["combined_usage"]["total_tokens"] == (
+        report["pruner_usage"]["total_tokens"] + report["normalizer_usage"]["total_tokens"]
+    )
 
     # Resume check: 0 new calls on re-run
     client_resume = MockIdeationClient(text_fn=text_fn, json_fn=json_fn)

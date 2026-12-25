@@ -903,9 +903,8 @@ def test_budget_charges_prior_failed_sample_before_restart(tmp_path: Path) -> No
             thinking=False,
         )
 
-        # First run: s0 succeeds (200 tok), s1 fails validation (206 tok) -> total 406 >= 405 budget
-        with pytest.raises(ValueError, match="premise"):
-            run_ideation_race(
+        for _ in range(2):
+            report = run_ideation_race(
                 prompts,
                 generator_client=gen_client,
                 arms=["vs_cot"],
@@ -915,30 +914,17 @@ def test_budget_charges_prior_failed_sample_before_restart(tmp_path: Path) -> No
                 skip_sui_generis=True,
                 skip_guardrails=True,
             )
-        assert state.slot1_calls == 1
+            assert state.slot1_calls == 1
+            ta = report["results"]["vs_cot"]["token_accounting"]
+            assert ta["n_premises"] == 1
+            assert ta["failed_generation_calls"] == 1
+            assert ta["failed_generation_tokens"] == 206
+            assert ta["total_tokens"] == 406
+            assert ta["mean_budget_utilization"] == pytest.approx(406 / 405)
 
-        # Restart: prior failed s1 (206 tok) + cached s0 (200 tok) = 406 >= 405 -> must NOT call s1 again
-        report = run_ideation_race(
-            prompts,
-            generator_client=gen_client,
-            arms=["vs_cot"],
-            samples_per_prompt=2,
-            token_budget_per_prompt=405,
-            out_dir=out_dir,
-            skip_sui_generis=True,
-            skip_guardrails=True,
-        )
-        assert state.slot1_calls == 1
-        ta = report["results"]["vs_cot"]["token_accounting"]
-        assert ta["n_premises"] == 1
-        assert ta["failed_generation_calls"] == 1
-        assert ta["failed_generation_tokens"] == 206
-        assert ta["total_tokens"] == 406
-        assert ta["mean_budget_utilization"] == pytest.approx(406 / 405)
-
-        _, md_path = write_race_report(report, out_dir)
-        readme = md_path.read_text(encoding="utf-8")
-        assert "Sample 0 and mandatory shake overhead may overshoot" in readme
+            _, md_path = write_race_report(report, out_dir)
+            readme = md_path.read_text(encoding="utf-8")
+            assert "Only the last admitted call can overshoot" in readme
     finally:
         server.shutdown()
         server.server_close()
@@ -1272,9 +1258,8 @@ def test_restart_replays_all_cached_samples_despite_failed_overshoot(tmp_path: P
             thinking=False,
         )
 
-        # First run: s0 (175) + s1 (175) succeed (350 < 450), s2 fails validation (300) -> 650 total
-        with pytest.raises(ValueError, match="premise"):
-            run_ideation_race(
+        for _ in range(2):
+            report = run_ideation_race(
                 prompts,
                 generator_client=gen_client,
                 arms=["vs_cot"],
@@ -1284,28 +1269,15 @@ def test_restart_replays_all_cached_samples_despite_failed_overshoot(tmp_path: P
                 skip_sui_generis=True,
                 skip_guardrails=True,
             )
-        assert state.gen_calls == 3
-
-        # Restart: must replay both cached s0 and s1, charge failed s2, make 0 new generation calls
-        report = run_ideation_race(
-            prompts,
-            generator_client=gen_client,
-            arms=["vs_cot"],
-            samples_per_prompt=3,
-            token_budget_per_prompt=450,
-            out_dir=out_dir,
-            skip_sui_generis=True,
-            skip_guardrails=True,
-        )
-        assert state.gen_calls == 3
-        ta = report["results"]["vs_cot"]["token_accounting"]
-        assert ta["n_premises"] == 2
-        assert ta["failed_generation_calls"] == 1
-        assert ta["failed_generation_tokens"] == 300
-        assert ta["prompt_tokens"] == 105 + 105 + 180
-        assert ta["completion_tokens"] == 70 + 70 + 120
-        assert ta["total_tokens"] == 650
-        assert ta["mean_budget_utilization"] == pytest.approx(650 / 450)
+            assert state.gen_calls == 3
+            ta = report["results"]["vs_cot"]["token_accounting"]
+            assert ta["n_premises"] == 2
+            assert ta["failed_generation_calls"] == 1
+            assert ta["failed_generation_tokens"] == 300
+            assert ta["prompt_tokens"] == 105 + 105 + 180
+            assert ta["completion_tokens"] == 70 + 70 + 120
+            assert ta["total_tokens"] == 650
+            assert ta["mean_budget_utilization"] == pytest.approx(650 / 450)
     finally:
         server.shutdown()
         server.server_close()
@@ -1411,8 +1383,8 @@ def test_base_model_fewshot_budget_failed_spend_and_pruning(tmp_path: Path, bad_
             skip_sui_generis=True, skip_guardrails=True,
         )
 
-    with pytest.raises(ValueError, match="Degenerate base-model premise"):
-        run()
+    first = run()
+    assert first["results"]["base_model_fewshot"]["token_accounting"]["total_tokens"] == s0 + failed
     spend = json.loads((tmp_path / "race_spend.jsonl").read_text())
     assert (spend["arm"], spend["sample_idx"]) == ("base_model_fewshot", 1)
     assert spend["prompt_tokens"] + spend["completion_tokens"] == failed
@@ -1516,3 +1488,62 @@ def test_key_sharing_uses_effective_origin() -> None:
     assert same_origin(url, "https://CHAT-HOST:443/base")
     assert not same_origin(url, "https://chat-host:8443/base")
     assert not same_origin(url, "http://chat-host/base")
+
+
+def test_shake_can_exhaust_budget_before_first_premise(tmp_path: Path) -> None:
+    state = _MockOpenAIState()
+    server, base_url = _start_mock_server(state)
+    try:
+        client = IdeationLLMClient(base_url, "qwen3-14b", embedding_model="mock-embed")
+        for _ in range(2):
+            report = run_ideation_race(
+                load_phase1_prompts()[:1], generator_client=client,
+                arms=["llm_card_shake", "vs_cot"], samples_per_prompt=6,
+                token_budget_per_prompt=100, out_dir=tmp_path,
+            )
+            shake = report["results"]["llm_card_shake"]
+            ta = shake["token_accounting"]
+            assert (ta["total_tokens"], ta["n_gen_calls"], ta["n_premises"]) == (140, 1, 0)
+            assert ta["exhausted_prompt_ids"] == list(shake["samples_per_prompt_by_id"])
+            assert ta["tokens_per_premise"] is None
+            assert ta["n_pruner_batches"] == 0
+            assert shake["stage_usage"]["shake"]["total_tokens"] == 140
+            assert report["results"]["vs_cot"]["token_accounting"]["total_tokens"] == 175
+            assert "exhausted" in write_race_report(report, tmp_path)[1].read_text()
+        assert sum("compact 3-field story concept cards" in c["messages"][0]["content"]
+                   for c in state.chat_calls) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(("arm", "budget", "content", "calls"), [
+    ("vs_cot", 175, "not JSON", 1),
+    ("llm_card_shake", 280, "not JSON", 2),
+    ("llm_card_shake", 140, '{"cards": []}', 1),
+])
+def test_retry_admission_charges_invalid_responses_on_restart(
+    tmp_path: Path, arm: str, budget: int, content: str, calls: int,
+) -> None:
+    class Malformed(_MockOpenAIState):
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().handle_chat(payload)
+            result["choices"][0]["message"]["content"] = content
+            return result
+
+    state = Malformed()
+    server, base_url = _start_mock_server(state)
+    try:
+        client = IdeationLLMClient(base_url, "qwen3-14b", max_retries=3, retry_backoff_s=0)
+        for _ in range(2):
+            report = run_ideation_race(
+                load_phase1_prompts()[:1], generator_client=client, arms=[arm],
+                token_budget_per_prompt=budget, out_dir=tmp_path,
+            )
+            ta = report["results"][arm]["token_accounting"]
+            assert ta["failed_generation_tokens"] == ta["total_tokens"] == budget
+            assert ta["n_premises"] == 0
+            assert len(state.chat_calls) == calls
+    finally:
+        server.shutdown()
+        server.server_close()
