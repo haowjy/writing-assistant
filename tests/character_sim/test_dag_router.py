@@ -237,3 +237,23 @@ def test_matched_training_and_resume(model, tmp_path):
     direct = load_router(tmp_path / "direct/router.pt", model)
     for a, b in zip(resumed.parameters(), direct.parameters()):
         assert torch.equal(a, b)
+
+
+def test_hf_strips_next_speaker_stop_like_http(model):
+    from writing_assistant.character_sim import LocalHFAdapter, SamplingConfig, observe, render_isolated_prompt
+    from writing_assistant.character_sim.scenarios import build_heldout_scenarios
+
+    class Tokenizer:
+        def __call__(self, text, return_tensors):
+            return {"input_ids": torch.tensor([[1]])}
+
+        def decode(self, ids, skip_special_tokens):
+            return "Hold on.\n<<<TURN: "
+
+    model.generate = lambda **kwargs: torch.tensor([[1, 2]])
+    sc = build_heldout_scenarios()[0]
+    prompt = render_isolated_prompt(observe(sc.base_ledger, sc.target_actor))
+    adapter = LocalHFAdapter(model_id="tiny", model=model, tokenizer=Tokenizer())
+    response = adapter.generate(prompt, SamplingConfig(max_tokens=1), 42)
+    assert response.finish_reason == "stop"
+    assert response.raw_text == "Hold on.\n"

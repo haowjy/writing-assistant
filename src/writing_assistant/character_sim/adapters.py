@@ -312,20 +312,16 @@ class LocalHFAdapter:
             else nullcontext()
         )
         with torch.no_grad(), hook_ctx:
-            try:
-                output_ids = self.model.generate(**encoded, **gen_kwargs)
-            except TypeError:
-                gen_kwargs.pop("stop_strings", None)
-                gen_kwargs.pop("tokenizer", None)
-                output_ids = self.model.generate(**encoded, **gen_kwargs)
+            output_ids = self.model.generate(**encoded, **gen_kwargs)
 
         gen_ids = output_ids[0, prompt_len:]
         completion_tokens = int(gen_ids.shape[0])
         raw_text = str(self.tokenizer.decode(gen_ids, skip_special_tokens=True))
 
-        if TURN_END_MARKER in raw_text:
-            end_idx = raw_text.index(TURN_END_MARKER) + len(TURN_END_MARKER)
-            raw_text = raw_text[:end_idx]
+        # HF includes the matched stop string (and possibly token overhang), HTTP omits it.
+        stop = min((raw_text.index(seq) for seq in prompt.stop_sequences if seq in raw_text), default=None)
+        if stop is not None:
+            raw_text = raw_text[:stop]
             finish_reason = "stop"
         elif completion_tokens >= sampling.max_tokens:
             finish_reason = "length"
