@@ -46,8 +46,9 @@ MIN_BASE_PREMISE_CHARS = 20
 BASE_MODEL_STOP = ("\n---", "\nStory seed:", "Assistant:", "User:", "###")
 
 
-# (seed, constraints, premise) examples; their seeds must stay unlike every benchmark seed.
-BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+# Keep example seeds distinct from the benchmark. Only Arm E shows the concepts.
+BaseExample = tuple[str, tuple[str, ...], str, tuple[tuple[str, str], ...]]
+BASE_MODEL_EXAMPLES: tuple[BaseExample, ...] = (
     (
         "In 1911, the cashier of a slate quarry's company store is told to stop all credit "
         "the week before the strike vote.",
@@ -61,6 +62,20 @@ BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "polling day her back room holds something from every house in the village, and both the "
         "manager and the strike committee want to see her list. She votes with the men, then learns "
         "that the only way to feed them through the strike is to pawn the banner to the manager's wife.",
+        (
+            (
+                "Collateralized Loyalty",
+                "Pledging family heirlooms for food gives the lender a say in village politics.",
+            ),
+            (
+                "Exact Compliance",
+                "Obeying a hostile rule to the letter while routing around its intended effect.",
+            ),
+            (
+                "Ledger of Secrets",
+                "A single record of who owes what becomes a prize coveted by rival factions.",
+            ),
+        ),
     ),
     (
         "In a hill parish where the church bell will not sound for anyone who has lied that day, "
@@ -76,6 +91,20 @@ BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "account for a small untruth, and the queue becomes livelier than the feast. When the bride "
         "tries it herself and gets no sound, the groom sits down beside her and asks what she said "
         "yesterday that she would like to take back.",
+        (
+            (
+                "Public Ordeal",
+                "A communal test meant for one person draws bystanders into exposing themselves in turn.",
+            ),
+            (
+                "Kindness Lie",
+                "A gentle falsehood told to spare someone's feelings backfires when forced into the open.",
+            ),
+            (
+                "Broken Ceremony",
+                "A ritual stall strips away formality and forces an overdue private reckoning.",
+            ),
+        ),
     ),
     (
         "A school bus driver finds a child's hearing aid under a seat, and every family on the "
@@ -90,51 +119,19 @@ BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "that bills for losses, and they would rather deny it than admit he hides it to avoid being "
         "teased. She can return it and expose them, or keep it in her glove box and hand it to him "
         "each morning for the length of the ride, which works until a substitute takes her route.",
-    ),
-)
-
-# Concise 3-concept (term, gloss) bundles paired 1-to-1 with BASE_MODEL_EXAMPLES for Arm E.
-BASE_MODEL_EXAMPLE_BUNDLES: tuple[tuple[tuple[str, str], ...], ...] = (
-    (
         (
-            "Collateralized Loyalty",
-            "Pledging family heirlooms for food gives the lender a say in village politics.",
-        ),
-        (
-            "Exact Compliance",
-            "Obeying a hostile rule to the letter while routing around its intended effect.",
-        ),
-        (
-            "Ledger of Secrets",
-            "A single record of who owes what becomes a prize coveted by rival factions.",
-        ),
-    ),
-    (
-        (
-            "Public Ordeal",
-            "A communal test meant for one person draws bystanders into exposing themselves in turn.",
-        ),
-        (
-            "Kindness Lie",
-            "A gentle falsehood told to spare someone's feelings backfires when forced into the open.",
-        ),
-        (
-            "Broken Ceremony",
-            "A ritual stall strips away formality and forces an overdue private reckoning.",
-        ),
-    ),
-    (
-        (
-            "Quiet Workaround",
-            "An unofficial favor eases a daily burden but creates a fragile secret arrangement.",
-        ),
-        (
-            "Pride Against Need",
-            "A household denies help it cannot afford to lose rather than admit embarrassment.",
-        ),
-        (
-            "Handover Failure",
-            "A routine sustained by one person's discretion collapses the day someone else steps in.",
+            (
+                "Quiet Workaround",
+                "An unofficial favor eases a daily burden but creates a fragile secret arrangement.",
+            ),
+            (
+                "Pride Against Need",
+                "A household denies help it cannot afford to lose rather than admit embarrassment.",
+            ),
+            (
+                "Handover Failure",
+                "A routine sustained by one person's discretion collapses the day someone else steps in.",
+            ),
         ),
     ),
 )
@@ -408,46 +405,24 @@ def _base_model_block(
 def build_base_model_fewshot_prompt(
     prompt: IdeationPrompt,
     sample_idx: int,
+    *,
+    bundle: JEPAConceptBundle | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
-    """Build Arm D's few-shot document for a base model to continue (zero word limits).
-
-    Returns (prompt text, stop sequences, meta). The example order rotates with the sample
-    slot so that one example is not always the nearest to the target.
-    """
+    """Rotate the examples so the same one isn't always nearest the target."""
     shift = sample_idx % len(BASE_MODEL_EXAMPLES)
     examples = BASE_MODEL_EXAMPLES[shift:] + BASE_MODEL_EXAMPLES[:shift]
-    blocks = [_base_model_block(*example) for example in examples]
-    blocks.append(_base_model_block(prompt.seed_text, prompt.constraints))
-    meta = {"arm": "base_model_fewshot", "sample_idx": sample_idx}
-    return "\n---\n".join(blocks), list(BASE_MODEL_STOP), meta
-
-
-def build_jepa_base_fewshot_prompt(
-    prompt: IdeationPrompt,
-    bundle: JEPAConceptBundle,
-    sample_idx: int,
-) -> tuple[str, list[str], dict[str, Any]]:
-    """Build Arm E's JEPA-bundle few-shot document for a base model to continue (zero word limits).
-
-    Returns (prompt text, stop sequences, meta). The example order rotates with the sample
-    slot so that one example is not always the nearest to the target.
-    """
-    shift = sample_idx % len(BASE_MODEL_EXAMPLES)
-    paired = tuple(zip(BASE_MODEL_EXAMPLES, BASE_MODEL_EXAMPLE_BUNDLES, strict=True))
-    examples = paired[shift:] + paired[:shift]
     blocks = [
-        _base_model_block(seed, constraints, premise, concepts=ex_concepts)
-        for (seed, constraints, premise), ex_concepts in examples
+        _base_model_block(seed, constraints, premise, concepts if bundle else None)
+        for seed, constraints, premise, concepts in examples
     ]
-    target_concepts = [(c.term, c.gloss) for c in bundle.concepts]
-    blocks.append(
-        _base_model_block(prompt.seed_text, prompt.constraints, concepts=target_concepts)
-    )
-    meta = {
-        "arm": "jepa_base_fewshot",
+    target = [(c.term, c.gloss) for c in bundle.concepts] if bundle else None
+    blocks.append(_base_model_block(prompt.seed_text, prompt.constraints, concepts=target))
+    meta: dict[str, Any] = {
+        "arm": "jepa_base_fewshot" if bundle else "base_model_fewshot",
         "sample_idx": sample_idx,
-        "bundle": bundle.to_dict(),
     }
+    if bundle:
+        meta["bundle"] = bundle.to_dict()
     return "\n---\n".join(blocks), list(BASE_MODEL_STOP), meta
 
 
@@ -781,13 +756,8 @@ def run_ideation_race(
             raise ValueError(f"Unknown race arm {arm!r}; expected one of {RACE_ARMS}")
     needs_base = [arm for arm in arms if arm in BASE_MODEL_ARMS]
     if needs_base and base_model_client is None:
-        arm_desc = (
-            f"Arm {needs_base[0]!r}"
-            if len(needs_base) == 1
-            else f"Arms {', '.join(repr(a) for a in needs_base)}"
-        )
         raise ValueError(
-            f"{arm_desc} requires base_model_client: a pre-RLHF base model, "
+            f"Arm {needs_base[0]!r} requires base_model_client: a pre-RLHF base model, "
             "never the chat generator"
         )
 
@@ -802,13 +772,8 @@ def run_ideation_race(
     jepa_bundles_by_prompt: dict[str, list[JEPAConceptBundle]] = {}
     if needs_jepa:
         if jepa_bundles_path is None:
-            arm_desc = (
-                f"Arm {needs_jepa[0]!r}"
-                if len(needs_jepa) == 1
-                else f"Arms {', '.join(repr(a) for a in needs_jepa)}"
-            )
             raise BundleError(
-                f"{arm_desc} requires --jepa-bundles PATH "
+                f"Arm {needs_jepa[0]!r} requires --jepa-bundles PATH "
                 "(generate one via scripts/priming/export_jepa_bundles.py)."
             )
         jepa_bundles_by_prompt = load_jepa_bundles(jepa_bundles_path)
@@ -920,17 +885,17 @@ def run_ideation_race(
             ] = []
             for s_idx in range(max_samples):
                 arm_fp = gen_fp
-                if arm == "base_model_fewshot":
-                    text, stop, meta = build_base_model_fewshot_prompt(prompt, s_idx)
+                if arm in BASE_MODEL_ARMS:
+                    bundle_for_base = (
+                        jepa_bundles_by_prompt[prompt.prompt_id][s_idx]
+                        if arm in JEPA_BUNDLE_ARMS else None
+                    )
+                    text, stop, meta = build_base_model_fewshot_prompt(
+                        prompt, s_idx, bundle=bundle_for_base,
+                    )
                     request: dict[str, Any] = {"prompt": text, "stop": stop}
                     arm_fp = base_fp
-                    stage = "race_base_fewshot"
-                elif arm == "jepa_base_fewshot":
-                    bundle = jepa_bundles_by_prompt[prompt.prompt_id][s_idx]
-                    text, stop, meta = build_jepa_base_fewshot_prompt(prompt, bundle, s_idx)
-                    request = {"prompt": text, "stop": stop}
-                    arm_fp = base_fp
-                    stage = "race_jepa_base_fewshot"
+                    stage = "race_jepa_base_fewshot" if bundle_for_base else "race_base_fewshot"
                 elif arm == "vs_cot":
                     messages, meta = build_vs_cot_messages(prompt, s_idx)
                     request = {"messages": messages}

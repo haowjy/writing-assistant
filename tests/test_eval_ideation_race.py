@@ -25,7 +25,6 @@ from writing_assistant.evals.ideation.client import (
     same_origin,
 )
 from writing_assistant.evals.ideation.race import (
-    BASE_MODEL_EXAMPLE_BUNDLES,
     BASE_MODEL_EXAMPLES,
     BASE_MODEL_STOP,
     DEFAULT_RACE_ARMS,
@@ -37,7 +36,6 @@ from writing_assistant.evals.ideation.race import (
     build_base_model_fewshot_prompt,
     build_card_shake_messages,
     build_card_synthesis_messages,
-    build_jepa_base_fewshot_prompt,
     build_jepa_bundle_synthesis_messages,
     build_vs_cot_messages,
     load_jepa_bundles,
@@ -1350,8 +1348,8 @@ def test_complete_raw_payload_stop_and_retry_usage(monkeypatch: pytest.MonkeyPat
 def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
     prompts = load_phase1_prompts()
     seeds = {p.seed_text for p in prompts}
-    assert not seeds & {seed for seed, _, _ in BASE_MODEL_EXAMPLES}
-    examples = [f"{seed} {' '.join(cons)} {premise}" for seed, cons, premise in BASE_MODEL_EXAMPLES]
+    assert not seeds & {seed for seed, _, _, _ in BASE_MODEL_EXAMPLES}
+    examples = [f"{seed} {' '.join(cons)} {premise}" for seed, cons, premise, _ in BASE_MODEL_EXAMPLES]
     assert compute_elias_collapse(examples)["total_hits"] == 0
 
     texts = []
@@ -1584,13 +1582,10 @@ def test_jepa_base_fewshot_prompt_rotates_includes_bundle_and_has_no_word_limits
 
     prompts = load_phase1_prompts()
     seeds = {p.seed_text for p in prompts}
-    assert not seeds & {seed for seed, _, _ in BASE_MODEL_EXAMPLES}
-    assert len(BASE_MODEL_EXAMPLE_BUNDLES) == len(BASE_MODEL_EXAMPLES)
+    assert not seeds & {seed for seed, _, _, _ in BASE_MODEL_EXAMPLES}
     fewshot_texts = [
         f"{seed} {' '.join(cons)} {' '.join(f'{t} {g}' for t, g in ex_bundle)} {premise}"
-        for (seed, cons, premise), ex_bundle in zip(
-            BASE_MODEL_EXAMPLES, BASE_MODEL_EXAMPLE_BUNDLES, strict=True
-        )
+        for seed, cons, premise, ex_bundle in BASE_MODEL_EXAMPLES
     ]
     assert compute_elias_collapse(fewshot_texts)["total_hits"] == 0
 
@@ -1608,7 +1603,7 @@ def test_jepa_base_fewshot_prompt_rotates_includes_bundle_and_has_no_word_limits
 
     texts = []
     for sample_idx in range(len(BASE_MODEL_EXAMPLES)):
-        text, stop, meta = build_jepa_base_fewshot_prompt(prompts[0], bundle, sample_idx)
+        text, stop, meta = build_base_model_fewshot_prompt(prompts[0], sample_idx, bundle=bundle)
         assert not _WORD_LIMIT_RE.search(text)
         blocks = text.split("\n---\n")
         assert len(blocks) == len(BASE_MODEL_EXAMPLES) + 1
@@ -1681,7 +1676,7 @@ def test_jepa_base_fewshot_budget_failed_spend_resume_and_report(tmp_path: Path)
     )
 
     def tokens(sample_idx: int, reply: str) -> int:
-        prompt_text = build_jepa_base_fewshot_prompt(prompts[0], bundles[sample_idx], sample_idx)[0]
+        prompt_text = build_base_model_fewshot_prompt(prompts[0], sample_idx, bundle=bundles[sample_idx])[0]
         return len(prompt_text.split()) + len(reply.split())
 
     s0 = tokens(0, replies[0])

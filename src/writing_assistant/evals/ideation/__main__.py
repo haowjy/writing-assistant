@@ -457,12 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "race":
         needs_base = [arm for arm in args.arms if arm in BASE_MODEL_ARMS]
         if needs_base and not args.base_model:
-            arm_desc = (
-                f"Arm {needs_base[0]!r}"
-                if len(needs_base) == 1
-                else f"Arms {', '.join(repr(a) for a in needs_base)}"
-            )
-            parser.error(f"{arm_desc} requires --base-model")
+            parser.error(f"Arm {needs_base[0]!r} requires --base-model")
         prompts = load_phase1_prompts(args.prompts_path)
         if args.limit_prompts is not None:
             prompts = prompts[: args.limit_prompts]
