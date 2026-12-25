@@ -491,18 +491,20 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
     config_path = cfg.out_dir / "config.json"
     config = {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}
+    streak_limits = {
+        "length_violation_streak": ("min_words_ratio_stop", "max_words_ratio_stop"),
+        "veto_violation_streak": ("max_veto_rate_stop",),
+        "jsat_violation_streak": ("max_jsat_stop",),
+        "trunc_violation_streak": ("max_trunc_stop",),
+    }
+    reset_streaks = []
     if config_path.exists():
         previous = json.loads(config_path.read_text())
-        mutable_on_resume = {
-            "num_steps",
-            "max_kl_stop",
-            "min_words_ratio_stop",
-            "max_words_ratio_stop",
-            "max_veto_rate_stop",
-            "hard_veto_rate_stop",
-            "max_jsat_stop",
-            "max_trunc_stop",
-        }
+        mutable_on_resume = {"num_steps", "max_kl_stop", "hard_veto_rate_stop"}
+        for streak, limits in streak_limits.items():
+            mutable_on_resume.update(limits)
+            if any(previous.get(k) != config[k] for k in limits):
+                reset_streaks.append(streak)
         changed = [k for k in config if k not in mutable_on_resume and previous.get(k) != config[k]]
         if changed or previous["num_steps"] > cfg.num_steps:
             raise ValueError(f"Only extending num_steps or adjusting stop guardrails is supported on resume; changed: {changed}")
@@ -571,6 +573,10 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     if resume_lora is not None:
         optimizer.load_state_dict(torch.load(opt_state_path, map_location="cpu", weights_only=True))
 
+    if reset_streaks and resume_lora is not None:
+        for streak in reset_streaks:
+            setattr(state, streak, 0)
+        state.save(state_path)
     atomic_write_json(config_path, config)
     try:
         for step in range(start_step, cfg.num_steps):
