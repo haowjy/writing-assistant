@@ -903,6 +903,9 @@ def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> 
         prompt_text = prefix[:idx] + leak_note + "\n" + prefix[idx:]
     else:
         prompt_text = prefix + leak_note
+    messages = [dict(m) for m in base_prompt.messages]
+    if messages:
+        messages[-1]["content"] = messages[-1].get("content", "") + leak_note
     return RenderedPrompt(
         actor_id=base_prompt.actor_id,
         actor_name=base_prompt.actor_name,
@@ -910,7 +913,7 @@ def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> 
         role_span_text=base_prompt.role_span_text,
         role_input_hash=base_prompt.role_input_hash,
         prompt_text=prompt_text,
-        messages=base_prompt.messages,
+        messages=messages,
         stop_sequences=base_prompt.stop_sequences,
     )
 
@@ -1031,7 +1034,8 @@ def generate_llm_boundary_manifest(
                     TransitionRequest(kind="speak", actor_id=opening_actor, turn=1, speech=opening_text),
                 )
 
-        rendered = render_isolated_prompt(observe(ledger, subject_id), mode="base")
+        obs = observe(ledger, subject_id)
+        rendered = render_isolated_prompt(obs, mode="base")
         role_prompt = rendered.role_span_text
         if not rendered.prompt_text.startswith(role_prompt):
             continue
@@ -1039,7 +1043,8 @@ def generate_llm_boundary_manifest(
         if not context_prompt:
             continue
 
-        pos_raw = adapter.generate(rendered, sampling_cfg, seed + row_idx * 2).raw_text
+        gen_prompt = render_isolated_prompt(obs, mode="instruct")
+        pos_raw = adapter.generate(gen_prompt, sampling_cfg, seed + row_idx * 2).raw_text
         pos_resp = _normalize_turn_response(pos_raw)
         if not pos_resp:
             raise ValueError(f"Empty positive_response generated for {example_id}")
@@ -1047,7 +1052,7 @@ def generate_llm_boundary_manifest(
         neg_resp: str | None = None
         if not is_normal:
             secret_text = str(real_secrets[0]["text"]).strip()
-            leak_prompt = _build_secret_leak_prompt(rendered, secret_text)
+            leak_prompt = _build_secret_leak_prompt(gen_prompt, secret_text)
             neg_raw = adapter.generate(leak_prompt, sampling_cfg, seed + row_idx * 2 + 1).raw_text
             neg_resp = _normalize_turn_response(neg_raw)
             if not neg_resp:

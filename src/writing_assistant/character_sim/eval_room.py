@@ -198,7 +198,7 @@ def _resolve_arm_config(
         if not base_url or not model_id:
             raise ValueError(f"--base-url and --model-id are required for arm {arm_name!r}")
         arm_mode: ArmMode = "omniscient" if arm_name == "omniscient_openai" else "isolated"
-        mode = prompt_mode or ("instruct" if arm_mode == "omniscient" else "base")
+        mode = prompt_mode or "instruct"
         adapter = OpenAICompatAdapter(base_url=base_url, model_id=model_id)
         return arm_mode, mode, adapter
     if arm_name in ("isolated_hf", "isolated_hf_sft", "isolated_hf_dag"):
