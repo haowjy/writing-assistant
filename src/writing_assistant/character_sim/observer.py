@@ -93,10 +93,7 @@ def observe(ledger: WorldLedger, actor_id: str) -> CharacterObservation:
         raise KeyError(f"Actor {actor_id!r} is at unknown location {actor.location_id!r}")
 
     current_loc = ledger.locations[actor.location_id]
-    visible_loc_ids = {current_loc.id}
-    for adj_id in current_loc.sightlines_to:
-        if adj_id in ledger.locations and ledger.is_passage_open(current_loc.id, adj_id):
-            visible_loc_ids.add(adj_id)
+    visible_loc_ids = ledger.visible_locations(current_loc.id)
 
     visible_exits = tuple(
         VisibleExit(

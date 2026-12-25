@@ -99,6 +99,11 @@ class Entity:
     concealed: bool = False
     known_to: set[str] = field(default_factory=set)
 
+    def accessible_to(self, actor: CharacterState) -> bool:
+        return self.holder_id == actor.id or (
+            self.holder_id is None and self.location_id == actor.location_id and not self.concealed
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -456,6 +461,12 @@ class WorldLedger:
             return loc_b.doors[loc_a_id]
         return None
 
+    def visible_locations(self, viewpoint: str) -> set[str]:
+        return {viewpoint} | {
+            loc for loc in self.locations[viewpoint].sightlines_to
+            if loc in self.locations and self.is_passage_open(viewpoint, loc)
+        }
+
     def is_passage_open(self, loc_a_id: str, loc_b_id: str) -> bool:
         state = self.door_state(loc_a_id, loc_b_id)
         return state is None or state == "open"
@@ -507,19 +518,13 @@ def _require_present_actor(ledger: WorldLedger, actor_id: str | None) -> Charact
 
 def _visual_witnesses(ledger: WorldLedger, origin_loc_id: str) -> list[tuple[CharacterState, bool]]:
     """Return (character, is_same_room) for all present actors who can see origin_loc_id."""
-    origin = ledger.locations[origin_loc_id]
-    sightline_rooms = {
-        adj_id
-        for adj_id in origin.sightlines_to
-        if adj_id in ledger.locations and ledger.is_passage_open(origin_loc_id, adj_id)
-    }
     witnesses: list[tuple[CharacterState, bool]] = []
     for char in ledger.characters.values():
         if not char.is_present:
             continue
         if char.location_id == origin_loc_id:
             witnesses.append((char, True))
-        elif char.location_id in sightline_rooms:
+        elif origin_loc_id in ledger.visible_locations(char.location_id):
             witnesses.append((char, False))
     return witnesses
 
@@ -921,8 +926,7 @@ def apply_transition(ledger: WorldLedger, transition: TransitionRequest) -> Tran
         if not ent_id or ent_id not in ledger.entities:
             raise TransitionError(f"Unknown entity_id: {ent_id!r}")
         ent = ledger.entities[ent_id]
-        can_access = ent.holder_id == actor.id or (ent.holder_id is None and ent.location_id == actor.location_id)
-        if not can_access:
+        if not ent.accessible_to(actor):
             raise TransitionError(f"Actor {actor.id!r} does not hold or have access to entity {ent_id!r}")
 
         ent.concealed = False
@@ -989,10 +993,7 @@ def apply_transition(ledger: WorldLedger, transition: TransitionRequest) -> Tran
             if transition.entity_id not in ledger.entities:
                 raise TransitionError(f"Unknown entity_id: {transition.entity_id!r}")
             ent = ledger.entities[transition.entity_id]
-            can_access = ent.holder_id == actor.id or (
-                ent.holder_id is None and ent.location_id == actor.location_id and not ent.concealed
-            )
-            if not can_access:
+            if not ent.accessible_to(actor):
                 raise TransitionError(f"Actor {actor.id!r} cannot use entity {transition.entity_id!r}")
 
         loc = ledger.locations[actor.location_id]

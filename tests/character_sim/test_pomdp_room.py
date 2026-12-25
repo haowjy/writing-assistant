@@ -782,3 +782,20 @@ def test_openai_compat_adapter_guards_and_payloads() -> None:
     assert captured[1][1]["chat_template_kwargs"]["enable_thinking"] is True
     assert captured[1][1]["temperature"] == 0.6
     assert captured[1][1]["top_p"] == 0.95
+
+
+def test_one_way_sightline_applies_to_scene_and_events():
+    world = _make_manor_ledger()
+    world.locations["parlor"].sightlines_to = ["hall"]
+    assert "bob" not in {c.id for c in observe(world, "carol").visible_characters}
+    rec = apply_transition(world, TransitionRequest(kind="reveal", actor_id="bob", entity_id="brass_key"))
+    assert "carol" not in rec.delivered_to
+    rec = apply_transition(world, TransitionRequest(kind="action", actor_id="carol", summary="Carol waves."))
+    assert "bob" in rec.delivered_to
+
+
+def test_guessing_a_concealed_unheld_object_cannot_reveal_it():
+    world = _make_manor_ledger()
+    world.entities["brass_key"].holder_id = None
+    with pytest.raises(TransitionError):
+        apply_transition(world, TransitionRequest(kind="reveal", actor_id="alice", entity_id="brass_key"))
