@@ -85,3 +85,120 @@ def validate_stage0(metadata, tags, ids, vectors):
     if (vectors.ndim != 2 or len(vectors) != len(tags) + 1 or np.any(vectors[0])
             or any(identity.get(k) != value for k, value in _vector_identity(vectors).items())):
         raise ValueError("JEPA vector_identity mismatch")
+
+
+V2_SLOTS = (
+    "psychology", "decision_policy", "voice", "socioeconomic_background", "theme", "setting_genre",
+)
+V2_TIERS = ("A_permissive", "A_sharealike", "B_noncommercial")
+
+
+def inference_metadata_v2(
+    model, slot_names, concept_banks_meta, vectors, cache_path, *,
+    license_tiers, manifest_sha256, modality_schema=("text",),
+):
+    layer = model.predictor.layers[0]
+    metadata = {
+        "schema_version": 2,
+        "slot_names": list(slot_names),
+        "slot_dim": model.W_in["psychology"].in_features,
+        "beat_dim": model.f_beat[-1].out_features,
+        "predictor_arch": {
+            "d_model": layer.self_attn.embed_dim,
+            "heads": layer.self_attn.num_heads,
+            "layers": len(model.predictor.layers),
+        },
+        "concept_banks": concept_banks_meta,
+        "modality_schema": list(modality_schema),
+        "license_tiers": list(license_tiers),
+        "manifest_sha256": manifest_sha256,
+        "vector_identity": {"name": Path(cache_path).name, **_vector_identity(vectors)},
+    }
+    validate_jepa_v2_metadata(metadata, model.state_dict())
+    return metadata
+
+
+def validate_jepa_v2_metadata(metadata, state_dict):
+    import re
+
+    expected = {
+        "schema_version": 2,
+        "slot_names": list(V2_SLOTS),
+        "slot_dim": 128,
+        "beat_dim": 512,
+        "predictor_arch": {"d_model": 512, "layers": 4, "heads": 8},
+    }
+    for key, value in expected.items():
+        if metadata.get(key) != value:
+            raise ValueError(f"JEPA v2 {key} mismatch")
+    for key in ("modality_schema", "license_tiers"):
+        items = metadata.get(key)
+        if not isinstance(items, list) or not items or not all(
+            isinstance(item, str) and item.strip() for item in items
+        ):
+            raise ValueError(f"Invalid JEPA v2 {key}")
+    if not set(metadata["license_tiers"]).issubset(V2_TIERS):
+        raise ValueError("Invalid JEPA v2 license_tiers")
+    digest = metadata.get("manifest_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]+", digest):
+        raise ValueError("Invalid JEPA v2 manifest_sha256")
+
+    identity = metadata.get("vector_identity")
+    if not isinstance(identity, dict):
+        raise ValueError("Missing JEPA v2 vector_identity")
+    shape = identity.get("shape")
+    if not (
+        isinstance(shape, list) and len(shape) == 2
+        and all(type(n) is int and n > 0 for n in shape)
+        and identity.get("dtype") in ("float16", "float32", "float64")
+        and isinstance(identity.get("sha256"), str)
+        and re.fullmatch("[0-9a-fA-F]{64}", identity["sha256"])
+    ):
+        raise ValueError("Invalid JEPA v2 vector_identity")
+
+    reference = _v2_shapes(shape[1], metadata["slot_dim"], metadata["beat_dim"],
+                           **metadata["predictor_arch"])
+    if reference.keys() != state_dict.keys():
+        raise ValueError("JEPA v2 state_dict keys mismatch")
+    for name, size in reference.items():
+        if getattr(state_dict[name], "shape", None) != size:
+            raise ValueError(f"JEPA v2 shape mismatch: {name}")
+
+
+def _v2_shapes(d_0, slot, beat, d_model, layers, heads):
+    if d_model % heads:
+        raise ValueError("Invalid JEPA v2 attention head width")
+    shapes = {"slot_emb": (len(V2_SLOTS), d_model), "mask_tokens": (len(V2_SLOTS), d_model)}
+
+    def linear(name, inputs, outputs):
+        shapes[name + ".weight"] = (outputs, inputs)
+        shapes[name + ".bias"] = (outputs,)
+
+    for axis in V2_SLOTS:
+        for encoder in ("f_axis", "f_axis_ema"):
+            linear(f"{encoder}.{axis}.0", d_0, d_model)
+            linear(f"{encoder}.{axis}.2", d_model, slot)
+        linear(f"W_in.{axis}", slot, d_model)
+        linear(f"W_out.{axis}", d_model, slot)
+    for i in range(layers):
+        prefix = f"predictor.layers.{i}."
+        shapes[prefix + "self_attn.in_proj_weight"] = (3 * d_model, d_model)
+        shapes[prefix + "self_attn.in_proj_bias"] = (3 * d_model,)
+        linear(prefix + "self_attn.out_proj", d_model, d_model)
+        linear(prefix + "linear1", d_model, 4 * d_model)
+        linear(prefix + "linear2", 4 * d_model, d_model)
+        for norm in ("norm1", "norm2"):
+            for param in ("weight", "bias"):
+                shapes[prefix + norm + "." + param] = (d_model,)
+
+    linear("f_beat.0", d_0, beat)
+    linear("f_beat.2", beat, beat)
+    for part in ("ih", "hh"):
+        shapes[f"dynamics.history.weight_{part}_l0"] = (3 * beat, beat)
+        shapes[f"dynamics.history.bias_{part}_l0"] = (3 * beat,)
+    linear("dynamics.control", beat, beat)
+    linear("dynamics.router", beat, 6)
+    linear("dynamics.atoms", beat, 6 * beat)
+    linear("dynamics.causal.0", 2 * beat, beat)
+    linear("dynamics.causal.2", beat, 2)
+    return shapes
