@@ -1050,14 +1050,18 @@ class TinkerFreePassageGenerator(InklingClient):
             "max_gen_retries": max_gen_retries,
             "validation_version": VALIDATION_VERSION,
         }
+        # Scoring reads every check, even when generation resumes only one.
+        expected = {spec["passage_id"]: spec for spec in build_passage_specs()}
+        expected.update((spec["passage_id"], spec) for spec in specs)
         spec_keys = {
-            spec["passage_id"]: hash_inference_config({"spec": spec, "messages": _build_generation_messages(spec)})
-            for spec in specs
+            pid: hash_inference_config({"spec": spec, "messages": _build_generation_messages(spec)})
+            for pid, spec in expected.items()
         }
-        # Scoring reads the whole file, even if this invocation generates just one check.
         for pid, row in existing.items():
-            if any(row.get(k) != v for k, v in settings.items()) or (
-                pid in spec_keys and row.get("spec_hash") != spec_keys[pid]
+            if (
+                pid not in spec_keys
+                or row.get("spec_hash") != spec_keys[pid]
+                or any(row.get(k) != v for k, v in settings.items())
             ):
                 raise ValueError(f"Incompatible passage {pid} in {path}; use a new output directory.")
         pending = [s for s in specs if not existing.get(s["passage_id"], {}).get("valid")]
