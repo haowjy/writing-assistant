@@ -138,7 +138,9 @@ def test_flat_512_steering_fits_strictly_on_dev_never_eval():
     # Running encode/swap on eval tensors must never mutate dev-fitted steering directions
     eval_e0 = torch.randn(8, len(ALL_SLOT_NAMES), 32) * 5.0
     eval_valid = torch.ones(8, len(ALL_SLOT_NAMES), dtype=torch.bool)
-    _ = model.encode(eval_e0, eval_valid)
+    enc = model.encode(eval_e0, eval_valid)
+    # Flat baseline must expose unprojected flat vector for leakage probe (no dev-label nullspace gaming)
+    assert torch.equal(enc["non_world"], enc["full"])
     _ = model.swap_axis(eval_e0, torch.randn(8, 32), valid_mask=eval_valid)
     for k, prev in centroids_before.items():
         assert torch.equal(model._steering_centroids[k], prev)

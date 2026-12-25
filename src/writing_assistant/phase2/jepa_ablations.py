@@ -65,7 +65,6 @@ WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
     "socioeconomic_background",
     "cultural_tradition_era",
 )
-CORE_NON_WORLD_SLOTS: tuple[SlotName, ...] = ("psychology", "decision_policy")
 _ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
 _VALID_SPLITS: frozenset[str] = frozenset({"pilot-dev", "pilot-eval", "dev", "eval"})
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -272,7 +271,7 @@ class JEPAAblationModel(nn.Module):
     ) -> Tensor:
         raise NotImplementedError
 
-    def eval_representation_loss(
+    def eval_representation_loss_per_example(
         self,
         e0: Tensor,
         masked: Tensor,
@@ -281,6 +280,18 @@ class JEPAAblationModel(nn.Module):
         temperature: float = 0.1,
     ) -> Tensor:
         raise NotImplementedError
+
+    def eval_representation_loss(
+        self,
+        e0: Tensor,
+        masked: Tensor,
+        valid_mask: Tensor,
+        *,
+        temperature: float = 0.1,
+    ) -> Tensor:
+        return self.eval_representation_loss_per_example(
+            e0, masked, valid_mask, temperature=temperature
+        ).mean()
 
     @torch.no_grad()
     def update_ema(self, decay: float = 0.996) -> None:
@@ -366,8 +377,6 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
         return {
             "pre_world": F.normalize(pre_u[:, self._world_idx].flatten(1), dim=-1),
             "post_world": F.normalize(post_u[:, self._world_idx].flatten(1), dim=-1),
-            "pre_target_bg": pre_u[:, self._bg_idx],
-            "post_target_bg": post_u[:, self._bg_idx],
             "pre_non_world": F.normalize(pre_u[:, self._non_world_idx].flatten(1), dim=-1),
             "post_non_world": F.normalize(post_u[:, self._non_world_idx].flatten(1), dim=-1),
             "swapped_full": F.normalize(post_u.flatten(1), dim=-1),
@@ -407,7 +416,7 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
         return 0.5 * s_loss + 2.0 * cos_loss + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
 
     @torch.no_grad()
-    def eval_representation_loss(
+    def eval_representation_loss_per_example(
         self,
         e0: Tensor,
         masked: Tensor,
@@ -417,7 +426,19 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
     ) -> Tensor:
         x, v = self._slice_inputs(e0, valid_mask)
         m = masked[:, self._slot_indices_in_all] if masked.size(1) != len(self.slot_names) else masked
-        return self.model.slot_loss(x, m, v, temperature=temperature)
+        preds = self.model(x, m, v)
+        targets = self.model.encode_axes(x, v, ema=True)
+        selected = m & v
+        per_row = torch.zeros(x.size(0), device=x.device, dtype=preds.dtype)
+        counts = torch.zeros(x.size(0), device=x.device, dtype=preds.dtype)
+        for i in range(preds.size(1)):
+            rows = selected[:, i]
+            if rows.any():
+                logits = preds[rows, i] @ targets[v[:, i], i].T / temperature
+                labels = v[:, i].long().cumsum(0)[rows] - 1
+                per_row[rows] += F.cross_entropy(logits, labels, reduction="none")
+                counts[rows] += 1.0
+        return per_row / counts.clamp_min(1.0)
 
     @torch.no_grad()
     def update_ema(self, decay: float = 0.996) -> None:
@@ -575,11 +596,6 @@ class LRC2StreamVariant(JEPAAblationModel):
             "swapped_full": F.normalize(torch.cat([u_core, u_world_tgt, post_res], dim=-1), dim=-1),
         }
 
-    def _stream_infonce(self, pred: Tensor, target: Tensor, temperature: float) -> Tensor:
-        logits = pred @ target.T / temperature
-        labels = torch.arange(len(pred), device=pred.device)
-        return F.cross_entropy(logits, labels)
-
     def representation_step_loss(
         self,
         e0: Tensor,
@@ -600,21 +616,30 @@ class LRC2StreamVariant(JEPAAblationModel):
                 F.normalize(t, dim=-1) for t in self._encode_streams_raw(e0, valid_mask, ema=True)
             )
         bsz = e0.size(0)
-        # Predict masked world_context and masked free_residual across alternating rows
+        # Predict masked world_context and masked free_residual across alternating rows;
+        # compute loss strictly on masked rows (never on unmasked identity-copy rows).
         stream_mask = torch.zeros((bsz, 3), device=e0.device, dtype=torch.bool)
         stream_mask[0::2, 1] = True
         stream_mask[1::2, 2] = True
         p_core, p_world, p_res = self._predict_streams(u_core, u_world, u_res, stream_mask)
         _ = p_core
 
-        nce = 0.5 * (
-            self._stream_infonce(p_world, t_world, temperature)
-            + self._stream_infonce(p_res, t_res, temperature)
-        )
-        cos = 0.5 * (
-            (1.0 - (p_world * t_world).sum(dim=-1)).mean()
-            + (1.0 - (p_res * t_res).sum(dim=-1)).mean()
-        )
+        world_rows = stream_mask[:, 1]
+        res_rows = stream_mask[:, 2]
+        nce_terms: list[Tensor] = []
+        cos_terms: list[Tensor] = []
+        if world_rows.any():
+            w_logits = p_world[world_rows] @ t_world.T / temperature
+            w_labels = torch.nonzero(world_rows, as_tuple=False).flatten()
+            nce_terms.append(F.cross_entropy(w_logits, w_labels))
+            cos_terms.append((1.0 - (p_world[world_rows] * t_world[world_rows]).sum(dim=-1)).mean())
+        if res_rows.any():
+            r_logits = p_res[res_rows] @ t_res.T / temperature
+            r_labels = torch.nonzero(res_rows, as_tuple=False).flatten()
+            nce_terms.append(F.cross_entropy(r_logits, r_labels))
+            cos_terms.append((1.0 - (p_res[res_rows] * t_res[res_rows]).sum(dim=-1)).mean())
+        nce = torch.stack(nce_terms).mean()
+        cos = torch.stack(cos_terms).mean()
         ema_align = (
             (1.0 - (u_core * t_core).sum(dim=-1)).mean()
             + (1.0 - (u_world * t_world).sum(dim=-1)).mean()
@@ -625,7 +650,7 @@ class LRC2StreamVariant(JEPAAblationModel):
         return 0.5 * nce + 2.0 * cos + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
 
     @torch.no_grad()
-    def eval_representation_loss(
+    def eval_representation_loss_per_example(
         self,
         e0: Tensor,
         masked: Tensor,
@@ -644,16 +669,17 @@ class LRC2StreamVariant(JEPAAblationModel):
             F.normalize(t, dim=-1) for t in self._encode_streams_raw(e0, valid_mask, ema=True)
         )
         _ = t_core
-        stream_mask = torch.zeros((e0.size(0), 3), device=e0.device, dtype=torch.bool)
+        bsz = e0.size(0)
+        labels = torch.arange(bsz, device=e0.device)
+        stream_mask = torch.zeros((bsz, 3), device=e0.device, dtype=torch.bool)
         stream_mask[:, 1] = True
         _, p_world, _ = self._predict_streams(u_core, u_world, u_res, stream_mask)
-        stream_mask2 = torch.zeros((e0.size(0), 3), device=e0.device, dtype=torch.bool)
+        stream_mask2 = torch.zeros((bsz, 3), device=e0.device, dtype=torch.bool)
         stream_mask2[:, 2] = True
         _, _, p_res = self._predict_streams(u_core, u_world, u_res, stream_mask2)
-        return 0.5 * (
-            self._stream_infonce(p_world, t_world, temperature)
-            + self._stream_infonce(p_res, t_res, temperature)
-        )
+        w_loss = F.cross_entropy(p_world @ t_world.T / temperature, labels, reduction="none")
+        r_loss = F.cross_entropy(p_res @ t_res.T / temperature, labels, reduction="none")
+        return 0.5 * (w_loss + r_loss)
 
     @torch.no_grad()
     def update_ema(self, decay: float = 0.996) -> None:
@@ -748,21 +774,17 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
 
     def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
         z = F.normalize(self.encode_raw(e0, valid_mask), dim=-1)
-        z_world, z_non_world = self._project_world_and_non_world(z)
+        z_world, _ = self._project_world_and_non_world(z)
         return {
             "full": z,
             "world": z_world,
-            "non_world": z_non_world,
+            # Flat 512d baseline has no separate non-world slot: expose the unprojected flat vector
+            # so the leakage probe measures genuine representation entanglement rather than dev-label nullspace.
+            "non_world": z,
         }
 
     def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
         return self.f_beat.raw(beat_e0)
-
-    def decompose_temporal_residual(self, raw_beats_seq: Tensor) -> tuple[Tensor, Tensor]:
-        """TC-LeWM temporal decomposition: persistent identity vs dynamic beat residuals."""
-        persistent = raw_beats_seq.mean(dim=1, keepdim=True)
-        dynamic_residual = raw_beats_seq - persistent
-        return persistent.squeeze(1), dynamic_residual
 
     def predict_next_beat_from_latents(
         self, prefix_z: Tensor, control: Tensor | None = None
@@ -782,7 +804,7 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
     ) -> dict[str, Tensor]:
         _ = axis
         z_pre = F.normalize(self.encode_raw(e0, valid_mask), dim=-1)
-        pre_world, pre_non_world = self._project_world_and_non_world(z_pre)
+        pre_world, _ = self._project_world_and_non_world(z_pre)
         if steering_direction is not None:
             delta = steering_direction.to(z_pre.device)
         else:
@@ -790,12 +812,12 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
             z_tgt = F.normalize(self.encoder.raw(target_axis_e0), dim=-1)
             delta = z_tgt - z_pre
         z_post = F.normalize(z_pre + delta, dim=-1)
-        post_world, post_non_world = self._project_world_and_non_world(z_post)
+        post_world, _ = self._project_world_and_non_world(z_post)
         return {
             "pre_world": pre_world,
             "post_world": post_world,
-            "pre_non_world": pre_non_world,
-            "post_non_world": post_non_world,
+            "pre_non_world": z_pre,
+            "post_non_world": z_post,
             "swapped_full": z_post,
         }
 
@@ -831,7 +853,7 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
         return 0.5 * nce + 2.0 * cos + polar_weight * polar_reg_loss(raw_ctx)
 
     @torch.no_grad()
-    def eval_representation_loss(
+    def eval_representation_loss_per_example(
         self,
         e0: Tensor,
         masked: Tensor,
@@ -847,7 +869,7 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
         target = F.normalize(self.encode_raw(e0, valid_mask, ema=True), dim=-1)
         logits = pred @ target.T / temperature
         labels = torch.arange(len(e0), device=e0.device)
-        return F.cross_entropy(logits, labels)
+        return F.cross_entropy(logits, labels, reduction="none")
 
     @torch.no_grad()
     def update_ema(self, decay: float = 0.996) -> None:
@@ -1516,13 +1538,9 @@ def _train_representation(
             batch_losses.append(float(loss.item()))
 
         model.eval()
-        per_source: dict[str, float] = {}
         with torch.no_grad():
-            for src in sorted(set(dev_sources)):
-                s_rows = [i for i, s in enumerate(dev_sources) if s == src]
-                idx_t = torch.tensor(s_rows, dtype=torch.long, device=device)
-                val_loss = model.eval_representation_loss(e0_dev[idx_t], dev_mask[idx_t], v_dev[idx_t])
-                per_source[src] = float(val_loss.item())
+            per_example = model.eval_representation_loss_per_example(e0_dev, dev_mask, v_dev)
+        _, per_source = compute_macro_source_metric(per_example.cpu().numpy(), dev_sources)
 
         _, should_stop = stopper.step(
             epoch,
@@ -1603,12 +1621,8 @@ def _train_and_eval_dynamics(
                     target_cols = torch.arange(batch.size(0), device=device) * batch.size(1) + (t + 1)
                     nce_losses.append(F.cross_entropy(logits, target_cols))
 
-                # TC-SIGReg on temporal residual for Flat512TCLeWM, raw beat sequence otherwise
-                if isinstance(model, Flat512TCLeWMVariant):
-                    _, tc_input = model.decompose_temporal_residual(raw_seq)
-                else:
-                    tc_input = raw_seq
-                tc_loss = tc_sigreg_loss(tc_input, window_size=min(4, batch.size(1)))
+                # tc_sigreg_loss already mean-centers each temporal window.
+                tc_loss = tc_sigreg_loss(raw_seq, window_size=min(4, batch.size(1)))
                 pr_loss = polar_reg_loss(raw_seq.reshape(-1, raw_seq.size(-1)))
                 loss = (
                     torch.stack(e_losses).mean()
@@ -1758,6 +1772,22 @@ def _evaluate_heldout_representation(
     swapped = model.swap_axis(
         e0_ev, tgt_query_e0, valid_mask=v_ev, axis="setting_genre", steering_direction=steering_dir
     )
+    # Dev-fitted target-setting centroids (strictly from dev, never eval) measure directional
+    # alignment toward the requested target setting rather than arbitrary movement away from source.
+    world_dim = dev_enc["world"].size(-1)
+    dev_world_centroids = torch.zeros((len(SETTINGS), world_dim), device=device, dtype=dev_enc["world"].dtype)
+    for c in range(len(SETTINGS)):
+        c_mask = y_dev == c
+        if c_mask.any():
+            dev_world_centroids[c] = F.normalize(dev_enc["world"][c_mask].mean(dim=0), dim=-1)
+    tgt_centroids = dev_world_centroids[torch.as_tensor(tgt_settings, device=device)]
+    target_align_before = float(
+        F.cosine_similarity(swapped["pre_world"], tgt_centroids, dim=-1).mean().item()
+    )
+    target_align_after = float(
+        F.cosine_similarity(swapped["post_world"], tgt_centroids, dim=-1).mean().item()
+    )
+    target_alignment_gain = target_align_after - target_align_before
     target_shift = float(
         (1.0 - F.cosine_similarity(swapped["post_world"], swapped["pre_world"], dim=-1))
         .mean()
@@ -1771,9 +1801,12 @@ def _evaluate_heldout_representation(
     non_target_leak = float(max(0.0, 1.0 - non_target_pres))
     swap_metrics = {
         "target_shift_magnitude": target_shift,
+        "target_alignment_before": target_align_before,
+        "target_alignment_after": target_align_after,
+        "target_alignment_gain": target_alignment_gain,
         "non_target_preservation": non_target_pres,
         "non_target_leakage": non_target_leak,
-        "swap_transfer_score": float(target_shift * max(0.0, non_target_pres)),
+        "swap_transfer_score": float(max(0.0, target_alignment_gain) * max(0.0, non_target_pres)),
         "n_swaps": len(eval_idx),
     }
     return swap_metrics, leakage_metrics
