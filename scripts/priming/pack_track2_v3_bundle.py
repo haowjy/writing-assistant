@@ -29,6 +29,7 @@ import tarfile
 from typing import Any
 
 from writing_assistant.priming.tags.descriptions import join_registry_glosses
+from writing_assistant.priming.tags.packing import split_shards
 
 PROTOCOL_VERSION = "tag-reconstruction-v0"
 ALLOWED_SPLITS = frozenset({"train", "loop-dev"})
@@ -155,16 +156,9 @@ def _read_source_rows(spec: SourceSpec) -> tuple[list[dict[str, Any]], list[dict
     if not spec.path.is_dir():
         raise FileNotFoundError(f"Source path not found for {spec.name!r}: {spec.path}")
 
-    # Only read split directories ("train", "loop-dev"); never source-root vocab.json or audit-dev/test.
-    for split, bucket in (("train", train_rows), ("loop-dev", dev_rows)):
+    for split, shards in split_shards(spec.path).items():
         split_dir = spec.path / split
-        if not split_dir.is_dir():
-            if split == "train":
-                raise FileNotFoundError(f"Missing required train/ directory for {spec.name!r}: {split_dir}")
-            continue
-        shards = sorted(split_dir.glob("*.jsonl.gz")) + sorted(split_dir.glob("*.jsonl"))
-        if split == "train" and not shards:
-            raise FileNotFoundError(f"No .jsonl or .jsonl.gz shards found in {split_dir}")
+        bucket = train_rows if split == "train" else dev_rows
         for shard in shards:
             for row in _iter_jsonl_rows(shard):
                 row_split = row.get("split")
@@ -245,10 +239,10 @@ def pack_v3_bundle(
 
     all_sources = [SourceSpec("tvtropes", tvtropes_matrix, tvtropes_max_groups)] + extra_sources
     multi_source = len(all_sources) > 1
-    tvtropes_tag_prefix = "tvtropes:" if multi_source else ""
+    prefixes = {s.name: f"{s.name}:" if multi_source else "" for s in all_sources}
 
     def _ns_tag(source_name: str, tag: str) -> str:
-        return f"{source_name}:{tag}" if multi_source else tag
+        return prefixes[source_name] + tag
 
     def _ns_key(source_name: str, key: str) -> str:
         if source_name == "tvtropes":
@@ -417,7 +411,8 @@ def pack_v3_bundle(
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "tvtropes_tag_prefix": tvtropes_tag_prefix,
+        "tvtropes_tag_prefix": prefixes["tvtropes"],
+        "source_mapping": prefixes,
         "multi_source": multi_source,
         "vocab_size": len(ranked_ids),
         "sources": source_stats,

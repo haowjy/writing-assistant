@@ -302,3 +302,49 @@ def test_notebook_end_to_end_interrupt_resume_and_eval(tmp_path: Path, monkeypat
         ns2["TAG_INV_SQRT_SUPPORT"], ns2["DEVICE"], collect_examples=1,
     )
     assert result["examples"][0]["top10"] == tags[-1:]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_packers_verify_consumed_splits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool):
+    import hashlib
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from scripts.priming.pack_track2_colab_bundle import collect_bundle_entries
+    from scripts.priming.pack_track2_v3_bundle import pack_v3_bundle
+
+    _build_synthetic_track2_fixture(tmp_path)
+    matrix = tmp_path / "tvtropes/20000/matrix"
+
+    def pack():
+        if legacy:
+            return collect_bundle_entries(tmp_path)
+        return pack_v3_bundle(matrix, tmp_path / "bundle.tar.gz", dry_run=True)
+
+    orphan = matrix / "train/99999.jsonl.counts.json"
+    orphan.write_text("{}")
+    with pytest.raises(FileNotFoundError, match="99999"):
+        pack()
+    orphan.unlink()
+    (matrix / "descriptions.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="receipt.json"):
+        pack()
+    files = {
+        str(path.relative_to(matrix)): {"bytes": path.stat().st_size,
+                                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for split in ("train", "loop-dev") for path in (matrix / split).iterdir()
+    }
+    held = matrix / "audit-dev/00000.jsonl.gz"
+    held.parent.mkdir()
+    held.touch()
+    files["audit-dev/00000.jsonl.gz"] = {}
+    (matrix / "receipt.json").write_text(json.dumps({"schema_version": "concept-baskets-v1", "files": files}))
+    original = Path.open
+
+    def guarded(path, *args, **kwargs):
+        assert path != held
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+    pack()
+    (matrix / "train/vocab.json").write_text("{}")
+    with pytest.raises(ValueError, match="vocab.json"):
+        pack()

@@ -444,12 +444,16 @@ def test_v3_notebook_nbformat_ast_and_config() -> None:
     nb = _load_v3_notebook()
     assert nb["nbformat"] == 4
     assert nb["nbformat_minor"] >= 5
-    assert len({c["id"] for c in nb["cells"]}) == 8
+    assert len({c["id"] for c in nb["cells"]}) == 9
     assert nb["cells"][0]["cell_type"] == "markdown"
     assert "3.10%" in "".join(nb["cells"][0]["source"])
 
     code_cells = _code_cells(nb)
-    assert len(code_cells) == 7
+    assert len(code_cells) == 8
+    module = REPO_ROOT / "src/writing_assistant/priming/tags/jepa_metadata.py"
+    for notebook in (nb, json.loads((REPO_ROOT / "notebooks/stage_b_jepa_decoder.ipynb").read_text())):
+        cell = next(c for c in notebook["cells"] if c["id"] == "jepa-metadata")
+        assert "".join(cell["source"][1:]) == module.read_text(), "Run scripts/priming/sync_jepa_metadata.py"
     for idx, src in enumerate(code_cells, start=2):
         ast.parse(src, filename=f"track2_jepa_v3.ipynb#cell{idx}")
 
@@ -527,7 +531,7 @@ def run_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("T2_BATCH_SIZE", "8")
         monkeypatch.setenv("T2_EMBED_DIM", "32")
         monkeypatch.setenv("T2_NUM_LAYERS", "2")
-        monkeypatch.setenv("T2_NUM_HEADS", "4")
+        monkeypatch.setenv("T2_NUM_HEADS", "2")
         monkeypatch.setenv("T2_RESIDUAL_DROPOUT", "0.3")
         monkeypatch.setenv("T2_NOT_IDEA_WEIGHT", "0.25")
         monkeypatch.setenv("T2_CSLS_K", "5")
@@ -616,7 +620,7 @@ def test_v3_notebook_end_to_end_cache_resume_dual_eval_and_csls(
     assert model.encode_context(torch.zeros(2, 1, dtype=torch.long)).isfinite().all()
 
     ns2["CONFIG"]["TEST_DESC_DIM"] = 17
-    exec(code_cells[3], ns2)
+    exec(code_cells[4], ns2)
     assert ns2["DESC_DIM"] == 17
 
 
@@ -694,3 +698,76 @@ def test_v31_rejects_invalid_power(monkeypatch: pytest.MonkeyPatch, power: str) 
     monkeypatch.setenv("T2_TARGET_SUPPORT_POWER", power)
     with pytest.raises(ValueError, match="T2_TARGET_SUPPORT_POWER"):
         exec(_code_cells(_load_v3_notebook())[0], {})
+
+
+def test_v3_inference_contract(tmp_path: Path, run_v3, monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+    from writing_assistant.priming.tags.steering import JEPACatalog, load_jepa_checkpoint
+
+    run = tmp_path / "run"
+    ns = run_v3(run)
+    root, vectors = ns["DATA_ROOT"], ns["DESC_CACHE_NPY"]
+    best = run / "best.pt"
+    checkpoint = torch.load(best, map_location="cpu", weights_only=True)
+    metadata = checkpoint["inference_metadata"]
+    assert metadata["architecture"]["num_heads"] == 2
+    assert metadata["catalog_identity"]["count"] == len(ns["RANKED_TAGS"])
+    assert metadata["source_mapping"] == {"tvtropes": "tvtropes:", "extra": "extra:"}
+    assert metadata["vector_identity"]["shape"] == list(ns["DESC_MATRIX"].shape)
+
+    vocab = root / "train_vocab.json"
+
+    def load():
+        return load_jepa_checkpoint(best, vocab, vectors_path=vectors,
+                                    idea_panel_labels_path=root / "idea-panel/labels.tsv")
+
+    catalog = load()
+    assert catalog.num_heads == 2
+    reference = JEPACatalog(
+        state_dict=catalog.state_dict, tag_ids=ns["RANKED_TAGS"], terms=catalog.terms,
+        support=catalog.support, desc_matrix=ns["DESC_MATRIX"], desc_mask=ns["DESC_MASK"], num_heads=2,
+    )
+    assert np.linalg.norm(catalog.encode_context([0, 1, 2]) - reference.encode_context([0, 1, 2])) == 0
+    excluded = {tag for tag, label in ns["IDEA_PANEL"]["labels"].items() if label == "not-idea"}
+    assert len(excluded) == 2
+    namespaced = {"tvtropes:" + tag for tag in excluded}
+    assert set(np.array(catalog.tag_ids)[catalog.build_exclude_mask(exclude_not_idea=True)]) == namespaced
+
+    out = tmp_path / "bundles.jsonl"
+    result = subprocess.run([
+        sys.executable, str(REPO_ROOT / "scripts/priming/export_jepa_bundles.py"),
+        "--checkpoint", str(best), "--bundle-dir", str(root), "--vectors", str(vectors),
+        "--limit-prompts", "1", "--out", str(out),
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "Excluded 2 not-idea" in result.stderr
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert rows and not any(c["id"] in namespaced
+                            for row in rows for c in row["concepts"])
+
+    monkeypatch.setenv("SB_BASE_LLM", "tiny-test")
+    monkeypatch.setenv("SB_LOCAL_DATA_DIR", str(root))
+    monkeypatch.setenv("SB_DRIVE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SB_JEPA_CHECKPOINT_PATH", str(best))
+    monkeypatch.delenv("SB_JEPA_DESC_VECTORS_PATH", raising=False)
+    (tmp_path / "cache").symlink_to(vectors.parent, target_is_directory=True)
+    cells = _code_cells(json.loads((REPO_ROOT / "notebooks/stage_b_jepa_decoder.ipynb").read_text()))
+
+    def stage_b():
+        scope = {}
+        for cell in cells:
+            exec(cell, scope)
+            if "Z_TAGS" in scope:
+                return scope["Z_TAGS"]
+
+    np.testing.assert_allclose(stage_b(), catalog.tag_vecs, atol=1e-6)
+    for field, key, bad in (("catalog_identity", "sha256", "0" * 64),
+                            ("vector_identity", "sha256", "0" * 64),
+                            ("architecture", "num_heads", 3)):
+        original = metadata[field][key]
+        metadata[field][key] = bad
+        torch.save(checkpoint, best)
+        for consumer in (load, stage_b):
+            with pytest.raises(ValueError, match=field):
+                consumer()
+        metadata[field][key] = original

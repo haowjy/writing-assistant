@@ -382,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
+    if paths["idea_panel_labels"]:
+        print(f"Excluded {catalog.not_idea_mask.sum()} not-idea panel tags", file=sys.stderr)
+
     cooc_index: CooccurrenceIndex | None = None
     if paths["sample_npz"] is not None and paths["sample_npz"].is_file():
         cooc_index = CooccurrenceIndex.from_sample_npz(paths["sample_npz"], catalog.tag_to_index)
