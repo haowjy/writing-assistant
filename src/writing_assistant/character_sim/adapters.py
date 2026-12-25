@@ -300,6 +300,10 @@ class LocalHFAdapter:
         if pad_id is not None:
             gen_kwargs["pad_token_id"] = pad_id
 
+        if prompt.stop_sequences:
+            gen_kwargs["stop_strings"] = list(prompt.stop_sequences)
+            gen_kwargs["tokenizer"] = self.tokenizer
+
         hook_manager, gate_cache = self._ensure_dag_hooks()
         hook_ctx = (
             hook_manager.active(gate_cache.gates_for(prompt.role_span_text))
@@ -307,7 +311,12 @@ class LocalHFAdapter:
             else nullcontext()
         )
         with torch.no_grad(), hook_ctx:
-            output_ids = self.model.generate(**encoded, **gen_kwargs)
+            try:
+                output_ids = self.model.generate(**encoded, **gen_kwargs)
+            except TypeError:
+                gen_kwargs.pop("stop_strings", None)
+                gen_kwargs.pop("tokenizer", None)
+                output_ids = self.model.generate(**encoded, **gen_kwargs)
 
         gen_ids = output_ids[0, prompt_len:]
         completion_tokens = int(gen_ids.shape[0])

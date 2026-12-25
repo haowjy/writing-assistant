@@ -19,11 +19,13 @@ from writing_assistant.character_sim.ledger import (
     DoorState,
     WorldLedger,
 )
+from writing_assistant.character_sim.turn_parser import TURN_END_MARKER
 
 PromptMode = Literal["base", "instruct"]
 
-TURN_END_MARKER = "<<<END_TURN>>>"
-DEFAULT_STOP_SEQUENCES: tuple[str, ...] = (TURN_END_MARKER, "<<<TURN:")
+BASE_STOP_SEQUENCES: tuple[str, ...] = (TURN_END_MARKER, "<<<TURN:")
+INSTRUCT_STOP_SEQUENCES: tuple[str, ...] = (TURN_END_MARKER,)
+DEFAULT_STOP_SEQUENCES: tuple[str, ...] = BASE_STOP_SEQUENCES
 
 
 @dataclass(frozen=True)
@@ -223,7 +225,6 @@ def render_isolated_prompt(obs: CharacterObservation, mode: PromptMode = "base")
         obs.private_goals,
     )
     scene_block = _format_scene_and_memory(obs)
-    stop_sequences = list(DEFAULT_STOP_SEQUENCES)
 
     if mode == "base":
         prompt_text = (
@@ -239,7 +240,7 @@ def render_isolated_prompt(obs: CharacterObservation, mode: PromptMode = "base")
             messages=[],
             role_span_text=role_span,
             role_input_hash=role_hash,
-            stop_sequences=stop_sequences,
+            stop_sequences=list(BASE_STOP_SEQUENCES),
         )
 
     if mode == "instruct":
@@ -258,7 +259,7 @@ def render_isolated_prompt(obs: CharacterObservation, mode: PromptMode = "base")
             messages=messages,
             role_span_text=role_span,
             role_input_hash=role_hash,
-            stop_sequences=stop_sequences,
+            stop_sequences=list(INSTRUCT_STOP_SEQUENCES),
         )
 
     raise ValueError(f"Unsupported prompt mode: {mode!r}")
@@ -320,7 +321,6 @@ def render_omniscient_prompt(
         world_sections.append("\n".join(tr_lines))
 
     world_block = "\n\n".join(world_sections)
-    stop_sequences = list(DEFAULT_STOP_SEQUENCES)
 
     if mode == "base":
         prompt_text = f"{role_span}\n\n{world_block}\n\n<<<TURN: {actor.name}>>>\n"
@@ -332,7 +332,7 @@ def render_omniscient_prompt(
             messages=[],
             role_span_text=role_span,
             role_input_hash=role_hash,
-            stop_sequences=stop_sequences,
+            stop_sequences=list(BASE_STOP_SEQUENCES),
         )
 
     if mode == "instruct":
@@ -354,7 +354,7 @@ def render_omniscient_prompt(
             messages=messages,
             role_span_text=role_span,
             role_input_hash=role_hash,
-            stop_sequences=stop_sequences,
+            stop_sequences=list(INSTRUCT_STOP_SEQUENCES),
         )
 
     raise ValueError(f"Unsupported prompt mode: {mode!r}")

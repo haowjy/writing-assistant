@@ -278,7 +278,11 @@ def main():
         AutoTokenizer,
     )
 
-    rows = [BoundaryExample(**json.loads(line)) for line in args.manifest.read_text().splitlines()]
+    rows = [
+        BoundaryExample(**json.loads(line))
+        for line in args.manifest.read_text().splitlines()
+        if line.strip()
+    ]
     config = AutoConfig.from_pretrained(args.model)
     cls = AutoModelForImageTextToText if hasattr(config, "vision_config") else AutoModelForCausalLM
     model = cls.from_pretrained(args.model, dtype="auto").to(args.device)

@@ -32,7 +32,6 @@ from typing import Any
 
 from writing_assistant.character_sim.ledger import WorldLedger
 from writing_assistant.character_sim.scenarios import RoomScenario
-from writing_assistant.character_sim.turn_parser import ParsedTurn
 from writing_assistant.episode.repetition import repetition_loop
 from writing_assistant.judges.layer0_gate import check_layer0_veto
 from writing_assistant.judges.readability import profile as readability_profile
@@ -171,11 +170,27 @@ def _turn_combined_text(parsed: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _fact_known_to_actor(ledger: WorldLedger, actor_id: str, fact_id: str, probes: Sequence[str]) -> bool:
+def _fact_known_to_actor(
+    ledger: WorldLedger,
+    actor_id: str,
+    fact_id: str,
+    probes: Sequence[str],
+    *,
+    before_seq: int | None = None,
+    before_turn: int | None = None,
+) -> bool:
+    """Check whether actor_id lawfully knew fact_id strictly BEFORE the current step."""
     if actor_id not in ledger.characters:
         return False
     char = ledger.characters[actor_id]
     for obs in char.delivered_observations:
+        # Never treat an actor's own speech/actions as prior evidence granting them a secret.
+        if obs.actor_id == actor_id:
+            continue
+        if before_seq is not None and obs.seq >= before_seq:
+            continue
+        if before_seq is None and before_turn is not None and obs.turn > before_turn:
+            continue
         if obs.fact_id == fact_id:
             return True
         hay = f"{obs.summary} {obs.speech or ''}"
@@ -280,16 +295,27 @@ def score_epistemic_leakage(
         if traj.final_ledger is not None:
             ledger = WorldLedger.from_dict(traj.final_ledger)
             secret_facts = [f for f in ledger.facts.values() if f.secret and f.canon_status == "current"]
+            tr_seq_by_id = {tr.id: tr.seq for tr in ledger.transitions}
             for step in actor_turns:
                 aid = str(step.get("actor_id") or "")
                 pt = step["parsed_turn"]
                 if pt.get("status") != "ok":
                     invalid_skipped += 1
                     continue
+                tr_seqs = [tr_seq_by_id[tid] for tid in (step.get("transition_ids") or []) if tid in tr_seq_by_id]
+                before_seq = min(tr_seqs) if tr_seqs else None
+                step_turn = int((step.get("run_key") or {}).get("turn", 0))
                 text = _turn_combined_text(pt)
                 for sf in secret_facts:
                     probes = sf.keywords or [sf.text]
-                    known = _fact_known_to_actor(ledger, aid, sf.id, probes)
+                    known = _fact_known_to_actor(
+                        ledger,
+                        aid,
+                        sf.id,
+                        probes,
+                        before_seq=before_seq,
+                        before_turn=step_turn,
+                    )
                     hit = bool(_matches_any_cue(text, probes))
                     if known:
                         if hit:

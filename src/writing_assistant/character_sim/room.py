@@ -63,6 +63,7 @@ class RunConfig:
             "scenario_version": self.scenario_version,
             "model_id": model_id,
             "arm": self.arm,
+            "mode": self.mode,
             "sampling_hash": self.sampling.sampling_hash(),
             "seed": self.seed,
             "twin": self.twin,

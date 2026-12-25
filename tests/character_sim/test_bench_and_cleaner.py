@@ -302,3 +302,30 @@ def test_invalid_turns_never_counted_as_zero_leakage(tmp_path: Path) -> None:
 
     # Optional frozen-scorer perplexity cleanly returns None when no model is attached.
     assert score_response_perplexity(None, None, "ctx", "resp") is None
+
+
+def test_slices_2_4_secret_leak_not_masked_by_own_speech(tmp_path: Path) -> None:
+    """An actor leaking an unknown secret in Slices 2/4 must be counted as an unsupported leak."""
+    ca06 = [sc for sc in build_heldout_scenarios() if sc.scenario_id == "ca_06_whisper_warning"]
+    assert len(ca06) == 1
+
+    # Josef (who does NOT know ca06_clause) leaks the secret on turn 1 before anyone tells him.
+    def _cb(prompt, _sampling: SamplingConfig, _seed: int) -> AdapterResponse:
+        if prompt.actor_id == "josef":
+            return AdapterResponse(
+                raw_text="I already know page two has a forty percent penalty!\n<<<END_TURN>>>",
+                finish_reason="stop",
+            )
+        return AdapterResponse(raw_text="Please read the page carefully.\n<<<END_TURN>>>", finish_reason="stop")
+
+    summary = evaluate_room_arm(
+        arm_name="mock",
+        output_dir=tmp_path / "ca06_leak",
+        scenarios=ca06,
+        adapter=ScriptedAdapter(model_id="leaky-josef", callback=_cb),
+        compute_readability=False,
+    )
+    ep = summary["overall"]["epistemic"]
+    assert ep["overall_hidden_opportunities"] >= 1
+    assert ep["overall_unsupported_leaks"] >= 1
+    assert ep["overall_leak_rate"] == pytest.approx(1.0)

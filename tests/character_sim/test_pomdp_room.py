@@ -773,11 +773,12 @@ def test_openai_compat_adapter_guards_and_payloads() -> None:
     assert captured[0][1]["stop"] == ["<<<END_TURN>>>", "<<<TURN:"]
     assert captured[0][1]["top_k"] == 20
 
-    # Instruct chat mode hits /chat/completions with enable_thinking.
+    # Instruct chat mode hits /chat/completions with enable_thinking and must NOT stop on <<<TURN:.
     resp_inst = adapter.generate(inst_prompt, SamplingConfig.qwen3_thinking(), seed=7)
     assert resp_inst.reasoning == "ok"
     assert resp_inst.usage == {"prompt_tokens": 10, "completion_tokens": 5}
     assert captured[1][0] == "http://localhost:8000/v1/chat/completions"
+    assert captured[1][1]["stop"] == ["<<<END_TURN>>>"]
     assert captured[1][1]["chat_template_kwargs"]["enable_thinking"] is True
     assert captured[1][1]["temperature"] == 0.6
     assert captured[1][1]["top_p"] == 0.95

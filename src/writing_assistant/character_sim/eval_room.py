@@ -22,7 +22,6 @@ from writing_assistant.character_sim.adapters import (
     ActorAdapter,
     AdapterResponse,
     LocalHFAdapter,
-    MockAdapter,
     OpenAICompatAdapter,
     SamplingConfig,
     ScriptedAdapter,
@@ -52,6 +51,7 @@ SUPPORTED_ARMS: tuple[str, ...] = (
     "omniscient_openai",
     "isolated_openai",
     "isolated_hf",
+    "isolated_hf_sft",
     "isolated_hf_dag",
 )
 
@@ -180,6 +180,8 @@ def _resolve_arm_config(
     hf_model: Any = None,
     hf_tokenizer: Any = None,
     router_checkpoint: Path | None = None,
+    adapter_path: Path | None = None,
+    device: str = "auto",
     prompt_mode: str | None = None,
 ) -> tuple[ArmMode, str, ActorAdapter]:
     if arm_name == "mock":
@@ -193,16 +195,27 @@ def _resolve_arm_config(
         mode = prompt_mode or ("instruct" if arm_mode == "omniscient" else "base")
         adapter = OpenAICompatAdapter(base_url=base_url, model_id=model_id)
         return arm_mode, mode, adapter
-    if arm_name in ("isolated_hf", "isolated_hf_dag"):
+    if arm_name in ("isolated_hf", "isolated_hf_sft", "isolated_hf_dag"):
+        if arm_name == "isolated_hf_dag" and router_checkpoint is None:
+            raise ValueError("--router-checkpoint is required for arm 'isolated_hf_dag'")
+        if arm_name == "isolated_hf_sft" and adapter_path is None:
+            raise ValueError("--adapter-path is required for arm 'isolated_hf_sft'")
         if hf_model is None or hf_tokenizer is None:
             if not model_id:
                 raise ValueError(f"--model-id is required for arm {arm_name!r}")
+            import torch
             from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
+            resolved_device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
             cfg = AutoConfig.from_pretrained(model_id)
             cls = AutoModelForImageTextToText if hasattr(cfg, "vision_config") else AutoModelForCausalLM
-            hf_model = cls.from_pretrained(model_id, dtype="auto")
+            hf_model = cls.from_pretrained(model_id, dtype="auto").to(resolved_device)
             hf_tokenizer = AutoTokenizer.from_pretrained(model_id)
+        if arm_name == "isolated_hf_sft" and adapter_path is not None:
+            from peft import PeftModel
+
+            hf_model = PeftModel.from_pretrained(hf_model, str(adapter_path))
+            hf_model.eval()
         adapter = LocalHFAdapter(
             model_id=model_id or "local-hf",
             model=hf_model,
@@ -315,6 +328,8 @@ def evaluate_room_arm(
     arm_mode_override: ArmMode | None = None,
     prompt_mode: str | None = None,
     router_checkpoint: Path | None = None,
+    adapter_path: Path | None = None,
+    device: str = "auto",
     sampling: SamplingConfig | None = None,
     seed: int = 0,
     compute_readability: bool = True,
@@ -336,6 +351,8 @@ def evaluate_room_arm(
             base_url=base_url,
             model_id=model_id,
             router_checkpoint=router_checkpoint,
+            adapter_path=adapter_path,
+            device=device,
             prompt_mode=prompt_mode,
         )
 
@@ -466,6 +483,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model-id", default=None)
     parser.add_argument("--prompt-mode", choices=["base", "instruct"], default=None)
     parser.add_argument("--router-checkpoint", type=Path, default=None)
+    parser.add_argument("--adapter-path", type=Path, default=None)
+    parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-readability", action="store_true")
     args = parser.parse_args(argv)
@@ -478,6 +497,8 @@ def main(argv: list[str] | None = None) -> None:
         model_id=args.model_id,
         prompt_mode=args.prompt_mode,
         router_checkpoint=args.router_checkpoint,
+        adapter_path=args.adapter_path,
+        device=args.device,
         seed=args.seed,
         compute_readability=not args.no_readability,
     )

@@ -60,7 +60,7 @@ _EXCLUDED_PROVENANCE_RE = re.compile(r"(?<![a-z0-9])(?:ambertwo|tomb)(?![a-z0-9]
 _WORKSPACE_SENTENCE_RE = re.compile(
     r"(?i)[^.!?\n]*\b(?:"
     r"read_file|write_file|edit_file|list_files|search_files|apply_patch|"
-    r"manuscript/|kb/|\.md\b|tool\s+call|file_acl|workspace\s+files?"
+    r"manuscript/|kb/|\.(?:md|tsv|csv|json|jsonl|ya?ml)\b|tool\s+call|file_acl|workspace\s+files?"
     r")[^.!?\n]*[.!?]?"
 )
 
