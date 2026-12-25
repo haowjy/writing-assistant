@@ -438,6 +438,20 @@ def test_generate_llm_boundary_manifest_resume_and_duplicate_guard(tmp_path: Pat
     ]
     train_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
+    scripted = ScriptedAdapter(responses={"hero": [
+        AdapterResponse("Unfinished", finish_reason="length"),
+        "<<<TURN: Stranger>>>\nWrong speaker.",
+        "My first reply.",
+        "[ACTION: use fake_key]",
+        "A slip about ox-gall.",
+        "Fog again.",
+    ]})
+    checked = tmp_path / "checked.jsonl"
+    generate_llm_boundary_manifest(train_path, checked, scripted)
+    first = json.loads(checked.read_text().splitlines()[0])
+    assert first["positive_response"] == "My first reply.\n<<<END_TURN>>>"
+    assert first["negative_response"] == "A slip about ox-gall.\n<<<END_TURN>>>"
+
     out_path = tmp_path / "llm_manifest.jsonl"
     adapter = MockAdapter(
         model_id="mock-gen",

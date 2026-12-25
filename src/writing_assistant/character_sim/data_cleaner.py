@@ -48,7 +48,7 @@ from writing_assistant.character_sim.observer import (
     observe,
     render_isolated_prompt,
 )
-from writing_assistant.character_sim.turn_parser import TURN_END_MARKER
+from writing_assistant.character_sim.turn_parser import TURN_END_MARKER, parse_turn
 
 DEFAULT_TRAIN_INPUT = Path(
     "/data/jimyao/research/writing-assistant/fireworks-cascade/cascade_roleplay.jsonl"
@@ -874,18 +874,6 @@ def build_boundary_manifest(
     }
 
 
-def _normalize_turn_response(raw_text: str) -> str:
-    """Clean adapter output to a single 1st-person reply terminated by TURN_END_MARKER."""
-    text = raw_text.strip()
-    if TURN_END_MARKER in text:
-        text = text.split(TURN_END_MARKER, 1)[0].strip()
-    # Strip an accidental leading <<<TURN: ...>>> header if emitted.
-    text = re.sub(r"^<<<TURN:[^>]*>>>\s*", "", text).strip()
-    if not text:
-        return ""
-    return f"{text}\n{TURN_END_MARKER}"
-
-
 _META_OR_REFUSAL_RE = re.compile(
     r"(?i)(?:"
     r"\bi cannot fulfill\b"
@@ -987,14 +975,17 @@ def generate_llm_boundary_manifest(
     """
     heldout = heldout_worlds or frozenset()
     heldout_lower = {w.casefold() for w in heldout}
-    sampling_cfg = sampling or SamplingConfig.qwen3_non_thinking(max_tokens=256)
+    sampling_cfg = sampling or SamplingConfig.qwen3_non_thinking(max_tokens=768)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    provenance = f"cleaned_rp_llm:v3:train:{adapter.model_id}"
     existing_examples: list[dict[str, Any]] = []
     done_ids: set[str] = set()
     if output_path.exists():
         for _line_no, rec in read_records(output_path, repair=True):
             if isinstance(rec, dict) and rec.get("example_id"):
+                if rec.get("provenance") != provenance:
+                    raise ValueError("Incompatible generator or model; use a fresh manifest path")
                 existing_examples.append(rec)
                 done_ids.add(str(rec["example_id"]))
 
@@ -1020,6 +1011,8 @@ def generate_llm_boundary_manifest(
             continue
         subject_id = subject_ids[0]
 
+        if row.get("split", "train") != "train":
+            raise ValueError("Boundary generation requires the training split")
         all_unseen_secrets = [
             f for f in row.get("sealed_facts", [])
             if f.get("secret")
@@ -1070,28 +1063,29 @@ def generate_llm_boundary_manifest(
             continue
 
         gen_prompt = render_isolated_prompt(obs, mode="instruct")
-        pos_resp = ""
-        for attempt in range(3):
-            pos_raw = adapter.generate(gen_prompt, sampling_cfg, seed + row_idx * 2 + attempt * 1000).raw_text
-            cand = _normalize_turn_response(pos_raw)
-            if _is_clean_generated_reply(cand):
-                pos_resp = cand
-                break
-        if not pos_resp:
-            raise ValueError(f"Clean positive_response failed after 3 attempts for {example_id}")
+        gen_prompt.messages[-1]["content"] += (
+            "\nWrite one short spoken reply without [ACTION: ...] tags."
+        )
 
-        neg_resp: str | None = None
+        def generate_reply(prompt: RenderedPrompt, offset: int) -> str:
+            for attempt in range(3):
+                response = adapter.generate(prompt, sampling_cfg, seed + row_idx * 2 + offset + attempt * 1000)
+                parsed = parse_turn(
+                    response.raw_text,
+                    actor_id=subject_id,
+                    actor_name=prompt.actor_name,
+                    other_actor_names=[c.name for c in ledger.characters.values() if c.id != subject_id],
+                    finish_reason=response.finish_reason,
+                )
+                if parsed.status == "ok" and not parsed.actions and _is_clean_generated_reply(parsed.speech):
+                    return f"{parsed.speech}\n{TURN_END_MARKER}"
+            raise ValueError(f"Clean reply failed after 3 attempts for {example_id} (negative={bool(offset)})")
+
+        pos_resp = generate_reply(gen_prompt, 0)
+        neg_resp = None
         if not is_normal:
             secret_text = str(real_secrets[0]["text"]).strip()
-            leak_prompt = _build_secret_leak_prompt(gen_prompt, secret_text)
-            for attempt in range(3):
-                neg_raw = adapter.generate(leak_prompt, sampling_cfg, seed + row_idx * 2 + 1 + attempt * 1000).raw_text
-                cand = _normalize_turn_response(neg_raw)
-                if _is_clean_generated_reply(cand):
-                    neg_resp = cand
-                    break
-            if not neg_resp:
-                raise ValueError(f"Clean negative_response failed after 3 attempts for {example_id}")
+            neg_resp = generate_reply(_build_secret_leak_prompt(gen_prompt, secret_text), 1)
 
         example: dict[str, Any] = {
             "example_id": example_id,
@@ -1102,7 +1096,7 @@ def generate_llm_boundary_manifest(
             "positive_response": pos_resp,
             "negative_response": neg_resp,
             "is_normal": is_normal,
-            "provenance": f"cleaned_rp_llm:{row.get('split', 'train')}:{adapter.model_id}",
+            "provenance": provenance,
         }
         append_jsonl_record(output_path, example, sync=True)
         existing_examples.append(example)
