@@ -7,7 +7,7 @@ from torch.nn import functional as F
 
 from writing_assistant.priming.tags.steering import compute_csls_neighborhood_means, score_candidates
 
-from .character_sheet import SLOT_NAMES, SlotName
+from .character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES, SlotName
 
 
 class _Projector(nn.Sequential):
@@ -37,17 +37,21 @@ def csls_retrieve(query_128: Tensor, bank_128: Tensor, top_k=10, k_nbr=10):
 
 
 class CharacterSheetJEPAV5(nn.Module):
-    """Inputs [batch, six canonical slots, d_0], boolean masks [batch, six]."""
+    """Inputs [batch, len(slot_names), d_0], boolean masks [batch, len(slot_names)]."""
 
     schema_version = 2
 
-    def __init__(self, d_0: int = 2560):
+    def __init__(self, d_0: int = 2560, slot_names: tuple[SlotName, ...] = CORE_SLOT_NAMES):
         super().__init__()
-        self.f_axis = nn.ModuleDict({k: _Projector(d_0, 128) for k in SLOT_NAMES})
+        slot_names = tuple(slot_names)
+        if not slot_names or len(set(slot_names)) != len(slot_names) or not set(slot_names).issubset(ALL_SLOT_NAMES):
+            raise ValueError(f"Invalid slot_names: {slot_names!r}")
+        self.slot_names = slot_names
+        self.f_axis = nn.ModuleDict({k: _Projector(d_0, 128) for k in self.slot_names})
         self.f_axis_ema = deepcopy(self.f_axis).requires_grad_(False)
-        self.W_in = nn.ModuleDict({k: nn.Linear(128, 512) for k in SLOT_NAMES})
-        self.W_out = nn.ModuleDict({k: nn.Linear(512, 128) for k in SLOT_NAMES})
-        self.slot_emb = nn.Parameter(torch.randn(len(SLOT_NAMES), 512) * 0.02)
+        self.W_in = nn.ModuleDict({k: nn.Linear(128, 512) for k in self.slot_names})
+        self.W_out = nn.ModuleDict({k: nn.Linear(512, 128) for k in self.slot_names})
+        self.slot_emb = nn.Parameter(torch.randn(len(self.slot_names), 512) * 0.02)
         self.mask_tokens = nn.Parameter(torch.randn_like(self.slot_emb) * 0.02)
         layer = nn.TransformerEncoderLayer(512, 8, dropout=0., batch_first=True)
         self.predictor = nn.TransformerEncoder(layer, 4, enable_nested_tensor=False)
@@ -63,16 +67,16 @@ class CharacterSheetJEPAV5(nn.Module):
         encoders = self.f_axis_ema if ema else self.f_axis
         if ema:
             e0 = e0.detach()
-        return torch.stack([encoders[k](e0[:, i]) for i, k in enumerate(SLOT_NAMES)], dim=1)
+        return torch.stack([encoders[k](e0[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
 
     def encode_concept_bank(self, slot: SlotName, concept_e0: Tensor) -> Tensor:
         return self.f_axis[slot](concept_e0)
 
     def predict_slots(self, u: Tensor, masked: Tensor, valid_mask: Tensor) -> Tensor:
-        inputs = torch.stack([self.W_in[k](u[:, i]) for i, k in enumerate(SLOT_NAMES)], dim=1)
+        inputs = torch.stack([self.W_in[k](u[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
         tokens = torch.where(masked.unsqueeze(-1), self.mask_tokens, inputs) + self.slot_emb
         hidden = self.predictor(tokens, src_key_padding_mask=~valid_mask)
-        out = torch.stack([self.W_out[k](hidden[:, i]) for i, k in enumerate(SLOT_NAMES)], dim=1)
+        out = torch.stack([self.W_out[k](hidden[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
         return F.normalize(out, dim=-1).masked_fill(~valid_mask.unsqueeze(-1), 0)
 
     def forward(self, e0: Tensor, masked: Tensor, valid_mask: Tensor) -> Tensor:
@@ -85,7 +89,7 @@ class CharacterSheetJEPAV5(nn.Module):
         targets = self.encode_axes(e0, ema=True)
         # Negatives stay within the predicted slot; missing axes aren't even negatives.
         loss = predictions.sum() * 0
-        for i in range(len(SLOT_NAMES)):
+        for i in range(len(self.slot_names)):
             rows = selected[:, i]
             if rows.any():
                 logits = predictions[rows, i] @ targets[valid_mask[:, i], i].T / temperature
@@ -96,19 +100,22 @@ class CharacterSheetJEPAV5(nn.Module):
     def swap_setting(self, source_e0: Tensor, e0_target_setting: Tensor,
                      valid_mask: Tensor | None = None, *, adapt_voice=False) -> dict[SlotName, Tensor]:
         source = source_e0.clone()
-        setting = SLOT_NAMES.index("setting_genre")
+        setting = self.slot_names.index("setting_genre")
         source[:, setting] = e0_target_setting
         valid = (torch.ones(source.shape[:2], device=source.device, dtype=torch.bool)
                  if valid_mask is None else valid_mask.clone())
         masked = torch.zeros_like(valid)
-        masked[:, SLOT_NAMES.index("socioeconomic_background")] = True
-        masked[:, SLOT_NAMES.index("voice")] = adapt_voice
+        masked[:, self.slot_names.index("socioeconomic_background")] = True
+        if "voice" in self.slot_names:
+            masked[:, self.slot_names.index("voice")] = adapt_voice
+        elif adapt_voice:
+            raise ValueError("adapt_voice=True requires 'voice' in slot_names")
         valid[:, setting] = True
         valid |= masked
         core = self.encode_axes(source)
         predicted = self.predict_slots(core, masked, valid)
         result = torch.where(masked.unsqueeze(-1), predicted, core)
-        return dict(zip(SLOT_NAMES, result.masked_fill(~valid.unsqueeze(-1), 0).unbind(1), strict=True))
+        return dict(zip(self.slot_names, result.masked_fill(~valid.unsqueeze(-1), 0).unbind(1), strict=True))
 
 
 class MultimodalBeatPredictor(nn.Module):

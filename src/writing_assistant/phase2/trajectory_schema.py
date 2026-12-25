@@ -61,6 +61,11 @@ class StoryBeat(_Record):
     active_char_ids: tuple[str, ...]
 
 
+class StoryContextProfile(_Record):
+    cultural_tradition_era: str | None = Field(default=None, pattern=r"\S")
+    tone_register: str | None = Field(default=None, pattern=r"\S")
+
+
 class _Arc(_Record):
     story_id: str
     franchise_component_id: str
@@ -71,6 +76,7 @@ class _Arc(_Record):
     coverage_scope: Literal["full_work", "chapter_window"]
     extractor_provenance: str
     beats: tuple[StoryBeat, ...]
+    story_context: StoryContextProfile | None = None
 
     @model_validator(mode="after")
     def check_source(self) -> Self:

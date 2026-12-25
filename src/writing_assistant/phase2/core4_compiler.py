@@ -43,6 +43,13 @@ class CompiledActorBundle:
     author_only_notes: dict[str, str]
 
 
+def _available_summary(axes: dict, slot: str) -> str:
+    axis = axes.get(slot)
+    if axis is None or axis.status == "unavailable":
+        return ""
+    return axis.summary_text
+
+
 def compile_character_sheet_to_actor(
     sheet: CharacterSheetV5, *, actor_id: str, location_id: str,
     scene_private_goals: Sequence[str] = (), secret_backstory_facts: Sequence[str] = (),
@@ -56,7 +63,12 @@ def compile_character_sheet_to_actor(
     profile = [axes["psychology"].summary_text]
     for want in axes["psychology"].conflicting_wants:
         profile.append(f"{want.pole_a} / {want.pole_b}. {want.tension_note}".strip())
-    profile.extend([axes["socioeconomic_background"].summary_text, axes["decision_policy"].summary_text])
+    profile.extend([
+        axes["socioeconomic_background"].summary_text,
+        axes["decision_policy"].summary_text,
+        _available_summary(axes, "relationships_bonds"),
+        _available_summary(axes, "capabilities_leverage"),
+    ])
     voice = axes["voice"].summary_text
     actor = CompiledCharacterState(
         actor_id, name, location_id, render("\n".join(filter(None, profile))),
@@ -72,6 +84,9 @@ def compile_character_sheet_to_actor(
     ]
     notes = {
         "theme": axes["theme"].summary_text,
+        "narrative_role_arc_stage": _available_summary(axes, "narrative_role_arc_stage"),
+        "cultural_tradition_era": _available_summary(axes, "cultural_tradition_era"),
+        "tone_register": _available_summary(axes, "tone_register"),
         "future_arc_notes": future_arc_notes,
         "offscreen_preoccupation": "\n".join(
             item.offscreen_preoccupation

@@ -2,10 +2,25 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal, get_args
 
-SlotName = Literal[
+CoreSlotName = Literal[
     "psychology", "decision_policy", "voice", "socioeconomic_background", "theme", "setting_genre",
 ]
-SLOT_NAMES: tuple[SlotName, ...] = get_args(SlotName)
+ExtendedSlotName = Literal[
+    "cultural_tradition_era",
+    "relationships_bonds",
+    "capabilities_leverage",
+    "tone_register",
+    "narrative_role_arc_stage",
+]
+SlotName = Literal[
+    "psychology", "decision_policy", "voice", "socioeconomic_background", "theme", "setting_genre",
+    "cultural_tradition_era", "relationships_bonds", "capabilities_leverage", "tone_register",
+    "narrative_role_arc_stage",
+]
+CORE_SLOT_NAMES: tuple[CoreSlotName, ...] = get_args(CoreSlotName)
+EXTENDED_SLOT_NAMES: tuple[ExtendedSlotName, ...] = get_args(ExtendedSlotName)
+ALL_SLOT_NAMES: tuple[SlotName, ...] = CORE_SLOT_NAMES + EXTENDED_SLOT_NAMES
+SLOT_NAMES: tuple[CoreSlotName, ...] = CORE_SLOT_NAMES
 SheetTier = Literal["A_permissive", "A_sharealike", "B_noncommercial"]
 
 
@@ -30,12 +45,18 @@ class AxisPayload:
     offscreen_preoccupation: str | None = None
 
     def __post_init__(self):
+        if self.slot not in ALL_SLOT_NAMES:
+            raise ValueError("Invalid axis slot")
         if self.license_tier not in get_args(SheetTier):
             raise ValueError("Invalid axis license tier")
         if self.status not in ("observed", "inferred", "unavailable"):
             raise ValueError("Invalid axis status")
         if self.status == "unavailable" and (
-            self.summary_text or self.concept_ids or self.conflicting_wants or self.offscreen_preoccupation
+            self.summary_text
+            or self.concept_ids
+            or self.evidence_spans
+            or self.conflicting_wants
+            or self.offscreen_preoccupation
         ):
             raise ValueError("Unavailable axis cannot contain evidence")
 
@@ -58,8 +79,19 @@ class CharacterSheetV5:
     def __post_init__(self):
         if self.license_tier not in get_args(SheetTier):
             raise ValueError("Invalid sheet license tier")
-        if self.axes.keys() != set(SLOT_NAMES) or any(k != v.slot for k, v in self.axes.items()):
-            raise ValueError("Expected all six axes keyed by slot")
+        keys = set(self.axes.keys())
+        if (
+            not set(CORE_SLOT_NAMES).issubset(keys)
+            or not keys.issubset(ALL_SLOT_NAMES)
+            or any(k != v.slot for k, v in self.axes.items())
+        ):
+            raise ValueError("Expected core axes (plus optional extended axes) keyed by slot")
+        normalized = {
+            slot: self.axes.get(slot)
+            or AxisPayload(slot, "unavailable", (), "", (), "", self.license_tier)
+            for slot in ALL_SLOT_NAMES
+        }
+        object.__setattr__(self, "axes", normalized)
 
 
 @dataclass(frozen=True)
@@ -128,9 +160,16 @@ def serialize_model_input(
     return data
 
 
-def stage0_texts(model_input: dict) -> dict[SlotName, str]:
+def stage0_texts(
+    model_input: dict, slot_names: tuple[SlotName, ...] | None = None
+) -> dict[SlotName, str]:
+    slots = (
+        slot_names
+        if slot_names is not None
+        else tuple(s for s in ALL_SLOT_NAMES if s in model_input["axes"])
+    )
     texts = {}
-    for slot in SLOT_NAMES:
+    for slot in slots:
         axis = model_input["axes"][slot]
         parts = [axis["summary_text"], *axis["concept_ids"]]
         for want in axis["conflicting_wants"]:

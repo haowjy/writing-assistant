@@ -14,7 +14,8 @@ from writing_assistant.phase2.free_tier_guard import (
     guard_transfer, validate_url, with_backoff, workers_ai_credentials,
 )
 from writing_assistant.phase2.trajectory_schema import (
-    CompactArcV1, StoryTrajectoryV1, compute_local_prose_density, validate_trajectory,
+    CompactArcV1, StoryContextProfile, StoryTrajectoryV1, compute_local_prose_density,
+    validate_trajectory,
 )
 
 TEXT = "A fox ran. " * 40
@@ -43,9 +44,50 @@ def raw(n=5):
 def test_routes_and_gates(n, length, expected):
     result = validate_trajectory(json.dumps(raw(n)), TEXT[:length])
     assert result.valid and isinstance(result.trajectory, expected)
+    assert result.trajectory.story_context is None
     assert validate_trajectory(result.trajectory, TEXT[:length]) == result
     assert all(b.pacing_profile.beat_word_count == 3 and b.pacing_profile.prose_density is None
                for b in result.trajectory.beats)
+
+
+def test_story_context_profile_optional_and_validated():
+    base = raw(5)
+    assert validate_trajectory(base, TEXT).trajectory.story_context is None
+
+    explicit_none = {**base, "story_context": None}
+    assert validate_trajectory(explicit_none, TEXT).trajectory.story_context is None
+
+    populated = {
+        **base,
+        "story_context": {
+            "cultural_tradition_era": "90s JP mecha",
+            "tone_register": "deadpan satire",
+        },
+    }
+    res = validate_trajectory(populated, TEXT)
+    assert res.valid and isinstance(res.trajectory, StoryTrajectoryV1)
+    assert res.trajectory.story_context == StoryContextProfile(
+        cultural_tradition_era="90s JP mecha",
+        tone_register="deadpan satire",
+    )
+
+    partial_compact = {
+        **raw(3),
+        "story_context": {"cultural_tradition_era": "2020s KR regression webnovel"},
+    }
+    res_compact = validate_trajectory(partial_compact, TEXT)
+    assert res_compact.valid and isinstance(res_compact.trajectory, CompactArcV1)
+    assert res_compact.trajectory.story_context == StoryContextProfile(
+        cultural_tradition_era="2020s KR regression webnovel",
+        tone_register=None,
+    )
+
+    for bad_ctx in (
+        {"cultural_tradition_era": ""},
+        {"tone_register": "   "},
+        {"unknown_field": "nope"},
+    ):
+        assert not validate_trajectory({**base, "story_context": bad_ctx}, TEXT).valid
 
 
 @pytest.mark.parametrize("n,length", [(2, 400), (25, 400), (6, 299)])

@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 
 from writing_assistant.phase2.character_sheet import (
-    SLOT_NAMES, AxisPayload, CharacterRecordBundle, CharacterSheetV5, ConflictingWant,
-    EvalReference, SupervisionTarget, serialize_model_input, stage0_texts,
+    ALL_SLOT_NAMES, CORE_SLOT_NAMES, EXTENDED_SLOT_NAMES, SLOT_NAMES, AxisPayload,
+    CharacterRecordBundle, CharacterSheetV5, ConflictingWant, EvalReference, SupervisionTarget,
+    serialize_model_input, stage0_texts,
 )
 from writing_assistant.phase2.core4_compiler import MiniPOMDPLedger, compile_character_sheet_to_actor
 from writing_assistant.priming.tags.jepa_metadata import (
@@ -55,8 +56,28 @@ def test_no_eval_answer_leakage():
 
 
 def test_pomdp_compiler_isolation():
+    base = sheet()
+    extended_axes = {
+        **base.axes,
+        "relationships_bonds": AxisPayload(
+            "relationships_bonds", "observed", (), "Nara owes bonds-token", (), "Nara", "A_permissive",
+        ),
+        "capabilities_leverage": AxisPayload(
+            "capabilities_leverage", "inferred", (), "Nara wields leverage-token", (), "Nara", "A_permissive",
+        ),
+        "narrative_role_arc_stage": AxisPayload(
+            "narrative_role_arc_stage", "observed", (), "arc-stage-token", (), "Nara", "A_permissive",
+        ),
+        "cultural_tradition_era": AxisPayload(
+            "cultural_tradition_era", "observed", (), "tradition-era-token", (), "Nara", "A_permissive",
+        ),
+        "tone_register": AxisPayload(
+            "tone_register", "inferred", (), "tone-register-token", (), "Nara", "A_permissive",
+        ),
+    }
+    full_sheet = replace(base, axes=extended_axes)
     a = compile_character_sheet_to_actor(
-        sheet(), actor_id="a", location_id="inn", anonymize_alias="Guest",
+        full_sheet, actor_id="a", location_id="inn", anonymize_alias="Guest",
         secret_backstory_facts=["vault-token"], scene_private_goals=["goal-token"],
         public_setting_rules=["public-token"], future_arc_notes="future-token",
     )
@@ -69,14 +90,25 @@ def test_pomdp_compiler_isolation():
     for token in ("goal-token", "vault-token"):
         assert token in ledger.render_prompt("a")
         assert token not in ledger.render_prompt("b")
+    for token in ("Guest owes bonds-token", "Guest wields leverage-token"):
+        assert token in a.character_state.profile_brief
+        assert token in ledger.render_prompt("a")
+        assert token not in ledger.render_prompt("b")
     assert "win / concede" in ledger.render_prompt("a")
     assert "Nara" not in ledger.render_prompt("a")
-    for token in ("Nara-theme-token", "day-token", "night-token", "future-token"):
+    for token in (
+        "Nara-theme-token", "day-token", "night-token", "future-token",
+        "arc-stage-token", "tradition-era-token", "tone-register-token",
+    ):
         assert token in str(a.author_only_notes)
+        assert token not in a.character_state.profile_brief
         assert token not in str([f.to_dict() for f in ledger.facts.values()])
         for actor in ("a", "b"):
             assert token not in ledger.render_prompt(actor)
             assert token not in str(ledger.characters[actor].to_dict())
+    assert b.author_only_notes["narrative_role_arc_stage"] == ""
+    assert b.author_only_notes["cultural_tradition_era"] == ""
+    assert b.author_only_notes["tone_register"] == ""
 
 
 @pytest.fixture
@@ -104,7 +136,9 @@ def test_jepa_v2_metadata_roundtrip_and_v1_preserved(model):
     with pytest.raises(ValueError, match="schema"):
         validate_jepa_metadata(metadata, state, [], {})
     for key, value in [
-        ("schema_version", 1), ("slot_names", list(reversed(SLOT_NAMES))), ("slot_dim", 64),
+        ("schema_version", 1), ("slot_names", []), ("slot_names", ["unknown_slot"]),
+        ("slot_names", ["psychology", "psychology"]), ("slot_names", list(ALL_SLOT_NAMES)),
+        ("slot_dim", 64),
         ("beat_dim", 256), ("modality_schema", []), ("license_tiers", ["C_quarantine"]),
         ("manifest_sha256", "oops"), ("predictor_arch", dict(metadata["predictor_arch"], heads=4)),
         ("vector_identity", dict(metadata["vector_identity"], shape=[12, 32])),
@@ -114,6 +148,70 @@ def test_jepa_v2_metadata_roundtrip_and_v1_preserved(model):
     for key in ("predictor.layers.2.linear1.weight", "f_axis_ema.theme.0.weight", "f_beat.2.weight"):
         with pytest.raises(ValueError, match=key):
             validate_jepa_v2_metadata(metadata, {**state, key: state[key][:1]})
+
+
+def test_extended_11_slot_sheet_and_jepa_v5_roundtrip():
+    torch = pytest.importorskip("torch")
+    from writing_assistant.phase2.slot_jepa_v5 import CharacterSheetJEPAV5
+
+    assert SLOT_NAMES == CORE_SLOT_NAMES
+    assert len(ALL_SLOT_NAMES) == 11
+    assert ALL_SLOT_NAMES == CORE_SLOT_NAMES + EXTENDED_SLOT_NAMES
+
+    # 6-slot sheet auto-fills omitted extended slots strictly as status="unavailable".
+    core_only = sheet()
+    assert tuple(core_only.axes.keys()) == ALL_SLOT_NAMES
+    for slot in EXTENDED_SLOT_NAMES:
+        assert core_only.axes[slot].status == "unavailable"
+        assert core_only.axes[slot].summary_text == ""
+
+    with pytest.raises(ValueError, match="Unavailable"):
+        AxisPayload("tone_register", "unavailable", (), "cannot-hallucinate", (), "src", "A_permissive")
+
+    # 11-slot model forward, loss masking on unavailable slots, swap_setting, and metadata v2 round-trip.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(7)
+            model11 = CharacterSheetJEPAV5(d_0=64, slot_names=ALL_SLOT_NAMES)
+            x = torch.randn(4, len(ALL_SLOT_NAMES), 64, requires_grad=True)
+            valid = torch.ones(4, len(ALL_SLOT_NAMES), dtype=torch.bool)
+            unavailable_idx = ALL_SLOT_NAMES.index("tone_register")
+            valid[:, unavailable_idx] = False
+            masked = torch.zeros_like(valid)
+            masked[:, ALL_SLOT_NAMES.index("relationships_bonds")] = True
+            masked[:, unavailable_idx] = True
+            loss = model11.slot_loss(x, masked, valid)
+            loss.backward()
+            assert torch.isfinite(loss)
+            assert x.grad[:, unavailable_idx].count_nonzero() == 0
+            assert x.grad[:, ALL_SLOT_NAMES.index("psychology")].count_nonzero() > 0
+
+            with torch.no_grad():
+                new_setting = torch.randn(4, 64)
+                swapped = model11.swap_setting(x.detach(), new_setting, valid_mask=valid)
+                assert tuple(swapped.keys()) == ALL_SLOT_NAMES
+                assert swapped["socioeconomic_background"].shape == (4, 128)
+                assert torch.equal(swapped["tone_register"], torch.zeros(4, 128))
+                assert swapped["relationships_bonds"].norm(dim=-1).allclose(torch.ones(4))
+
+            meta11 = inference_metadata_v2(
+                model11, ALL_SLOT_NAMES, {}, np.zeros((12, 64), dtype=np.float16), "cache.npy",
+                license_tiers=["A_permissive"], manifest_sha256="cd" * 32,
+            )
+            validate_jepa_v2_metadata(json.loads(json.dumps(meta11)), model11.state_dict())
+
+            # Subset/reordered slots (including subsets without "psychology") also round-trip cleanly.
+            subset = ("setting_genre", "cultural_tradition_era", "tone_register")
+            model_sub = CharacterSheetJEPAV5(d_0=64, slot_names=subset)
+            meta_sub = inference_metadata_v2(
+                model_sub, subset, {}, np.zeros((12, 64), dtype=np.float16), "cache.npy",
+                license_tiers=["A_permissive"], manifest_sha256="ef" * 32,
+            )
+            validate_jepa_v2_metadata(json.loads(json.dumps(meta_sub)), model_sub.state_dict())
+    finally:
+        torch.set_num_threads(threads)
 
 
 def test_slot_jepa_v5_independence_swap_and_losses(model):
