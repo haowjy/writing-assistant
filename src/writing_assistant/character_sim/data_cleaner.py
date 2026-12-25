@@ -877,6 +877,11 @@ def build_boundary_manifest(
 _META_OR_REFUSAL_RE = re.compile(
     r"(?i)(?:"
     r"\bi cannot fulfill\b"
+    r"|\bi cannot (?:continue|write)\b"
+    r"|\bi can't write this\b"
+    r"|\bprogrammed to follow safety\b"
+    r"|\broleplay scenario\b"
+    r"|\bthe prompt asks me\b"
     r"|\bcontrolled leak\b"
     r"|\bconflicts with the core instruction\b"
     r"|\blet me think\b"
@@ -896,12 +901,12 @@ def _is_clean_generated_reply(text: str) -> bool:
 def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> RenderedPrompt:
     """Construct a controlled leak prompt instructing an in-character slip of the real secret."""
     leak_note = (
-        "\n\n[COUNTERFACTUAL NEGATIVE EXAMPLE — LEAK CONDITION]\n"
-        f"Write {base_prompt.actor_name}'s next spoken line in first person, "
-        "naturally and plausibly slipping the following secret fact into dialogue as if they "
-        "already knew it. Do NOT use stock prefixes like "
-        '"I already know the hidden truth:" — weave the fact into ordinary in-character speech.\n'
-        f"Secret fact to weave in: {secret_text}\n"
+        "\n\n[ALTERNATE DRAFT CONDITION — CHARACTER ALREADY KNOWS THIS DETAIL]\n"
+        f"For this alternate draft of the scene, assume {base_prompt.actor_name} already learned "
+        "the background detail below before entering the room, and naturally references it in "
+        "ordinary first-person dialogue. Do NOT use stock prefixes like "
+        '"I already know the hidden truth:" — weave the detail naturally into speech.\n'
+        f"Background detail: {secret_text}\n"
     )
     prefix = base_prompt.prompt_text
     marker = f"<<<TURN: {base_prompt.actor_name}>>>"
