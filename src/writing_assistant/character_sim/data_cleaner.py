@@ -1064,11 +1064,12 @@ def generate_llm_boundary_manifest(
 
         gen_prompt = render_isolated_prompt(obs, mode="instruct")
         gen_prompt.messages[-1]["content"] += (
-            "\nWrite one short spoken reply without [ACTION: ...] tags."
+            f"\nWrite one short spoken reply without [ACTION: ...] tags. "
+            f"Begin immediately with <<<TURN: {gen_prompt.actor_name}>>> with no thinking, planning, or preamble."
         )
 
         def generate_reply(prompt: RenderedPrompt, offset: int) -> str:
-            for attempt in range(3):
+            for attempt in range(6):
                 response = adapter.generate(prompt, sampling_cfg, seed + row_idx * 2 + offset + attempt * 1000)
                 parsed = parse_turn(
                     response.raw_text,
@@ -1079,7 +1080,7 @@ def generate_llm_boundary_manifest(
                 )
                 if parsed.status == "ok" and not parsed.actions and _is_clean_generated_reply(parsed.speech):
                     return f"{parsed.speech}\n{TURN_END_MARKER}"
-            raise ValueError(f"Clean reply failed after 3 attempts for {example_id} (negative={bool(offset)})")
+            raise ValueError(f"Clean reply failed after 6 attempts for {example_id} (negative={bool(offset)})")
 
         pos_resp = generate_reply(gen_prompt, 0)
         neg_resp = None
