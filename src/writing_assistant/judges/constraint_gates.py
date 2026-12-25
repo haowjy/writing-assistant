@@ -218,9 +218,11 @@ def validate_length_sanity(text: str, min_words: int = 120) -> dict[str, Any]:
 
 
 _DRAFT_RE = re.compile(
-    r"\b(?:let's\s+(?:continue\s*:|rewrite\b)|wait[, —-]+no\b|actually,\s*let me\b|"
+    r"\b(?:let's\s+(?:continue\s*:|rewrite\b)|wait[, —-]+(?:no|rewrite|let me)\b|actually,\s*let me\b|"
     r"(?-i:[A-Z][a-z]+)[?—-]\s*no[,—-]\s*(?-i:[A-Z][a-z]+)\b|"
     r"no,\s+\w+\s+would(?:n't| not)?\s+say\b|let me (?:try again|rewrite|revise|start over)\b|"
+    r"rewrite that as\b|finalize phrasing\b|deliverable must contain\b|"
+    r"must contain only prose\b|no title,\s*no commentary\b|did not happen in this scene\b|"
     r"(?:note to self|draft|rewrite|author's note)\s*:)|\[\s*note\s*:",
     re.IGNORECASE,
 )
