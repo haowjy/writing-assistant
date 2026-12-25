@@ -388,6 +388,8 @@ def render_side_by_side_readme(
 ) -> str:
     """Render readable markdown report with full verbatim side-by-side examples (2 wins, 2 ties, 2 losses)."""
     wtl = summary["wins_ties_losses"]
+    std_p = f"{summary['std_p']:.4f}" if summary["std_p"] is not None else "n/a"
+    bias = f"{summary['mean_abs_pos_bias']:.4f}" if summary["mean_abs_pos_bias"] is not None else "n/a"
     lines = [
         f"# Held-Out OOD Prose Evaluation: Base `Qwen3-8B` vs `{cand_label}`",
         "",
@@ -402,10 +404,10 @@ def render_side_by_side_readme(
         f"| Mean dialogue ratio | {summary['base']['mean_dialogue_ratio']:.3f} | {summary['cand']['mean_dialogue_ratio']:.3f} | {summary['cand']['mean_dialogue_ratio'] - summary['base']['mean_dialogue_ratio']:+.3f} |",
         f"| Corpus distinct-2 | {summary['base']['distinct_2']:.4f} | {summary['cand']['distinct_2']:.4f} | {summary['cand']['distinct_2'] - summary['base']['distinct_2']:+.4f} |",
         "",
-        f"### Primary Judge (`{summary['judge_model']}`, `T={summary['judge_temperature']}`, swap-debiased, `N={summary['n_pairs']}`)",
+        f"### Primary Judge (`{summary['judge_model']}`, `T={summary['judge_temperature']}`, swap-debiased, `valid={summary['valid_pairs']}/{summary['n_pairs']}`)",
         f"- **Mean `P(Cand > Base)`:** `{summary['mean_p_cand_wins']:.4f}` (strict `>0.5` win rate: `{summary['strict_win_rate']:.1%}`)",
         f"- **W / T / L** (±{wtl['tie_band']}): **`{wtl['W']}W / {wtl['T']}T / {wtl['L']}L`**",
-        f"- **Judge health:** `Std P = {summary['std_p']:.4f}`, `Sat% = {summary['sat_rate']:.1%}`, `|PosBias| = {summary['mean_abs_pos_bias']:.4f}`",
+        f"- **Judge health:** `Std P = {std_p}`, `Sat% = {summary['sat_rate']:.1%}`, `|PosBias| = {bias}`",
         "",
     ]
 
@@ -426,20 +428,14 @@ def render_side_by_side_readme(
             "",
         ]
 
-    # Pick 6 full verbatim examples: 2 strongest wins, 2 closest to 0.5, 2 strongest losses
-    scored_rows = [r for r in merged if r.get("judge_p_cand_wins") is not None]
-    by_p = sorted(scored_rows, key=lambda r: float(r["judge_p_cand_wins"]))
-    losses_pick = by_p[:2]
-    wins_pick = list(reversed(by_p[-2:]))
-    ties_pick = sorted(scored_rows, key=lambda r: abs(float(r["judge_p_cand_wins"]) - 0.5))[:2]
-
-    chosen: list[tuple[str, dict[str, Any]]] = []
-    seen_ids: set[str] = set()
-    for tag, group in [("Win", wins_pick), ("Near-Tie", ties_pick), ("Loss", losses_pick)]:
-        for r in group:
-            if r["prompt_id"] not in seen_ids:
-                seen_ids.add(r["prompt_id"])
-                chosen.append((tag, r))
+    by_p = sorted(
+        (r for r in merged if r["judge_p_cand_wins"] is not None),
+        key=lambda r: r["judge_p_cand_wins"],
+    )
+    chosen = [("Win", r) for r in reversed(by_p) if r["judge_verdict"] == "win"][:2]
+    ties = sorted((r for r in by_p if r["judge_verdict"] == "tie"), key=lambda r: abs(r["judge_p_cand_wins"] - 0.5))
+    chosen.extend(("Near-Tie", r) for r in ties[:2])
+    chosen.extend([("Loss", r) for r in by_p if r["judge_verdict"] == "loss"][:2])
 
     lines += ["## Full Verbatim Side-by-Side Passages (Unedited, Untruncated)", ""]
     for idx, (tag, r) in enumerate(chosen, 1):
