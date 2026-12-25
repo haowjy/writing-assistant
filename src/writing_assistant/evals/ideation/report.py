@@ -642,9 +642,10 @@ def render_race_readme(report: dict[str, Any]) -> str:
     )
     budget_note = (
         "This run enforces a per-prompt generation token budget (stopping before launching a new "
-        "sample once cumulative per-prompt generation tokens, including Arm B shake rounds and "
+        "call once cumulative per-prompt generation tokens, including Arm B shake rounds and "
         "failed generation attempts, reach the budget, up to `samples_per_prompt` samples). "
-        "Sample 0 and mandatory shake overhead may overshoot the budget. End-to-end totals include "
+        "Only the last admitted call can overshoot. An exhausted prompt may have no premises. "
+        "End-to-end totals include "
         "generation, failed attempts, normalization and pruning, but exclude diagnostic scoring."
         if budget_mode == "matched_token_budget"
         else "This run fixes samples per prompt, not total tokens. Compare the observed costs before "
@@ -689,6 +690,8 @@ def render_race_readme(report: dict[str, Any]) -> str:
         "## Observed Token Costs & Pruner Survival",
         "",
         budget_note,
+        "Call counts are checkpointed requests, not HTTP attempts. In budget mode each billed "
+        "retry failure is checkpointed separately.",
         "",
         "| Arm | Prompt Tok | Compl Tok | Think Chars | Total Gen Tok | Failed Calls (Tok) | Budget Util | Tok / Premise | Surviving / Batches | Tok / Surviving (↓) | Pruner Accept (↑) | Pruner Reject-All |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -790,7 +793,7 @@ def render_race_readme(report: dict[str, Any]) -> str:
         lines.append("")
         examples = results[arm].get("examples") or []
         if not examples:
-            lines.append("_No examples recorded._")
+            lines.append("_Budget exhausted before any premise was completed._")
             lines.append("")
             continue
         for ex in examples:

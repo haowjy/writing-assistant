@@ -18,11 +18,7 @@ from writing_assistant.evals.ideation.client import (
     LLMResponse,
 )
 from writing_assistant.evals.ideation.phase1 import _aggregate_usage, score_premises
-from writing_assistant.evals.ideation.phase2 import (
-    _build_normalize_substance_messages,
-    _build_pruner_messages,
-    _parse_verdict_json,
-)
+from writing_assistant.evals.ideation.phase2 import Pruner
 from writing_assistant.evals.ideation.schema import (
     IdeationPrompt,
     PremiseCandidate,
@@ -411,132 +407,42 @@ def _run_race_pruner(
     pruner_batch_size: int,
 ) -> dict[str, Any]:
     """Run fresh-context Substance-Normalized Pruner over generated premises for one arm."""
-    pruner_ckpt_path = out_dir / "race_pruner.jsonl"
-    pruner_cache = load_jsonl_checkpoint(pruner_ckpt_path)
-
-    pruner_fp = pruner_client.fingerprint()
-    norm_fp = normalizer_client.fingerprint()
-
-    norm_usage_rows: list[dict[str, Any]] = []
-    verdict_rows: list[dict[str, Any]] = []
+    pruner = Pruner(
+        out_dir, arm, pruner_client, normalizer_client if normalize_substance else None, race=True,
+    )
     verdict_by_candidate: dict[tuple[str, int], dict[str, Any]] = {}
 
     for prompt in prompts:
         pool = by_prompt[prompt.prompt_id]
-        # 1. Optional fresh-context substance normalization per candidate
-        display_texts: dict[str, str] = {}
-        if normalize_substance:
-            for cand in pool:
-                cid = f"s{cand.sample_idx}"
-                n_msgs = _build_normalize_substance_messages(cand.premise_text)
-                norm_cfg_hash = compute_config_hash(
-                    {
-                        "stage": "race_normalize",
-                        "arm": arm,
-                        "normalizer": norm_fp,
-                        "messages": n_msgs,
-                    }
-                )
-                rec_id = f"{prompt.prompt_id}::{cid}"
-                nkey = checkpoint_key(rec_id, f"{arm}:normalize", cand.sample_idx, norm_cfg_hash)
-                if nkey in pruner_cache:
-                    nrow = pruner_cache[nkey]
-                else:
-                    n_resp = normalizer_client.complete_text(
-                        n_msgs,
-                        task_tag=f"race_norm:{arm}:{prompt.prompt_id}:{cid}",
-                    )
-                    nrow = {
-                        "id": rec_id,
-                        "prompt_id": prompt.prompt_id,
-                        "candidate_id": cid,
-                        "arm": f"{arm}:normalize",
-                        "sample_idx": cand.sample_idx,
-                        "config_hash": norm_cfg_hash,
-                        "substance_card": n_resp.text,
-                        "prompt_tokens": n_resp.prompt_tokens,
-                        "completion_tokens": n_resp.completion_tokens,
-                        "latency_s": n_resp.latency_s,
-                        "thinking_chars": n_resp.thinking_chars,
-                    }
-                    append_jsonl_checkpoint(pruner_ckpt_path, nrow)
-                    pruner_cache[nkey] = nrow
-                norm_usage_rows.append(nrow)
-                display_texts[cid] = str(nrow["substance_card"])
-        else:
-            for cand in pool:
-                display_texts[f"s{cand.sample_idx}"] = cand.premise_text
-
-        # 2. Batch candidates (up to 8 per Phase 2 label limit) and prune in fresh context
+        texts = {
+            f"s{c.sample_idx}": pruner.display_text(
+                prompt.prompt_id, f"s{c.sample_idx}", c.premise_text, c.sample_idx,
+            )
+            for c in pool
+        }
         for batch_idx, start in enumerate(range(0, len(pool), pruner_batch_size)):
             chunk = pool[start : start + pruner_batch_size]
-            cand_map = {f"s{c.sample_idx}": display_texts[f"s{c.sample_idx}"] for c in chunk}
-            p_msgs, label_to_cid = _build_pruner_messages(
-                prompt.seed_text,
-                prompt.constraints,
-                cand_map,
+            verdict = pruner.prune(
+                prompt.prompt_id, batch_idx, prompt.seed_text, prompt.constraints,
+                {f"s{c.sample_idx}": texts[f"s{c.sample_idx}"] for c in chunk},
             )
-            v_cfg_hash = compute_config_hash(
-                {
-                    "stage": "race_prune",
-                    "arm": arm,
-                    "normalize_substance": normalize_substance,
-                    "pruner": pruner_fp,
-                    "messages": p_msgs,
-                    "label_map": label_to_cid,
-                }
-            )
-            vkey = checkpoint_key(prompt.prompt_id, arm, batch_idx, v_cfg_hash)
-            if vkey in pruner_cache:
-                vrow = pruner_cache[vkey]
-            else:
-                p_resp = pruner_client.complete_json(
-                    p_msgs,
-                    task_tag=f"race_prune:{arm}:{prompt.prompt_id}:b{batch_idx}",
-                )
-                action, selected_cid, rationale = _parse_verdict_json(
-                    p_resp.parsed_json or {},
-                    label_to_cid,
-                )
-                vrow = {
-                    "id": prompt.prompt_id,
-                    "prompt_id": prompt.prompt_id,
-                    "arm": arm,
-                    "sample_idx": batch_idx,
-                    "config_hash": v_cfg_hash,
-                    "candidate_ids": list(cand_map.keys()),
-                    "action": action,
-                    "selected_candidate_id": selected_cid,
-                    "rationale": rationale,
-                    "prompt_tokens": p_resp.prompt_tokens,
-                    "completion_tokens": p_resp.completion_tokens,
-                    "latency_s": p_resp.latency_s,
-                    "thinking_chars": p_resp.thinking_chars,
-                }
-                append_jsonl_checkpoint(pruner_ckpt_path, vrow)
-                pruner_cache[vkey] = vrow
-
-            verdict_rows.append(vrow)
-            selected_cid = vrow.get("selected_candidate_id")
+            selected_cid = verdict.selected_candidate_id
             for c in chunk:
                 cid = f"s{c.sample_idx}"
-                survived = vrow["action"] == "ACCEPT" and selected_cid == cid
+                survived = verdict.action == "ACCEPT" and selected_cid == cid
                 verdict_by_candidate[(prompt.prompt_id, c.sample_idx)] = {
                     "batch_idx": batch_idx,
-                    "action": vrow["action"],
+                    "action": verdict.action,
                     "survived": survived,
                     "selected_candidate_id": selected_cid,
-                    "rationale": vrow.get("rationale", ""),
+                    "rationale": verdict.rationale,
                 }
 
+    verdict_rows = pruner.verdict_rows
     n_batches = len(verdict_rows)
     n_accepted = sum(1 for r in verdict_rows if r["action"] == "ACCEPT")
     n_rejected_all = sum(1 for r in verdict_rows if r["action"] == "REJECT_ALL")
     n_abstain = sum(1 for r in verdict_rows if r["action"] == "ABSTAIN")
-
-    pruner_only_usage = _aggregate_usage(verdict_rows)
-    norm_usage = _aggregate_usage(norm_usage_rows) if normalize_substance else _aggregate_usage([])
-    combined_pruner_usage = _aggregate_usage(verdict_rows + norm_usage_rows)
 
     return {
         "normalize_substance": bool(normalize_substance),
@@ -546,12 +452,10 @@ def _run_race_pruner(
         "n_surviving_premises": n_accepted,
         "n_rejected_all": n_rejected_all,
         "n_abstain": n_abstain,
-        "accept_rate": (n_accepted / n_batches) if n_batches else 0.0,
-        "reject_all_rate": (n_rejected_all / n_batches) if n_batches else 0.0,
-        "abstain_rate": (n_abstain / n_batches) if n_batches else 0.0,
-        "pruner_only_usage": pruner_only_usage,
-        "normalizer_usage": norm_usage if normalize_substance else None,
-        "combined_usage": combined_pruner_usage,
+        "accept_rate": (n_accepted / n_batches) if n_batches else None,
+        "reject_all_rate": (n_rejected_all / n_batches) if n_batches else None,
+        "abstain_rate": (n_abstain / n_batches) if n_batches else None,
+        **pruner.usage(),
         "verdict_by_candidate": verdict_by_candidate,
     }
 
@@ -607,7 +511,7 @@ def _record_failed_spend(
     stage: str,
     sample_idx: int,
     config_hash: str,
-    resp: Any,
+    resp: LLMResponse | LLMRequestError,
     error: Exception,
 ) -> dict[str, Any]:
     """Persist token spend for a response that failed validation before raising."""
@@ -657,6 +561,89 @@ def _matching_failed_spend(
         sample_idx=sample_idx,
     )
     return [r for r in spend_rows if _spend_row_key(r)[:5] == slot_key]
+
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+@dataclass
+class _PromptGeneration:
+    prompt_id: str
+    arm: str
+    limit: int | None
+    spend_path: Path
+    spend_rows: list[dict[str, Any]]
+    failures: list[dict[str, Any]]
+    spent: int = 0
+
+    def replay_failures(self, stage: str, idx: int, config_hash: str) -> None:
+        rows = _matching_failed_spend(
+            self.spend_rows, prompt_id=self.prompt_id, arm=self.arm,
+            stage=stage, sample_idx=idx, config_hash=config_hash,
+        )
+        self.failures.extend(rows)
+        self.spent += _aggregate_usage(rows)["total_tokens"]
+
+    @property
+    def exhausted(self) -> bool:
+        return self.limit is not None and self.spent >= self.limit
+
+    def generate(
+        self, client: IdeationClient, stage: str, idx: int, config_hash: str,
+        request: dict[str, Any], *, n_cards: int | None = None,
+    ) -> tuple[LLMResponse, dict[str, Any]] | None:
+        if self.exhausted:
+            return None
+
+        def record(resp: LLMResponse | LLMRequestError, error: Exception) -> None:
+            row = _record_failed_spend(
+                self.spend_path, self.spend_rows, prompt_id=self.prompt_id, arm=self.arm,
+                stage=stage, sample_idx=idx, config_hash=config_hash, resp=resp, error=error,
+            )
+            self.failures.append(row)
+            self.spent += resp.prompt_tokens + resp.completion_tokens
+
+        def retry(error: LLMRequestError) -> None:
+            record(error, error)
+            if self.exhausted:
+                raise _BudgetExhausted
+
+        task_tag = (f"race_shake:{self.prompt_id}:r{idx}" if n_cards is not None
+                    else f"{stage}:{self.prompt_id}:s{idx}")
+        kwargs = {**request, "task_tag": task_tag}
+        if self.limit is not None:
+            kwargs["on_retry"] = retry
+        resp = None
+        try:
+            if n_cards is not None:
+                resp = client.complete_json(**kwargs)
+                cards = _parse_card_shake_json(resp.parsed_json or {}, expected_n=n_cards)
+                return resp, {"cards": cards}
+            extra = {}
+            if self.arm == "vs_cot":
+                resp = client.complete_json(**kwargs)
+                premise, extra = _parse_vs_cot_json(resp.parsed_json or {})
+            elif self.arm == "base_model_fewshot":
+                resp = client.complete_raw(**kwargs)
+                premise = _parse_base_model_premise(resp.text, task_tag)
+            else:
+                resp = client.complete_text(**kwargs)
+                premise = resp.text.strip()
+                if not premise:
+                    raise ValueError(f"Empty premise text returned for {task_tag}")
+            return resp, {"premise_text": premise, "raw_meta": extra}
+        except _BudgetExhausted:
+            return None
+        except LLMRequestError as exc:
+            record(exc, exc)
+            if self.exhausted:
+                return None
+            raise
+        except ValueError as exc:
+            if resp is not None:
+                record(resp, exc)
+            raise
 
 
 def run_ideation_race(
@@ -748,9 +735,13 @@ def run_ideation_race(
         by_prompt: dict[str, list[PremiseCandidate]] = defaultdict(list)
         shake_usage_rows: list[dict[str, Any]] = []
         failed_usage_rows: list[dict[str, Any]] = []
+        exhausted_prompt_ids: list[str] = []
 
         for prompt in prompts:
-            prompt_gen_tokens = 0
+            generation = _PromptGeneration(
+                prompt.prompt_id, arm, token_budget_per_prompt, spend_ckpt_path,
+                spend_rows, failed_usage_rows,
+            )
             current_cards: list[dict[str, str]] | None = None
             if arm == "llm_card_shake":
                 # Multi-round compact 3-field concept-card evolution
@@ -770,67 +761,26 @@ def run_ideation_race(
                             "messages": s_msgs,
                         }
                     )
-                    prior_failed = _matching_failed_spend(
-                        spend_rows,
-                        prompt_id=prompt.prompt_id,
-                        arm=arm,
-                        stage="race_card_shake",
-                        sample_idx=round_idx,
-                        config_hash=s_cfg_hash,
-                    )
-                    failed_usage_rows.extend(prior_failed)
-                    prompt_gen_tokens += sum(
-                        int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
-                        for r in prior_failed
-                    )
-
+                    generation.replay_failures("race_card_shake", round_idx, s_cfg_hash)
                     skey = checkpoint_key(prompt.prompt_id, f"{arm}:shake", round_idx, s_cfg_hash)
                     if skey in gen_cache:
                         srow = gen_cache[skey]
                     else:
-                        try:
-                            s_resp = generator_client.complete_json(
-                                s_msgs,
-                                task_tag=f"race_shake:{prompt.prompt_id}:r{round_idx}",
-                            )
-                        except LLMRequestError as exc:
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage="race_card_shake",
-                                sample_idx=round_idx,
-                                config_hash=s_cfg_hash,
-                                resp=exc,
-                                error=exc,
-                            )
-                            raise
-                        try:
-                            cards = _parse_card_shake_json(
-                                s_resp.parsed_json or {},
-                                expected_n=samples_per_prompt,
-                            )
-                        except ValueError as exc:
-                            _record_failed_spend(
-                                spend_ckpt_path,
-                                spend_rows,
-                                prompt_id=prompt.prompt_id,
-                                arm=arm,
-                                stage="race_card_shake",
-                                sample_idx=round_idx,
-                                config_hash=s_cfg_hash,
-                                resp=s_resp,
-                                error=exc,
-                            )
-                            raise
+                        result = generation.generate(
+                            generator_client, "race_card_shake", round_idx, s_cfg_hash,
+                            {"messages": s_msgs}, n_cards=samples_per_prompt,
+                        )
+                        if result is None:
+                            current_cards = None
+                            break
+                        s_resp, payload = result
                         srow = {
                             "id": prompt.prompt_id,
                             "prompt_id": prompt.prompt_id,
                             "arm": f"{arm}:shake",
                             "sample_idx": round_idx,
                             "config_hash": s_cfg_hash,
-                            "cards": cards,
+                            **payload,
                             "prompt_tokens": s_resp.prompt_tokens,
                             "completion_tokens": s_resp.completion_tokens,
                             "latency_s": s_resp.latency_s,
@@ -839,10 +789,14 @@ def run_ideation_race(
                         append_jsonl_checkpoint(gen_ckpt_path, srow)
                         gen_cache[skey] = srow
                     shake_usage_rows.append(srow)
-                    prompt_gen_tokens += int(srow.get("prompt_tokens", 0)) + int(
+                    generation.spent += int(srow.get("prompt_tokens", 0)) + int(
                         srow.get("completion_tokens", 0)
                     )
                     current_cards = [dict(c) for c in srow["cards"]]
+
+                if current_cards is None:
+                    exhausted_prompt_ids.append(prompt.prompt_id)
+                    continue
 
             max_samples = samples_per_prompt
             if arm == "jepa_bundle_evo":
@@ -851,8 +805,10 @@ def run_ideation_race(
                     len(jepa_bundles_by_prompt[prompt.prompt_id]),
                 )
 
-            sample_specs: list[
-                tuple[int, str, dict[str, Any], dict[str, Any], str]
+            # Charge all cached samples and failures before admitting any new request.
+            prompt_cands: dict[int, PremiseCandidate] = {}
+            uncached_specs: list[
+                tuple[int, str, dict[str, Any], dict[str, Any], str, str]
             ] = []
             for s_idx in range(max_samples):
                 arm_fp = gen_fp
@@ -885,95 +841,44 @@ def run_ideation_race(
                         **request,
                     }
                 )
-                prior_failed = _matching_failed_spend(
-                    spend_rows,
-                    prompt_id=prompt.prompt_id,
-                    arm=arm,
-                    stage=stage,
-                    sample_idx=s_idx,
-                    config_hash=cfg_hash,
-                )
-                failed_usage_rows.extend(prior_failed)
-                prompt_gen_tokens += sum(
-                    int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
-                    for r in prior_failed
-                )
-                sample_specs.append((s_idx, stage, request, meta, cfg_hash))
-
-            prompt_cands: dict[int, PremiseCandidate] = {}
-            uncached_specs: list[
-                tuple[int, str, dict[str, Any], dict[str, Any], str, str]
-            ] = []
-            # Replay and charge all cached successful samples before checking budget for new calls.
-            for s_idx, stage, request, meta, cfg_hash in sample_specs:
+                generation.replay_failures(stage, s_idx, cfg_hash)
                 key = checkpoint_key(prompt.prompt_id, arm, s_idx, cfg_hash)
                 if key in gen_cache:
                     cand = PremiseCandidate.from_checkpoint_row(gen_cache[key])
                     # Reuse identical model requests, not stale bundle scores or shake counts.
                     cand = replace(cand, raw_meta={**cand.raw_meta, **meta})
                     prompt_cands[s_idx] = cand
-                    prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
+                    generation.spent += cand.prompt_tokens + cand.completion_tokens
                 else:
                     uncached_specs.append((s_idx, stage, request, meta, cfg_hash, key))
 
             for s_idx, stage, request, meta, cfg_hash, key in uncached_specs:
-                if (
-                    token_budget_per_prompt is not None
-                    and s_idx > 0
-                    and prompt_gen_tokens >= token_budget_per_prompt
-                ):
+                client = base_model_client if arm == "base_model_fewshot" else generator_client
+                assert client is not None
+                result = generation.generate(client, stage, s_idx, cfg_hash, request)
+                if result is None:
                     break
-
-                task_tag = f"{stage}:{prompt.prompt_id}:s{s_idx}"
-                resp: LLMResponse | None = None
-                try:
-                    if arm == "vs_cot":
-                        resp = generator_client.complete_json(**request, task_tag=task_tag)
-                        premise_text, extra = _parse_vs_cot_json(resp.parsed_json or {})
-                        meta.update(extra)
-                    elif arm == "base_model_fewshot":
-                        assert base_model_client is not None
-                        resp = base_model_client.complete_raw(**request, task_tag=task_tag)
-                        premise_text = _parse_base_model_premise(resp.text, task_tag)
-                    else:
-                        resp = generator_client.complete_text(**request, task_tag=task_tag)
-                        premise_text = resp.text.strip()
-                        if not premise_text:
-                            raise ValueError(f"Empty premise text returned for {task_tag}")
-                except (LLMRequestError, ValueError) as exc:
-                    spent = exc if isinstance(exc, LLMRequestError) else resp
-                    if spent is None:  # the call itself broke, so no usage was reported
-                        raise
-                    _record_failed_spend(
-                        spend_ckpt_path,
-                        spend_rows,
-                        prompt_id=prompt.prompt_id,
-                        arm=arm,
-                        stage=stage,
-                        sample_idx=s_idx,
-                        config_hash=cfg_hash,
-                        resp=spent,
-                        error=exc,
-                    )
-                    raise
+                resp, payload = result
                 cand = PremiseCandidate(
                     prompt_id=prompt.prompt_id,
                     arm=arm,
                     sample_idx=s_idx,
                     config_hash=cfg_hash,
-                    premise_text=premise_text,
+                    premise_text=payload["premise_text"],
                     prompt_tokens=resp.prompt_tokens,
                     completion_tokens=resp.completion_tokens,
                     latency_s=resp.latency_s,
                     thinking_chars=resp.thinking_chars,
-                    raw_meta=meta,
+                    raw_meta={**meta, **payload["raw_meta"]},
                 )
                 row = cand.to_checkpoint_row()
                 append_jsonl_checkpoint(gen_ckpt_path, row)
                 gen_cache[key] = row
                 prompt_cands[s_idx] = cand
-                prompt_gen_tokens += cand.prompt_tokens + cand.completion_tokens
+                generation.spent += cand.prompt_tokens + cand.completion_tokens
 
+            if generation.exhausted:
+                exhausted_prompt_ids.append(prompt.prompt_id)
             by_prompt[prompt.prompt_id].extend(
                 cand for _, cand in sorted(prompt_cands.items())
             )
@@ -1028,6 +933,7 @@ def run_ideation_race(
             "budget_mode": budget_mode,
             "token_budget_per_prompt": token_budget_per_prompt,
             "mean_budget_utilization": mean_budget_utilization,
+            "exhausted_prompt_ids": exhausted_prompt_ids,
             "prompt_tokens": gen_total_usage["prompt_tokens"],
             "completion_tokens": gen_total_usage["completion_tokens"],
             "thinking_chars": gen_total_usage["thinking_chars"],
@@ -1037,7 +943,7 @@ def run_ideation_race(
             "latency_s": gen_total_usage["latency_s"],
             "n_gen_calls": gen_total_usage["n_calls"],
             "n_premises": n_premises,
-            "tokens_per_premise": (gen_total_tokens / n_premises) if n_premises else 0.0,
+            "tokens_per_premise": (gen_total_tokens / n_premises) if n_premises else None,
             "n_pruner_batches": pruner_res["n_batches"],
             "n_surviving_premises": n_surviving,
             "tokens_per_surviving_premise": (
@@ -1077,7 +983,7 @@ def run_ideation_race(
             "shake": shake_usage,
             "synthesis": synth_usage,
             "failed_attempts": failed_usage if failed_usage_rows else None,
-            "pruner": pruner_res["pruner_only_usage"],
+            "pruner": pruner_res["pruner_usage"],
             "normalizer": pruner_res["normalizer_usage"],
         }
         scored["pruner"] = {
@@ -1107,6 +1013,7 @@ def run_ideation_race(
         "samples_per_prompt": samples_per_prompt,
         "token_budget_per_prompt": token_budget_per_prompt,
         "budget_mode": budget_mode,
+        "call_count_unit": "checkpointed_requests",
         "shake_rounds": shake_rounds,
         "pruner_batch_size": pruner_batch_size,
         "jepa_bundles_path": str(jepa_bundles_path) if jepa_bundles_path is not None else None,

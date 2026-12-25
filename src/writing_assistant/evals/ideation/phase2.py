@@ -7,6 +7,7 @@ from typing import Any
 
 from writing_assistant.evals.ideation.benchmarks import validate_benchmarks
 from writing_assistant.evals.ideation.client import IdeationClient
+from writing_assistant.evals.ideation.phase1 import _aggregate_usage
 from writing_assistant.evals.ideation.schema import (
     Phase2Batch,
     Phase2Verdict,
@@ -116,21 +117,104 @@ def _parse_verdict_json(
     return raw_action, None, rationale
 
 
-def _aggregate_usage(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in rows)
-    completion_tokens = sum(int(r.get("completion_tokens", 0)) for r in rows)
-    latency_s = sum(float(r.get("latency_s", 0.0)) for r in rows)
-    thinking_chars = sum(int(r.get("thinking_chars", 0)) for r in rows)
-    n = len(rows)
-    return {
-        "n_calls": n,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "latency_s": latency_s,
-        "mean_latency_s": (latency_s / n) if n else 0.0,
-        "thinking_chars": thinking_chars,
-    }
+class Pruner:
+    """Checkpoint fresh-context requests; leave scoring to the caller."""
+
+    def __init__(
+        self, out_dir: Path, arm: str, pruner: IdeationClient,
+        normalizer: IdeationClient | None, *, race: bool = False,
+    ) -> None:
+        self.arm = arm
+        self.pruner = pruner
+        self.normalizer = normalizer
+        self.pruner_fp = pruner.fingerprint()
+        self.norm_fp = normalizer.fingerprint() if normalizer else None
+        self.race = race
+        self.stage = "race" if race else "phase2"
+        self.verdict_path = out_dir / ("race_pruner.jsonl" if race else "phase2_verdicts.jsonl")
+        self.norm_path = self.verdict_path if race else out_dir / "phase2_substance_cards.jsonl"
+        self.verdict_cache = load_jsonl_checkpoint(self.verdict_path)
+        self.norm_cache = self.verdict_cache if race else load_jsonl_checkpoint(self.norm_path)
+        self.norm_rows: list[dict[str, Any]] = []
+        self.verdict_rows: list[dict[str, Any]] = []
+
+    def display_text(self, group: str, cid: str, text: str, idx: int = 0) -> str:
+        if self.normalizer is None:
+            return text
+        messages = _build_normalize_substance_messages(text)
+        config_hash = compute_config_hash({
+            "stage": f"{self.stage}_normalize",
+            **({"arm": self.arm} if self.race else {}),
+            "normalizer": self.norm_fp,
+            "messages": messages,
+        })
+        arm = f"{self.arm}:normalize" if self.race else "normalize"
+        key = checkpoint_key(f"{group}::{cid}", arm, idx, config_hash)
+        if key not in self.norm_cache:
+            tag = f"race_norm:{self.arm}" if self.race else "p2_norm"
+            resp = self.normalizer.complete_text(messages, task_tag=f"{tag}:{group}:{cid}")
+            row = {
+                "id": f"{group}::{cid}",
+                "prompt_id" if self.race else "batch_id": group,
+                "candidate_id": cid,
+                "arm": arm,
+                "sample_idx": idx,
+                "config_hash": config_hash,
+                "substance_card": resp.text,
+                "prompt_tokens": resp.prompt_tokens,
+                "completion_tokens": resp.completion_tokens,
+                "latency_s": resp.latency_s,
+                "thinking_chars": resp.thinking_chars,
+            }
+            append_jsonl_checkpoint(self.norm_path, row)
+            self.norm_cache[key] = row
+        row = self.norm_cache[key]
+        self.norm_rows.append(row)
+        return str(row["substance_card"])
+
+    def prune(
+        self, group: str, idx: int, prompt: str, constraints: list[str],
+        candidates: dict[str, str], *, prior_context: str | None = None, order: str = "forward",
+    ) -> Phase2Verdict:
+        messages, labels = _build_pruner_messages(prompt, constraints, candidates, prior_context)
+        config_hash = compute_config_hash({
+            "stage": f"{self.stage}_prune",
+            "arm": self.arm,
+            **({} if self.race else {"order": order}),
+            "normalize_substance": self.normalizer is not None,
+            "pruner": self.pruner_fp,
+            "messages": messages,
+            "label_map": labels,
+        })
+        key = checkpoint_key(group, self.arm, idx, config_hash)
+        if key not in self.verdict_cache:
+            tag = (f"race_prune:{self.arm}:{group}:b{idx}" if self.race
+                   else f"p2:{self.arm}:{order}:{group}")
+            resp = self.pruner.complete_json(messages, task_tag=tag)
+            action, selected, rationale = _parse_verdict_json(resp.parsed_json or {}, labels)
+            verdict = Phase2Verdict(
+                batch_id=group, arm=self.arm, sample_idx=idx, order=order,
+                config_hash=config_hash, action=action, selected_candidate_id=selected,
+                rationale=rationale, prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens, latency_s=resp.latency_s,
+                thinking_chars=resp.thinking_chars,
+                normalized_cards=candidates if self.normalizer and not self.race else None,
+            )
+            row = verdict.to_checkpoint_row()
+            if self.race:
+                row.update(prompt_id=group, candidate_ids=list(candidates))
+            append_jsonl_checkpoint(self.verdict_path, row)
+            self.verdict_cache[key] = row
+        row = self.verdict_cache[key]
+        self.verdict_rows.append(row)
+        return Phase2Verdict.from_checkpoint_row(row)
+
+    def usage(self) -> dict[str, Any]:
+        return {
+            "pruner_usage": _aggregate_usage(self.verdict_rows),
+            "normalizer_usage": _aggregate_usage(self.norm_rows) if self.normalizer else None,
+            "combined_usage": _aggregate_usage(self.verdict_rows + self.norm_rows),
+        }
 
 
 def _is_batch_correct(batch: Phase2Batch, verdict: Phase2Verdict) -> bool:
@@ -158,16 +242,7 @@ def run_phase2_eval(
     norm_client = normalizer_client or pruner_client
     arm_name = arm or ("normalized" if normalize_substance else "raw")
 
-    verdict_ckpt_path = out_dir / "phase2_verdicts.jsonl"
-    norm_ckpt_path = out_dir / "phase2_substance_cards.jsonl"
-
-    verdict_cache = load_jsonl_checkpoint(verdict_ckpt_path)
-    norm_cache = load_jsonl_checkpoint(norm_ckpt_path)
-
-    pruner_fp = pruner_client.fingerprint()
-    norm_fp = norm_client.fingerprint()
-
-    norm_usage_rows: list[dict[str, Any]] = []
+    pruner = Pruner(out_dir, arm_name, pruner_client, norm_client if normalize_substance else None)
     forward_verdicts: dict[str, Phase2Verdict] = {}
     reversed_verdicts: dict[str, Phase2Verdict] = {}
 
@@ -176,105 +251,16 @@ def run_phase2_eval(
         orders.append((1, "reversed"))
 
     for batch in batches:
-        # 1. Optional SciStyle-style substance normalization (fresh context per candidate)
-        display_texts: dict[str, str] = {}
-        normalized_cards: dict[str, str] | None = None
-        if normalize_substance:
-            normalized_cards = {}
-            for cand in batch.candidates:
-                n_msgs = _build_normalize_substance_messages(cand.text)
-                norm_cfg_hash = compute_config_hash(
-                    {
-                        "stage": "phase2_normalize",
-                        "normalizer": norm_fp,
-                        "messages": n_msgs,
-                    }
-                )
-                rec_id = f"{batch.batch_id}::{cand.candidate_id}"
-                nkey = checkpoint_key(rec_id, "normalize", 0, norm_cfg_hash)
-                if nkey in norm_cache:
-                    nrow = norm_cache[nkey]
-                else:
-                    n_resp = norm_client.complete_text(
-                        n_msgs,
-                        task_tag=f"p2_norm:{batch.batch_id}:{cand.candidate_id}",
-                    )
-                    nrow = {
-                        "id": rec_id,
-                        "batch_id": batch.batch_id,
-                        "candidate_id": cand.candidate_id,
-                        "arm": "normalize",
-                        "sample_idx": 0,
-                        "config_hash": norm_cfg_hash,
-                        "substance_card": n_resp.text,
-                        "prompt_tokens": n_resp.prompt_tokens,
-                        "completion_tokens": n_resp.completion_tokens,
-                        "latency_s": n_resp.latency_s,
-                        "thinking_chars": n_resp.thinking_chars,
-                    }
-                    append_jsonl_checkpoint(norm_ckpt_path, nrow)
-                    norm_cache[nkey] = nrow
-                norm_usage_rows.append(nrow)
-                normalized_cards[cand.candidate_id] = str(nrow["substance_card"])
-                display_texts[cand.candidate_id] = str(nrow["substance_card"])
-        else:
-            for cand in batch.candidates:
-                display_texts[cand.candidate_id] = cand.text
-
-        # 2. Fresh-context pruner call(s)
+        texts = {
+            c.candidate_id: pruner.display_text(batch.batch_id, c.candidate_id, c.text)
+            for c in batch.candidates
+        }
         for sample_idx, order_name in orders:
-            ordered = (
-                list(batch.candidates)
-                if order_name == "forward"
-                else list(reversed(batch.candidates))
+            verdict = pruner.prune(
+                batch.batch_id, sample_idx, batch.prompt_text, batch.constraints,
+                texts if order_name == "forward" else dict(reversed(texts.items())),
+                prior_context=batch.prior_context, order=order_name,
             )
-            msgs, label_to_cid = _build_pruner_messages(
-                batch.prompt_text, batch.constraints,
-                {c.candidate_id: display_texts[c.candidate_id] for c in ordered},
-                batch.prior_context,
-            )
-            verdict_cfg_hash = compute_config_hash(
-                {
-                    "stage": "phase2_prune",
-                    "arm": arm_name,
-                    "order": order_name,
-                    "normalize_substance": normalize_substance,
-                    "pruner": pruner_fp,
-                    "messages": msgs,
-                    "label_map": label_to_cid,
-                }
-            )
-            vkey = checkpoint_key(batch.batch_id, arm_name, sample_idx, verdict_cfg_hash)
-            if vkey in verdict_cache:
-                verdict = Phase2Verdict.from_checkpoint_row(verdict_cache[vkey])
-            else:
-                resp = pruner_client.complete_json(
-                    msgs,
-                    task_tag=f"p2:{arm_name}:{order_name}:{batch.batch_id}",
-                )
-                action, selected_cid, rationale = _parse_verdict_json(
-                    resp.parsed_json or {},
-                    label_to_cid,
-                )
-                verdict = Phase2Verdict(
-                    batch_id=batch.batch_id,
-                    arm=arm_name,
-                    sample_idx=sample_idx,
-                    order=order_name,
-                    config_hash=verdict_cfg_hash,
-                    action=action,
-                    selected_candidate_id=selected_cid,
-                    rationale=rationale,
-                    prompt_tokens=resp.prompt_tokens,
-                    completion_tokens=resp.completion_tokens,
-                    latency_s=resp.latency_s,
-                    thinking_chars=resp.thinking_chars,
-                    normalized_cards=normalized_cards,
-                )
-                vrow = verdict.to_checkpoint_row()
-                append_jsonl_checkpoint(verdict_ckpt_path, vrow)
-                verdict_cache[vkey] = vrow
-
             if order_name == "forward":
                 forward_verdicts[batch.batch_id] = verdict
             else:
@@ -410,11 +396,10 @@ def run_phase2_eval(
         "arm": arm_name,
         "normalize_substance": bool(normalize_substance),
         "order_swap": bool(order_swap),
-        "pruner": pruner_fp,
-        "normalizer": norm_fp if normalize_substance else None,
+        "pruner": pruner.pruner_fp,
+        "normalizer": pruner.norm_fp,
         "metrics": metrics,
-        "pruner_usage": _aggregate_usage([v.to_checkpoint_row() for v in all_verdicts_list]),
-        "normalizer_usage": _aggregate_usage(norm_usage_rows) if normalize_substance else None,
+        **pruner.usage(),
         "order_swap_flips": flips,
         "per_batch": per_batch_rows,
         "examples": examples,

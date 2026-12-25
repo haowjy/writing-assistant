@@ -938,7 +938,7 @@ def test_budget_charges_prior_failed_sample_before_restart(tmp_path: Path) -> No
 
         _, md_path = write_race_report(report, out_dir)
         readme = md_path.read_text(encoding="utf-8")
-        assert "Sample 0 and mandatory shake overhead may overshoot" in readme
+        assert "Only the last admitted call can overshoot" in readme
     finally:
         server.shutdown()
         server.server_close()
@@ -1516,3 +1516,58 @@ def test_key_sharing_uses_effective_origin() -> None:
     assert same_origin(url, "https://CHAT-HOST:443/base")
     assert not same_origin(url, "https://chat-host:8443/base")
     assert not same_origin(url, "http://chat-host/base")
+
+
+def test_shake_can_exhaust_budget_before_first_premise(tmp_path: Path) -> None:
+    state = _MockOpenAIState()
+    server, base_url = _start_mock_server(state)
+    try:
+        client = IdeationLLMClient(base_url, "qwen3-14b", embedding_model="mock-embed")
+        for _ in range(2):
+            report = run_ideation_race(
+                load_phase1_prompts()[:1], generator_client=client,
+                arms=["llm_card_shake", "vs_cot"], samples_per_prompt=6,
+                token_budget_per_prompt=100, out_dir=tmp_path,
+            )
+            shake = report["results"]["llm_card_shake"]
+            ta = shake["token_accounting"]
+            assert (ta["total_tokens"], ta["n_gen_calls"], ta["n_premises"]) == (140, 1, 0)
+            assert ta["exhausted_prompt_ids"] == list(shake["samples_per_prompt_by_id"])
+            assert ta["tokens_per_premise"] is None
+            assert ta["n_pruner_batches"] == 0
+            assert shake["stage_usage"]["shake"]["total_tokens"] == 140
+            assert report["results"]["vs_cot"]["token_accounting"]["total_tokens"] == 175
+            assert "exhausted" in write_race_report(report, tmp_path)[1].read_text()
+        assert sum("compact 3-field story concept cards" in c["messages"][0]["content"]
+                   for c in state.chat_calls) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(("arm", "budget"), [("vs_cot", 175), ("llm_card_shake", 280)])
+def test_retry_admission_charges_invalid_responses_on_restart(
+    tmp_path: Path, arm: str, budget: int,
+) -> None:
+    class Malformed(_MockOpenAIState):
+        def handle_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            result = super().handle_chat(payload)
+            result["choices"][0]["message"]["content"] = "not JSON"
+            return result
+
+    state = Malformed()
+    server, base_url = _start_mock_server(state)
+    try:
+        client = IdeationLLMClient(base_url, "qwen3-14b", max_retries=3, retry_backoff_s=0)
+        for _ in range(2):
+            report = run_ideation_race(
+                load_phase1_prompts()[:1], generator_client=client, arms=[arm],
+                token_budget_per_prompt=budget, out_dir=tmp_path,
+            )
+            ta = report["results"][arm]["token_accounting"]
+            assert ta["failed_generation_tokens"] == ta["total_tokens"] == budget
+            assert ta["n_premises"] == 0
+            assert len(state.chat_calls) == (1 if arm == "vs_cot" else 2)
+    finally:
+        server.shutdown()
+        server.server_close()

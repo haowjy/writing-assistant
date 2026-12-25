@@ -254,7 +254,6 @@ def score_premises(
 ) -> dict[str, Any]:
     """Score one complete arm of matched premise samples."""
     candidates = [c for prompt in prompts for c in by_prompt[prompt.prompt_id]]
-    arm = candidates[0].arm
     samples_by_prompt = {prompt.prompt_id: len(by_prompt[prompt.prompt_id]) for prompt in prompts}
     unique_counts = set(samples_by_prompt.values())
     samples_per_prompt = next(iter(unique_counts)) if len(unique_counts) == 1 else None
@@ -270,7 +269,7 @@ def score_premises(
     prompt_ids = [c.prompt_id for c in candidates]
     story_records = [
         StoryRecord(
-            pair_key=f"{c.prompt_id}::{arm}::s{c.sample_idx}",
+            pair_key=f"{c.prompt_id}::{c.arm}::s{c.sample_idx}",
             text=c.premise_text,
             prompt_id=c.prompt_id,
             text_field="premise_text",
@@ -279,21 +278,24 @@ def score_premises(
         for c in candidates
     ]
 
-    embeddings: np.ndarray | None = None
-    embedding_backend = "tfidf_svd_fallback"
-    if not use_tfidf_fallback and getattr(generator_client, "embedding_model", None):
-        embeddings = generator_client.embed_texts(texts)
-        embedding_backend = str(generator_client.embedding_model)
+    embedding_backend = "n/a"
+    scr_metrics = elias_metrics = aistoryhub_metrics = surface_metrics = {}
+    if candidates:
+        embeddings: np.ndarray | None = None
+        embedding_backend = "tfidf_svd_fallback"
+        if not use_tfidf_fallback and getattr(generator_client, "embedding_model", None):
+            embeddings = generator_client.embed_texts(texts)
+            embedding_backend = str(generator_client.embedding_model)
 
-    scr_metrics = compute_scr_and_spread(
-        texts,
-        prompt_ids=prompt_ids,
-        embeddings=embeddings,
-        tau_default=0.85,
-    )
-    elias_metrics = compute_elias_collapse(texts)
-    aistoryhub_metrics = compute_aistoryhub_cliches(texts)
-    surface_metrics = compute_surface_craft(story_records)
+        scr_metrics = compute_scr_and_spread(
+            texts,
+            prompt_ids=prompt_ids,
+            embeddings=embeddings,
+            tau_default=0.85,
+        )
+        elias_metrics = compute_elias_collapse(texts)
+        aistoryhub_metrics = compute_aistoryhub_cliches(texts)
+        surface_metrics = compute_surface_craft(story_records)
 
     # 3. Local Sui Generis plot-uniqueness scorer (resumable)
     sg_rows: list[dict[str, Any]] = []
@@ -304,6 +306,7 @@ def score_premises(
             pool = by_prompt[prompt.prompt_id]
             if len(pool) < 2:
                 continue
+            arm = pool[0].arm
             pool_texts = [c.premise_text for c in pool]
             prompt_echoes = 0
             for s_idx in range(len(pool)):
@@ -377,9 +380,10 @@ def score_premises(
     # 4. Phase-1 Guardrails (resumable, 4 separate scores — never collapsed)
     gr_rows: list[dict[str, Any]] = []
     gr_summary: dict[str, Any] | None = None
-    if not skip_guardrails:
+    if candidates and not skip_guardrails:
         for prompt in prompts:
             for cand in by_prompt[prompt.prompt_id]:
+                arm = cand.arm
                 messages = _build_guardrail_messages(prompt, cand.premise_text)
                 gr_cfg_hash = compute_config_hash(
                     {
