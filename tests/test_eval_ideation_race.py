@@ -1362,15 +1362,7 @@ def test_base_model_fewshot_prompt_is_clean_and_ends_at_target() -> None:
         assert len(blocks) == 4
         assert blocks[-1].startswith(f"Story seed:\n{prompts[0].seed_text}\n\nAuthor constraints:\n- ")
         assert blocks[-1].endswith("\n\nPremise:\n")
-        assert stop == [
-            "\n---",
-            "\nStory seed:",
-            "\n\nStory seed:",
-            "\nAssistant:",
-            "\nUser:",
-            "\n###",
-        ]
-        assert stop == list(BASE_MODEL_STOP)
+        assert stop == ["\n---", "\nStory seed:", "Assistant:", "User:", "###"]
         assert meta["arm"] == "base_model_fewshot"
         texts.append(text)
     assert len(set(texts)) == 3

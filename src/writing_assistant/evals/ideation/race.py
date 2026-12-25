@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -42,14 +43,8 @@ CARD_FIELDS: tuple[str, ...] = ("mechanism", "tension", "twist")
 
 
 MIN_BASE_PREMISE_CHARS = 20
-BASE_MODEL_STOP: tuple[str, ...] = (
-    "\n---",
-    "\nStory seed:",
-    "\n\nStory seed:",
-    "\nAssistant:",
-    "\nUser:",
-    "\n###",
-)
+BASE_MODEL_STOP = ("\n---", "\nStory seed:", "Assistant:", "User:", "###")
+
 
 # (seed, constraints, premise) examples; their seeds must stay unlike every benchmark seed.
 BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
@@ -457,11 +452,15 @@ def build_jepa_base_fewshot_prompt(
 
 
 def _parse_base_model_premise(text: str, task_tag: str) -> str:
-    # The newline before a leading separator may belong to the prompt.
-    premise = "\n" + text.strip()
+    premise = text.strip()
     for marker in BASE_MODEL_STOP:
-        premise = premise.partition(marker)[0]
-    premise = premise.strip()
+        if marker.startswith("\n"):
+            # A separator can start at the prompt boundary or on an indented line.
+            premise = re.split(r"^[ \t]*" + re.escape(marker[1:]), premise, maxsplit=1, flags=re.M)[0]
+        else:
+            premise = premise.partition(marker)[0]
+    # Qwen sometimes introduces a translated copy just before the first ### heading.
+    premise = re.sub(r"翻译(?:成中文)?$", "", premise.rstrip()).rstrip()
     if len(premise) < MIN_BASE_PREMISE_CHARS:
         raise ValueError(f"Degenerate base-model premise for {task_tag}: {premise!r}")
     return premise
