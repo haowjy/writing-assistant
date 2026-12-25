@@ -233,6 +233,7 @@ class Candidates:
             self.errors[pid] = str(exc)
             print(f"{pid}: {exc}", file=sys.stderr)
             return
+        self.errors.pop(pid, None)
         self.by_model[model][pid].append(candidate)
 
     def match(self, scene: Scene, *, generating: bool) -> tuple[list[dict], set[str]]:
@@ -270,7 +271,7 @@ async def collect(scenes: list[Scene], candidates: Candidates, args: argparse.Na
     for path in args.passages_jsonl:
         for row in _rows(path):
             candidates.add(row)
-    if cache not in args.passages_jsonl:
+    if cache.resolve() not in {p.resolve() for p in args.passages_jsonl}:
         for _, row in read_records(cache, repair=generate):
             candidates.add(row, cached=True)
 
