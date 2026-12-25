@@ -218,7 +218,8 @@ def _prompt() -> str:
     return (
         'Extract 5–24 distinct story beats in page order as a JSON object {"beats": [...]} '
         "(or JSON array). For <300 characters or fewer than 5 events give 3–5 summary beats; "
-        'never pad. Number beat_id strictly "b00", "b01", ... with t_page strictly 0, 1, ... '
+        'never pad. Number beat_id strictly "b00", "b01", "b02", ... and set t_page to the '
+        "0-based incrementing beat index matching beat_id (b00->0, b01->1, b02->2, ...; never repeat 0). "
         "Only the first temporal_rel is null. Unknown story ranks are null. "
         "Causal parents precede the effect in story time; setups precede payoff on page. "
         "Give each beat a source span [start,end) in Unicode characters from zero. "
