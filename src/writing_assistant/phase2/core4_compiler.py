@@ -100,9 +100,24 @@ def compile_character_sheet_to_actor(
 
 class MiniPOMDPLedger:
     def __init__(self, bundles: Sequence[CompiledActorBundle]):
-        self.characters = {b.character_state.id: CompiledCharacterState(**b.character_state.to_dict())
-                           for b in bundles}
-        self.facts = {f.id: f for b in bundles for f in (*b.public_world_facts, *b.private_facts)}
+        characters: dict[str, CompiledCharacterState] = {}
+        facts: dict[str, CompiledWorldFact] = {}
+        for b in bundles:
+            actor_id = b.character_state.id
+            if actor_id in characters:
+                raise ValueError(f"Duplicate actor_id: {actor_id!r}")
+            characters[actor_id] = CompiledCharacterState(**b.character_state.to_dict())
+            for fact in b.private_facts:
+                if not fact.secret or fact.initial_holders != [actor_id]:
+                    raise ValueError(
+                        f"Private fact {fact.id!r} must have secret=True and initial_holders={[actor_id]!r}"
+                    )
+            for fact in (*b.public_world_facts, *b.private_facts):
+                if fact.id in facts:
+                    raise ValueError(f"Duplicate fact_id: {fact.id!r}")
+                facts[fact.id] = fact
+        self.characters = characters
+        self.facts = facts
         self.next_seq = 1
         self.deliver_initial_facts()
 

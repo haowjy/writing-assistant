@@ -10,7 +10,9 @@ from writing_assistant.phase2.character_sheet import (
     CharacterRecordBundle, CharacterSheetV5, ConflictingWant, EvalReference, SupervisionTarget,
     serialize_model_input, stage0_texts,
 )
-from writing_assistant.phase2.core4_compiler import MiniPOMDPLedger, compile_character_sheet_to_actor
+from writing_assistant.phase2.core4_compiler import (
+    CompiledActorBundle, CompiledWorldFact, MiniPOMDPLedger, compile_character_sheet_to_actor,
+)
 from writing_assistant.phase2.lineage import EligibleLicenseTier
 from writing_assistant.priming.tags.jepa_metadata import (
     V2_CORE_SLOTS, V2_EXTENDED_SLOTS, V2_TIERS,
@@ -114,6 +116,45 @@ def test_pomdp_compiler_isolation():
     assert b.author_only_notes["tone_register"] == ""
 
 
+def test_pomdp_ledger_rejects_duplicate_ids_and_invalid_private_facts():
+    a1 = compile_character_sheet_to_actor(
+        sheet("Nara"), actor_id="dup", location_id="inn", secret_backstory_facts=["nara-secret"],
+    )
+    a2 = compile_character_sheet_to_actor(
+        sheet("Ben"), actor_id="dup", location_id="inn", secret_backstory_facts=["ben-secret"],
+    )
+    with pytest.raises(ValueError, match="Duplicate actor_id"):
+        MiniPOMDPLedger([a1, a2])
+
+    # Duplicate fact_id across actors
+    b = compile_character_sheet_to_actor(
+        sheet("Ben"), actor_id="b", location_id="inn", public_setting_rules=["shared"],
+    )
+    dup_fact_bundle = CompiledActorBundle(
+        b.character_state,
+        [CompiledWorldFact(a1.private_facts[0].id, "collide", initial_holders="*")],
+        [],
+        b.author_only_notes,
+    )
+    with pytest.raises(ValueError, match="Duplicate fact_id"):
+        MiniPOMDPLedger([a1, dup_fact_bundle])
+
+    # Private fact with secret=False or foreign initial_holders
+    non_secret = CompiledActorBundle(
+        b.character_state, [], [CompiledWorldFact("b:priv:0", "leak", initial_holders=["b"], secret=False)],
+        b.author_only_notes,
+    )
+    with pytest.raises(ValueError, match="Private fact"):
+        MiniPOMDPLedger([non_secret])
+
+    foreign_holder = CompiledActorBundle(
+        b.character_state, [], [CompiledWorldFact("b:priv:1", "leak", initial_holders=["b", "dup"], secret=True)],
+        b.author_only_notes,
+    )
+    with pytest.raises(ValueError, match="Private fact"):
+        MiniPOMDPLedger([a1, foreign_holder])
+
+
 @pytest.fixture
 def model():
     torch = pytest.importorskip("torch")
@@ -138,12 +179,18 @@ def test_jepa_v2_metadata_roundtrip_and_v1_preserved(model):
     validate_jepa_v2_metadata(json.loads(json.dumps(metadata)), state)
     with pytest.raises(ValueError, match="schema"):
         validate_jepa_metadata(metadata, state, [], {})
+    with pytest.raises(ValueError, match="slot_names"):
+        inference_metadata_v2(
+            model, list(reversed(SLOT_NAMES)), {}, np.zeros((12, 64), dtype=np.float16), "cache.npy",
+            license_tiers=["A_permissive"], manifest_sha256="ab" * 32,
+        )
     for key, value in [
         ("schema_version", 1), ("slot_names", []), ("slot_names", ["unknown_slot"]),
         ("slot_names", ["psychology", "psychology"]), ("slot_names", list(ALL_SLOT_NAMES)),
         ("slot_dim", 64),
         ("beat_dim", 256), ("modality_schema", []), ("license_tiers", ["C_quarantine"]),
-        ("manifest_sha256", "oops"), ("predictor_arch", dict(metadata["predictor_arch"], heads=4)),
+        ("manifest_sha256", "oops"), ("manifest_sha256", "a"),
+        ("predictor_arch", dict(metadata["predictor_arch"], heads=4)),
         ("vector_identity", dict(metadata["vector_identity"], shape=[12, 32])),
     ]:
         with pytest.raises(ValueError):
@@ -259,21 +306,45 @@ def test_slot_jepa_v5_independence_swap_and_losses(model):
                                           original[2:, :2], torch.arange(2)) <= 1
 
     summaries = torch.randn(4, 5, 64, requires_grad=True)
-    beats = model.f_beat(summaries)
+    raw_beats = model.encode_beat_raw(summaries)
+    beats = model.encode_beat(summaries)
+    assert raw_beats.shape == beats.shape == (4, 5, 512)
+    assert beats.norm(dim=-1).allclose(torch.ones(4, 5))
     prefix, target = beats[:, :-1], beats[:, -1]
     atoms, weights = model.dynamics(prefix)
     assert atoms.shape == (4, 6, 512)
     assert torch.allclose(weights.sum(-1), torch.ones(4))
     plan = model.dynamics(prefix, control=torch.randn(4, 512))
+    raw_tc_loss = tc_sigreg_loss(raw_beats)
+    assert torch.isfinite(raw_tc_loss) and 0.0 <= raw_tc_loss.item() < 100.0
     losses = [
         energy_score_loss(atoms, weights, target),
         energy_score_loss(*plan, target),
         model.dynamics.causal_loss(prefix, target, torch.eye(4), torch.ones(4)),
         polar_reg_loss(model.f_axis["psychology"].raw(x[:, 0])),
-        tc_sigreg_loss(beats),
+        raw_tc_loss,
         orthogonality_penalty(original[:, :2], original[:, -1]),
     ]
     assert torch.isfinite(torch.stack(losses)).all()
     sum(losses).backward()
     for tensor in (summaries, x, model.dynamics.router.weight, model.dynamics.atoms.weight):
         assert tensor.grad.isfinite().all() and tensor.grad.count_nonzero() > 0
+
+
+def test_swap_setting_sanitizes_nan_in_unavailable_axis(model):
+    import torch
+
+    x = torch.randn(4, 6, 64)
+    voice_idx = model.slot_names.index("voice")
+    x[:, voice_idx] = float("nan")
+    valid = torch.ones(4, 6, dtype=torch.bool)
+    valid[:, voice_idx] = False
+    target_setting = torch.randn(4, 64)
+
+    with torch.no_grad():
+        for adapt_voice in (False, True):
+            swapped = model.swap_setting(x, target_setting, valid_mask=valid, adapt_voice=adapt_voice)
+            for slot, vec in swapped.items():
+                assert torch.isfinite(vec).all(), f"Non-finite output in slot {slot} (adapt_voice={adapt_voice})"
+            if not adapt_voice:
+                assert torch.equal(swapped["voice"], torch.zeros(4, 128))

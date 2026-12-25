@@ -82,14 +82,21 @@ class CharacterSheetJEPAV5(nn.Module):
         for target, online in zip(self.f_axis_ema.parameters(), self.f_axis.parameters(), strict=True):
             target.lerp_(online, 1 - decay)
 
-    def encode_axes_raw(self, e0: Tensor, *, ema: bool = False) -> Tensor:
+    def encode_axes_raw(self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False) -> Tensor:
         encoders = self.f_axis_ema if ema else self.f_axis
+        clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0) if valid_mask is not None else e0
         if ema:
-            e0 = e0.detach()
-        return torch.stack([encoders[k].raw(e0[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
+            clean = clean.detach()
+        return torch.stack([encoders[k].raw(clean[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
 
-    def encode_axes(self, e0: Tensor, *, ema=False) -> Tensor:
-        return F.normalize(self.encode_axes_raw(e0, ema=ema), dim=-1)
+    def encode_axes(self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False) -> Tensor:
+        return F.normalize(self.encode_axes_raw(e0, valid_mask, ema=ema), dim=-1)
+
+    def encode_beat_raw(self, beat_e0: Tensor) -> Tensor:
+        return self.f_beat.raw(beat_e0)
+
+    def encode_beat(self, beat_e0: Tensor) -> Tensor:
+        return F.normalize(self.encode_beat_raw(beat_e0), dim=-1)
 
     def encode_concept_bank(self, slot: SlotName, concept_e0: Tensor) -> Tensor:
         return self.f_axis[slot](concept_e0)
@@ -102,12 +109,11 @@ class CharacterSheetJEPAV5(nn.Module):
         return F.normalize(out, dim=-1).masked_fill(~valid_mask.unsqueeze(-1), 0)
 
     def forward(self, e0: Tensor, masked: Tensor, valid_mask: Tensor) -> Tensor:
-        clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0)
-        return self.predict_slots(self.encode_axes(clean), masked, valid_mask)
+        return self.predict_slots(self.encode_axes(e0, valid_mask), masked, valid_mask)
 
     def slot_loss(self, e0: Tensor, masked: Tensor, valid_mask: Tensor, temperature=0.1):
         predictions = self(e0, masked, valid_mask)
-        targets = self.encode_axes(e0, ema=True)
+        targets = self.encode_axes(e0, valid_mask, ema=True)
         return slot_infonce_loss(predictions, targets, masked, valid_mask, temperature=temperature)
 
     def swap_setting(self, source_e0: Tensor, e0_target_setting: Tensor,
@@ -124,8 +130,9 @@ class CharacterSheetJEPAV5(nn.Module):
         elif adapt_voice:
             raise ValueError("adapt_voice=True requires 'voice' in slot_names")
         valid[:, setting] = True
-        valid |= masked
-        core = self.encode_axes(source)
+        input_valid = valid & (~masked)
+        valid = valid | masked
+        core = self.encode_axes(source, input_valid)
         predicted = self.predict_slots(core, masked, valid)
         result = torch.where(masked.unsqueeze(-1), predicted, core)
         return dict(zip(self.slot_names, result.masked_fill(~valid.unsqueeze(-1), 0).unbind(1), strict=True))

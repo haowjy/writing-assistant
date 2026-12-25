@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""End-to-end Phase 2 v5 Slot-JEPA prototype, disentanglement probe, and G4 dynamics smoke evaluator.
+"""End-to-end Phase 2 v5 Slot-JEPA synthetic plumbing check, diagnostic probe, and G4 dynamics smoke evaluator.
 
-Proves the full Phase 2 v5 contract on CPU (or optional CUDA) before full-scale training:
-1. Multi-source CharacterSheetV5 dataset (synthetic or manifest-backed) with deterministic Stage-0 vectors.
+Exercises the Phase 2 v5 contract on CPU (or optional CUDA) before full-scale training:
+1. Synthetic multi-source CharacterSheetV5 dataset (mode="synthetic_plumbing_check") with deterministic Stage-0 vectors.
 2. CharacterSheetJEPAV5 training with PolarReg (on raw projections before L2 norm), conditional P_slot
    InfoNCE loss, Ablation A orthogonality penalty (lambda=0.05), EMA target updates (0.996), and
    macro / source-stratified early stopping.
-3. Matched-parameter Flat 512d baseline trained on the exact same data and budget.
-4. Four evaluations written to prototype_summary.json + README.md:
-   - Franchise/setting leakage linear probe (v5 core vs. Flat 512d baseline).
+3. Unmatched pooled Flat 512d baseline trained on the same synthetic data for an asymmetric leakage diagnostic
+   (not a parameter-matched proof).
+4. Four checks written to prototype_summary.json + README.md:
+   - Asymmetric franchise/setting leakage linear probe diagnostic (v5 core vs. pooled Flat 512d baseline).
    - Counterfactual slot-swap intervention consistency (core preservation + R^128 CSLS acceptance).
-   - Checkpoint schema_version=2 round-trip with validate_jepa_v2_metadata().
-   - MultimodalBeatPredictor (f_Delta_forecast + K-MDN Energy Score + TC-SIGReg) G4 smoke check
+   - MultimodalBeatPredictor (f_Delta_forecast + K-MDN Energy Score + TC-SIGReg on raw beat residuals) G4 smoke check
      with paired franchise-level bootstrap 95% CI vs. static z_t NN and shuffled-order controls.
+   - Checkpoint schema_version=2 round-trip saved after G4 dynamics training, reloaded into a fresh
+     CharacterSheetJEPAV5 with validate_jepa_v2_metadata() and stage0_vectors.npy SHA-256 verification.
 """
 
 from __future__ import annotations
@@ -283,8 +285,6 @@ def build_synthetic_sheet_dataset(
     num_characters: int,
     d_0: int,
     seed: int,
-    *,
-    vectors_override: np.ndarray | None = None,
 ) -> SheetDataset:
     """Build a multi-source synthetic CharacterSheetV5 dataset with franchise-disjoint train/val splits."""
     rng = random.Random(seed)
@@ -396,10 +396,6 @@ def build_synthetic_sheet_dataset(
         is_val_flags.append(franchise_id in val_franchises)
 
     e0_arr = np.stack(e0_rows, axis=0).astype(np.float32)
-    if vectors_override is not None:
-        if vectors_override.shape != e0_arr.shape:
-            raise ValueError(f"--vectors shape {vectors_override.shape} != expected {e0_arr.shape}")
-        e0_arr = vectors_override.astype(np.float32)
 
     # Build socioeconomic_background concept bank across all settings (24 concepts >= k_nbr=10)
     bank_vecs: list[np.ndarray] = []
@@ -439,40 +435,8 @@ def build_synthetic_sheet_dataset(
     )
 
 
-def load_manifest_sheet_dataset(
-    manifest_path: Path,
-    d_0: int,
-    seed: int,
-    *,
-    vectors_path: Path | None = None,
-    max_records: int = 256,
-) -> SheetDataset:
-    """Load real manifest rows (JSONL or Parquet) into synthetic-augmented CharacterSheetV5 records."""
-    rows: list[dict[str, Any]] = []
-    if manifest_path.suffix == ".parquet":
-        import pyarrow.parquet as pq
-
-        table = pq.read_table(manifest_path)
-        rows = table.to_pylist()[:max_records]
-    else:
-        with manifest_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
-                    if len(rows) >= max_records:
-                        break
-    if not rows:
-        raise ValueError(f"Manifest {manifest_path} produced 0 rows")
-
-    vectors_override = np.load(vectors_path) if vectors_path is not None else None
-    ds = build_synthetic_sheet_dataset(len(rows), d_0, seed, vectors_override=vectors_override)
-    ds.manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    return ds
-
-
 # ---------------------------------------------------------------------------
-# Matched-parameter Flat 512d baseline
+# Pooled Flat 512d diagnostic baseline (asymmetric, not parameter-matched)
 # ---------------------------------------------------------------------------
 
 class Flat512Baseline(nn.Module):
@@ -586,6 +550,22 @@ def _eval_v5_per_source(
     return macro, per_source
 
 
+def _count_v5_params(model: CharacterSheetJEPAV5) -> dict[str, int]:
+    dynamics_ids = {
+        id(p) for p in (*model.f_beat.parameters(), *model.dynamics.parameters()) if p.requires_grad
+    }
+    total = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    dynamics = sum(
+        p.numel() for p in (*model.f_beat.parameters(), *model.dynamics.parameters()) if p.requires_grad
+    )
+    slot_only = sum(p.numel() for p in model.parameters() if p.requires_grad and id(p) not in dynamics_ids)
+    return {
+        "trainable_params_slot_only": slot_only,
+        "trainable_params_dynamics": dynamics,
+        "trainable_params_total": total,
+    }
+
+
 def train_v5_slot_jepa(
     ds: SheetDataset,
     *,
@@ -637,11 +617,10 @@ def train_v5_slot_jepa(
             bm = _sample_slot_mask(bv, gen)
 
             optimizer.zero_grad(set_to_none=True)
-            clean_bx = bx.masked_fill(~bv.unsqueeze(-1), 0.0)
-            raw_all = model.encode_axes_raw(clean_bx)
+            raw_all = model.encode_axes_raw(bx, bv)
             u_all = F.normalize(raw_all, dim=-1)
             preds = model.predict_slots(u_all, bm, bv)
-            ema_targets = model.encode_axes(bx, ema=True)
+            ema_targets = model.encode_axes(bx, bv, ema=True)
             sel = bm & bv
             s_loss = slot_infonce_loss(preds, ema_targets, bm, bv, temperature=0.1)
             cos_loss = (
@@ -698,6 +677,7 @@ def train_v5_slot_jepa(
     if best_state is not None:
         model.load_state_dict(best_state)
     model.eval()
+    param_counts = _count_v5_params(model)
     return model, {
         "best_epoch": best_epoch,
         "epochs_run": len(history),
@@ -707,7 +687,8 @@ def train_v5_slot_jepa(
         "ortho_weight": ortho_weight,
         "polar_weight": polar_weight,
         "ema_decay": ema_decay,
-        "trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        "trainable_params": param_counts["trainable_params_total"],
+        **param_counts,
         "history": history,
     }
 
@@ -788,23 +769,34 @@ def evaluate_disentanglement_and_swap(
     v_va = torch.as_tensor(ds.valid_mask[val_idx], device=device)
     y_va = torch.as_tensor(ds.setting_labels[val_idx], device=device)
 
-    # 1. Franchise/Setting Leakage Linear Probe on frozen features
+    # 1. Franchise/Setting Leakage Linear Probe Diagnostic (asymmetric, not parameter-matched)
     psych_idx = v5_model.slot_names.index("psychology")
     policy_idx = v5_model.slot_names.index("decision_policy")
     core_idx = [psych_idx, policy_idx]
-    u_tr = v5_model.encode_axes(e0_tr.masked_fill(~v_tr.unsqueeze(-1), 0.0))
-    u_va = v5_model.encode_axes(e0_va.masked_fill(~v_va.unsqueeze(-1), 0.0))
+    u_tr = v5_model.encode_axes(e0_tr, v_tr)
+    u_va = v5_model.encode_axes(e0_va, v_va)
     v5_leakage_acc = setting_leakage_probe(u_tr[:, core_idx], y_tr, u_va[:, core_idx], y_va)
 
     flat_tr = flat_model.encode(e0_tr, v_tr)
     flat_va = flat_model.encode(e0_va, v_va)
     flat_leakage_acc = setting_leakage_probe(flat_tr, y_tr, flat_va, y_va)
 
+    v5_params = _count_v5_params(v5_model)
+    flat_params = sum(p.numel() for p in flat_model.parameters() if p.requires_grad)
     leakage_metrics = {
+        "probe_type": "asymmetric_diagnostic_not_parameter_matched",
+        "probe_note": (
+            "Diagnostic comparison only (not a parameter-matched proof): v5 probes factorized "
+            "(u_psych, u_policy) in R^256 excluding setting_genre, whereas Flat512Baseline pools "
+            "all valid axes including setting_genre into R^512 with a different parameter count."
+        ),
         "v5_core_setting_probe_acc": v5_leakage_acc,
         "flat512_setting_probe_acc": flat_leakage_acc,
         "leakage_reduction_vs_flat": flat_leakage_acc - v5_leakage_acc,
         "chance_accuracy": 1.0 / len(SETTINGS),
+        "v5_slot_trainable_params": v5_params["trainable_params_slot_only"],
+        "v5_total_trainable_params": v5_params["trainable_params_total"],
+        "flat512_trainable_params": flat_params,
         "n_train": int(len(train_idx)),
         "n_val": int(len(val_idx)),
     }
@@ -857,11 +849,11 @@ def evaluate_disentanglement_and_swap(
 # Evaluation 4: Multimodal Beat Dynamics G4 Smoke Check
 # ---------------------------------------------------------------------------
 
-# Shared early scenes in reversed orders create genuine order-sensitivity:
-# the unordered set {beat_A, beat_B} is ambiguous, so only ordered prefix forecasting resolves the branch.
-_STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
+# Disjoint story-template families for pilot-dev vs. pilot-eval so zero beat vectors are
+# byte-identical between train and eval, while preserving order-sensitive branch pairs.
+_DEV_STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
-        "political_coup",
+        "dev_political_coup",
         (
             "An envoy discovers forged succession seals hidden inside the council archive.",
             "Secret allies meet at midnight to audit the regent garrison payrolls.",
@@ -872,7 +864,7 @@ _STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "counter_intelligence",
+        "dev_counter_intelligence",
         (
             "Secret allies meet at midnight to audit the regent garrison payrolls.",
             "An envoy discovers forged succession seals hidden inside the council archive.",
@@ -883,7 +875,7 @@ _STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "expedition_ruins",
+        "dev_expedition_ruins",
         (
             "Cartographers unearth a humming obsidian gate beneath a dried salt lake.",
             "The survey team decodes warning glyphs as their compasses spin erratically.",
@@ -894,7 +886,7 @@ _STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "siege_breakout",
+        "dev_siege_breakout",
         (
             "The survey team decodes warning glyphs as their compasses spin erratically.",
             "Cartographers unearth a humming obsidian gate beneath a dried salt lake.",
@@ -906,7 +898,54 @@ _STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
-_BEAT_TEXTURES = (
+_EVAL_STORY_ARCS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "eval_fleet_mutiny",
+        (
+            "A quartermaster uncovers forged admiralty seals buried inside the frigate vault.",
+            "Covert officers gather at midnight to audit the orbital fleet payrolls.",
+            "A nervous ensign leaks the dossier and triggers a starship lockdown.",
+            "Mutinous squads seize the docking bridge while the commodore burns the ledgers.",
+            "The captain confronts the admiral before the assembled fleet chamber.",
+            "A fragile coalition signs a provisional charter over the battered flightdeck.",
+        ),
+    ),
+    (
+        "eval_fleet_sting",
+        (
+            "Covert officers gather at midnight to audit the orbital fleet payrolls.",
+            "A quartermaster uncovers forged admiralty seals buried inside the frigate vault.",
+            "A deck witness vanishes after warning about a second scheduled assassination.",
+            "Masked corsairs ambush the investigator inside a flooded cargo warehouse.",
+            "The traitor is cornered on the gantry catwalk with the stolen ledger.",
+            "The harbor bulletin publishes the indictments as the investigator closes the file.",
+        ),
+    ),
+    (
+        "eval_glacier_delve",
+        (
+            "Geologists unearth a humming basalt gate beneath a frozen glacier cavern.",
+            "The drilling team decodes warning glyphs as their gauges spin erratically.",
+            "A sudden rockslide traps the climbers inside a flooded underground sanctum.",
+            "An awakened bronze sentinel forces the expedition to abandon their cargo sleds.",
+            "The chief engineer overloads the relic core to shatter the guardian shield.",
+            "Explorers climb into morning light carrying a single intact calibration shard.",
+        ),
+    ),
+    (
+        "eval_glacier_siege",
+        (
+            "The drilling team decodes warning glyphs as their gauges spin erratically.",
+            "Geologists unearth a humming basalt gate beneath a frozen glacier cavern.",
+            "Miners breach the north bastion wall during a blinding blizzard storm.",
+            "Garrison troops retreat to the inner citadel while field medics triage the wounded.",
+            "An armored sortie breaks the siege battery and captures the rival standard.",
+            "Sirens ring across the ridge as supply convoys roll through the repaired gate.",
+        ),
+    ),
+)
+
+_DEV_BEAT_TEXTURES = (
     "in tense silence",
     "as rain hammers the roof",
     "before dawn breaks",
@@ -915,32 +954,76 @@ _BEAT_TEXTURES = (
     "as crowds scatter outside",
 )
 
+_EVAL_BEAT_TEXTURES = (
+    "beneath grey clouds",
+    "as footsteps fade downhill",
+    "while bells toll afar",
+    "across slick flagstones",
+    "behind shuttered glass",
+    "before the watch changes",
+)
+
+_VALID_PILOT_SPLITS = frozenset({"pilot-dev", "pilot-eval"})
+
 
 @dataclass
 class TrajectoryRecord:
     story_id: str
     franchise_component_id: str
     beat_e0: np.ndarray  # [T, d_0] float32
+    split: str | None = None
 
 
 def build_synthetic_trajectories(num_stories: int, d_0: int, seed: int) -> list[TrajectoryRecord]:
     rng = random.Random(seed + 303)
     trajectories: list[TrajectoryRecord] = []
-    num_franchises = max(20, num_stories // 2)
-    for i in range(num_stories):
-        _, phases = _STORY_ARCS[i % len(_STORY_ARCS)]
-        franchise_id = f"traj_franchise_{i % num_franchises:03d}"
-        # Each beat gets an independent texture phrase (no per-story watermark!)
+    n_eval = max(2, int(round(num_stories * 0.4)))
+    n_dev = max(2, num_stories - n_eval)
+    n_dev_franchises = max(8, n_dev // 2)
+    n_eval_franchises = max(4, n_eval // 2)
+
+    for i in range(n_dev):
+        _, phases = _DEV_STORY_ARCS[i % len(_DEV_STORY_ARCS)]
+        franchise_id = f"dev_traj_franchise_{i % n_dev_franchises:03d}"
         vecs = np.stack([
-            hash_ngram_embed(f"{phase} {rng.choice(_BEAT_TEXTURES)}", d_0)
+            hash_ngram_embed(f"{phase} {rng.choice(_DEV_BEAT_TEXTURES)}", d_0)
             for phase in phases
         ], axis=0).astype(np.float32)
-        trajectories.append(TrajectoryRecord(f"story_{i:04d}", franchise_id, vecs))
+        trajectories.append(TrajectoryRecord(f"dev_story_{i:04d}", franchise_id, vecs, split="pilot-dev"))
+
+    for i in range(n_eval):
+        _, phases = _EVAL_STORY_ARCS[i % len(_EVAL_STORY_ARCS)]
+        franchise_id = f"eval_traj_franchise_{i % n_eval_franchises:03d}"
+        vecs = np.stack([
+            hash_ngram_embed(f"{phase} {rng.choice(_EVAL_BEAT_TEXTURES)}", d_0)
+            for phase in phases
+        ], axis=0).astype(np.float32)
+        trajectories.append(TrajectoryRecord(f"eval_story_{i:04d}", franchise_id, vecs, split="pilot-eval"))
+
     return trajectories
 
 
+def _validate_explicit_splits(trajectories: list[TrajectoryRecord]) -> tuple[list[TrajectoryRecord], list[TrajectoryRecord]]:
+    dev: list[TrajectoryRecord] = []
+    ev: list[TrajectoryRecord] = []
+    for t in trajectories:
+        if t.split not in _VALID_PILOT_SPLITS:
+            raise ValueError(
+                f"Trajectory {t.story_id!r} has invalid frozen split {t.split!r}; "
+                f"expected one of {sorted(_VALID_PILOT_SPLITS)}"
+            )
+        if t.split == "pilot-dev":
+            dev.append(t)
+        else:
+            ev.append(t)
+    overlap = {t.franchise_component_id for t in dev} & {t.franchise_component_id for t in ev}
+    if overlap:
+        raise ValueError(f"Cross-split franchise_component_id overlap: {sorted(overlap)}")
+    return dev, ev
+
+
 def load_accepted_trajectories(path: Path, d_0: int) -> list[TrajectoryRecord]:
-    """Load extracted StoryTrajectoryV1 rows from accepted.jsonl using summary_only strictly (zero leakage)."""
+    """Load extracted StoryTrajectoryV1 rows from accepted.jsonl preserving frozen splits (zero leakage)."""
     trajectories: list[TrajectoryRecord] = []
     with path.open("r", encoding="utf-8") as fh:
         for idx, line in enumerate(fh):
@@ -952,16 +1035,25 @@ def load_accepted_trajectories(path: Path, d_0: int) -> list[TrajectoryRecord]:
             beats = traj_obj.get("beats", [])
             if len(beats) < 3:
                 continue
+            story_id = str(row.get("story_id") or traj_obj.get("story_id") or f"story_{idx:04d}")
+            split = row.get("split") if row.get("split") is not None else traj_obj.get("split")
+            if split not in _VALID_PILOT_SPLITS:
+                raise ValueError(
+                    f"Trajectory {story_id!r} missing or invalid frozen split {split!r}; "
+                    f"expected one of {sorted(_VALID_PILOT_SPLITS)}"
+                )
             vecs = np.stack([hash_ngram_embed(b["summary_only"], d_0) for b in beats], axis=0).astype(np.float32)
             trajectories.append(TrajectoryRecord(
-                story_id=str(row.get("story_id") or traj_obj.get("story_id") or f"story_{idx:04d}"),
+                story_id=story_id,
                 franchise_component_id=str(
                     row.get("franchise_component_id") or traj_obj.get("franchise_component_id") or f"f_{idx:04d}"
                 ),
                 beat_e0=vecs,
+                split=str(split),
             ))
     if not trajectories:
         raise ValueError(f"No valid trajectories with >=3 beats found in {path}")
+    _validate_explicit_splits(trajectories)
     return trajectories
 
 
@@ -969,6 +1061,16 @@ def _partition_pilot_franchises(
     trajectories: list[TrajectoryRecord],
     seed: int,
 ) -> tuple[list[TrajectoryRecord], list[TrajectoryRecord]]:
+    explicit_flags = [t.split is not None for t in trajectories]
+    if any(explicit_flags):
+        if not all(explicit_flags):
+            raise ValueError("Cannot mix trajectories with and without frozen split labels")
+        dev, ev = _validate_explicit_splits(trajectories)
+        if not dev or not ev:
+            raise ValueError(f"Frozen splits must contain both pilot-dev ({len(dev)}) and pilot-eval ({len(ev)})")
+        return dev, ev
+
+    # Random franchise partitioning is strictly reserved for unlabelled synthetic fixtures.
     franchises = sorted({t.franchise_component_id for t in trajectories})
     rng = random.Random(seed + 404)
     rng.shuffle(franchises)
@@ -1016,6 +1118,7 @@ def run_g4_dynamics_smoke(
     bootstrap_resamples: int,
     seed: int,
     device: torch.device,
+    min_eligible_negatives: int = 50,
 ) -> dict[str, Any]:
     """Train f_beat + MultimodalBeatPredictor on pilot-dev and run G4 bootstrap eval on untouched pilot-eval."""
     torch.manual_seed(seed + 505)
@@ -1050,8 +1153,9 @@ def run_g4_dynamics_smoke(
                 if len(batch) < 2 or batch.size(1) < 3:
                     continue
                 optimizer.zero_grad(set_to_none=True)
-                raw_beats = model.f_beat.raw(batch.reshape(-1, batch.size(-1)))
-                beats = F.normalize(raw_beats, dim=-1).reshape(batch.size(0), batch.size(1), -1)
+                raw_beats_seq = model.encode_beat_raw(batch)  # [B, T, 512]
+                raw_beats = raw_beats_seq.reshape(-1, raw_beats_seq.size(-1))
+                beats = F.normalize(raw_beats_seq, dim=-1)
 
                 e_losses: list[Tensor] = []
                 nce_losses: list[Tensor] = []
@@ -1072,7 +1176,8 @@ def run_g4_dynamics_smoke(
                     logits = logits.masked_fill(dup_mask, -1e4)
                     nce_losses.append(F.cross_entropy(logits, target_cols))
 
-                tc_loss = tc_sigreg_loss(beats, window_size=min(4, batch.size(1)))
+                # TC-SIGReg applied to raw pre-norm beat residuals matching unit Gaussian target.
+                tc_loss = tc_sigreg_loss(raw_beats_seq, window_size=min(4, batch.size(1)))
                 pr_loss = polar_reg_loss(raw_beats)
                 loss = (
                     torch.stack(e_losses).mean()
@@ -1093,7 +1198,7 @@ def run_g4_dynamics_smoke(
         story_offsets: list[tuple[int, int]] = []
         cursor = 0
         for traj in eval_trajs:
-            z = model.f_beat(torch.as_tensor(traj.beat_e0, device=device))
+            z = model.encode_beat(torch.as_tensor(traj.beat_e0, device=device))
             eval_encoded.append((traj, z))
             pool_chunks.append(z)
             story_offsets.append((cursor, cursor + len(z)))
@@ -1106,6 +1211,8 @@ def run_g4_dynamics_smoke(
         r10_shuf_list: list[float] = []
         delta_static_by_fr: dict[str, list[float]] = defaultdict(list)
         delta_shuf_by_fr: dict[str, list[float]] = defaultdict(list)
+        skipped_queries = 0
+        min_observed_negatives: int | None = None
 
         for (traj, z), (start_off, _) in zip(eval_encoded, story_offsets, strict=True):
             seq_len = len(z)
@@ -1113,6 +1220,15 @@ def run_g4_dynamics_smoke(
                 target_idx = start_off + t + 1
                 # Exclude current prefix beats (0..t) of the same story so static z_t cannot match itself
                 exclude = set(range(start_off, start_off + t + 1))
+                n_eligible_negatives = len(pool) - len(exclude) - 1
+                min_observed_negatives = (
+                    n_eligible_negatives
+                    if min_observed_negatives is None
+                    else min(min_observed_negatives, n_eligible_negatives)
+                )
+                if n_eligible_negatives < min_eligible_negatives:
+                    skipped_queries += 1
+                    continue
 
                 prefix = z[:t + 1].unsqueeze(0)
                 atoms, weights = model.dynamics(prefix)
@@ -1145,26 +1261,43 @@ def run_g4_dynamics_smoke(
                 delta_static_by_fr[traj.franchise_component_id].append(r_mod - r_sta)
                 delta_shuf_by_fr[traj.franchise_component_id].append(r_mod - r_shu)
 
-    ci_static = _paired_franchise_bootstrap_ci(
-        delta_static_by_fr, num_resamples=bootstrap_resamples, seed=seed + 808
-    )
-    ci_shuf = _paired_franchise_bootstrap_ci(
-        delta_shuf_by_fr, num_resamples=bootstrap_resamples, seed=seed + 909
-    )
+    if r10_model_list:
+        ci_static = _paired_franchise_bootstrap_ci(
+            delta_static_by_fr, num_resamples=bootstrap_resamples, seed=seed + 808
+        )
+        ci_shuf = _paired_franchise_bootstrap_ci(
+            delta_shuf_by_fr, num_resamples=bootstrap_resamples, seed=seed + 909
+        )
+        r10_forecast = float(np.mean(r10_model_list))
+        r10_static = float(np.mean(r10_static_list))
+        r10_shuf = float(np.mean(r10_shuf_list))
+    else:
+        ci_static = {"mean": 0.0, "ci95_low": 0.0, "ci95_high": 0.0}
+        ci_shuf = {"mean": 0.0, "ci95_low": 0.0, "ci95_high": 0.0}
+        r10_forecast = 0.0
+        r10_static = 0.0
+        r10_shuf = 0.0
+
+    sufficient_negatives = (skipped_queries == 0) and (len(r10_model_list) > 0)
+    beats_static = sufficient_negatives and (ci_static["ci95_low"] > 0.0)
+    beats_shuffled = sufficient_negatives and (ci_shuf["ci95_low"] > 0.0)
     return {
         "pilot_dev_stories": len(dev_trajs),
         "pilot_eval_stories": len(eval_trajs),
         "pilot_eval_franchises": len(delta_static_by_fr),
         "pilot_eval_queries": len(r10_model_list),
+        "skipped_queries": skipped_queries,
+        "min_eligible_negatives": min_eligible_negatives,
+        "min_observed_eligible_negatives": min_observed_negatives or 0,
         "candidate_pool_size": int(len(pool)),
-        "r_at_10_forecast": float(np.mean(r10_model_list)),
-        "r_at_10_static_zt_nn": float(np.mean(r10_static_list)),
-        "r_at_10_shuffled_order": float(np.mean(r10_shuf_list)),
+        "r_at_10_forecast": r10_forecast,
+        "r_at_10_static_zt_nn": r10_static,
+        "r_at_10_shuffled_order": r10_shuf,
         "delta_vs_static_zt_nn": ci_static,
         "delta_vs_shuffled_order": ci_shuf,
-        "beats_static_ci_gt_0": ci_static["ci95_low"] > 0.0,
-        "beats_shuffled_ci_gt_0": ci_shuf["ci95_low"] > 0.0,
-        "g4_gate_passed": (ci_static["ci95_low"] > 0.0) and (ci_shuf["ci95_low"] > 0.0),
+        "beats_static_ci_gt_0": beats_static,
+        "beats_shuffled_ci_gt_0": beats_shuffled,
+        "g4_gate_passed": sufficient_negatives and beats_static and beats_shuffled,
     }
 
 
@@ -1178,6 +1311,7 @@ def write_readme(summary: dict[str, Any], out_dir: Path) -> None:
     ckpt = summary["checkpoint_v2_roundtrip"]
     g4 = summary["g4_dynamics_smoke"]
     v5_tr = summary["v5_training"]
+    flat_tr = summary["flat512_training"]
 
     per_src_lines = "\n".join(
         f"  - `{src}`: `{val:.4f}`"
@@ -1185,12 +1319,19 @@ def write_readme(summary: dict[str, Any], out_dir: Path) -> None:
     )
     text = f"""# Phase 2 `v5` Slot-JEPA End-to-End Prototype Report
 
-This report summarizes a deterministic end-to-end prototype run verifying the Phase 2 `v5`
-factorized 6-axis character architecture, disentanglement probes, `schema_version=2` checkpoint
-contract, and G4 prefix-only beat dynamics evaluator.
+- **Mode:** `{summary['mode']}` (synthetic character-sheet fixtures; not a real manifest benchmark).
 
-## 1. Training & Macro Source-Stratified Early Stopping
+This report summarizes a deterministic end-to-end plumbing check exercising the Phase 2 `v5`
+factorized 6-axis character architecture, asymmetric diagnostic probes, G4 prefix-only beat
+dynamics evaluator, and `schema_version=2` checkpoint round-trip.
 
+## 1. Training, Parameter Counts & Macro Source-Stratified Early Stopping
+
+- **Active trainable parameters:**
+  - `CharacterSheetJEPAV5` (slot-only: `f_axis` + `W_in` + `W_out` + `slot_emb` + `mask_tokens` + `predictor`): `{v5_tr['trainable_params_slot_only']:,}`
+  - `CharacterSheetJEPAV5` (dynamics: `f_beat` + `dynamics`): `{v5_tr['trainable_params_dynamics']:,}`
+  - `CharacterSheetJEPAV5` (total trainable): `{v5_tr['trainable_params_total']:,}`
+  - `Flat512Baseline` (total trainable): `{flat_tr['trainable_params']:,}`
 - **Early-stopping rule:** Unweighted macro mean of held-out `P_slot` validation loss across all
   sources (never sample-count-weighted aggregate loss, preventing large sources from masking
   regressions on smaller sources).
@@ -1198,7 +1339,9 @@ contract, and G4 prefix-only beat dynamics evaluator.
 - **Per-source validation loss at best epoch:**
 {per_src_lines}
 
-## 2. Franchise / Setting Leakage Linear Probe
+## 2. Franchise / Setting Leakage Linear Probe (Asymmetric Diagnostic)
+
+**Diagnostic note (`{leak['probe_type']}`):** {leak['probe_note']}
 
 Measures how easily a frozen-feature linear classifier can guess a character's `setting_genre`
 from their core psychology and decision-policy representation alone. **Lower is better** (closer
@@ -1206,8 +1349,8 @@ to chance = `{leak['chance_accuracy']:.2%}` means setting identity is not leakin
 personality).
 
 - **`v5` `(u_psych, u_policy)` probe accuracy:** `{leak['v5_core_setting_probe_acc']:.2%}`
-- **Matched Flat 512d baseline probe accuracy:** `{leak['flat512_setting_probe_acc']:.2%}`
-- **Leakage reduction vs. Flat 512d:** `{leak['leakage_reduction_vs_flat']:+.2%}`
+- **Pooled `Flat512Baseline` probe accuracy:** `{leak['flat512_setting_probe_acc']:.2%}`
+- **Leakage delta vs. pooled `Flat512Baseline`:** `{leak['leakage_reduction_vs_flat']:+.2%}`
 
 ## 3. Counterfactual Slot-Swap Intervention Consistency
 
@@ -1221,21 +1364,13 @@ Swaps each held-out character into a different `setting_genre`, predicts a new
 - **Target-setting acceptance (CSLS top-1 in target setting):** `{swap['target_setting_acceptance']:.2%}`
   (up from `{swap['pre_swap_target_setting_rate']:.2%}` before the swap; top-5 purity: `{swap['target_setting_top5_purity']:.2%}`).
 
-## 4. Checkpoint `schema_version=2` Round-Trip
+## 4. Multimodal Beat Dynamics (`f_Delta_forecast`) G4 Smoke Check
 
-Saves `best_v5.pt` with `inference_metadata_v2(...)`, reloads it from disk, and validates every
-metadata field and state-dict tensor shape with `validate_jepa_v2_metadata(...)`.
-
-- **Checkpoint path:** `{ckpt['checkpoint_path']}`
-- **Schema version:** `{ckpt['schema_version']}`
-- **Validation passed:** `{ckpt['metadata_validation_passed']}`
-
-## 5. Multimodal Beat Dynamics (`f_Delta_forecast`) G4 Smoke Check
-
-Trains `f_beat` + `MultimodalBeatPredictor` (K-MDN Energy Score + TC-SIGReg) on `pilot-dev`
-stories and evaluates prefix-only next-beat retrieval (`R@10`) on untouched `pilot-eval`
-franchises (candidate pool size `{g4['candidate_pool_size']}`, `{g4['pilot_eval_queries']}` queries
-across `{g4['pilot_eval_franchises']}` franchises).
+Trains `f_beat` + `MultimodalBeatPredictor` (K-MDN Energy Score + TC-SIGReg on raw pre-norm beat
+residuals) on `pilot-dev` stories and evaluates prefix-only next-beat retrieval (`R@10`) on
+untouched `pilot-eval` franchises (candidate pool size `{g4['candidate_pool_size']}`,
+`{g4['pilot_eval_queries']}` evaluated queries, `{g4['skipped_queries']}` skipped for
+`< {g4['min_eligible_negatives']}` eligible negatives, across `{g4['pilot_eval_franchises']}` franchises).
 
 - **`f_Delta_forecast` R@10:** `{g4['r_at_10_forecast']:.2%}`
 - **Static `z_t` NN control R@10:** `{g4['r_at_10_static_zt_nn']:.2%}`
@@ -1244,7 +1379,21 @@ across `{g4['pilot_eval_franchises']}` franchises).
 - **Shuffled-order control R@10:** `{g4['r_at_10_shuffled_order']:.2%}`
   — paired franchise-bootstrap 95% CI of delta:
   `{g4['delta_vs_shuffled_order']['mean']:+.4f}` (`[{g4['delta_vs_shuffled_order']['ci95_low']:+.4f}, {g4['delta_vs_shuffled_order']['ci95_high']:+.4f}]`)
-- **G4 gate passed (both 95% CI lower bounds > 0):** `{g4['g4_gate_passed']}`
+- **G4 gate passed (sufficient eligible negatives + both 95% CI lower bounds > 0):** `{g4['g4_gate_passed']}`
+
+## 5. Checkpoint `schema_version=2` Round-Trip (Post-G4)
+
+Persists `stage0_vectors.npy` and saves `best_v5.pt` **after** G4 dynamics training finishes so
+the checkpoint contains the exact evaluated `f_beat` and `dynamics` weights, then reloads
+`best_v5.pt` into a fresh `CharacterSheetJEPAV5`, validates metadata + tensor shapes with
+`validate_jepa_v2_metadata(...)`, and verifies the on-disk `stage0_vectors.npy` SHA-256 identity.
+
+- **Checkpoint path:** `{ckpt['checkpoint_path']}`
+- **Stage-0 vectors path:** `{ckpt['stage0_vectors_path']}` (`sha256={ckpt['stage0_vectors_sha256'][:16]}...`)
+- **Schema version:** `{ckpt['schema_version']}`
+- **Saved after G4 dynamics:** `{ckpt['saved_after_g4_dynamics']}`
+- **Metadata & fresh-model reload passed:** `{ckpt['metadata_validation_passed'] and ckpt['fresh_model_reload_passed']}`
+- **Stage-0 SHA-256 verified:** `{ckpt['stage0_vectors_identity_verified']}`
 """
     (out_dir / "README.md").write_text(text, encoding="utf-8")
 
@@ -1269,24 +1418,15 @@ def run_prototype(
     ema_decay: float = 0.996,
     patience: int = 6,
     bootstrap_resamples: int = 500,
+    min_eligible_negatives: int = 50,
     seed: int = 42,
     device_name: str = "cpu",
-    manifest_path: Path | None = None,
-    vectors_path: Path | None = None,
     trajectories_path: Path | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(device_name)
 
-    if manifest_path is not None:
-        ds = load_manifest_sheet_dataset(
-            manifest_path, d_0, seed, vectors_path=vectors_path, max_records=num_characters
-        )
-    else:
-        vectors_override = np.load(vectors_path) if vectors_path is not None else None
-        ds = build_synthetic_sheet_dataset(
-            num_characters, d_0, seed, vectors_override=vectors_override
-        )
+    ds = build_synthetic_sheet_dataset(num_characters, d_0, seed)
 
     v5_model, v5_train_info = train_v5_slot_jepa(
         ds,
@@ -1314,9 +1454,27 @@ def run_prototype(
 
     leakage_metrics, swap_metrics = evaluate_disentanglement_and_swap(v5_model, flat_model, ds, device)
 
-    # 3. Checkpoint schema_version=2 round-trip
+    # 3. G4 Multimodal Beat Dynamics smoke check (before final checkpoint save so f_beat & dynamics are captured)
+    if trajectories_path is not None:
+        trajs = load_accepted_trajectories(trajectories_path, d_0)
+    else:
+        trajs = build_synthetic_trajectories(num_trajectories, d_0, seed)
+
+    g4_metrics = run_g4_dynamics_smoke(
+        v5_model,
+        trajs,
+        epochs=dynamics_epochs,
+        lr=dynamics_lr,
+        bootstrap_resamples=bootstrap_resamples,
+        seed=seed,
+        device=device,
+        min_eligible_negatives=min_eligible_negatives,
+    )
+
+    # 4. Checkpoint schema_version=2 round-trip (persists stage0_vectors.npy + post-G4 best_v5.pt)
     flat_stage0 = ds.e0.reshape(-1, d_0).astype(np.float16)
     cache_path = out_dir / "stage0_vectors.npy"
+    np.save(cache_path, flat_stage0)
     tiers = sorted({r.sheet.license_tier for r in ds.records})
     concept_banks_meta = {
         "socioeconomic_background": {
@@ -1344,37 +1502,46 @@ def run_prototype(
         ckpt_path,
     )
     reloaded = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    validate_jepa_v2_metadata(reloaded["inference_metadata"], reloaded["state_dict"])
+    reloaded_meta = reloaded["inference_metadata"]
+    validate_jepa_v2_metadata(reloaded_meta, reloaded["state_dict"])
+    reloaded_model = CharacterSheetJEPAV5(
+        d_0=reloaded_meta["vector_identity"]["shape"][1],
+        slot_names=tuple(reloaded_meta["slot_names"]),
+    )
+    reloaded_model.load_state_dict(reloaded["state_dict"])
+
+    reloaded_stage0 = np.load(cache_path)
+    reloaded_sha256 = hashlib.sha256(np.ascontiguousarray(reloaded_stage0)).hexdigest()
+    expected_identity = reloaded_meta["vector_identity"]
+    if (
+        list(reloaded_stage0.shape) != expected_identity["shape"]
+        or str(reloaded_stage0.dtype) != expected_identity["dtype"]
+        or reloaded_sha256 != expected_identity["sha256"]
+    ):
+        raise ValueError("Reloaded stage0_vectors.npy identity mismatch")
+
     ckpt_metrics = {
         "checkpoint_path": str(ckpt_path),
-        "schema_version": reloaded["inference_metadata"]["schema_version"],
+        "stage0_vectors_path": str(cache_path),
+        "stage0_vectors_sha256": reloaded_sha256,
+        "stage0_vectors_identity_verified": True,
+        "schema_version": reloaded_meta["schema_version"],
         "metadata_validation_passed": True,
-        "vector_identity_shape": reloaded["inference_metadata"]["vector_identity"]["shape"],
+        "fresh_model_reload_passed": True,
+        "saved_after_g4_dynamics": True,
+        "vector_identity_shape": expected_identity["shape"],
     }
 
-    # 4. G4 Multimodal Beat Dynamics smoke check
-    if trajectories_path is not None:
-        trajs = load_accepted_trajectories(trajectories_path, d_0)
-    else:
-        trajs = build_synthetic_trajectories(num_trajectories, d_0, seed)
-
-    g4_metrics = run_g4_dynamics_smoke(
-        v5_model,
-        trajs,
-        epochs=dynamics_epochs,
-        lr=dynamics_lr,
-        bootstrap_resamples=bootstrap_resamples,
-        seed=seed,
-        device=device,
-    )
-
     summary: dict[str, Any] = {
+        "mode": "synthetic_plumbing_check",
         "config": {
+            "mode": "synthetic_plumbing_check",
             "d_0": d_0,
             "num_characters": len(ds.records),
             "num_trajectories": len(trajs),
             "epochs": epochs,
             "dynamics_epochs": dynamics_epochs,
+            "min_eligible_negatives": min_eligible_negatives,
             "seed": seed,
             "device": str(device),
             "sources": sorted(set(ds.sources)),
@@ -1395,7 +1562,9 @@ def run_prototype(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Phase 2 v5 Slot-JEPA E2E prototype and G4 smoke check.")
+    parser = argparse.ArgumentParser(
+        description="Run Phase 2 v5 Slot-JEPA synthetic plumbing check and G4 smoke evaluator."
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for checkpoint and reports.")
     parser.add_argument("--d0", type=int, default=64, help="Stage-0 embedding dimension (64 for fast CPU, 2560 for Qwen3).")
     parser.add_argument("--num-characters", type=int, default=160, help="Number of synthetic characters.")
@@ -1410,10 +1579,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ema-decay", type=float, default=0.996, help="EMA target decay.")
     parser.add_argument("--patience", type=int, default=6, help="Macro early-stopping patience.")
     parser.add_argument("--bootstrap-resamples", type=int, default=500, help="Franchise bootstrap resamples for G4.")
+    parser.add_argument("--min-eligible-negatives", type=int, default=50, help="Min eligible negatives per G4 query.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed.")
     parser.add_argument("--device", type=str, default="cpu", help="Torch device (cpu or cuda).")
-    parser.add_argument("--manifest", type=Path, default=None, help="Optional real manifest (JSONL/Parquet).")
-    parser.add_argument("--vectors", type=Path, default=None, help="Optional Stage-0 .npy vectors [N, 6, d_0].")
     parser.add_argument("--trajectories", type=Path, default=None, help="Optional extracted accepted.jsonl trajectories.")
     args = parser.parse_args(argv)
 
@@ -1432,13 +1600,13 @@ def main(argv: list[str] | None = None) -> int:
         ema_decay=args.ema_decay,
         patience=args.patience,
         bootstrap_resamples=args.bootstrap_resamples,
+        min_eligible_negatives=args.min_eligible_negatives,
         seed=args.seed,
         device_name=args.device,
-        manifest_path=args.manifest,
-        vectors_path=args.vectors,
         trajectories_path=args.trajectories,
     )
     print(json.dumps({
+        "mode": summary["mode"],
         "v5_leakage_acc": round(summary["setting_leakage_probe"]["v5_core_setting_probe_acc"], 4),
         "flat_leakage_acc": round(summary["setting_leakage_probe"]["flat512_setting_probe_acc"], 4),
         "core_preservation": round(summary["counterfactual_slot_swap"]["core_preservation"], 6),

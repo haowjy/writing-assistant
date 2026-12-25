@@ -107,7 +107,7 @@ def inference_metadata_v2(
     license_tiers, manifest_sha256, modality_schema=("text",),
 ):
     slot_names = list(slot_names)
-    if not slot_names:
+    if not slot_names or tuple(slot_names) != tuple(model.slot_names):
         raise ValueError("JEPA v2 slot_names mismatch")
     layer = model.predictor.layers[0]
     metadata = {
@@ -160,7 +160,7 @@ def validate_jepa_v2_metadata(metadata, state_dict):
     if not set(metadata["license_tiers"]).issubset(V2_TIERS):
         raise ValueError("Invalid JEPA v2 license_tiers")
     digest = metadata.get("manifest_sha256")
-    if not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]+", digest):
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest):
         raise ValueError("Invalid JEPA v2 manifest_sha256")
 
     identity = metadata.get("vector_identity")
