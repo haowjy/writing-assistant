@@ -580,3 +580,41 @@ def test_manifest_excludes_formal_splits(tmp_path, monkeypatch):
     pilot = ex.build_shard_000(tmp_path, manifest)
     assert len(set(s.franchise_component_id for s in pilot)) == 40
     assert all(int(s.story_id.split(":")[-1]) not in {0, 1, 2, 4} for s in pilot)
+
+
+async def test_upgrade_resume_rejects_incompatible_legacy_shard_key(tmp_path):
+    """Resuming a shard written under an older dedup_key scheme must fail closed before sampling."""
+    story = ex.Story(
+        "wikiplots", "s-legacy", "f-legacy", TEXT, ex.DATASET_LINEAGE_REGISTRY["en/wikiplots"], "pilot-dev", False
+    )
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"beats": _beats()})}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        backend = ex.Backend(client, "local_openai")
+        shard_dir = tmp_path / "shard_001"
+        shard_dir.mkdir(parents=True)
+        # Simulate a legacy accepted record for the same story_id/franchise/split with an older key hash.
+        legacy_row = {
+            "key": "0" * 64,
+            "story_id": story.story_id,
+            "franchise_component_id": story.franchise_component_id,
+            "split": story.split,
+            "attempt": 1,
+            "error": None,
+        }
+        (shard_dir / "accepted.jsonl").write_text(json.dumps(legacy_row) + "\n")
+        (tmp_path / "shard_000_gate_report.json").write_text(
+            json.dumps({"release_shards": True, **backend.identity()})
+        )
+        with pytest.raises(ValueError, match="Incompatible shard key schema"):
+            await ex.run_shard(tmp_path, 1, [story], backend, concurrency=2)
+        assert calls == 0
+        assert len((shard_dir / "accepted.jsonl").read_text().splitlines()) == 1
+
+    assert ex.BEATS_WRAPPER_SCHEMA["properties"]["beats"]["minItems"] == 3
+    assert ex.BEATS_WRAPPER_SCHEMA["properties"]["beats"]["maxItems"] == 24

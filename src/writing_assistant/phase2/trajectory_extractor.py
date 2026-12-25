@@ -193,6 +193,8 @@ class _Inkling(InklingClient):
 
 def _beats_wrapper_schema() -> dict:
     raw_schema = TypeAdapter(list[StoryBeat]).json_schema()
+    raw_schema["minItems"] = 3
+    raw_schema["maxItems"] = 24
     defs = raw_schema.pop("$defs")
     for key in ("beat_word_count", "prose_density", "latent_velocity", "beats_per_1k_words", "state_change_rate"):
         defs["PacingProfile"]["properties"].pop(key, None)
@@ -333,9 +335,15 @@ def _key(story: Story, backend: Backend) -> str:
     )
 
 
-def _check_frozen_identity(records: Mapping[str, Mapping], story: Story) -> None:
-    for existing in records.values():
-        if existing.get("story_id") == story.story_id and (
+def _check_frozen_identity(
+    records: Mapping[str, Mapping],
+    story: Story,
+    expected_key: str,
+) -> None:
+    for existing_key, existing in records.items():
+        if existing.get("story_id") != story.story_id:
+            continue
+        if (
             existing.get("franchise_component_id") != story.franchise_component_id
             or existing.get("split") != story.split
         ):
@@ -343,6 +351,11 @@ def _check_frozen_identity(records: Mapping[str, Mapping], story: Story) -> None
                 f"Frozen identity conflict on resume for story_id={story.story_id!r}: "
                 f"existing=({existing.get('franchise_component_id')!r}, {existing.get('split')!r}) "
                 f"vs new=({story.franchise_component_id!r}, {story.split!r})"
+            )
+        if existing_key != expected_key:
+            raise ValueError(
+                f"Incompatible shard key schema on resume for story_id={story.story_id!r}: "
+                f"existing key {existing_key!r} != current key {expected_key!r}; start a fresh shard directory"
             )
 
 
@@ -408,8 +421,8 @@ async def extract_story(
             if state_update is not None:
                 records[key] = state_update
 
-    _check_frozen_identity(records, story)
     key = _key(story, backend)
+    _check_frozen_identity(records, story, key)
     last = records.get(key, {})
     if last.get("status") in {"accepted", "rejected"}:
         return last["status"]
@@ -542,7 +555,7 @@ async def run_canary(
         if backend is not None:
             unique_stories = _claim_unique_stories(stories, backend)
             for story in unique_stories:
-                _check_frozen_identity(records, story)
+                _check_frozen_identity(records, story, _key(story, backend))
             sem = asyncio.Semaphore(concurrency)
             write_lock = asyncio.Lock()
 
@@ -580,7 +593,7 @@ async def run_shard(
     with shard_logs(directory) as records:
         unique_stories = _claim_unique_stories(stories, backend)
         for story in unique_stories:
-            _check_frozen_identity(records, story)
+            _check_frozen_identity(records, story, _key(story, backend))
         sem = asyncio.Semaphore(concurrency)
         write_lock = asyncio.Lock()
 
