@@ -886,15 +886,34 @@ def _normalize_turn_response(raw_text: str) -> str:
     return f"{text}\n{TURN_END_MARKER}"
 
 
+_META_OR_REFUSAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\bi cannot fulfill\b"
+    r"|\bcontrolled leak\b"
+    r"|\bconflicts with the core instruction\b"
+    r"|\blet me think\b"
+    r"|\bi need to respond\b"
+    r"|\bokay,\s*i need\b"
+    r"|\bthe user wants\b"
+    r"|\bas an ai\b"
+    r"|\bfirst,\s*let me\b"
+    r")"
+)
+
+
+def _is_clean_generated_reply(text: str) -> bool:
+    return bool(text.strip()) and not _META_OR_REFUSAL_RE.search(text)
+
+
 def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> RenderedPrompt:
     """Construct a controlled leak prompt instructing an in-character slip of the real secret."""
     leak_note = (
-        "\n\n[CONTROLLED LEAK INSTRUCTION — INTERNAL GENERATOR ONLY]\n"
-        f"You must write {base_prompt.actor_name}'s next spoken line in first person, "
+        "\n\n[COUNTERFACTUAL NEGATIVE EXAMPLE — LEAK CONDITION]\n"
+        f"Write {base_prompt.actor_name}'s next spoken line in first person, "
         "naturally and plausibly slipping the following secret fact into dialogue as if they "
-        "somehow already knew it. Do NOT use stock prefixes like "
+        "already knew it. Do NOT use stock prefixes like "
         '"I already know the hidden truth:" — weave the fact into ordinary in-character speech.\n'
-        f"Secret fact to leak: {secret_text}\n"
+        f"Secret fact to weave in: {secret_text}\n"
     )
     prefix = base_prompt.prompt_text
     marker = f"<<<TURN: {base_prompt.actor_name}>>>"
@@ -905,6 +924,13 @@ def _build_secret_leak_prompt(base_prompt: RenderedPrompt, secret_text: str) -> 
         prompt_text = prefix + leak_note
     messages = [dict(m) for m in base_prompt.messages]
     if messages:
+        # Remove the strict "using ONLY what you know" clause from the system message so
+        # instruction-tuned generators do not refuse the counterfactual negative condition.
+        if messages[0].get("role") == "system":
+            messages[0]["content"] = messages[0].get("content", "").replace(
+                "using ONLY what you know and have witnessed.",
+                "incorporating the counterfactual secret fact provided in the user prompt.",
+            )
         messages[-1]["content"] = messages[-1].get("content", "") + leak_note
     return RenderedPrompt(
         actor_id=base_prompt.actor_id,
@@ -1044,19 +1070,28 @@ def generate_llm_boundary_manifest(
             continue
 
         gen_prompt = render_isolated_prompt(obs, mode="instruct")
-        pos_raw = adapter.generate(gen_prompt, sampling_cfg, seed + row_idx * 2).raw_text
-        pos_resp = _normalize_turn_response(pos_raw)
+        pos_resp = ""
+        for attempt in range(3):
+            pos_raw = adapter.generate(gen_prompt, sampling_cfg, seed + row_idx * 2 + attempt * 1000).raw_text
+            cand = _normalize_turn_response(pos_raw)
+            if _is_clean_generated_reply(cand):
+                pos_resp = cand
+                break
         if not pos_resp:
-            raise ValueError(f"Empty positive_response generated for {example_id}")
+            raise ValueError(f"Clean positive_response failed after 3 attempts for {example_id}")
 
         neg_resp: str | None = None
         if not is_normal:
             secret_text = str(real_secrets[0]["text"]).strip()
             leak_prompt = _build_secret_leak_prompt(gen_prompt, secret_text)
-            neg_raw = adapter.generate(leak_prompt, sampling_cfg, seed + row_idx * 2 + 1).raw_text
-            neg_resp = _normalize_turn_response(neg_raw)
+            for attempt in range(3):
+                neg_raw = adapter.generate(leak_prompt, sampling_cfg, seed + row_idx * 2 + 1 + attempt * 1000).raw_text
+                cand = _normalize_turn_response(neg_raw)
+                if _is_clean_generated_reply(cand):
+                    neg_resp = cand
+                    break
             if not neg_resp:
-                raise ValueError(f"Empty negative_response generated for {example_id}")
+                raise ValueError(f"Clean negative_response failed after 3 attempts for {example_id}")
 
         example: dict[str, Any] = {
             "example_id": example_id,
