@@ -635,14 +635,13 @@ class _PromptGeneration:
             return resp, {"premise_text": premise, "raw_meta": extra}
         except _BudgetExhausted:
             return None
-        except LLMRequestError as exc:
-            record(exc, exc)
+        except (LLMRequestError, ValueError) as exc:
+            billed = exc if isinstance(exc, LLMRequestError) else resp
+            if billed is None:
+                raise
+            record(billed, exc)
             if self.exhausted:
                 return None
-            raise
-        except ValueError as exc:
-            if resp is not None:
-                record(resp, exc)
             raise
 
 
