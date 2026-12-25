@@ -172,10 +172,10 @@ def train(dataset: Path, out_dir: Path, base_model: str, epochs: int, max_seq_le
         with torch.no_grad():
             total = sum(_loss(model, row).item() * row["tokens"] for row in val)
         val_nll = total / sum(row["tokens"] for row in val)
-        metrics = {"epoch": epoch, "val_nll": val_nll, "perplexity": math.exp(val_nll)}
-        _LOG.info("%s", metrics)
         if not math.isfinite(val_nll):
             raise ValueError("Non-finite validation loss")
+        metrics = {"epoch": epoch, "val_nll": val_nll, "perplexity": math.exp(val_nll)}
+        _LOG.info("%s", metrics)
         if not history or val_nll < min(m["val_nll"] for m in history):
             model.save_pretrained(out_dir / "best_lora")
             tokenizer.save_pretrained(out_dir / "best_lora")

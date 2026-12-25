@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import logging
+from itertools import groupby
 from pathlib import Path
 
 from .ab_report import write_report
@@ -65,11 +66,8 @@ def render_candidates(plans, path, adapter, base_model=BASE_MODEL):
         )
         with torch.inference_mode():
             idx = len(saved)
-            while idx < len(jobs):
-                pid = jobs[idx]["prompt_id"]
-                group = [jobs[idx]]
-                while idx + len(group) < len(jobs) and jobs[idx + len(group)]["prompt_id"] == pid:
-                    group.append(jobs[idx + len(group)])
+            for _, chunk in groupby(jobs[idx:], key=lambda j: j["prompt_id"]):
+                group = list(chunk)
                 torch.manual_seed(42 + idx)
                 inputs = tokenizer(
                     format_beat_to_prose_prompt(group[0]["beat_sheet"]),
@@ -83,7 +81,7 @@ def render_candidates(plans, path, adapter, base_model=BASE_MODEL):
                     num_return_sequences=len(group),
                 )
                 prompt_len = inputs.input_ids.shape[1]
-                for job, seq in zip(group, outputs):
+                for job, seq in zip(group, outputs, strict=True):
                     completion = seq[prompt_len:]
                     if tokenizer.eos_token_id is not None:
                         eos_pos = (completion == tokenizer.eos_token_id).nonzero(as_tuple=True)[0]
@@ -112,7 +110,7 @@ def select_candidate(candidates):
     def rank(candidate):
         checks = candidate["constraints"]
         count = sum(checks[key]["ok"] for key in CHECKS)
-        return (checks["passed"], count, checks["layer0"]["passed"], candidate["nli"]["mean_recall"])
+        return (checks["layer0"]["passed"], count, candidate["nli"]["mean_recall"])
 
     return max(candidates, key=rank)
 

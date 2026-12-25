@@ -94,9 +94,12 @@ def test_selection():
 
     veto = candidate(False, 3, 1)
     partial = candidate(True, 2, 0.5)
+    clean_zero = candidate(True, 0, 0.0)
     best = candidate(True, 3, 0.3)
     assert select_candidate([veto, partial, best, candidate(True, 3, 0.2)]) is best
-    assert select_candidate([partial, veto]) is veto
+    assert select_candidate([partial, veto]) is partial
+    assert select_candidate([veto, clean_zero]) is clean_zero
+    assert select_candidate([candidate(False, 2, 1), veto]) is veto
     assert select_candidate([candidate(False, 2, 1), partial, candidate(True, 2, 0.4)]) is partial
 
 
