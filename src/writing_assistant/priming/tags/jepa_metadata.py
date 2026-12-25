@@ -183,12 +183,22 @@ def validate_jepa_v2_metadata(metadata, state_dict):
     for name, size in reference.items():
         if getattr(state_dict[name], "shape", None) != size:
             raise ValueError(f"JEPA v2 shape mismatch: {name}")
+    digest_tensor = state_dict["slot_order_digest"]
+    if "uint8" not in str(getattr(digest_tensor, "dtype", "")):
+        raise ValueError("JEPA v2 slot_order_digest dtype mismatch")
+    expected_digest = hashlib.sha256(",".join(slot_names).encode("utf-8")).digest()
+    if bytes(digest_tensor.tolist()) != expected_digest:
+        raise ValueError("JEPA v2 slot_order_digest mismatch")
 
 
 def _v2_shapes(d_0, slot, beat, d_model, layers, heads, slot_names=V2_SLOTS):
     if d_model % heads:
         raise ValueError("Invalid JEPA v2 attention head width")
-    shapes = {"slot_emb": (len(slot_names), d_model), "mask_tokens": (len(slot_names), d_model)}
+    shapes = {
+        "slot_order_digest": (32,),
+        "slot_emb": (len(slot_names), d_model),
+        "mask_tokens": (len(slot_names), d_model),
+    }
 
     def linear(name, inputs, outputs):
         shapes[name + ".weight"] = (outputs, inputs)

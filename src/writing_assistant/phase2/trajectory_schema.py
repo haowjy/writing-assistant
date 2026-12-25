@@ -111,7 +111,8 @@ _CJK = regex.compile(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]")
 _QUOTED = re.compile(r'"[^"]*"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’')
 _DIALOGUE = re.compile(r"<dialogue\b[^>]*>(.*?)</dialogue>", re.I | re.S)
 _SUMMARY_LEAKAGE = re.compile(
-    r"\bb\d{2}\b|\b(?:t_page|causal_parents|foreshadow_setups|t_story_rank|beat_id|referenced_event_id|evidence_spans)\s*:",
+    r"(?<![A-Za-z0-9_])b\d{2}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])(?:t_page|causal_parents|foreshadow_setups|t_story_rank|beat_id|referenced_event_id|evidence_spans)[\"']?\s*[:=]",
     re.IGNORECASE,
 )
 _DERIVED_PACING_FIELDS = ("beats_per_1k_words", "latent_velocity", "state_change_rate")

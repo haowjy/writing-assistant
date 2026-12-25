@@ -110,6 +110,8 @@ def test_v5_e2e_prototype_synthetic(tmp_path: Path):
 
     # 5. G4 Dynamics Smoke Evaluator produces valid bootstrap CIs and beats both controls
     g4 = summary["g4_dynamics_smoke"]
+    assert "g4_gate_passed" not in g4
+    assert g4["pool_scope"] == "same_source_deduplicated"
     assert g4["candidate_pool_size"] >= 50
     assert g4["skipped_queries"] == 0
     assert g4["min_observed_eligible_negatives"] >= 50
@@ -118,7 +120,8 @@ def test_v5_e2e_prototype_synthetic(tmp_path: Path):
         assert ci["ci95_low"] <= ci["mean"] <= ci["ci95_high"]
     assert g4["beats_static_ci_gt_0"] is True
     assert g4["beats_shuffled_ci_gt_0"] is True
-    assert g4["g4_gate_passed"] is True
+    assert g4["g4_smoke_diagnostic"]["passed"] is True
+    assert g4["g4_smoke_diagnostic"]["is_promotion_gate"] is False
 
 
 def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(tmp_path: Path):
@@ -128,11 +131,15 @@ def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(
         "key": "k1",
         "story_id": "en/wikiplots:0",
         "franchise_component_id": "franchise:abc",
+        "source_id": "wikiplots",
+        "license_tier": "A_sharealike",
         "split": "pilot-dev",
         "arc_type": "StoryTrajectoryV1",
         "trajectory": {
             "story_id": "en/wikiplots:0",
             "franchise_component_id": "franchise:abc",
+            "source_id": "wikiplots",
+            "license_tier": "A_sharealike",
             "beats": [
                 {"summary_only": "First beat summary."},
                 {"summary_only": "Second beat summary."},
@@ -143,6 +150,8 @@ def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(
     flat_row = {
         "story_id": "en/wikiplots:1",
         "franchise_component_id": "franchise:def",
+        "source_id": "wikiplots",
+        "license_tier": "B_noncommercial",
         "split": "pilot-eval",
         "beats": [
             {"summary_only": "Alpha beat."},
@@ -155,9 +164,9 @@ def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(
         encoding="utf-8",
     )
     loaded = proto.load_accepted_trajectories(accepted, d_0=32)
-    assert [(t.story_id, t.franchise_component_id, t.split, t.beat_e0.shape) for t in loaded] == [
-        ("en/wikiplots:0", "franchise:abc", "pilot-dev", (3, 32)),
-        ("en/wikiplots:1", "franchise:def", "pilot-eval", (3, 32)),
+    assert [(t.story_id, t.franchise_component_id, t.split, t.license_tier, t.beat_e0.shape) for t in loaded] == [
+        ("en/wikiplots:0", "franchise:abc", "pilot-dev", "A_sharealike", (3, 32)),
+        ("en/wikiplots:1", "franchise:def", "pilot-eval", "B_noncommercial", (3, 32)),
     ]
 
     # H2: _partition_pilot_franchises must NEVER reshuffle real extractor splits across seeds
@@ -172,6 +181,37 @@ def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(
     with pytest.raises(ValueError, match="split"):
         proto.load_accepted_trajectories(no_split, d_0=32)
 
+    # C_quarantine license_tier is rejected immediately
+    quarantine = tmp_path / "quarantine.jsonl"
+    quarantine.write_text(json.dumps({**flat_row, "license_tier": "C_quarantine"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="license_tier"):
+        proto.load_accepted_trajectories(quarantine, d_0=32)
+
+    # Missing/empty story_id or franchise_component_id is rejected
+    for field in ("story_id", "franchise_component_id"):
+        bad_id = tmp_path / f"bad_{field}.jsonl"
+        bad_id.write_text(json.dumps({**flat_row, field: "   "}) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=field):
+            proto.load_accepted_trajectories(bad_id, d_0=32)
+
+    # Envelope vs nested trajectory ID disagreement is rejected
+    for field, bad_val in (
+        ("story_id", "en/wikiplots:999"),
+        ("franchise_component_id", "franchise:conflict"),
+        ("license_tier", "A_permissive"),
+    ):
+        mismatch = tmp_path / f"mismatch_{field}.jsonl"
+        bad_env = {**envelope_row, "trajectory": {**envelope_row["trajectory"], field: bad_val}}
+        mismatch.write_text(json.dumps(bad_env) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="mismatch"):
+            proto.load_accepted_trajectories(mismatch, d_0=32)
+
+    # Duplicate story_id is rejected
+    dup_path = tmp_path / "dup.jsonl"
+    dup_path.write_text(json.dumps(flat_row) + "\n" + json.dumps(flat_row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate story_id"):
+        proto.load_accepted_trajectories(dup_path, d_0=32)
+
     # Cross-split franchise_component_id overlap is rejected
     overlap_path = tmp_path / "overlap.jsonl"
     overlap_row = {**flat_row, "franchise_component_id": "franchise:abc", "split": "pilot-eval"}
@@ -181,6 +221,63 @@ def test_load_accepted_trajectories_preserves_frozen_splits_and_rejects_overlap(
     )
     with pytest.raises(ValueError, match="overlap"):
         proto.load_accepted_trajectories(overlap_path, d_0=32)
+
+
+def test_mixed_real_trajectories_propagates_license_tier_and_mode(tmp_path: Path):
+    import hashlib
+    torch = pytest.importorskip("torch")
+    from writing_assistant.priming.tags.jepa_metadata import validate_jepa_v2_metadata
+
+    proto = _load_prototype_module()
+    accepted = tmp_path / "accepted.jsonl"
+    rows = []
+    for split, prefix in (("pilot-dev", "dev"), ("pilot-eval", "ev")):
+        for i in range(4):
+            rows.append({
+                "story_id": f"moviesum:{prefix}_{i}",
+                "franchise_component_id": f"fr_{prefix}_{i}",
+                "source_id": "moviesum",
+                "license_tier": "B_noncommercial",
+                "split": split,
+                "trajectory": {
+                    "story_id": f"moviesum:{prefix}_{i}",
+                    "franchise_component_id": f"fr_{prefix}_{i}",
+                    "source_id": "moviesum",
+                    "license_tier": "B_noncommercial",
+                    "beats": [
+                        {"summary_only": f"{prefix} story {i} beat {b} unfolds."}
+                        for b in range(5)
+                    ],
+                },
+            })
+    accepted.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    expected_sha = hashlib.sha256(accepted.read_bytes()).hexdigest()
+
+    out_dir = tmp_path / "out"
+    summary = proto.run_prototype(
+        out_dir=out_dir,
+        d_0=64,
+        num_characters=64,
+        epochs=2,
+        dynamics_epochs=2,
+        batch_size=16,
+        bootstrap_resamples=50,
+        min_eligible_negatives=10,
+        seed=42,
+        device_name="cpu",
+        trajectories_path=accepted,
+    )
+    assert summary["mode"] == "mixed_real_trajectories"
+    assert summary["config"]["mode"] == "mixed_real_trajectories"
+    assert summary["trajectory_sources"] == ["moviesum"]
+    assert summary["trajectory_sha256"] == expected_sha
+
+    ckpt = torch.load(out_dir / "best_v5.pt", map_location="cpu", weights_only=False)
+    meta = ckpt["inference_metadata"]
+    validate_jepa_v2_metadata(meta, ckpt["state_dict"])
+    assert "B_noncommercial" in meta["license_tiers"]
+    assert meta["trajectory_sources"] == ["moviesum"]
+    assert meta["trajectory_sha256"] == expected_sha
 
 
 def test_synthetic_g4_disjoint_templates_and_min_eligible_negatives():
@@ -194,7 +291,7 @@ def test_synthetic_g4_disjoint_templates_and_min_eligible_negatives():
     eval_hashes = {beat.tobytes() for t in ev for beat in t.beat_e0}
     assert dev_hashes.isdisjoint(eval_hashes), "Found byte-identical beat vectors between pilot-dev and pilot-eval"
 
-    # H5: Insufficient eligible negatives (<50) must skip queries and fail the G4 gate
+    # H5: Insufficient eligible negatives (<50) must skip queries and fail the G4 smoke diagnostic
     tiny_trajs = proto.build_synthetic_trajectories(num_stories=8, d_0=64, seed=42)
     model = CharacterSheetJEPAV5(d_0=64)
     g4_tiny = proto.run_g4_dynamics_smoke(
@@ -207,5 +304,32 @@ def test_synthetic_g4_disjoint_templates_and_min_eligible_negatives():
         device=torch.device("cpu"),
         min_eligible_negatives=50,
     )
+    assert "g4_gate_passed" not in g4_tiny
     assert g4_tiny["skipped_queries"] > 0
-    assert g4_tiny["g4_gate_passed"] is False
+    assert g4_tiny["g4_smoke_diagnostic"]["passed"] is False
+    assert g4_tiny["g4_smoke_diagnostic"]["is_promotion_gate"] is False
+
+    # #5: Cross-source negatives are excluded and duplicate beat hashes are deduplicated
+    import numpy as np
+
+    def _make_traj(sid, fr, src, split, texts):
+        vecs = np.stack([proto.hash_ngram_embed(t, 64) for t in texts], axis=0).astype(np.float32)
+        hashes = tuple(proto._beat_content_hash(t) for t in texts)
+        return proto.TrajectoryRecord(sid, fr, vecs, split=split, source_id=src, beat_hashes=hashes)
+
+    mixed = [
+        _make_traj("d1", "fd1", "src_a", "pilot-dev", ["dev a0", "dev a1", "dev a2", "dev a3"]),
+        _make_traj("d2", "fd2", "src_a", "pilot-dev", ["dev b0", "dev b1", "dev b2", "dev b3"]),
+        # src_a eval has 1 story with 4 beats + 1 duplicate story with identical beats -> 0 unique other-story negatives!
+        _make_traj("e1", "fe1", "src_a", "pilot-eval", ["ea0", "ea1", "ea2", "ea3"]),
+        _make_traj("e2", "fe2", "src_a", "pilot-eval", ["ea0", "ea1", "ea2", "ea3"]),
+        # src_b eval has 20 unique beats, which MUST NOT leak into src_a's negative pool
+        _make_traj("e3", "fe3", "src_b", "pilot-eval", [f"eb_{k}" for k in range(20)]),
+    ]
+    g4_iso = proto.run_g4_dynamics_smoke(
+        model, mixed, epochs=1, lr=1e-3, bootstrap_resamples=20, seed=42,
+        device=torch.device("cpu"), min_eligible_negatives=5,
+    )
+    # Queries for e1/e2 in src_a have at most 1 unique eligible negative (after deduplication), so they must be skipped
+    assert g4_iso["min_observed_eligible_negatives"] <= 1
+    assert g4_iso["skipped_queries"] >= 4

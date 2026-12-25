@@ -125,7 +125,10 @@ def test_partial_order_and_overlapping_spans():
     "bad_summary",
     [
         "In b01, the fox ran.",
+        "前b00后",
         "t_page: 0 the fox ran.",
+        '"t_page":0',
+        "t_page=0",
         "causal_parents: [b00] fox ran.",
         "foreshadow_setups : [] fox ran.",
         "t_story_rank: 2 fox ran.",
@@ -204,11 +207,11 @@ def test_accounts(monkeypatch):
     monkeypatch.delenv("MODAL_PROFILE", raising=False)
     with pytest.raises(FreeTierGuardError):
         guard_modal_profile()
-    for bad in ("", "   ", "voluma-bio", "personal", "other"):
+    for bad in ("", "   ", "voluma-bio", "personal", "other", "Haowjy", "HAOWJY", " haowjy ", "haowjy "):
         monkeypatch.setenv("MODAL_PROFILE", bad)
         with pytest.raises(FreeTierGuardError):
             guard_modal_profile()
-    for allowed in ("haowjy", "jimmyhaoyao", "Haowjy"):
+    for allowed in ("haowjy", "jimmyhaoyao"):
         monkeypatch.setenv("MODAL_PROFILE", allowed)
         guard_modal_profile()
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "wrong")
@@ -237,6 +240,9 @@ async def test_checkpoint_ownership_and_sdk_restore():
         def create_deployment_sampler_for_model(self, model, url=None):
             return (model, url)
 
+        def create_inference_deployment_sampler(self, model, url=None):
+            return (model, url)
+
     active = {"step-0"}
     c = Client()
     with guard_free_tier_sampling(Client):
@@ -244,13 +250,17 @@ async def test_checkpoint_ownership_and_sdk_restore():
             c.create_deployment_sampler("step-0")
         with pytest.raises(FreeTierGuardError, match="deployment sampler"):
             c.create_deployment_sampler_for_model("arbitrary-model", url="https://example.com")
+        with pytest.raises(FreeTierGuardError, match="deployment sampler"):
+            c.create_inference_deployment_sampler("arbitrary-model", url="https://example.com")
     with guard_free_tier_sampling(Client, verify_active_run=active.__contains__):
         assert await c.create_sampling_client_async("step-0") == "step-0"
         assert c.create_sampling_client("base", model_path="step-0") == "step-0"
         assert c._create_sampling_client(model_path="step-0") == "step-0"
-        # Unconditionally block create_deployment_sampler_for_model even with active run
+        # Unconditionally block create_deployment_sampler_for_model and create_inference_deployment_sampler
         with pytest.raises(FreeTierGuardError, match="deployment sampler"):
             c.create_deployment_sampler_for_model("step-0")
+        with pytest.raises(FreeTierGuardError, match="deployment sampler"):
+            c.create_inference_deployment_sampler("step-0")
         # Reject non-None deployment_sampler BEFORE checking model_path
         ext_sampler = object()
         with pytest.raises(FreeTierGuardError, match="deployment_sampler"):
@@ -271,6 +281,7 @@ async def test_checkpoint_ownership_and_sdk_restore():
                 c.create_deployment_sampler(path)
     assert c.create_sampling_client("base") is None
     assert c.create_deployment_sampler_for_model("m", "u") == ("m", "u")
+    assert c.create_inference_deployment_sampler("m", "u") == ("m", "u")
 
 
 def http_error(code):
@@ -505,6 +516,47 @@ async def test_local_openai_json_schema_and_2slot_concurrency(tmp_path):
         assert all(p["response_format"]["type"] == "json_schema" for p in seen_payloads)
         accepted = list(read_records(tmp_path / "shard_001" / "accepted.jsonl"))
         assert len(accepted) == 4
+
+
+async def test_concurrent_duplicate_stories_in_shard_and_frozen_identity_resume(tmp_path):
+    import asyncio
+
+    calls = 0
+
+    async def sample(request):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"beats": raw()["beats"]})}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client, "local_openai")
+        report = dict(release_shards=True, **backend.identity())
+        (tmp_path / "shard_000_gate_report.json").write_text(json.dumps(report))
+
+        # #6: Two identical stories in a shard under concurrency=2 produce ONE call & ONE accepted record
+        dup_story = replace(STORY, story_id="dup_s0", franchise_component_id="dup_f0", split="pilot-dev")
+        await ex.run_shard(tmp_path, 1, [dup_story, dup_story], backend, concurrency=2)
+        assert calls == 1
+        accepted = list(read_records(tmp_path / "shard_001" / "accepted.jsonl"))
+        assert len(accepted) == 1
+
+        # #4: Resuming with same story_id but conflicting franchise_component_id or split is rejected
+        for changed in (
+            replace(dup_story, franchise_component_id="other_franchise"),
+            replace(dup_story, split="pilot-eval"),
+        ):
+            with pytest.raises(ValueError, match="Frozen identity conflict"):
+                await ex.run_shard(tmp_path, 1, [changed], backend, concurrency=2)
+
+        # #4: Existing pilot.json mismatch is rejected rather than silently overwritten
+        pilot_dir = tmp_path / "canary_test"
+        await ex.run_canary(pilot_dir, [dup_story], None)
+        with pytest.raises(ValueError, match="pilot.json"):
+            await ex.run_canary(pilot_dir, [replace(dup_story, split="pilot-eval")], None)
 
 
 def test_manifest_excludes_formal_splits(tmp_path, monkeypatch):

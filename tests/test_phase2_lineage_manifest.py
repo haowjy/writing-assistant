@@ -393,3 +393,71 @@ def test_h1_cross_source_character_link_quarantines_both_endpoints(tmp_path):
     ):
         assert frozen[title]["excluded_from_clean_eval"] is True
         assert frozen[title]["split"] not in {"audit-dev", "test"}
+
+
+def test_c2_murderbot_single_token_character_same_component_and_split(tmp_path):
+    _write_lifechoice(
+        tmp_path,
+        [
+            ("All Systems Red", "Murderbot"),
+            ("Artificial Condition", "Murderbot"),
+            ("Pride and Prejudice", "Elizabeth Bennet"),
+        ],
+    )
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    freeze_manifest_v1(graph, out_dir=tmp_path, build_track="v5-research")
+    rows = {
+        r["title"]: r
+        for r in pq.read_table(tmp_path / "phase2_manifest_v1.parquet").to_pylist()
+    }
+    assert (
+        rows["All Systems Red"]["franchise_component_id"]
+        == rows["Artificial Condition"]["franchise_component_id"]
+    )
+    assert rows["All Systems Red"]["split"] == rows["Artificial Condition"]["split"]
+    assert (
+        rows["Pride and Prejudice"]["franchise_component_id"]
+        != rows["All Systems Red"]["franchise_component_id"]
+    )
+    for title in ("All Systems Red", "Artificial Condition"):
+        assert rows[title]["status"] == "candidate"
+        assert rows[title]["excluded_from_clean_eval"] is True
+        assert rows[title]["split"] not in {"audit-dev", "test"}
+
+
+def test_h1_three_works_sharing_character_mark_all_three_candidate(tmp_path):
+    _write_lifechoice(
+        tmp_path,
+        [
+            ("Same Source Novel One", "Cassandra"),
+            ("Same Source Novel Two", "Cassandra"),
+        ],
+    )
+    arc = tmp_path / "en/arcane/sft"
+    arc.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source": ["Cross Source Novel Three"],
+                "meta_data": [
+                    {
+                        "character": "Cassandra",
+                        "anchor_phase_idx": 0,
+                        "phase_idx": 0,
+                        "scenario": "s3",
+                    },
+                ],
+            }
+        ),
+        arc / "train.parquet",
+    )
+    graph = tmp_path / "identity_graph.parquet"
+    build_identity_graph(tmp_path, graph, build_track="v5-research")
+    by_title = {r["title"]: r for r in pq.read_table(graph).to_pylist()}
+    for title in (
+        "Same Source Novel One",
+        "Same Source Novel Two",
+        "Cross Source Novel Three",
+    ):
+        assert by_title[title]["status"] == "candidate"

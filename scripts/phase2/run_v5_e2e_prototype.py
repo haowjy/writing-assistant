@@ -57,6 +57,7 @@ from writing_assistant.phase2.slot_jepa_v5 import (
     tc_sigreg_loss,
 )
 from writing_assistant.priming.tags.jepa_metadata import (
+    V2_TIERS,
     inference_metadata_v2,
     validate_jepa_v2_metadata,
 )
@@ -966,12 +967,19 @@ _EVAL_BEAT_TEXTURES = (
 _VALID_PILOT_SPLITS = frozenset({"pilot-dev", "pilot-eval"})
 
 
+def _beat_content_hash(text: str) -> str:
+    return hashlib.sha256(" ".join(text.lower().split()).encode("utf-8")).hexdigest()
+
+
 @dataclass
 class TrajectoryRecord:
     story_id: str
     franchise_component_id: str
     beat_e0: np.ndarray  # [T, d_0] float32
     split: str | None = None
+    source_id: str = "synthetic"
+    license_tier: str = "A_permissive"
+    beat_hashes: tuple[str, ...] = ()
 
 
 def build_synthetic_trajectories(num_stories: int, d_0: int, seed: int) -> list[TrajectoryRecord]:
@@ -985,21 +993,40 @@ def build_synthetic_trajectories(num_stories: int, d_0: int, seed: int) -> list[
     for i in range(n_dev):
         _, phases = _DEV_STORY_ARCS[i % len(_DEV_STORY_ARCS)]
         franchise_id = f"dev_traj_franchise_{i % n_dev_franchises:03d}"
-        vecs = np.stack([
-            hash_ngram_embed(f"{phase} {rng.choice(_DEV_BEAT_TEXTURES)}", d_0)
-            for phase in phases
-        ], axis=0).astype(np.float32)
-        trajectories.append(TrajectoryRecord(f"dev_story_{i:04d}", franchise_id, vecs, split="pilot-dev"))
+        beat_texts = [
+            f"{phase} {_DEV_BEAT_TEXTURES[(i // len(_DEV_STORY_ARCS) + p_idx) % len(_DEV_BEAT_TEXTURES)]}"
+            for p_idx, phase in enumerate(phases)
+        ]
+        vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in beat_texts], axis=0).astype(np.float32)
+        trajectories.append(TrajectoryRecord(
+            f"dev_story_{i:04d}",
+            franchise_id,
+            vecs,
+            split="pilot-dev",
+            source_id="synthetic",
+            license_tier="A_permissive",
+            beat_hashes=tuple(_beat_content_hash(bt) for bt in beat_texts),
+        ))
 
     for i in range(n_eval):
         _, phases = _EVAL_STORY_ARCS[i % len(_EVAL_STORY_ARCS)]
         franchise_id = f"eval_traj_franchise_{i % n_eval_franchises:03d}"
-        vecs = np.stack([
-            hash_ngram_embed(f"{phase} {rng.choice(_EVAL_BEAT_TEXTURES)}", d_0)
-            for phase in phases
-        ], axis=0).astype(np.float32)
-        trajectories.append(TrajectoryRecord(f"eval_story_{i:04d}", franchise_id, vecs, split="pilot-eval"))
+        beat_texts = [
+            f"{phase} {_EVAL_BEAT_TEXTURES[(i // len(_EVAL_STORY_ARCS) + p_idx) % len(_EVAL_BEAT_TEXTURES)]}"
+            for p_idx, phase in enumerate(phases)
+        ]
+        vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in beat_texts], axis=0).astype(np.float32)
+        trajectories.append(TrajectoryRecord(
+            f"eval_story_{i:04d}",
+            franchise_id,
+            vecs,
+            split="pilot-eval",
+            source_id="synthetic",
+            license_tier="A_permissive",
+            beat_hashes=tuple(_beat_content_hash(bt) for bt in beat_texts),
+        ))
 
+    _ = rng  # keep deterministic signature compatibility
     return trajectories
 
 
@@ -1025,31 +1052,70 @@ def _validate_explicit_splits(trajectories: list[TrajectoryRecord]) -> tuple[lis
 def load_accepted_trajectories(path: Path, d_0: int) -> list[TrajectoryRecord]:
     """Load extracted StoryTrajectoryV1 rows from accepted.jsonl preserving frozen splits (zero leakage)."""
     trajectories: list[TrajectoryRecord] = []
+    seen_story_ids: set[str] = set()
     with path.open("r", encoding="utf-8") as fh:
         for idx, line in enumerate(fh):
             line = line.strip()
             if not line:
                 continue
             row = json.loads(line)
-            traj_obj = row.get("trajectory") if isinstance(row.get("trajectory"), dict) else row
+            has_nested = isinstance(row.get("trajectory"), dict)
+            traj_obj = row["trajectory"] if has_nested else row
             beats = traj_obj.get("beats", [])
             if len(beats) < 3:
                 continue
-            story_id = str(row.get("story_id") or traj_obj.get("story_id") or f"story_{idx:04d}")
-            split = row.get("split") if row.get("split") is not None else traj_obj.get("split")
+
+            def _resolve_field(name: str, *, required: bool = True) -> str | None:
+                env_val = row.get(name)
+                nest_val = traj_obj.get(name) if has_nested else None
+                if has_nested and env_val is not None and nest_val is not None and env_val != nest_val:
+                    raise ValueError(
+                        f"Envelope vs nested trajectory {name} mismatch on row {idx}: "
+                        f"{env_val!r} != {nest_val!r}"
+                    )
+                val = env_val if env_val is not None else nest_val
+                if val is None:
+                    if required:
+                        raise ValueError(f"Trajectory row {idx} missing non-empty {name}")
+                    return None
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"Trajectory row {idx} has empty or invalid {name}: {val!r}")
+                return val
+
+            story_id = _resolve_field("story_id", required=True)
+            assert story_id is not None
+            if story_id in seen_story_ids:
+                raise ValueError(f"Duplicate story_id in accepted trajectories: {story_id!r}")
+            seen_story_ids.add(story_id)
+
+            franchise_component_id = _resolve_field("franchise_component_id", required=True)
+            assert franchise_component_id is not None
+
+            split = _resolve_field("split", required=True)
             if split not in _VALID_PILOT_SPLITS:
                 raise ValueError(
                     f"Trajectory {story_id!r} missing or invalid frozen split {split!r}; "
                     f"expected one of {sorted(_VALID_PILOT_SPLITS)}"
                 )
-            vecs = np.stack([hash_ngram_embed(b["summary_only"], d_0) for b in beats], axis=0).astype(np.float32)
+
+            license_tier = _resolve_field("license_tier", required=True)
+            if license_tier == "C_quarantine" or license_tier not in V2_TIERS:
+                raise ValueError(
+                    f"Trajectory {story_id!r} has disallowed license_tier {license_tier!r}; "
+                    f"expected one of {list(V2_TIERS)}"
+                )
+
+            source_id = _resolve_field("source_id", required=False) or "unknown"
+            beat_texts = [b["summary_only"] for b in beats]
+            vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in beat_texts], axis=0).astype(np.float32)
             trajectories.append(TrajectoryRecord(
                 story_id=story_id,
-                franchise_component_id=str(
-                    row.get("franchise_component_id") or traj_obj.get("franchise_component_id") or f"f_{idx:04d}"
-                ),
+                franchise_component_id=franchise_component_id,
                 beat_e0=vecs,
-                split=str(split),
+                split=split,
+                source_id=source_id,
+                license_tier=license_tier,
+                beat_hashes=tuple(_beat_content_hash(bt) for bt in beat_texts),
             ))
     if not trajectories:
         raise ValueError(f"No valid trajectories with >=3 beats found in {path}")
@@ -1189,21 +1255,24 @@ def run_g4_dynamics_smoke(
                 torch.nn.utils.clip_grad_norm_(dyn_params, 2.0)
                 optimizer.step()
 
-    # Evaluate on untouched pilot-eval with frozen candidate pool
+    # Evaluate on untouched pilot-eval with per-query same-source deduplicated candidate pools
     model.f_beat.eval()
     model.dynamics.eval()
     with torch.no_grad():
-        eval_encoded: list[tuple[TrajectoryRecord, Tensor]] = []
-        pool_chunks: list[Tensor] = []
-        story_offsets: list[tuple[int, int]] = []
-        cursor = 0
-        for traj in eval_trajs:
+        eval_encoded: list[tuple[TrajectoryRecord, Tensor, tuple[str, ...]]] = []
+        by_source: dict[str, list[tuple[int, int, str, Tensor]]] = defaultdict(list)
+        total_eval_beats = 0
+        for s_idx, traj in enumerate(eval_trajs):
             z = model.encode_beat(torch.as_tensor(traj.beat_e0, device=device))
-            eval_encoded.append((traj, z))
-            pool_chunks.append(z)
-            story_offsets.append((cursor, cursor + len(z)))
-            cursor += len(z)
-        pool = torch.cat(pool_chunks, dim=0)  # [N_pool, 512]
+            hashes = (
+                traj.beat_hashes
+                if len(traj.beat_hashes) == len(z)
+                else tuple(hashlib.sha256(row.tobytes()).hexdigest() for row in traj.beat_e0)
+            )
+            eval_encoded.append((traj, z, hashes))
+            for b_idx in range(len(z)):
+                by_source[traj.source_id].append((s_idx, b_idx, hashes[b_idx], z[b_idx]))
+            total_eval_beats += len(z)
 
         shuf_rng = random.Random(seed + 707)
         r10_model_list: list[float] = []
@@ -1214,13 +1283,25 @@ def run_g4_dynamics_smoke(
         skipped_queries = 0
         min_observed_negatives: int | None = None
 
-        for (traj, z), (start_off, _) in zip(eval_encoded, story_offsets, strict=True):
+        for s_idx, (traj, z, hashes) in enumerate(eval_encoded):
             seq_len = len(z)
+            source_candidates = by_source[traj.source_id]
             for t in range(1, seq_len - 1):
-                target_idx = start_off + t + 1
-                # Exclude current prefix beats (0..t) of the same story so static z_t cannot match itself
-                exclude = set(range(start_off, start_off + t + 1))
-                n_eligible_negatives = len(pool) - len(exclude) - 1
+                target_vec = z[t + 1]
+                target_hash = hashes[t + 1]
+                excluded_hashes = set(hashes[:t + 1]) | {target_hash}
+
+                seen_neg_hashes: set[str] = set()
+                neg_vecs: list[Tensor] = []
+                for cand_s, cand_b, cand_hash, cand_vec in source_candidates:
+                    if cand_s == s_idx and cand_b <= t + 1:
+                        continue
+                    if cand_hash in excluded_hashes or cand_hash in seen_neg_hashes:
+                        continue
+                    seen_neg_hashes.add(cand_hash)
+                    neg_vecs.append(cand_vec)
+
+                n_eligible_negatives = len(neg_vecs)
                 min_observed_negatives = (
                     n_eligible_negatives
                     if min_observed_negatives is None
@@ -1230,11 +1311,11 @@ def run_g4_dynamics_smoke(
                     skipped_queries += 1
                     continue
 
+                query_pool = torch.stack([target_vec, *neg_vecs], dim=0)
                 prefix = z[:t + 1].unsqueeze(0)
                 atoms, weights = model.dynamics(prefix)
-                scores_model = _score_kmdn_against_pool(atoms[0], weights[0], pool)
-
-                scores_static = z[t] @ pool.T
+                scores_model = _score_kmdn_against_pool(atoms[0], weights[0], query_pool)
+                scores_static = z[t] @ query_pool.T
 
                 # Shuffled-order control: deterministic non-identity permutation of prefix
                 perm = list(range(t + 1))
@@ -1243,14 +1324,11 @@ def run_g4_dynamics_smoke(
                     perm = list(reversed(perm))
                 shuf_prefix = z[perm].unsqueeze(0)
                 s_atoms, s_weights = model.dynamics(shuf_prefix)
-                scores_shuf = _score_kmdn_against_pool(s_atoms[0], s_weights[0], pool)
+                scores_shuf = _score_kmdn_against_pool(s_atoms[0], s_weights[0], query_pool)
 
                 def _recall_at_10(scores: Tensor) -> float:
-                    masked = scores.clone()
-                    for ex in exclude:
-                        masked[ex] = -1e9
-                    topk = masked.topk(min(10, len(masked) - len(exclude))).indices.cpu().tolist()
-                    return 1.0 if target_idx in topk else 0.0
+                    topk = scores.topk(min(10, len(scores))).indices.cpu().tolist()
+                    return 1.0 if 0 in topk else 0.0
 
                 r_mod = _recall_at_10(scores_model)
                 r_sta = _recall_at_10(scores_static)
@@ -1281,6 +1359,7 @@ def run_g4_dynamics_smoke(
     sufficient_negatives = (skipped_queries == 0) and (len(r10_model_list) > 0)
     beats_static = sufficient_negatives and (ci_static["ci95_low"] > 0.0)
     beats_shuffled = sufficient_negatives and (ci_shuf["ci95_low"] > 0.0)
+    smoke_passed = sufficient_negatives and beats_static and beats_shuffled
     return {
         "pilot_dev_stories": len(dev_trajs),
         "pilot_eval_stories": len(eval_trajs),
@@ -1289,7 +1368,8 @@ def run_g4_dynamics_smoke(
         "skipped_queries": skipped_queries,
         "min_eligible_negatives": min_eligible_negatives,
         "min_observed_eligible_negatives": min_observed_negatives or 0,
-        "candidate_pool_size": int(len(pool)),
+        "candidate_pool_size": int(total_eval_beats),
+        "pool_scope": "same_source_deduplicated",
         "r_at_10_forecast": r10_forecast,
         "r_at_10_static_zt_nn": r10_static,
         "r_at_10_shuffled_order": r10_shuf,
@@ -1297,7 +1377,11 @@ def run_g4_dynamics_smoke(
         "delta_vs_shuffled_order": ci_shuf,
         "beats_static_ci_gt_0": beats_static,
         "beats_shuffled_ci_gt_0": beats_shuffled,
-        "g4_gate_passed": sufficient_negatives and beats_static and beats_shuffled,
+        "g4_smoke_diagnostic": {
+            "passed": smoke_passed,
+            "is_promotion_gate": False,
+            "note": "Smoke diagnostic only on same-source deduplicated negatives; not a formal G4 promotion gate.",
+        },
     }
 
 
@@ -1379,7 +1463,7 @@ untouched `pilot-eval` franchises (candidate pool size `{g4['candidate_pool_size
 - **Shuffled-order control R@10:** `{g4['r_at_10_shuffled_order']:.2%}`
   — paired franchise-bootstrap 95% CI of delta:
   `{g4['delta_vs_shuffled_order']['mean']:+.4f}` (`[{g4['delta_vs_shuffled_order']['ci95_low']:+.4f}, {g4['delta_vs_shuffled_order']['ci95_high']:+.4f}]`)
-- **G4 gate passed (sufficient eligible negatives + both 95% CI lower bounds > 0):** `{g4['g4_gate_passed']}`
+- **G4 smoke diagnostic passed (not a formal promotion gate; sufficient deduplicated same-source negatives + both 95% CI lower bounds > 0):** `{g4['g4_smoke_diagnostic']['passed']}`
 
 ## 5. Checkpoint `schema_version=2` Round-Trip (Post-G4)
 
@@ -1456,9 +1540,17 @@ def run_prototype(
 
     # 3. G4 Multimodal Beat Dynamics smoke check (before final checkpoint save so f_beat & dynamics are captured)
     if trajectories_path is not None:
+        mode = "mixed_real_trajectories"
         trajs = load_accepted_trajectories(trajectories_path, d_0)
+        trajectory_sha256: str | None = hashlib.sha256(trajectories_path.read_bytes()).hexdigest()
+        trajectory_sources = sorted({t.source_id for t in trajs})
+        tiers = sorted({r.sheet.license_tier for r in ds.records} | {t.license_tier for t in trajs})
     else:
+        mode = "synthetic_plumbing_check"
         trajs = build_synthetic_trajectories(num_trajectories, d_0, seed)
+        trajectory_sha256 = None
+        trajectory_sources = ["synthetic"]
+        tiers = sorted({r.sheet.license_tier for r in ds.records})
 
     g4_metrics = run_g4_dynamics_smoke(
         v5_model,
@@ -1475,7 +1567,6 @@ def run_prototype(
     flat_stage0 = ds.e0.reshape(-1, d_0).astype(np.float16)
     cache_path = out_dir / "stage0_vectors.npy"
     np.save(cache_path, flat_stage0)
-    tiers = sorted({r.sheet.license_tier for r in ds.records})
     concept_banks_meta = {
         "socioeconomic_background": {
             "count": len(ds.concept_bank_ids),
@@ -1492,6 +1583,9 @@ def run_prototype(
         manifest_sha256=ds.manifest_sha256,
         modality_schema=("text",),
     )
+    if trajectories_path is not None:
+        metadata_v2["trajectory_sources"] = trajectory_sources
+        metadata_v2["trajectory_sha256"] = trajectory_sha256
     ckpt_path = out_dir / "best_v5.pt"
     torch.save(
         {
@@ -1530,12 +1624,15 @@ def run_prototype(
         "fresh_model_reload_passed": True,
         "saved_after_g4_dynamics": True,
         "vector_identity_shape": expected_identity["shape"],
+        "license_tiers": reloaded_meta["license_tiers"],
     }
 
     summary: dict[str, Any] = {
-        "mode": "synthetic_plumbing_check",
+        "mode": mode,
+        "trajectory_sources": trajectory_sources,
+        "trajectory_sha256": trajectory_sha256,
         "config": {
-            "mode": "synthetic_plumbing_check",
+            "mode": mode,
             "d_0": d_0,
             "num_characters": len(ds.records),
             "num_trajectories": len(trajs),
@@ -1545,6 +1642,8 @@ def run_prototype(
             "seed": seed,
             "device": str(device),
             "sources": sorted(set(ds.sources)),
+            "trajectory_sources": trajectory_sources,
+            "trajectory_sha256": trajectory_sha256,
         },
         "v5_training": v5_train_info,
         "flat512_training": flat_train_info,

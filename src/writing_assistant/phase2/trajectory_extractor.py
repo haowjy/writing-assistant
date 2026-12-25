@@ -39,9 +39,13 @@ SOURCES = {
 
 
 def dedup_key(source_id, source_revision, content_sha256, story_id, model_snapshot,
-              prompt_version, schema_version, decoding_cfg) -> str:
-    return sha256(json.dumps([source_id, source_revision, content_sha256, story_id, model_snapshot,
-                              prompt_version, schema_version, decoding_cfg], sort_keys=True,
+              prompt_version, schema_version, decoding_cfg, *,
+              franchise_component_id: str | None = None, split: str | None = None) -> str:
+    payload = [source_id, source_revision, content_sha256, story_id, model_snapshot,
+               prompt_version, schema_version, decoding_cfg]
+    if franchise_component_id is not None or split is not None:
+        payload.extend([franchise_component_id, split])
+    return sha256(json.dumps(payload, sort_keys=True,
                              separators=(",", ":"), allow_nan=False))
 
 
@@ -303,13 +307,65 @@ def shard_logs(directory: Path) -> Iterator[dict[str, dict]]:
         records = {}
         for name in ("audit", "accepted", "rejected"):
             for _, row in read_records(directory / f"{name}.jsonl"):
-                records[row["key"]] = dict(status=name, attempt=row["attempt"], error=row.get("error"))
+                records[row["key"]] = dict(
+                    status=name,
+                    attempt=row["attempt"],
+                    error=row.get("error"),
+                    story_id=row.get("story_id"),
+                    franchise_component_id=row.get("franchise_component_id"),
+                    split=row.get("split"),
+                )
         yield records
 
 
 def _key(story: Story, backend: Backend) -> str:
-    return dedup_key(story.source_id, story.lineage.source_revision, sha256(story.text), story.story_id,
-                     backend.snapshot, PROMPT_VERSION, "StoryTrajectoryV1", backend.decoding)
+    return dedup_key(
+        story.source_id,
+        story.lineage.source_revision,
+        sha256(story.text),
+        story.story_id,
+        backend.snapshot,
+        PROMPT_VERSION,
+        "StoryTrajectoryV1",
+        backend.decoding,
+        franchise_component_id=story.franchise_component_id,
+        split=story.split,
+    )
+
+
+def _check_frozen_identity(records: Mapping[str, Mapping], story: Story) -> None:
+    for existing in records.values():
+        if existing.get("story_id") == story.story_id and (
+            existing.get("franchise_component_id") != story.franchise_component_id
+            or existing.get("split") != story.split
+        ):
+            raise ValueError(
+                f"Frozen identity conflict on resume for story_id={story.story_id!r}: "
+                f"existing=({existing.get('franchise_component_id')!r}, {existing.get('split')!r}) "
+                f"vs new=({story.franchise_component_id!r}, {story.split!r})"
+            )
+
+
+def _claim_unique_stories(stories: list[Story], backend: Backend) -> list[Story]:
+    """Synchronously claim unique keys before scheduling concurrent workers and reject conflicting IDs."""
+    seen_story_identity: dict[str, tuple[str, str]] = {}
+    claimed_keys: set[str] = set()
+    unique: list[Story] = []
+    for story in stories:
+        identity = (story.franchise_component_id, story.split)
+        prev = seen_story_identity.get(story.story_id)
+        if prev is not None and prev != identity:
+            raise ValueError(
+                f"Conflicting frozen identity within shard for story_id={story.story_id!r}: "
+                f"{prev!r} vs {identity!r}"
+            )
+        seen_story_identity[story.story_id] = identity
+        story_key = _key(story, backend)
+        if story_key in claimed_keys:
+            continue
+        claimed_keys.add(story_key)
+        unique.append(story)
+    return unique
 
 
 def _parse_beats_json(answer: str) -> list | None:
@@ -352,6 +408,7 @@ async def extract_story(
             if state_update is not None:
                 records[key] = state_update
 
+    _check_frozen_identity(records, story)
     key = _key(story, backend)
     last = records.get(key, {})
     if last.get("status") in {"accepted", "rejected"}:
@@ -382,7 +439,14 @@ async def extract_story(
         if result.valid:
             row.update(arc_type=type(result.trajectory).__name__,
                        trajectory=result.trajectory.model_dump(mode="json"))
-        last = dict(status=status, attempt=attempt, error=result.error)
+        last = dict(
+            status=status,
+            attempt=attempt,
+            error=result.error,
+            story_id=story.story_id,
+            franchise_component_id=story.franchise_component_id,
+            split=story.split,
+        )
         await _write(f"{status}.jsonl", row, last)
         if status != "audit":
             return status
@@ -464,11 +528,21 @@ async def run_canary(
         report_path = out / "shard_000_gate_report.json"
         statuses: dict[str, str] = {}
         report = g1_report(stories, statuses)
+        if backend is not None and report["pilot_errors"]:
+            raise ValueError("Invalid pilot list: " + "; ".join(report["pilot_errors"]))
+        pilot_path = directory / "pilot.json"
+        pilot_payload = dict(stories=[s.receipt() for s in stories])
+        if pilot_path.exists():
+            existing_pilot = json.loads(pilot_path.read_text())
+            if existing_pilot != pilot_payload:
+                raise ValueError("Existing pilot.json receipt does not match current pilot stories")
+        else:
+            _save(pilot_path, pilot_payload)
         _save(report_path, report)
-        _save(directory / "pilot.json", dict(stories=[s.receipt() for s in stories]))
         if backend is not None:
-            if report["pilot_errors"]:
-                raise ValueError("Invalid pilot list: " + "; ".join(report["pilot_errors"]))
+            unique_stories = _claim_unique_stories(stories, backend)
+            for story in unique_stories:
+                _check_frozen_identity(records, story)
             sem = asyncio.Semaphore(concurrency)
             write_lock = asyncio.Lock()
 
@@ -478,7 +552,7 @@ async def run_canary(
                         directory, records, story, backend, write_lock=write_lock
                     )
 
-            await asyncio.gather(*(_worker(story) for story in stories))
+            await asyncio.gather(*(_worker(story) for story in unique_stories))
             report = g1_report(stories, statuses)
             report.update(backend.identity())
             _save(report_path, report)
@@ -504,6 +578,9 @@ async def run_shard(
         raise ValueError("G1 has not passed for this extractor")
     directory = out / f"shard_{number:03}"
     with shard_logs(directory) as records:
+        unique_stories = _claim_unique_stories(stories, backend)
+        for story in unique_stories:
+            _check_frozen_identity(records, story)
         sem = asyncio.Semaphore(concurrency)
         write_lock = asyncio.Lock()
 
@@ -511,7 +588,7 @@ async def run_shard(
             async with sem:
                 await extract_story(directory, records, story, backend, write_lock=write_lock)
 
-        await asyncio.gather(*(_worker(story) for story in stories))
+        await asyncio.gather(*(_worker(story) for story in unique_stories))
 
 
 async def main() -> None:

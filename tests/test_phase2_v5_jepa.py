@@ -198,6 +198,9 @@ def test_jepa_v2_metadata_roundtrip_and_v1_preserved(model):
     for key in ("predictor.layers.2.linear1.weight", "f_axis_ema.theme.0.weight", "f_beat.2.weight"):
         with pytest.raises(ValueError, match=key):
             validate_jepa_v2_metadata(metadata, {**state, key: state[key][:1]})
+    # M3: Post-save reversal of persisted metadata["slot_names"] is caught by slot_order_digest
+    with pytest.raises(ValueError, match="slot_order_digest"):
+        validate_jepa_v2_metadata({**metadata, "slot_names": list(reversed(SLOT_NAMES))}, state)
 
 
 def test_extended_11_slot_sheet_and_jepa_v5_roundtrip():

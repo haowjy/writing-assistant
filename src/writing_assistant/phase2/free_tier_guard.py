@@ -21,9 +21,9 @@ ALLOWED_MODAL_PROFILES = frozenset({"haowjy", "jimmyhaoyao"})
 
 
 def guard_modal_profile() -> None:
-    profile = os.getenv("MODAL_PROFILE", "").strip().casefold()
+    profile = os.getenv("MODAL_PROFILE")
     if profile not in ALLOWED_MODAL_PROFILES:
-        raise FreeTierGuardError(f"Forbidden or missing Modal profile: {profile or '<unset>'}")
+        raise FreeTierGuardError(f"Forbidden or missing Modal profile: {profile!r}")
 
 
 def workers_ai_credentials() -> tuple[str, str]:
@@ -111,14 +111,18 @@ def guard_free_tier_sampling(
                 method = getattr(client_class, name, None)
                 if method is not None:
                     stack.enter_context(patch.object(client_class, name, wrap(method)))
-            if getattr(client_class, "create_deployment_sampler_for_model", None) is not None:
-                stack.enter_context(
-                    patch.object(
-                        client_class,
-                        "create_deployment_sampler_for_model",
-                        block_deployment_sampler_for_model,
+            for blocked_name in (
+                "create_deployment_sampler_for_model",
+                "create_inference_deployment_sampler",
+            ):
+                if getattr(client_class, blocked_name, None) is not None:
+                    stack.enter_context(
+                        patch.object(
+                            client_class,
+                            blocked_name,
+                            block_deployment_sampler_for_model,
+                        )
                     )
-                )
         yield
 
 

@@ -429,10 +429,34 @@ def _is_anchor_title(tokens: tuple[str, ...]) -> bool:
     return len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] not in _GENERIC_TITLE_WORDS
 
 
-def _multi_word_char_key(name: str) -> str | None:
+_COMMON_FIRST_NAMES = frozenset(
+    {
+        "alexander", "anastasia", "anthony", "beatrice", "benjamin", "caroline",
+        "cassandra", "catherine", "charles", "charlotte", "christopher", "clarence",
+        "eleanor", "elizabeth", "florence", "frederick", "gabriel", "genevieve",
+        "harrison", "isabella", "jennifer", "jonathan", "josephine", "katherine",
+        "lawrence", "madeline", "margaret", "matthew", "michael", "nathaniel",
+        "nicholas", "patricia", "penelope", "rebecca", "richard", "samantha",
+        "sebastian", "stephanie", "theodore", "veronica", "victoria", "william",
+        "zachary",
+    }
+)
+
+
+def _distinctive_char_key(name: str) -> str | None:
     tokens = [t for t in re.split(r"[\W_]+", normalize(name)) if t]
     if len(tokens) >= 2 and sum(t not in _GENERIC_CHAR_TOKENS for t in tokens) >= 2:
         return " ".join(tokens)
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if (
+            len(tok) >= 7
+            and tok.isalpha()
+            and tok not in _GENERIC_CHAR_TOKENS
+            and tok not in _COMMON_FIRST_NAMES
+            and tok not in _GENERIC_TITLE_WORDS
+        ):
+            return tok
     return None
 
 
@@ -610,9 +634,9 @@ def build_identity_graph(
                 if tokens:
                     source_titles[node["source_id"]].setdefault(tokens, (ref, key))
             if node["character"]:
-                mc = _multi_word_char_key(node["character"])
-                if mc is not None:
-                    prev_ref, prev_key = multi_chars.setdefault(mc, (ref, key))
+                dc = _distinctive_char_key(node["character"])
+                if dc is not None:
+                    prev_ref, prev_key = multi_chars.setdefault(dc, (ref, key))
                     if (prev_ref["source_id"], prev_ref["title"]) != (
                         node["source_id"],
                         node["title"],
@@ -651,11 +675,11 @@ def build_identity_graph(
                     _link_candidate(*titles_map[right_tokens], ref, key, "work")
         del multi_chars, seen_works, work_entries, source_titles, stem_owners
 
-        # Pass 2b: mark ambiguous components and propagate candidate status to BOTH
-        # endpoints of every cross-source character link BEFORE 200-pair audit sampling.
+        # Pass 2b: mark ambiguous components and propagate candidate status to ALL
+        # participating endpoints of every shared character name BEFORE 200-pair audit sampling.
         first = {}
         ambiguous = {groups.find(k) for k in candidate_keys}
-        characters = {}
+        char_works: dict[str, dict[tuple[str, str], tuple[dict, str]]] = defaultdict(dict)
         for node in _json_lines(staged):
             key = groups.find(node["franchise_component_id"])
             ref = {
@@ -683,24 +707,32 @@ def build_identity_graph(
                         )
                 ambiguous.add(key)
             if node["character"]:
-                prev_ref, prev_root = characters.setdefault(
-                    _key(node["character"]), (ref, key)
+                char_works[_key(node["character"])].setdefault(
+                    (node["source_id"], node["title"]), (ref, key)
                 )
-                if prev_ref["source_id"] != node["source_id"]:
-                    ambiguous.add(prev_root)
-                    ambiguous.add(key)
-                    pair_id = (prev_ref["source_record_id"], node["source_id"], node["title"])
+        for entries in char_works.values():
+            if len(entries) >= 2:
+                participants = list(entries.values())
+                for _, root in participants:
+                    ambiguous.add(root)
+                first_ref, _ = participants[0]
+                for other_ref, _ in participants[1:]:
+                    pair_id = (
+                        first_ref["source_record_id"],
+                        other_ref["source_id"],
+                        other_ref["title"],
+                    )
                     if pair_id not in sampled:
                         sampled.add(pair_id)
                         pairs.append(
                             {
-                                "left": prev_ref,
-                                "right": ref,
+                                "left": first_ref,
+                                "right": other_ref,
                                 "level": "character",
                                 "match_method": "normalized_title",
                             }
                         )
-        del first, characters
+        del first, char_works
         with (out / "identity_audit_200.jsonl").open("w") as f:
             for pair in islice(_audit_pairs(pairs), 200):
                 print(

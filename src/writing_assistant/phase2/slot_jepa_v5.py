@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 
 import numpy as np
 import torch
@@ -66,6 +67,12 @@ class CharacterSheetJEPAV5(nn.Module):
         if not slot_names or len(set(slot_names)) != len(slot_names) or not set(slot_names).issubset(ALL_SLOT_NAMES):
             raise ValueError(f"Invalid slot_names: {slot_names!r}")
         self.slot_names = slot_names
+        digest_bytes = hashlib.sha256(",".join(self.slot_names).encode("utf-8")).digest()
+        self.register_buffer(
+            "slot_order_digest",
+            torch.tensor(list(digest_bytes), dtype=torch.uint8),
+            persistent=True,
+        )
         self.f_axis = nn.ModuleDict({k: _Projector(d_0, 128) for k in self.slot_names})
         self.f_axis_ema = deepcopy(self.f_axis).requires_grad_(False)
         self.W_in = nn.ModuleDict({k: nn.Linear(128, 512) for k in self.slot_names})
