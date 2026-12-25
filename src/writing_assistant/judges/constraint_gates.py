@@ -43,7 +43,7 @@ _ED_ADJECTIVE_STOP = frozenset(
         "tiled", "framed", "wooded", "paved", "packed", "stuffed", "tangled", "wrinkled",
         "crumpled", "exhausted", "surprised", "confused", "embarrassed", "annoyed", "relieved",
         "pleased", "bored", "scared", "frightened", "ashamed", "convinced", "determined",
-        "interested", "excited", "amused", "stunned", "shocked", "hundred", "naked",
+        "interested", "excited", "amused", "stunned", "shocked", "hundred",
     }
 )
 _TOKEN_WITH_PREV_RE = re.compile(r"\b([A-Za-z']+)\b")
@@ -77,7 +77,7 @@ _PRESENT_3SG_VERBS = frozenset(
         "offers", "hands", "carries", "brings", "sends", "shows", "pays", "buys", "sells",
         "drives", "rides", "wakes", "sleeps", "falls", "rises", "hangs", "grows", "draws",
         "throws", "cuts", "hits", "beats", "breaks", "shuts", "lets", "drinks", "eats", "wears",
-        "notices", "realizes", "remembers", "forgets", "checks", "scans", "tugs", "drags",
+        "notices", "realizes", "remembers", "forgets", "scans", "tugs", "drags",
         "settles", "adjusts", "stirs", "rattles", "creaks", "hums", "buzzes", "ticks",
     }
 )
@@ -86,7 +86,7 @@ _PRESENT_1SG_AFTER_I_RE = re.compile(
     r"open|close|hold|keep|take|give|make|get|go|come|know|think|feel|see|hear|find|leave|"
     r"stay|wait|nod|shake|shrug|smile|frown|sigh|laugh|grab|drop|set|put|lift|lean|move|stop|"
     r"start|try|want|need|check|pour|wipe|fold|tap|blink|breathe|pause|glance|stare|run|write|"
-    r"read|speak|call|answer|notice|realize|remember|forget|listen|breathe|swallow|shift)\b",
+    r"read|speak|call|answer|notice|realize|remember|forget|listen|swallow|shift)\b",
 )
 
 
@@ -229,9 +229,12 @@ _DRAFT_RE = re.compile(
 _DIALOGUE_RE = re.compile(r'''"[^"\n]*"|(?<!\w)'[^'\n]*(?:'(?=\w)[^'\n]*)*'(?!\w)''')
 
 
+_QUOTE_TRANS = str.maketrans("“”‘’", "\"\"''")
+
+
 def check_craft_screening(text: str) -> dict[str, Any]:
     """Screen raw output before heading removal; don't mistake quoted speech for writer notes."""
-    plain = text.translate(str.maketrans("“”‘’", "\"\"''"))
+    plain = (text or "").translate(_QUOTE_TRANS)
     narration = _DIALOGUE_RE.sub(" ", plain)
     matches = [m[0] for m in _DRAFT_RE.finditer(narration)]
     return {"passed": not matches, "reasons": ["drafting_leak"] if matches else [], "matches": matches}
