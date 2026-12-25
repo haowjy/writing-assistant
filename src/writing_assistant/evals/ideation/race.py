@@ -33,14 +33,23 @@ DEFAULT_RACE_ARMS: tuple[str, ...] = (
     "llm_card_shake",
     "jepa_bundle_evo",
 )
-# Arm D is opt-in: it needs a second, pre-RLHF model behind a `/completions` endpoint.
-RACE_ARMS: tuple[str, ...] = (*DEFAULT_RACE_ARMS, "base_model_fewshot")
+BASE_MODEL_ARMS: frozenset[str] = frozenset({"base_model_fewshot", "jepa_base_fewshot"})
+JEPA_BUNDLE_ARMS: frozenset[str] = frozenset({"jepa_bundle_evo", "jepa_base_fewshot"})
+# Arms D and E are opt-in: they need a second, pre-RLHF model behind a `/completions` endpoint.
+RACE_ARMS: tuple[str, ...] = (*DEFAULT_RACE_ARMS, "base_model_fewshot", "jepa_base_fewshot")
 
 CARD_FIELDS: tuple[str, ...] = ("mechanism", "tension", "twist")
 
 
 MIN_BASE_PREMISE_CHARS = 20
-BASE_MODEL_STOP: tuple[str, ...] = ("\n---", "\nStory seed:", "\n\nStory seed:")
+BASE_MODEL_STOP: tuple[str, ...] = (
+    "\n---",
+    "\nStory seed:",
+    "\n\nStory seed:",
+    "\nAssistant:",
+    "\nUser:",
+    "\n###",
+)
 
 # (seed, constraints, premise) examples; their seeds must stay unlike every benchmark seed.
 BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
@@ -89,9 +98,55 @@ BASE_MODEL_EXAMPLES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ),
 )
 
+# Concise 3-concept (term, gloss) bundles paired 1-to-1 with BASE_MODEL_EXAMPLES for Arm E.
+BASE_MODEL_EXAMPLE_BUNDLES: tuple[tuple[tuple[str, str], ...], ...] = (
+    (
+        (
+            "Collateralized Loyalty",
+            "Personal heirlooms and symbols held as debt security turn private need into public leverage.",
+        ),
+        (
+            "Exact Compliance",
+            "Obeying a hostile rule to the letter while routing around its intended effect.",
+        ),
+        (
+            "Ledger of Secrets",
+            "A single record of who owes what becomes a prize coveted by rival factions.",
+        ),
+    ),
+    (
+        (
+            "Public Ordeal",
+            "A communal test meant for one person draws bystanders into exposing themselves in turn.",
+        ),
+        (
+            "Kindness Lie",
+            "A gentle falsehood told to spare someone's feelings backfires when forced into the open.",
+        ),
+        (
+            "Broken Ceremony",
+            "A ritual stall strips away formality and forces an overdue private reckoning.",
+        ),
+    ),
+    (
+        (
+            "Quiet Workaround",
+            "An unofficial favor eases a daily burden but creates a fragile secret arrangement.",
+        ),
+        (
+            "Pride Against Need",
+            "A household denies help it cannot afford to lose rather than admit embarrassment.",
+        ),
+        (
+            "Handover Failure",
+            "A routine sustained by one person's discretion collapses the day someone else steps in.",
+        ),
+    ),
+)
+
 
 class BundleError(ValueError):
-    """Invalid Arm C input, before starting any model calls."""
+    """Invalid JEPA-bundle input, before starting any model calls."""
 
 
 def _required_text(data: dict[str, Any], key: str) -> str:
@@ -205,6 +260,13 @@ def _format_constraints(constraints: Sequence[str]) -> str:
     return "\n".join(f"- {c}" for c in constraints)
 
 
+def _format_concept_lines(concepts: Sequence[tuple[str, str]]) -> str:
+    return "\n".join(
+        f"- {term}: {gloss}" if gloss else f"- {term}"
+        for term, gloss in concepts
+    )
+
+
 def build_vs_cot_messages(
     prompt: IdeationPrompt,
     sample_idx: int,
@@ -312,11 +374,7 @@ def build_jepa_bundle_synthesis_messages(
 ) -> list[dict[str, str]]:
     """Build Arm C 1-pass premise synthesis prompt from a CPU-evolved JEPA bundle (zero word limits)."""
     constraints_block = _format_constraints(prompt.constraints)
-    concept_lines = [
-        f"- {c.term}: {c.gloss}" if c.gloss else f"- {c.term}"
-        for c in bundle.concepts
-    ]
-    concepts_block = "\n".join(concept_lines)
+    concepts_block = _format_concept_lines([(c.term, c.gloss) for c in bundle.concepts])
     system = (
         "You are a fiction development partner synthesizing a concept bundle into one complete, "
         "grounded story premise. Enact the supplied concepts organically as concrete plot "
@@ -333,10 +391,21 @@ def build_jepa_bundle_synthesis_messages(
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def _base_model_block(seed: str, constraints: Sequence[str], premise: str = "") -> str:
+def _base_model_block(
+    seed: str,
+    constraints: Sequence[str],
+    premise: str = "",
+    concepts: Sequence[tuple[str, str]] | None = None,
+) -> str:
+    bundle_part = (
+        f"Concept bundle:\n{_format_concept_lines(concepts)}\n\n"
+        if concepts is not None
+        else ""
+    )
     return (
         f"Story seed:\n{seed}\n\n"
         f"Author constraints:\n{_format_constraints(constraints)}\n\n"
+        f"{bundle_part}"
         f"Premise:\n{premise}"
     )
 
@@ -355,6 +424,35 @@ def build_base_model_fewshot_prompt(
     blocks = [_base_model_block(*example) for example in examples]
     blocks.append(_base_model_block(prompt.seed_text, prompt.constraints))
     meta = {"arm": "base_model_fewshot", "sample_idx": sample_idx}
+    return "\n---\n".join(blocks), list(BASE_MODEL_STOP), meta
+
+
+def build_jepa_base_fewshot_prompt(
+    prompt: IdeationPrompt,
+    bundle: JEPAConceptBundle,
+    sample_idx: int,
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Build Arm E's JEPA-bundle few-shot document for a base model to continue (zero word limits).
+
+    Returns (prompt text, stop sequences, meta). The example order rotates with the sample
+    slot so that one example is not always the nearest to the target.
+    """
+    shift = sample_idx % len(BASE_MODEL_EXAMPLES)
+    paired = tuple(zip(BASE_MODEL_EXAMPLES, BASE_MODEL_EXAMPLE_BUNDLES, strict=True))
+    examples = paired[shift:] + paired[:shift]
+    blocks = [
+        _base_model_block(seed, constraints, premise, concepts=ex_concepts)
+        for (seed, constraints, premise), ex_concepts in examples
+    ]
+    target_concepts = [(c.term, c.gloss) for c in bundle.concepts]
+    blocks.append(
+        _base_model_block(prompt.seed_text, prompt.constraints, concepts=target_concepts)
+    )
+    meta = {
+        "arm": "jepa_base_fewshot",
+        "sample_idx": sample_idx,
+        "bundle": bundle.to_dict(),
+    }
     return "\n---\n".join(blocks), list(BASE_MODEL_STOP), meta
 
 
@@ -624,7 +722,7 @@ class _PromptGeneration:
             if self.arm == "vs_cot":
                 resp = client.complete_json(**kwargs)
                 premise, extra = _parse_vs_cot_json(resp.parsed_json or {})
-            elif self.arm == "base_model_fewshot":
+            elif self.arm in BASE_MODEL_ARMS:
                 resp = client.complete_raw(**kwargs)
                 premise = _parse_base_model_premise(resp.text, task_tag)
             else:
@@ -682,9 +780,15 @@ def run_ideation_race(
     for arm in arms:
         if arm not in RACE_ARMS:
             raise ValueError(f"Unknown race arm {arm!r}; expected one of {RACE_ARMS}")
-    if "base_model_fewshot" in arms and base_model_client is None:
+    needs_base = [arm for arm in arms if arm in BASE_MODEL_ARMS]
+    if needs_base and base_model_client is None:
+        arm_desc = (
+            f"Arm {needs_base[0]!r}"
+            if len(needs_base) == 1
+            else f"Arms {', '.join(repr(a) for a in needs_base)}"
+        )
         raise ValueError(
-            "Arm 'base_model_fewshot' requires base_model_client: a pre-RLHF base model, "
+            f"{arm_desc} requires base_model_client: a pre-RLHF base model, "
             "never the chat generator"
         )
 
@@ -694,12 +798,18 @@ def run_ideation_race(
 
     validate_benchmarks(prompts, [], strict_counts=False)
 
-    # Fail fast if Arm C is requested without valid JEPA bundles covering every prompt
+    # Fail fast if a JEPA-bundle arm is requested without valid bundles covering every prompt
+    needs_jepa = [arm for arm in arms if arm in JEPA_BUNDLE_ARMS]
     jepa_bundles_by_prompt: dict[str, list[JEPAConceptBundle]] = {}
-    if "jepa_bundle_evo" in arms:
+    if needs_jepa:
         if jepa_bundles_path is None:
+            arm_desc = (
+                f"Arm {needs_jepa[0]!r}"
+                if len(needs_jepa) == 1
+                else f"Arms {', '.join(repr(a) for a in needs_jepa)}"
+            )
             raise BundleError(
-                "Arm 'jepa_bundle_evo' requires --jepa-bundles PATH "
+                f"{arm_desc} requires --jepa-bundles PATH "
                 "(generate one via scripts/priming/export_jepa_bundles.py)."
             )
         jepa_bundles_by_prompt = load_jepa_bundles(jepa_bundles_path)
@@ -724,7 +834,7 @@ def run_ideation_race(
     gen_fp = generator_client.fingerprint()
     base_fp = (
         base_model_client.fingerprint()
-        if "base_model_fewshot" in arms and base_model_client is not None
+        if needs_base and base_model_client is not None
         else None
     )
 
@@ -798,7 +908,7 @@ def run_ideation_race(
                     continue
 
             max_samples = samples_per_prompt
-            if arm == "jepa_bundle_evo":
+            if arm in JEPA_BUNDLE_ARMS:
                 max_samples = min(
                     samples_per_prompt,
                     len(jepa_bundles_by_prompt[prompt.prompt_id]),
@@ -816,6 +926,12 @@ def run_ideation_race(
                     request: dict[str, Any] = {"prompt": text, "stop": stop}
                     arm_fp = base_fp
                     stage = "race_base_fewshot"
+                elif arm == "jepa_base_fewshot":
+                    bundle = jepa_bundles_by_prompt[prompt.prompt_id][s_idx]
+                    text, stop, meta = build_jepa_base_fewshot_prompt(prompt, bundle, s_idx)
+                    request = {"prompt": text, "stop": stop}
+                    arm_fp = base_fp
+                    stage = "race_jepa_base_fewshot"
                 elif arm == "vs_cot":
                     messages, meta = build_vs_cot_messages(prompt, s_idx)
                     request = {"messages": messages}
@@ -852,7 +968,7 @@ def run_ideation_race(
                     uncached_specs.append((s_idx, stage, request, meta, cfg_hash, key))
 
             for s_idx, stage, request, meta, cfg_hash, key in uncached_specs:
-                client = base_model_client if arm == "base_model_fewshot" else generator_client
+                client = base_model_client if arm in BASE_MODEL_ARMS else generator_client
                 assert client is not None
                 result = generation.generate(client, stage, s_idx, cfg_hash, request)
                 if result is None:
@@ -972,7 +1088,7 @@ def run_ideation_race(
             if cand_obj is not None:
                 if arm == "llm_card_shake" and "card" in cand_obj.raw_meta:
                     ex["card"] = cand_obj.raw_meta["card"]
-                elif arm == "jepa_bundle_evo" and "bundle" in cand_obj.raw_meta:
+                elif arm in JEPA_BUNDLE_ARMS and "bundle" in cand_obj.raw_meta:
                     ex["bundle"] = cand_obj.raw_meta["bundle"]
                 elif arm == "vs_cot" and "selected_angle" in cand_obj.raw_meta:
                     ex["selected_angle"] = cand_obj.raw_meta["selected_angle"]

@@ -663,8 +663,8 @@ def render_race_readme(report: dict[str, Any]) -> str:
         f"up to {report.get('samples_per_prompt', 0)} samples per prompt",
         budget_line,
         f"- **Arm B shake rounds:** `{report.get('shake_rounds', 2)}`",
-        f"- **Arm C JEPA bundles:** `{report.get('jepa_bundles_path') or 'not used'}`",
-        f"- **Arm D base model:** `{(report.get('base_model') or {}).get('model', 'not used')}`",
+        f"- **Arm C / E JEPA bundles:** `{report.get('jepa_bundles_path') or 'not used'}`",
+        f"- **Arm D / E base model:** `{(report.get('base_model') or {}).get('model', 'not used')}`",
         f"- **Arms compared:** {', '.join(f'`{a}`' for a in arms)}",
         "",
         "## What Each Arm & Metric Measures",
@@ -679,6 +679,10 @@ def render_race_readme(report: dict[str, Any]) -> str:
         "- **`base_model_fewshot` (Arm D):** A pre-RLHF base model continues a few-shot document of "
         "seed / constraints / premise examples, with no chat template. The examples' prompt tokens are "
         "charged to Arm D on every sample.",
+        "- **`jepa_base_fewshot` (Arm E):** CPU-evolved Track 2 JEPA concept bundles synthesized by a "
+        "pre-RLHF base model continuing a few-shot document of seed / constraints / concept bundle / "
+        "premise examples, with no chat template. The examples' prompt tokens are charged to Arm E on "
+        "every sample.",
         "- **Token Accounting & Pruner Survival:** Every arm's premises are passed through the "
         "fresh-context Phase 2 Pruner (with style-stripped substance normalization enabled by default). "
         "`tokens_per_surviving_premise` divides total generation tokens by the number of premises that "

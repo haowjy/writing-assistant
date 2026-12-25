@@ -31,6 +31,7 @@ from writing_assistant.evals.ideation.priors import (
     run_prior_ablation,
 )
 from writing_assistant.evals.ideation.race import (
+    BASE_MODEL_ARMS,
     DEFAULT_RACE_ARMS,
     RACE_ARMS,
     BundleError,
@@ -187,7 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # race
     rc = sub.add_parser(
         "race",
-        help="Run Matched-Token Ideation Race (VS-CoT, LLM Card Shake, JEPA Bundle Evo, base-model few-shot).",
+        help="Run Matched-Token Ideation Race (VS-CoT, LLM Card Shake, JEPA Bundle Evo, base-model few-shot, JEPA base few-shot).",
     )
     rc.add_argument("--base-url", default="http://minibox:8400/v1")
     rc.add_argument("--model", default="qwen3-14b")
@@ -201,7 +202,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rc.add_argument(
         "--base-model",
         default=None,
-        help="Pre-RLHF base model for the base_model_fewshot arm (required when it is in --arms).",
+        help="Pre-RLHF base model for base-model arms (base_model_fewshot, jepa_base_fewshot).",
     )
     rc.add_argument(
         "--base-model-url",
@@ -454,8 +455,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "race":
-        if "base_model_fewshot" in args.arms and not args.base_model:
-            parser.error("Arm 'base_model_fewshot' requires --base-model")
+        needs_base = [arm for arm in args.arms if arm in BASE_MODEL_ARMS]
+        if needs_base and not args.base_model:
+            arm_desc = (
+                f"Arm {needs_base[0]!r}"
+                if len(needs_base) == 1
+                else f"Arms {', '.join(repr(a) for a in needs_base)}"
+            )
+            parser.error(f"{arm_desc} requires --base-model")
         prompts = load_phase1_prompts(args.prompts_path)
         if args.limit_prompts is not None:
             prompts = prompts[: args.limit_prompts]
@@ -491,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         base_model_client = None
-        if "base_model_fewshot" in args.arms:
+        if needs_base:
             base_model_url = args.base_model_url or args.base_url
             base_model_key = os.environ.get(args.base_model_api_key_env)
             if not base_model_key and same_origin(base_model_url, args.base_url):
