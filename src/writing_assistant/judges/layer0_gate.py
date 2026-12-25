@@ -92,6 +92,7 @@ def check_layer0_veto(
         "max_sentence_consecutive": 0,
         "max_paragraph_repeats": 0,
         "max_paragraph_consecutive": 0,
+        "short_refrains": [],
         "repeat_8gram_ratio": 0.0,
     }
 
@@ -152,34 +153,31 @@ def check_layer0_veto(
             if overlap > max_prompt_ngram_overlap:
                 reasons.append(f"prompt_echo_overlap:{overlap:.3f}")
 
-    # (c) Repetition loop: >= 3 identical sentences/paragraphs OR repeated 8-gram fraction > max_repeat_ratio
-    norm_sents = [
-        " ".join(s.lower().split())
-        for s in _SENT_SPLIT_RE.split(text)
-        if len(s.split()) >= 2
-    ]
-    if norm_sents:
-        sent_counts = Counter(norm_sents)
-        max_sent_total = sent_counts.most_common(1)[0][1]
-        max_sent_consec = _max_consecutive_run(norm_sents)
-        details["max_sentence_repeats"] = max_sent_total
-        details["max_sentence_consecutive"] = max_sent_consec
-        if max_sent_total >= 3 or max_sent_consec >= 3:
-            reasons.append(f"repetition_sentence_loop:total={max_sent_total},consec={max_sent_consec}")
+    # Inline loops can end before there are enough words to repeat an 8-gram.
+    word_run = _max_consecutive_run(out_words)
+    if word_run >= 8 or (word_run >= 3 and word_run >= 0.20 * len(out_words)):
+        reasons.append(f"repetition_word_loop:consec={word_run}")
 
-    norm_paras = [
-        " ".join(p.lower().split())
-        for p in _PARA_SPLIT_RE.split(text.strip())
-        if len(p.split()) >= 2
-    ]
-    if norm_paras:
-        para_counts = Counter(norm_paras)
-        max_para_total = para_counts.most_common(1)[0][1]
-        max_para_consec = _max_consecutive_run(norm_paras)
-        details["max_paragraph_repeats"] = max_para_total
-        details["max_paragraph_consecutive"] = max_para_consec
-        if max_para_total >= 3 or max_para_consec >= 3:
-            reasons.append(f"repetition_paragraph_loop:total={max_para_total},consec={max_para_consec}")
+    for unit, splitter in (("sentence", _SENT_SPLIT_RE), ("paragraph", _PARA_SPLIT_RE)):
+        units = [" ".join(part.lower().split()) for part in splitter.split(text) if len(part.split()) >= 2]
+        counts = Counter(units)
+        maximum = max(counts.values(), default=0)
+        consecutive = _max_consecutive_run(units)
+        details[f"max_{unit}_repeats"] = maximum
+        details[f"max_{unit}_consecutive"] = consecutive
+        loop = consecutive >= 4
+        for phrase, count in counts.items():
+            if count < 3:
+                continue
+            words = len(_normalize_words(phrase))
+            if not words:
+                continue
+            if count >= 5 or words >= 8 or words * count >= 0.20 * len(out_words):
+                loop = True
+            elif not loop:
+                details["short_refrains"].append({"unit": unit, "text": phrase, "count": count})
+        if loop:
+            reasons.append(f"repetition_{unit}_loop:total={maximum},consec={consecutive}")
 
     if out_8grams:
         repeat_ratio = (len(out_8grams) - len(set(out_8grams))) / len(out_8grams)

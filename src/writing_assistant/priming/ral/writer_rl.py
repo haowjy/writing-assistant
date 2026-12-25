@@ -42,7 +42,7 @@ from writing_assistant.priming.ral.rollout import (
     atomic_write_text,
     free_cuda,
     resolve_model_path,
-    strip_thinking,
+    split_thinking_tokens,
     surface_diagnostics,
 )
 
@@ -89,6 +89,8 @@ class WriterRLConfig:
     max_words_ratio_stop: float = 2.00
     max_veto_rate_stop: float = 0.15
     hard_veto_rate_stop: float = 0.30
+    max_jsat_stop: float = 1.00
+    max_trunc_stop: float = 1.00
     seed: int = 42
 
 
@@ -107,6 +109,9 @@ class WriterRollout:
     word_count: int
     layer0_passed: bool
     layer0_reasons: list[str] = field(default_factory=list)
+    think_tokens: int = 0
+    prose_tokens: int = 0
+    unclosed_think: bool = False
     win_rate: float = 0.0
     reward: float = 0.0
     advantage: float = 0.0
@@ -118,6 +123,8 @@ class WriterRLState:
     baseline_median_words: float | None = None
     length_violation_streak: int = 0
     veto_violation_streak: int = 0
+    jsat_violation_streak: int = 0
+    trunc_violation_streak: int = 0
     stopped_early: bool = False
     stop_reason: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
@@ -136,7 +143,8 @@ def _write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    with path.open(encoding="utf-8") as rows:
+        return [json.loads(line) for line in rows if line.strip()]
 
 
 def build_stratified_splits(
@@ -293,6 +301,8 @@ def check_stop_rules(
     kl: float,
     median_words: float,
     veto_rate: float,
+    judge_sat_rate: float = 0.0,
+    trunc_rate: float = 0.0,
 ) -> tuple[bool, str]:
     """Evaluate fail-fast stop rules and update streak counters on `state`."""
     if state.baseline_median_words is None and median_words > 0:
@@ -310,6 +320,20 @@ def check_stop_rules(
             return True, f"layer0_veto_sustained:{veto_rate:.3f}>{cfg.max_veto_rate_stop}"
     else:
         state.veto_violation_streak = 0
+
+    if judge_sat_rate > cfg.max_jsat_stop:
+        state.jsat_violation_streak += 1
+        if state.jsat_violation_streak >= 2:
+            return True, f"judge_sat_sustained:{judge_sat_rate:.3f}>{cfg.max_jsat_stop}"
+    else:
+        state.jsat_violation_streak = 0
+
+    if trunc_rate > cfg.max_trunc_stop:
+        state.trunc_violation_streak += 1
+        if state.trunc_violation_streak >= 2:
+            return True, f"trunc_sustained:{trunc_rate:.3f}>{cfg.max_trunc_stop}"
+    else:
+        state.trunc_violation_streak = 0
 
     base_w = state.baseline_median_words or 0.0
     if base_w > 0:
@@ -370,6 +394,8 @@ def _generate_prompt_group(
         )
 
     prompt_len = len(prompt_ids)
+    close_ids = tok.encode("</think>", add_special_tokens=False) if cfg.enable_thinking else []
+    close_think_id = int(close_ids[-1]) if close_ids else None
     results: list[WriterRollout] = []
     for s_idx in range(cfg.group_size):
         raw_comp = gen[s_idx, prompt_len:].tolist()
@@ -386,7 +412,10 @@ def _generate_prompt_group(
                 comp_ids.pop()
 
         raw_text = tok.decode(comp_ids, skip_special_tokens=True)
-        prose, unclosed = strip_thinking(raw_text) if cfg.enable_thinking else (raw_text.strip(), False)
+        if cfg.enable_thinking:
+            prose, unclosed, think_toks, prose_toks = split_thinking_tokens(comp_ids, raw_text, close_think_id)
+        else:
+            prose, unclosed, think_toks, prose_toks = raw_text.strip(), False, 0, len(comp_ids)
         if unclosed:
             veto_res = {"passed": False, "reasons": ["unclosed_think_tag"]}
         else:
@@ -407,6 +436,9 @@ def _generate_prompt_group(
                 word_count=len(prose.split()),
                 layer0_passed=bool(veto_res["passed"]),
                 layer0_reasons=list(veto_res["reasons"]),
+                think_tokens=think_toks,
+                prose_tokens=prose_toks,
+                unclosed_think=unclosed,
             )
         )
     return results
@@ -414,7 +446,8 @@ def _generate_prompt_group(
 
 def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> tuple[Any, Any]:
     import unsloth  # noqa: F401
-    from peft import PeftModel
+    from peft import set_peft_model_state_dict
+    from safetensors.torch import load_file
     from unsloth import FastLanguageModel
 
     model_path = resolve_model_path(cfg.writer_model)
@@ -428,19 +461,25 @@ def _load_resident_writer(cfg: WriterRLConfig, resume_lora_dir: Path | None) -> 
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
 
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=cfg.lora_r,
+        lora_alpha=cfg.lora_alpha,
+        random_state=cfg.seed,
+        target_modules=LORA_TARGET_MODULES,
+        lora_dropout=0.0,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+    )
     if resume_lora_dir is not None:
-        model = PeftModel.from_pretrained(model, str(resume_lora_dir), is_trainable=True)
-    else:
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=cfg.lora_r,
-            lora_alpha=cfg.lora_alpha,
-            random_state=cfg.seed,
-            target_modules=LORA_TARGET_MODULES,
-            lora_dropout=0.0,
-            bias="none",
-            use_gradient_checkpointing="unsloth",
-        )
+        weights_path = resume_lora_dir / "adapter_model.safetensors"
+        if not weights_path.is_file():
+            raise FileNotFoundError(f"Missing recovery adapter weights: {weights_path}")
+        incompatible = set_peft_model_state_dict(model, load_file(str(weights_path)))
+        missing_lora = [k for k in getattr(incompatible, "missing_keys", ()) if "lora_" in k]
+        unexpected = list(getattr(incompatible, "unexpected_keys", ()))
+        if missing_lora or unexpected:
+            raise RuntimeError(f"Adapter state mismatch on resume: missing_lora={missing_lora[:5]}, unexpected={unexpected[:5]}")
     return model, tok
 
 
@@ -452,11 +491,23 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
     config_path = cfg.out_dir / "config.json"
     config = {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}
+    streak_limits = {
+        "length_violation_streak": ("min_words_ratio_stop", "max_words_ratio_stop"),
+        "veto_violation_streak": ("max_veto_rate_stop",),
+        "jsat_violation_streak": ("max_jsat_stop",),
+        "trunc_violation_streak": ("max_trunc_stop",),
+    }
+    reset_streaks = []
     if config_path.exists():
         previous = json.loads(config_path.read_text())
-        changed = [k for k in config if k != "num_steps" and previous.get(k) != config[k]]
+        mutable_on_resume = {"num_steps", "max_kl_stop", "hard_veto_rate_stop"}
+        for streak, limits in streak_limits.items():
+            mutable_on_resume.update(limits)
+            if any(previous.get(k) != config[k] for k in limits):
+                reset_streaks.append(streak)
+        changed = [k for k in config if k not in mutable_on_resume and previous.get(k) != config[k]]
         if changed or previous["num_steps"] > cfg.num_steps:
-            raise ValueError(f"Only extending num_steps is supported on resume; changed: {changed}")
+            raise ValueError(f"Only extending num_steps or adjusting stop guardrails is supported on resume; changed: {changed}")
 
     if not config_path.exists():
         atomic_write_json(config_path, config)
@@ -522,6 +573,10 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
     if resume_lora is not None:
         optimizer.load_state_dict(torch.load(opt_state_path, map_location="cpu", weights_only=True))
 
+    if reset_streaks and resume_lora is not None:
+        for streak in reset_streaks:
+            setattr(state, streak, 0)
+        state.save(state_path)
     atomic_write_json(config_path, config)
     try:
         for step in range(start_step, cfg.num_steps):
@@ -548,7 +603,7 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
 
             # --- Phase 3: Dr. GRPO Update ---
             t_upd0 = time.monotonic()
-            FastLanguageModel.for_training(model)
+            FastLanguageModel.for_training(model, use_gradient_checkpointing="unsloth")
             optimizer.zero_grad()
 
             active = [r for r in rollouts if r.completion_token_ids and (cfg.kl_beta > 0 or r.advantage != 0.0)]
@@ -598,8 +653,15 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
             # --- Telemetry & Checkpointing ---
             words = [r.word_count for r in rollouts]
             rewards = [r.reward for r in rollouts]
+            think_toks = [r.think_tokens for r in rollouts]
+            prose_toks = [r.prose_tokens for r in rollouts]
             median_words = float(statistics.median(words)) if words else 0.0
             mean_words = float(np.mean(words)) if words else 0.0
+            think_med = float(statistics.median(think_toks)) if think_toks else 0.0
+            think_p90 = float(np.percentile(think_toks, 90)) if think_toks else 0.0
+            prose_tok_med = float(statistics.median(prose_toks)) if prose_toks else 0.0
+            unclosed_rate = sum(1 for r in rollouts if r.unclosed_think) / max(1, len(rollouts))
+            empty_prose_rate = sum(1 for r in rollouts if not r.prose.strip()) / max(1, len(rollouts))
             trunc_rate = sum(1 for r in rollouts if not r.hit_eos) / max(1, len(rollouts))
             veto_rate = sum(1 for r in rollouts if not r.layer0_passed) / max(1, len(rollouts))
             mean_kl = float(np.mean(kl_vals)) if kl_vals else 0.0
@@ -619,6 +681,11 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                 "grad_norm": round(grad_norm, 4),
                 "median_words": round(median_words, 1),
                 "mean_words": round(mean_words, 1),
+                "think_tokens_median": round(think_med, 1),
+                "think_tokens_p90": round(think_p90, 1),
+                "prose_tokens_median": round(prose_tok_med, 1),
+                "unclosed_think_rate": round(unclosed_rate, 4),
+                "empty_prose_rate": round(empty_prose_rate, 4),
                 "dialogue_ratio": round(mean_dialogue, 3),
                 "trunc_rate": round(trunc_rate, 4),
                 "layer0_veto_rate": round(veto_rate, 4),
@@ -644,6 +711,9 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                         "sample_idx": r.sample_idx,
                         "word_count": r.word_count,
                         "comp_tokens": len(r.completion_token_ids),
+                        "think_tokens": r.think_tokens,
+                        "prose_tokens": r.prose_tokens,
+                        "unclosed_think": r.unclosed_think,
                         "hit_eos": r.hit_eos,
                         "layer0_passed": r.layer0_passed,
                         "layer0_reasons": r.layer0_reasons,
@@ -670,7 +740,13 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
                 model.save_pretrained(str(ckpt_dir))
 
             should_stop, stop_reason = check_stop_rules(
-                cfg, state, kl=mean_kl, median_words=median_words, veto_rate=veto_rate
+                cfg,
+                state,
+                kl=mean_kl,
+                median_words=median_words,
+                veto_rate=veto_rate,
+                judge_sat_rate=float(judge_stats["judge_sat_rate"]),
+                trunc_rate=trunc_rate,
             )
             state.step = step
             state.history.append(step_summary)
@@ -683,10 +759,11 @@ def run_writer_rl(cfg: WriterRLConfig) -> WriterRLState:
             state.save(state_path)
             _write_jsonl(metrics_jsonl, state.history)
 
+            think_str = f" think={think_med:.0f}(p90={think_p90:.0f})" if cfg.enable_thinking else ""
             print(
                 f"[step {completed:02d}/{cfg.num_steps}] "
                 f"rew={mean_reward:.3f}±{std_reward:.3f} kl={mean_kl:.4f} gnorm={grad_norm:.3f} "
-                f"med_w={median_words:.0f} trunc={trunc_rate:.0%} veto={veto_rate:.0%} "
+                f"med_w={median_words:.0f}{think_str} trunc={trunc_rate:.0%} veto={veto_rate:.0%} "
                 f"j_stdP={judge_stats['judge_std_p']:.3f} j_sat={judge_stats['judge_sat_rate']:.0%} "
                 f"({elapsed_s:.1f}s: gen={gen_s:.1f} j={judge_s:.1f} upd={upd_s:.1f})",
                 flush=True,
@@ -718,11 +795,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--kl-beta", type=float, default=0.04)
     parser.add_argument("--max-new-tokens", type=int, default=1536)
+    parser.add_argument("--max-seq-len", type=int, default=None)
+    parser.add_argument("--max-kl-stop", type=float, default=0.10)
+    parser.add_argument("--min-words-ratio-stop", type=float, default=0.70)
+    parser.add_argument("--max-words-ratio-stop", type=float, default=2.00)
+    parser.add_argument("--max-jsat-stop", type=float, default=1.00)
+    parser.add_argument("--max-trunc-stop", type=float, default=1.00)
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
     temp, top_p = (0.6, 0.95) if args.enable_thinking else (0.7, 0.8)
+    max_seq_len = args.max_seq_len if args.max_seq_len is not None else max(4096, args.max_new_tokens + 1024)
     cfg = WriterRLConfig(
         out_dir=args.out_dir,
         rl_mix_path=args.rl_mix_path,
@@ -737,7 +821,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         val_size=args.val_size,
         lr=args.lr,
         kl_beta=args.kl_beta,
+        max_seq_len=max_seq_len,
         max_new_tokens=args.max_new_tokens,
+        max_kl_stop=args.max_kl_stop,
+        min_words_ratio_stop=args.min_words_ratio_stop,
+        max_words_ratio_stop=args.max_words_ratio_stop,
+        max_jsat_stop=args.max_jsat_stop,
+        max_trunc_stop=args.max_trunc_stop,
         enable_thinking=args.enable_thinking,
         temperature=temp,
         top_p=top_p,

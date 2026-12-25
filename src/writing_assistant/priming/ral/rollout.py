@@ -137,6 +137,53 @@ def strip_thinking(text: str) -> tuple[str, bool]:
     return cleaned.strip(), False
 
 
+def split_thinking_tokens(
+    comp_ids: Sequence[int],
+    raw_text: str,
+    close_think_id: int | None,
+) -> tuple[str, bool, int, int]:
+    """Split a thinking-mode completion into `(prose, unclosed_think, think_tokens, prose_tokens)`.
+
+    Uses exact token boundary on `close_think_id` (`</think>`) when present, and falls back
+    to `strip_thinking` so unclosed or malformed `<think>` blocks are always flagged.
+    """
+    prose, unclosed = strip_thinking(raw_text)
+    total = len(comp_ids)
+    if unclosed:
+        return "", True, total, 0
+    if close_think_id is not None and close_think_id in comp_ids:
+        # Use the last </think> token index to match strip_thinking
+        last_idx = total - 1 - list(reversed(comp_ids)).index(close_think_id)
+        think_tokens = last_idx + 1
+        prose_tokens = max(0, total - think_tokens)
+        return prose, False, think_tokens, prose_tokens
+    return prose, False, 0, total
+
+
+_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+", re.MULTILINE)
+_MD_HR_RE = re.compile(r"^[ \t]*(?:\*{3,}|-{3,}|_{3,})[ \t]*$", re.MULTILINE)
+_MD_BOLD_STAR_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__(.+?)__")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)")
+_MD_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def normalize_markdown_formatting(text: str) -> str:
+    """Strip markdown emphasis/headings/rules while preserving prose words and paragraph breaks."""
+    out = _MD_HEADING_RE.sub("", text)
+    out = _MD_HR_RE.sub("", out)
+    # Apply twice to unwrap nested ***bold italic***
+    for _ in range(2):
+        out = _MD_BOLD_STAR_RE.sub(r"\1", out)
+        out = _MD_BOLD_UNDER_RE.sub(r"\1", out)
+        out = _MD_ITALIC_STAR_RE.sub(r"\1", out)
+        out = _MD_ITALIC_UNDER_RE.sub(r"\1", out)
+    out = _MD_CODE_RE.sub(r"\1", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
 def validate_rollout(raw_text: str, *, min_words: int = 120) -> tuple[bool, str, str]:
     """Validate a raw writer rollout before scoring or judge training."""
     prose, unclosed = strip_thinking(raw_text)
