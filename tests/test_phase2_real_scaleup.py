@@ -264,7 +264,7 @@ def _build_fixture_corpus(
     shard1 = root / "shard_001.jsonl"
     for shard_idx, shard_path in enumerate((shard0, shard1)):
         lines = []
-        for split, prefix in (("loop-dev", "dev"), ("audit-dev", "ev")):
+        for split, prefix in (("train", "dev"), ("loop-dev", "ev")):
             for i in range(4):
                 rec_suffix = f"s{shard_idx}_{prefix}_{i}"
                 sid = _rec_id("en/wikiplots", rec_suffix)
@@ -855,3 +855,196 @@ def test_blocker1_round_robin_franchises_and_non_empty_arcane_retention(tmp_path
     )
     assert "en/arcane" in res.counts_by_source_split
     assert res.counts_by_source_split["en/arcane"]["total"] == 6
+
+
+def test_c1_l11_producer_to_consumer_shard0_and_bulk_without_formal_eval(tmp_path: Path, monkeypatch):
+    from writing_assistant.phase2 import trajectory_extractor as ex
+
+    text = "A hero crosses the misty border and discovers an ancient secret. " * 8
+
+    def wiki_reader(_path):
+        for i in range(65):
+            yield dict(record=i, title=f"wiki-{i}", plot=text)
+
+    monkeypatch.setattr(
+        ex,
+        "SOURCES",
+        {"wikiplots": ("en/wikiplots", wiki_reader, "plot_summary")},
+    )
+
+    manifest_rows = []
+    manifest_lookup: dict[str, tuple[str, str, bool]] = {}
+    for i, row in enumerate(wiki_reader(None)):
+        sid = ex.graph.source_record_id("en/wikiplots", row)
+        fid = f"fr_wp_{i:03d}"
+        if i < 2:
+            split = "test"
+            excluded = False
+        elif i < 4:
+            split = "audit-dev"
+            excluded = False
+        elif i < 16:
+            split = "loop-dev"
+            excluded = False
+        else:
+            split = "train"
+            excluded = i in {60, 61}
+        manifest_rows.append(
+            {
+                "source_record_id": sid,
+                "franchise_component_id": fid,
+                "split": split,
+                "excluded_from_clean_eval": excluded,
+            }
+        )
+        manifest_lookup[sid] = (fid, split, excluded)
+
+    manifest_path = tmp_path / "manifest.parquet"
+    pq.write_table(pa.Table.from_pylist(manifest_rows), manifest_path)
+
+    # Producer builds shard_000 (pilot-dev / pilot-eval) and shard_001 (train / loop-dev)
+    # strictly from manifest train/loop-dev (never touching formal audit-dev/test).
+    shard0_stories = ex.build_shard_000(tmp_path, manifest_path)
+    shard1_stories = ex.build_bulk_shard(1, tmp_path, manifest_path, per_source=20)
+    assert len(shard0_stories) == 40
+    assert len(shard1_stories) == 20
+
+    def _write_accepted(path: Path, stories: list[ex.Story]) -> None:
+        lines = []
+        for s in stories:
+            rec = s.receipt()
+            rec["trajectory"] = {
+                **s.metadata(),
+                "beats": [
+                    {"summary_only": f"{s.story_id} beat {b} unfolds."}
+                    for b in range(4)
+                ],
+            }
+            lines.append(json.dumps(rec))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    shard0_jsonl = tmp_path / "shard_000_accepted.jsonl"
+    shard1_jsonl = tmp_path / "shard_001_accepted.jsonl"
+    _write_accepted(shard0_jsonl, shard0_stories)
+    _write_accepted(shard1_jsonl, shard1_stories)
+
+    # Consumer loads real shard_000 + shard_001 with manifest_lookup seamlessly.
+    trajs, meta = load_ablation_trajectories(
+        [shard0_jsonl, shard1_jsonl],
+        d_0=32,
+        manifest_lookup=manifest_lookup,
+    )
+    assert meta["num_shards"] == 2
+    dev_trajs = [t for t in trajs if t.split == "dev"]
+    eval_trajs = [t for t in trajs if t.split == "eval"]
+    assert dev_trajs and eval_trajs
+    assert len(trajs) == 60
+
+    # Zero formal audit-dev or test stories ever entered the loaded trajectories.
+    for t in trajs:
+        _, m_split, _ = manifest_lookup[t.story_id]
+        assert m_split in {"train", "loop-dev"}
+
+    # Disjoint franchise_component_ids between dev and eval.
+    dev_fids = {t.franchise_component_id for t in dev_trajs}
+    eval_fids = {t.franchise_component_id for t in eval_trajs}
+    assert dev_fids.isdisjoint(eval_fids)
+
+    # Excluded train rows remain in dev; excluded pilot-eval rows are filtered out of eval.
+    loaded_ids = {t.story_id for t in dev_trajs}
+    for i in (60, 61):
+        sid = ex.graph.source_record_id("en/wikiplots", {"record": i, "title": f"wiki-{i}"})
+        if any(s.story_id == sid for s in shard1_stories):
+            assert sid in loaded_ids
+
+    excl_pilot_row = json.loads(shard0_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    excl_sid = ex.graph.source_record_id("en/wikiplots", {"record": 60, "title": "wiki-60"})
+    excl_pilot_row["story_id"] = excl_sid
+    excl_pilot_row["franchise_component_id"] = "fr_wp_060"
+    excl_pilot_row["split"] = "pilot-eval"
+    excl_pilot_row["trajectory"]["story_id"] = excl_sid
+    excl_pilot_row["trajectory"]["franchise_component_id"] = "fr_wp_060"
+    excl_pilot_jsonl = tmp_path / "shard_000_with_excl_eval.jsonl"
+    excl_pilot_jsonl.write_text(
+        shard0_jsonl.read_text(encoding="utf-8") + json.dumps(excl_pilot_row) + "\n",
+        encoding="utf-8",
+    )
+    trajs_excl, _ = load_ablation_trajectories(
+        [excl_pilot_jsonl],
+        d_0=32,
+        manifest_lookup=manifest_lookup,
+    )
+    assert excl_sid not in {t.story_id for t in trajs_excl}
+
+    # Pilot shard row claiming pilot-eval against manifest audit-dev is rejected.
+    bad_audit_sid = ex.graph.source_record_id("en/wikiplots", {"record": 2, "title": "wiki-2"})
+    bad_row = json.loads(shard0_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    bad_row["story_id"] = bad_audit_sid
+    bad_row["franchise_component_id"] = "fr_wp_002"
+    bad_row["split"] = "pilot-eval"
+    bad_row["trajectory"]["story_id"] = bad_audit_sid
+    bad_row["trajectory"]["franchise_component_id"] = "fr_wp_002"
+    bad_jsonl = tmp_path / "bad_pilot_audit.jsonl"
+    bad_jsonl.write_text(
+        shard0_jsonl.read_text(encoding="utf-8") + json.dumps(bad_row) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="pilot split conflict"):
+        load_ablation_trajectories([bad_jsonl], d_0=32, manifest_lookup=manifest_lookup)
+
+
+def test_h5_weights_sha256_mismatch_triggers_rebuild(tmp_path: Path):
+    import hashlib
+
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    out1 = tmp_path / "out1"
+    out2 = tmp_path / "out2"
+    cache1 = tmp_path / "cache1"
+    cache2 = tmp_path / "cache2"
+    cli = _load_scaleup_cli()
+
+    base_args = [
+        "--manifest", str(manifest_path),
+        "--data-root", str(data_root),
+        "--trajectories", str(shards[0]), str(shards[1]),
+        "--build-track", "v5-open",
+        "--embedder", "hash",
+        "--d0", "32",
+        "--epochs", "1",
+        "--dynamics-epochs", "1",
+        "--batch-size", "4",
+        "--min-eligible-negatives", "5",
+        "--device", "cpu",
+    ]
+
+    # Run 1 (seed 42)
+    assert cli.main([*base_args, "--seed", "42", "--out", str(out1), "--cache-dir", str(cache1)]) == 0
+    # Run 2 (seed 99) -> distinct weights
+    assert cli.main([*base_args, "--seed", "99", "--out", str(out2), "--cache-dir", str(cache2)]) == 0
+
+    pt1 = cache1 / "checkpoints" / "lrc_2stream.pt"
+    pt2 = cache2 / "checkpoints" / "lrc_2stream.pt"
+    json1 = cache1 / "checkpoints" / "variant_lrc_2stream.json"
+
+    saved1 = json.loads(json1.read_text(encoding="utf-8"))
+    sha1 = hashlib.sha256(pt1.read_bytes()).hexdigest()
+    sha2 = hashlib.sha256(pt2.read_bytes()).hexdigest()
+    assert saved1["weights_sha256"] == sha1
+    assert sha1 != sha2
+
+    # Stamp sentinel into run 1's JSON receipt and overwrite run 1's .pt with run 2's weights
+    # WITHOUT updating run 1's JSON receipt (reproducing p25433's exact probe).
+    saved1["result"]["_stale_receipt_sentinel"] = "RUN1_STALE_SCORE"
+    json1.write_text(json.dumps(saved1), encoding="utf-8")
+    pt1.write_bytes(pt2.read_bytes())
+
+    # Resume run 1: digest mismatch MUST trigger rebuild instead of returning run 1's sentinel score!
+    assert cli.main(
+        [*base_args, "--seed", "42", "--out", str(out1), "--cache-dir", str(cache1), "--resume"]
+    ) == 0
+
+    rep_resumed = json.loads((out1 / "real_scaleup_report.json").read_text(encoding="utf-8"))
+    assert "_stale_receipt_sentinel" not in rep_resumed["variants"]["lrc_2stream"]
+    rebuilt_saved = json.loads(json1.read_text(encoding="utf-8"))
+    assert rebuilt_saved["weights_sha256"] == hashlib.sha256(pt1.read_bytes()).hexdigest()
+    assert rebuilt_saved["weights_sha256"] != sha2

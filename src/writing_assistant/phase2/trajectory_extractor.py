@@ -37,6 +37,7 @@ SOURCES = {
     "webnovelbench": ("zh/webnovelbench", graph.read_webnovelbench, "original_prose"),
     "namuwiki": ("ko/namuwiki-20210301", graph.read_namuwiki_redirects_and_fiction, "plot_summary"),
 }
+CANDIDATE_ONLY_PILOT_SOURCES: frozenset[str] = frozenset({"namuwiki"})
 
 
 def dedup_key(source_id, source_revision, content_sha256, story_id, model_snapshot,
@@ -76,6 +77,7 @@ class Story:
     language: str | None = None
     prose_fidelity: str | None = None
     coverage_scope: str | None = None
+    excluded_from_clean_eval: bool = False
 
     def metadata(self) -> dict:
         if self.source_id in SOURCES:
@@ -97,8 +99,17 @@ class Story:
         )
 
     def receipt(self) -> dict:
-        return dict(**self.metadata(), source_revision=self.lineage.source_revision,
-                    content_sha256=sha256(self.text), split=self.split, g3_overlap=self.g3_overlap)
+        payload = dict(
+            **self.metadata(),
+            source_revision=self.lineage.source_revision,
+            content_sha256=sha256(self.text),
+            split=self.split,
+            g3_overlap=self.g3_overlap,
+        )
+        if self.excluded_from_clean_eval:
+            payload["excluded_from_clean_eval"] = True
+            payload["clean_eval"] = False
+        return payload
 
 
 def _source_text(source: str, row: dict) -> str:
@@ -148,6 +159,7 @@ def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str, bo
     seen = set()
     pilot = []
     for source, (path, reader, _) in SOURCES.items():
+        allow_fallback = source in CANDIDATE_ONLY_PILOT_SOURCES
         clean_sample = []
         fallback_sample = []
         fallback_seen = set()
@@ -169,14 +181,14 @@ def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str, bo
                 continue
             if not excluded:
                 seen.add(component)
-                clean_sample.append((component, record, text))
+                clean_sample.append((component, record, text, False))
                 if len(clean_sample) == 40:
                     break
-            elif len(fallback_sample) < 40 and component not in fallback_seen:
+            elif allow_fallback and len(fallback_sample) < 40 and component not in fallback_seen:
                 fallback_seen.add(component)
-                fallback_sample.append((component, record, text))
+                fallback_sample.append((component, record, text, True))
         sample = list(clean_sample)
-        if len(sample) < 40:
+        if allow_fallback and len(sample) < 40:
             for item in fallback_sample:
                 if item[0] in seen:
                     continue
@@ -187,9 +199,19 @@ def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str, bo
         if len(sample) != 40:
             raise ValueError(f"{source}: only {len(sample)} eligible pilot franchises")
         sample.sort(key=lambda item: rank(item[0], "phase2/pilot-v1"))
-        for i, (component, record, text) in enumerate(sample):
-            pilot.append(Story(source, record, component, text, DATASET_LINEAGE_REGISTRY[path],
-                               "pilot-dev" if i < 24 else "pilot-eval", i >= 32))
+        for i, (component, record, text, is_excluded) in enumerate(sample):
+            pilot.append(
+                Story(
+                    source,
+                    record,
+                    component,
+                    text,
+                    DATASET_LINEAGE_REGISTRY[path],
+                    "pilot-dev" if i < 24 else "pilot-eval",
+                    i >= 32,
+                    excluded_from_clean_eval=is_excluded,
+                )
+            )
     return pilot
 
 
@@ -441,6 +463,7 @@ def shard_logs(directory: Path) -> Iterator[dict[str, dict]]:
                     story_id=row.get("story_id"),
                     franchise_component_id=row.get("franchise_component_id"),
                     split=row.get("split"),
+                    license_tier=row.get("license_tier"),
                 )
         yield records
 
@@ -468,40 +491,53 @@ def _check_frozen_identity(
     for existing_key, existing in records.items():
         if existing.get("story_id") != story.story_id:
             continue
+        existing_tier = existing.get("license_tier")
         if (
             existing.get("franchise_component_id") != story.franchise_component_id
             or existing.get("split") != story.split
+            or (existing_tier is not None and existing_tier != story.lineage.license_tier)
         ):
             raise ValueError(
                 f"Frozen identity conflict on resume for story_id={story.story_id!r}: "
-                f"existing=({existing.get('franchise_component_id')!r}, {existing.get('split')!r}) "
-                f"vs new=({story.franchise_component_id!r}, {story.split!r})"
+                f"existing=({existing.get('franchise_component_id')!r}, {existing.get('split')!r}, "
+                f"{existing_tier!r}) vs new=({story.franchise_component_id!r}, {story.split!r}, "
+                f"{story.lineage.license_tier!r})"
             )
         if existing_key != expected_key:
             raise ValueError(
                 f"Incompatible shard key schema on resume for story_id={story.story_id!r}: "
                 f"existing key {existing_key!r} != current key {expected_key!r}; start a fresh shard directory"
             )
+        if existing_tier is None:
+            raise ValueError(
+                f"Frozen identity conflict on resume for story_id={story.story_id!r}: "
+                f"existing record missing license_tier vs new={story.lineage.license_tier!r}"
+            )
 
 
 def _claim_unique_stories(stories: list[Story], backend: Backend) -> list[Story]:
     """Synchronously claim unique keys before scheduling concurrent workers and reject conflicting IDs."""
-    seen_story_identity: dict[str, tuple[str, str, str]] = {}
+    seen_story_identity: dict[str, tuple[str, str, str, str]] = {}
     claimed_keys: set[str] = set()
     unique: list[Story] = []
     for story in stories:
         story_key = _key(story, backend)
-        identity = (story.franchise_component_id, story.split, story_key)
+        identity = (
+            story.franchise_component_id,
+            story.split,
+            story.lineage.license_tier,
+            story_key,
+        )
         prev = seen_story_identity.get(story.story_id)
         if prev is not None and prev != identity:
-            if prev[:2] != identity[:2]:
+            if prev[:3] != identity[:3]:
                 raise ValueError(
                     f"Conflicting frozen identity within shard for story_id={story.story_id!r}: "
-                    f"{prev[:2]!r} vs {identity[:2]!r}"
+                    f"{prev[:3]!r} vs {identity[:3]!r}"
                 )
             raise ValueError(
                 f"Conflicting content/key within shard for story_id={story.story_id!r}: "
-                f"key {prev[2]!r} vs {story_key!r}"
+                f"key {prev[3]!r} vs {story_key!r}"
             )
         seen_story_identity[story.story_id] = identity
         if story_key in claimed_keys:
@@ -589,6 +625,7 @@ async def extract_story(
             story_id=story.story_id,
             franchise_component_id=story.franchise_component_id,
             split=story.split,
+            license_tier=story.lineage.license_tier,
         )
         await _write(f"{status}.jsonl", row, last)
         if status != "audit":
@@ -618,6 +655,15 @@ def validate_pilot(stories: list[Story]) -> list[str]:
     unknown_sources = {s.source_id for s in stories} - set(SOURCES)
     if unknown_sources:
         errors.append(f"Unknown pilot sources: {sorted(unknown_sources)}")
+    disallowed_excluded = [
+        s.story_id
+        for s in stories
+        if s.excluded_from_clean_eval and s.source_id not in CANDIDATE_ONLY_PILOT_SOURCES
+    ]
+    if disallowed_excluded:
+        errors.append(
+            f"Non-candidate-only pilot stories have excluded_from_clean_eval=True: {len(disallowed_excluded)}"
+        )
     for source in SOURCES:
         src_rows = [s for s in stories if s.source_id == source]
         dev = sum(s.split == "pilot-dev" for s in src_rows)
@@ -641,8 +687,10 @@ def g1_report(stories: list[Story], statuses: Mapping[str, str]) -> dict:
             statuses.get(s.story_id) in {"accepted", "rejected"} for s in all_rows)
         rate = accepted / len(evaluation) if evaluation else 0
         all_accepted = sum(statuses.get(s.story_id) == "accepted" for s in all_rows)
+        clean_eval = not any(s.excluded_from_clean_eval for s in all_rows)
         per_source[source] = dict(accepted=accepted, total=len(evaluation), rate=rate,
                                   all_accepted=all_accepted, all_total=len(all_rows),
+                                  clean_eval=clean_eval,
                                   passed=complete and rate >= 0.9 and all_accepted >= 36)
     failed = [source for source, stats in per_source.items() if not stats["passed"]]
     return dict(per_source=per_source, failed_sources=failed, pilot_errors=pilot_errors,
@@ -701,7 +749,13 @@ async def run_canary(
         if backend is not None and report["pilot_errors"]:
             raise ValueError("Invalid pilot list: " + "; ".join(report["pilot_errors"]))
         pilot_path = directory / "pilot.json"
-        pilot_payload = dict(stories=[s.receipt() for s in stories])
+        pilot_payload = dict(
+            stories=[s.receipt() for s in stories],
+            per_source={
+                source: dict(clean_eval=stats["clean_eval"])
+                for source, stats in report["per_source"].items()
+            },
+        )
         if pilot_path.exists():
             existing_pilot = json.loads(pilot_path.read_text())
             if existing_pilot != pilot_payload:

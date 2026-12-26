@@ -937,3 +937,143 @@ async def test_shard_plan_mismatch_and_excluded_from_clean_eval(tmp_path, monkey
             await ex.run_shard(out_dir, 2, bulk[2:4], backend, manifest=manifest, per_source=5)
         assert calls == 2
         assert not (out_dir / "shard_002").exists()
+
+
+async def test_c2_jsonl_license_tier_conflict_fails_preflight_and_resume(tmp_path):
+    calls = 0
+
+    def sample(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"beats": raw()["beats"]})}}]},
+        )
+
+    # 1. Duplicate JSONL rows with same story_id but conflicting effective license_tier
+    # (wikiplots: A_permissive -> A_sharealike vs B_noncommercial -> B_noncommercial)
+    dup_jsonl = tmp_path / "dup_tier_conflict.jsonl"
+    dup_jsonl.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"story_id": "wp_same", "text": TEXT, "source_id": "wikiplots", "license_tier": "A_permissive"},
+                {"story_id": "wp_same", "text": TEXT, "source_id": "wikiplots", "license_tier": "B_noncommercial"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client, "local_openai")
+        with pytest.raises(ValueError, match="Conflicting frozen identity"):
+            await ex.extract_jsonl_file(dup_jsonl, tmp_path / "out_dup", backend, concurrency=2)
+        assert calls == 0
+
+        # 2. Resume conflict: extract A_permissive (effective A_sharealike) first,
+        # then resume same output dir with B_noncommercial -> rejected in preflight with 0 extra calls.
+        first_jsonl = tmp_path / "first.jsonl"
+        first_jsonl.write_text(
+            json.dumps(
+                {"story_id": "wp_resume", "text": TEXT, "source_id": "wikiplots", "license_tier": "A_permissive"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        second_jsonl = tmp_path / "second.jsonl"
+        second_jsonl.write_text(
+            json.dumps(
+                {"story_id": "wp_resume", "text": TEXT, "source_id": "wikiplots", "license_tier": "B_noncommercial"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        resume_dir = tmp_path / "out_resume"
+        summary = await ex.extract_jsonl_file(first_jsonl, resume_dir, backend, concurrency=1)
+        assert summary == {"total": 1, "accepted": 1, "rejected": 0}
+        assert calls == 1
+
+        with pytest.raises(ValueError, match="Frozen identity conflict on resume"):
+            await ex.extract_jsonl_file(second_jsonl, resume_dir, backend, concurrency=1)
+        assert calls == 1
+
+
+async def test_m8_candidate_only_fallback_restricted_to_namuwiki_and_labeled(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def wiki_reader(_path):
+        for i in range(45):
+            yield dict(record=i, title=f"w-{i}", plot=TEXT)
+
+    def namu_reader(_path):
+        for i in range(45):
+            yield dict(record=i, title=f"n-{i}", text="== 줄거리 ==\n" + TEXT)
+
+    # 1. Non-namuwiki source with ONLY excluded train rows MUST raise ValueError
+    # rather than leaking excluded rows into pilot-eval.
+    monkeypatch.setattr(
+        ex,
+        "SOURCES",
+        {"wikiplots": ("en/wikiplots", wiki_reader, "plot_summary")},
+    )
+    wiki_only_excluded = [
+        dict(
+            source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+            franchise_component_id=f"w_comp_{i}",
+            split="train",
+            excluded_from_clean_eval=True,
+        )
+        for i, row in enumerate(wiki_reader(None))
+    ]
+    manifest_wiki = tmp_path / "manifest_wiki_excl.parquet"
+    pq.write_table(pa.Table.from_pylist(wiki_only_excluded), manifest_wiki)
+    with pytest.raises(ValueError, match="wikiplots: only 0 eligible pilot franchises"):
+        ex.build_shard_000(tmp_path, manifest_wiki)
+
+    # 2. namuwiki is explicitly allowed candidate-only fallback and labeled clean_eval=False
+    # in both g1_report() and pilot.json receipt, while clean sources are labeled clean_eval=True.
+    monkeypatch.setattr(
+        ex,
+        "SOURCES",
+        {
+            "wikiplots": ("en/wikiplots", wiki_reader, "plot_summary"),
+            "namuwiki": ("ko/namuwiki-20210301", namu_reader, "plot_summary"),
+        },
+    )
+    mixed_rows = [
+        dict(
+            source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+            franchise_component_id=f"w_comp_{i}",
+            split="train",
+            excluded_from_clean_eval=False,
+        )
+        for i, row in enumerate(wiki_reader(None))
+    ] + [
+        dict(
+            source_record_id=ex.graph.source_record_id("ko/namuwiki-20210301", row),
+            franchise_component_id=f"n_comp_{i}",
+            split="train",
+            excluded_from_clean_eval=True,
+        )
+        for i, row in enumerate(namu_reader(None))
+    ]
+    manifest_mixed = tmp_path / "manifest_mixed.parquet"
+    pq.write_table(pa.Table.from_pylist(mixed_rows), manifest_mixed)
+
+    pilot = ex.build_shard_000(tmp_path, manifest_mixed)
+    assert len(pilot) == 80
+    assert all(not s.excluded_from_clean_eval for s in pilot if s.source_id == "wikiplots")
+    assert all(s.excluded_from_clean_eval for s in pilot if s.source_id == "namuwiki")
+
+    report = await ex.run_canary(tmp_path / "canary_out", pilot, None)
+    assert report["per_source"]["wikiplots"]["clean_eval"] is True
+    assert report["per_source"]["namuwiki"]["clean_eval"] is False
+
+    pilot_receipt = json.loads((tmp_path / "canary_out" / "shard_000" / "pilot.json").read_text())
+    assert pilot_receipt["per_source"]["wikiplots"]["clean_eval"] is True
+    assert pilot_receipt["per_source"]["namuwiki"]["clean_eval"] is False
+    namu_receipts = [r for r in pilot_receipt["stories"] if r["source_id"] == "namuwiki"]
+    assert len(namu_receipts) == 40
+    assert all(r["clean_eval"] is False and r["excluded_from_clean_eval"] is True for r in namu_receipts)

@@ -76,13 +76,14 @@ WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
 _ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
 _TRAJECTORY_SPLIT_MAP: dict[str, Literal["dev", "eval"]] = {
     "train": "dev",
-    "loop-dev": "dev",
     "pilot-dev": "dev",
     "dev": "dev",
+    "loop-dev": "eval",
     "audit-dev": "eval",
     "pilot-eval": "eval",
     "eval": "eval",
 }
+_PILOT_SPLITS: frozenset[str] = frozenset({"pilot-dev", "pilot-eval"})
 _MANIFEST_CANONICAL_SPLITS: frozenset[str] = frozenset({"train", "loop-dev", "audit-dev", "test"})
 _VALID_SPLITS: frozenset[str] = frozenset(_TRAJECTORY_SPLIT_MAP.keys())
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -1276,7 +1277,12 @@ def load_ablation_trajectories(
     - Missing ``story_id`` -> ``ValueError`` (stale/incompatible shard).
     - Manifest ``split == "test"`` -> ``ValueError`` (test leakage).
     - Conflicting ``franchise_component_id`` or ``split`` -> ``ValueError``.
-    - ``excluded_from_clean_eval=True`` on ``loop-dev`` or ``audit-dev`` -> excluded before embedding.
+    - Pilot shards (``pilot-dev`` / ``pilot-eval``) are accepted when manifest split is in
+      ``{"train", "loop-dev"}`` (mapping ``pilot-dev -> "dev"``, ``pilot-eval -> "eval"``).
+    - Bulk shards require ``shard_split == manifest_split`` (mapping ``"train" -> "dev"`` and
+      ``"loop-dev"`` / ``"audit-dev"`` -> ``"eval"``).
+    - ``excluded_from_clean_eval=True`` rows mapped to ``"eval"`` are excluded before embedding
+      (while ``"train"`` excluded rows remain in ``"dev"``).
     """
     path_list = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
     if not path_list:
@@ -1401,7 +1407,14 @@ def load_ablation_trajectories(
                         f"shard={franchise_id!r} vs manifest={manifest_fid!r}"
                     )
                 manifest_mapped = _TRAJECTORY_SPLIT_MAP.get(manifest_split)
-                if raw_split in _MANIFEST_CANONICAL_SPLITS:
+                if raw_split in _PILOT_SPLITS:
+                    if manifest_split not in ("train", "loop-dev"):
+                        raise ValueError(
+                            f"Trajectory story_id={story_id!r} pilot split conflict: "
+                            f"shard={raw_split!r} requires manifest split in ('train', 'loop-dev'), "
+                            f"got {manifest_split!r}"
+                        )
+                elif raw_split in _MANIFEST_CANONICAL_SPLITS:
                     if raw_split != manifest_split:
                         raise ValueError(
                             f"Trajectory story_id={story_id!r} split conflict: "
@@ -1412,7 +1425,7 @@ def load_ablation_trajectories(
                         f"Trajectory story_id={story_id!r} split conflict: "
                         f"shard={raw_split!r} ({split!r}) vs manifest={manifest_split!r} ({manifest_mapped!r})"
                     )
-                if manifest_excluded and manifest_split in ("loop-dev", "audit-dev"):
+                if manifest_excluded and split == "eval":
                     continue
             else:
                 split = _normalize_split_name(raw_split)
@@ -2424,6 +2437,24 @@ def _try_load_variant_checkpoint(
         return None
     if saved.get("run_signature") != run_signature or not isinstance(saved.get("result"), dict):
         return None
+    expected_sha = saved.get("weights_sha256")
+    if not isinstance(expected_sha, str) or not expected_sha:
+        LOGGER.warning("Checkpoint %s missing weights_sha256; rebuilding variant %s", result_ckpt, variant)
+        return None
+    try:
+        actual_sha = hashlib.sha256(weights_ckpt.read_bytes()).hexdigest()
+    except OSError as exc:
+        LOGGER.warning("Unreadable checkpoint weights %s (%s); rebuilding variant %s", weights_ckpt, exc, variant)
+        return None
+    if actual_sha != expected_sha:
+        LOGGER.warning(
+            "Checkpoint weights digest mismatch for %s (expected %s, got %s); rebuilding variant %s",
+            weights_ckpt,
+            expected_sha,
+            actual_sha,
+            variant,
+        )
+        return None
     try:
         state = torch.load(weights_ckpt, map_location="cpu", weights_only=False)
     except Exception as exc:
@@ -2442,17 +2473,30 @@ def _save_variant_checkpoint(
     run_signature: str | None,
     result: dict[str, Any],
 ) -> None:
-    """Atomically write `.pt` weights first, then commit completion JSON last."""
+    """Remove stale receipt, atomically write `.pt` weights, then commit receipt bound to weights SHA-256."""
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    result_ckpt = checkpoint_dir / f"variant_{variant}.json"
     weights_ckpt = checkpoint_dir / f"{variant}.pt"
     tmp_weights = checkpoint_dir / f".{variant}.pt.tmp"
+
+    if result_ckpt.exists():
+        result_ckpt.unlink()
+
     torch.save(model.state_dict(), tmp_weights)
+    weights_sha256 = hashlib.sha256(tmp_weights.read_bytes()).hexdigest()
     os.replace(tmp_weights, weights_ckpt)
 
-    result_ckpt = checkpoint_dir / f"variant_{variant}.json"
     tmp_result = checkpoint_dir / f".variant_{variant}.json.tmp"
     tmp_result.write_text(
-        json.dumps({"run_signature": run_signature, "result": result}, indent=2) + "\n",
+        json.dumps(
+            {
+                "run_signature": run_signature,
+                "weights_sha256": weights_sha256,
+                "result": result,
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     os.replace(tmp_result, result_ckpt)
