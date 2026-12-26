@@ -16,11 +16,13 @@ per-ID residual tables):
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
 import random
 import re
@@ -72,8 +74,19 @@ WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
     "cultural_tradition_era",
 )
 _ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
-_VALID_SPLITS: frozenset[str] = frozenset({"pilot-dev", "pilot-eval", "dev", "eval"})
+_TRAJECTORY_SPLIT_MAP: dict[str, Literal["dev", "eval"]] = {
+    "train": "dev",
+    "loop-dev": "dev",
+    "pilot-dev": "dev",
+    "dev": "dev",
+    "audit-dev": "eval",
+    "pilot-eval": "eval",
+    "eval": "eval",
+}
+_MANIFEST_CANONICAL_SPLITS: frozenset[str] = frozenset({"train", "loop-dev", "audit-dev", "test"})
+_VALID_SPLITS: frozenset[str] = frozenset(_TRAJECTORY_SPLIT_MAP.keys())
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+LOGGER = logging.getLogger(__name__)
 
 _SOURCE_ID_ALIASES: dict[str, str] = {
     "wikiplots": "en/wikiplots",
@@ -1224,11 +1237,12 @@ class AblationDataset:
 
 
 def _normalize_split_name(raw_split: str) -> Literal["dev", "eval"]:
-    if raw_split in ("pilot-dev", "dev"):
-        return "dev"
-    if raw_split in ("pilot-eval", "eval"):
-        return "eval"
-    raise ValueError(f"Unsupported split {raw_split!r}; expected one of {sorted(_VALID_SPLITS)}")
+    mapped = _TRAJECTORY_SPLIT_MAP.get(raw_split)
+    if mapped is None:
+        raise ValueError(
+            f"Unsupported split {raw_split!r}; expected one of {sorted(_VALID_SPLITS)}"
+        )
+    return mapped
 
 
 def infer_build_track(
@@ -1246,16 +1260,45 @@ def infer_build_track(
     return "v5-open"
 
 
-def load_ablation_trajectories(path: Path, d_0: int) -> tuple[list[AblationTrajectory], dict[str, Any]]:
-    """Load extracted trajectories from accepted.jsonl with strict canonical lineage enforcement."""
-    trajectories: list[AblationTrajectory] = []
+def load_ablation_trajectories(
+    paths: Path | Sequence[Path],
+    d_0: int = 64,
+    *,
+    embedder: Any | None = None,
+    build_track: BuildTrack | None = None,
+    manifest_lookup: Mapping[str, tuple[str, str, bool]] | None = None,
+) -> tuple[list[AblationTrajectory], dict[str, Any]]:
+    """Load extracted trajectories from one or more JSONL shards with strict lineage & manifest checks.
+
+    When ``manifest_lookup`` is provided (mapping ``source_record_id`` to
+    ``(franchise_component_id, manifest_split, excluded_from_clean_eval)``), every row is
+    reconciled against the frozen manifest BEFORE embedding:
+    - Missing ``story_id`` -> ``ValueError`` (stale/incompatible shard).
+    - Manifest ``split == "test"`` -> ``ValueError`` (test leakage).
+    - Conflicting ``franchise_component_id`` or ``split`` -> ``ValueError``.
+    - ``excluded_from_clean_eval=True`` on ``loop-dev`` or ``audit-dev`` -> excluded before embedding.
+    """
+    path_list = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+    if not path_list:
+        raise ValueError("At least one trajectory shard path is required")
+    sorted_paths = sorted(path_list, key=lambda p: str(p))
+
+    raw_records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     tiers_seen: list[str] = []
     provenances_seen: list[str | None] = []
     sources_seen: set[str] = set()
+    sha_hasher = hashlib.sha256()
 
-    with path.open("r", encoding="utf-8") as fh:
-        for idx, line in enumerate(fh):
+    for path in sorted_paths:
+        content = path.read_bytes()
+        if len(sorted_paths) == 1:
+            sha_hasher.update(content)
+        else:
+            sha_hasher.update(path.name.encode("utf-8"))
+            sha_hasher.update(content)
+
+        for idx, line in enumerate(content.decode("utf-8").splitlines()):
             line = line.strip()
             if not line:
                 continue
@@ -1268,16 +1311,16 @@ def load_ablation_trajectories(path: Path, d_0: int) -> tuple[list[AblationTraje
                 nest_val = traj_obj.get(name) if has_nested else None
                 if has_nested and env_val is not None and nest_val is not None and env_val != nest_val:
                     raise ValueError(
-                        f"Envelope vs nested trajectory {name} mismatch on row {idx}: "
+                        f"Envelope vs nested trajectory {name} mismatch in {path}:{idx}: "
                         f"{env_val!r} != {nest_val!r}"
                     )
                 val = env_val if env_val is not None else nest_val
                 if val is None:
                     if required:
-                        raise ValueError(f"Trajectory row {idx} missing required field {name!r}")
+                        raise ValueError(f"Trajectory row {path}:{idx} missing required field {name!r}")
                     return None
                 if not isinstance(val, str) or not val.strip():
-                    raise ValueError(f"Trajectory row {idx} has invalid {name!r}: {val!r}")
+                    raise ValueError(f"Trajectory row {path}:{idx} has invalid {name!r}: {val!r}")
                 return val
 
             # Validate canonical lineage on EVERY row (including < 3 beats) BEFORE filtering or embedding.
@@ -1319,6 +1362,60 @@ def load_ablation_trajectories(path: Path, d_0: int) -> tuple[list[AblationTraje
             effective_tier: EligibleLicenseTier = max(declared_tier, canonical_tier)  # type: ignore[assignment]
             row_provenance = _resolve("extractor_provenance", required=False)
             effective_provenance = row_provenance or canonical_entry.extractor_provenance
+            if build_track == "v5-open" and (
+                effective_tier == "B_noncommercial" or effective_provenance == DOUBAO
+            ):
+                raise LineageViolationError(
+                    f"Trajectory {story_id!r} ({canonical_source}) requires v5-research "
+                    f"(tier={effective_tier!r}, provenance={effective_provenance!r}), "
+                    f"incompatible with {build_track!r}"
+                )
+
+            franchise_id = _resolve("franchise_component_id", required=True)
+            assert franchise_id is not None
+            raw_split = _resolve("split", required=True)
+            assert raw_split is not None
+
+            # Reconcile against frozen manifest before filtering or embedding.
+            if manifest_lookup is not None:
+                manifest_entry = manifest_lookup.get(story_id)
+                if manifest_entry is None:
+                    raise ValueError(
+                        f"Trajectory story_id={story_id!r} in {path}:{idx} not found in frozen manifest "
+                        f"(stale or incompatible shard)"
+                    )
+                manifest_fid, manifest_split, manifest_excluded = manifest_entry
+                if manifest_split == "test":
+                    raise ValueError(
+                        f"Trajectory story_id={story_id!r} in {path}:{idx} maps to held-out 'test' split "
+                        f"in frozen manifest"
+                    )
+                if raw_split == "test":
+                    raise ValueError(
+                        f"Trajectory story_id={story_id!r} in {path}:{idx} has disallowed 'test' split"
+                    )
+                split = _normalize_split_name(raw_split)
+                if franchise_id != manifest_fid:
+                    raise ValueError(
+                        f"Trajectory story_id={story_id!r} franchise_component_id conflict: "
+                        f"shard={franchise_id!r} vs manifest={manifest_fid!r}"
+                    )
+                manifest_mapped = _TRAJECTORY_SPLIT_MAP.get(manifest_split)
+                if raw_split in _MANIFEST_CANONICAL_SPLITS:
+                    if raw_split != manifest_split:
+                        raise ValueError(
+                            f"Trajectory story_id={story_id!r} split conflict: "
+                            f"shard={raw_split!r} vs manifest={manifest_split!r}"
+                        )
+                elif manifest_mapped != split:
+                    raise ValueError(
+                        f"Trajectory story_id={story_id!r} split conflict: "
+                        f"shard={raw_split!r} ({split!r}) vs manifest={manifest_split!r} ({manifest_mapped!r})"
+                    )
+                if manifest_excluded and manifest_split in ("loop-dev", "audit-dev"):
+                    continue
+            else:
+                split = _normalize_split_name(raw_split)
 
             beats = traj_obj.get("beats", [])
             if len(beats) < 3:
@@ -1328,48 +1425,80 @@ def load_ablation_trajectories(path: Path, d_0: int) -> tuple[list[AblationTraje
                 raise ValueError(f"Duplicate story_id in trajectories: {story_id!r}")
             seen_ids.add(story_id)
 
-            franchise_id = _resolve("franchise_component_id", required=True)
-            assert franchise_id is not None
-            raw_split = _resolve("split", required=True)
-            assert raw_split is not None
-            split = _normalize_split_name(raw_split)
-
-            beat_texts = [b["summary_only"] for b in beats]
-            vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in beat_texts], axis=0).astype(np.float32)
-            trajectories.append(
-                AblationTrajectory(
-                    story_id=story_id,
-                    franchise_component_id=franchise_id,
-                    beat_e0=vecs,
-                    split=split,
-                    source_id=canonical_source,
-                    license_tier=effective_tier,
-                    beat_hashes=tuple(_beat_content_hash(bt) for bt in beat_texts),
-                    extractor_provenance=effective_provenance,
-                )
+            beat_texts = [str(b["summary_only"]) for b in beats]
+            raw_records.append(
+                {
+                    "story_id": story_id,
+                    "franchise_component_id": franchise_id,
+                    "split": split,
+                    "source_id": canonical_source,
+                    "license_tier": effective_tier,
+                    "beat_texts": beat_texts,
+                    "extractor_provenance": effective_provenance,
+                }
             )
             tiers_seen.append(effective_tier)
             provenances_seen.append(effective_provenance)
             sources_seen.add(canonical_source)
 
-    if not trajectories:
-        raise ValueError(f"No valid trajectories with >=3 beats found in {path}")
+    if not raw_records:
+        raise ValueError(f"No valid trajectories with >=3 beats found in {sorted_paths}")
 
-    dev_fr = {t.franchise_component_id for t in trajectories if t.split == "dev"}
-    eval_fr = {t.franchise_component_id for t in trajectories if t.split == "eval"}
+    dev_fr = {r["franchise_component_id"] for r in raw_records if r["split"] == "dev"}
+    eval_fr = {r["franchise_component_id"] for r in raw_records if r["split"] == "eval"}
     overlap = dev_fr & eval_fr
     if overlap:
         raise ValueError(f"Cross-split franchise_component_id overlap: {sorted(overlap)}")
     if not dev_fr or not eval_fr:
-        raise ValueError(f"Trajectories must contain both dev ({len(dev_fr)}) and eval ({len(eval_fr)}) splits")
+        raise ValueError(
+            f"Trajectories must contain both dev ({len(dev_fr)}) and eval ({len(eval_fr)}) splits"
+        )
 
-    build_track = infer_build_track(tiers_seen, provenances_seen)
-    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    flat_beats: list[str] = []
+    offsets: list[tuple[int, int]] = []
+    for rec in raw_records:
+        start = len(flat_beats)
+        flat_beats.extend(rec["beat_texts"])
+        offsets.append((start, len(flat_beats)))
+
+    if embedder is not None:
+        all_vecs = embedder.embed_batch(flat_beats)
+    else:
+        all_vecs = np.stack([hash_ngram_embed(bt, d_0) for bt in flat_beats], axis=0).astype(
+            np.float32
+        )
+
+    trajectories: list[AblationTrajectory] = []
+    for rec, (start, end) in zip(raw_records, offsets, strict=True):
+        trajectories.append(
+            AblationTrajectory(
+                story_id=rec["story_id"],
+                franchise_component_id=rec["franchise_component_id"],
+                beat_e0=all_vecs[start:end].astype(np.float32),
+                split=rec["split"],
+                source_id=rec["source_id"],
+                license_tier=rec["license_tier"],
+                beat_hashes=tuple(_beat_content_hash(bt) for bt in rec["beat_texts"]),
+                extractor_provenance=rec["extractor_provenance"],
+            )
+        )
+
+    inferred_track = infer_build_track(tiers_seen, provenances_seen)
+    if build_track is not None:
+        if build_track == "v5-open" and inferred_track != "v5-open":
+            raise LineageViolationError(
+                f"Trajectory sources require v5-research, incompatible with {build_track!r}"
+            )
+        effective_track: BuildTrack = build_track
+    else:
+        effective_track = inferred_track
+
     lineage_meta = {
-        "build_track": build_track,
+        "build_track": effective_track,
         "license_tiers": tuple(sorted(set(tiers_seen))),
         "trajectory_sources": tuple(sorted(sources_seen)),
-        "trajectory_sha256": sha256,
+        "trajectory_sha256": sha_hasher.hexdigest(),
+        "num_shards": len(sorted_paths),
         "quarantine_checked": True,
     }
     return trajectories, lineage_meta
@@ -2220,6 +2349,17 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
         if both:
             passing_slots.append(sv)
 
+    present_slots = [sv for sv in slot_variants if sv in variant_results]
+    baselines_phrase = " and ".join(present_baselines) if present_baselines else "both baselines"
+    if len(present_slots) == 1:
+        slots_not_justified_phrase = f"{present_slots[0]} did not"
+    elif len(present_slots) == 2:
+        slots_not_justified_phrase = f"neither {present_slots[0]} nor {present_slots[1]}"
+    elif present_slots:
+        slots_not_justified_phrase = f"none of ({', '.join(present_slots)})"
+    else:
+        slots_not_justified_phrase = "no evaluated slot variant"
+
     warn_suffix = f" [WARNING: {' '.join(warnings)}]" if warnings else ""
     if passing_slots:
         winner = max(passing_slots, key=lambda n: (_swap_score(n), -_leak_acc(n)))
@@ -2234,7 +2374,7 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
             "dynamics_unavailable_variants": dynamics_unavailable,
             "warnings": warnings,
             "recommendation": (
-                f"Keep {winner}: beats both lrc_2stream and flat_512_tclewm on "
+                f"Keep {winner}: beats both {baselines_phrase} on "
                 f"counterfactual swap transfer and franchise-leakage invariance.{warn_suffix}"
             ),
         }
@@ -2255,46 +2395,118 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
         "dynamics_unavailable_variants": dynamics_unavailable,
         "warnings": warnings,
         "recommendation": (
-            f"Do NOT assume explicit slots are justified: neither v5_slots_11 nor v5_slots_6 "
+            f"Do NOT assume explicit slots are justified: {slots_not_justified_phrase} "
             f"beat both baselines on swap transfer and franchise-leakage invariance; "
             f"leading simpler baseline is {best_baseline}.{warn_suffix}"
         ),
     }
 
 
+def _try_load_variant_checkpoint(
+    checkpoint_dir: Path,
+    variant: str,
+    run_signature: str | None,
+) -> dict[str, Any] | None:
+    """Load a completed variant checkpoint only if BOTH JSON and `.pt` weights verify cleanly."""
+    result_ckpt = checkpoint_dir / f"variant_{variant}.json"
+    weights_ckpt = checkpoint_dir / f"{variant}.pt"
+    if not result_ckpt.is_file() or not weights_ckpt.is_file():
+        return None
+    if weights_ckpt.stat().st_size == 0:
+        LOGGER.warning("Checkpoint %s is zero bytes; rebuilding variant %s", weights_ckpt, variant)
+        return None
+    try:
+        saved = json.loads(result_ckpt.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        LOGGER.warning("Corrupt checkpoint JSON %s (%s); rebuilding variant %s", result_ckpt, exc, variant)
+        return None
+    if not isinstance(saved, dict):
+        return None
+    if saved.get("run_signature") != run_signature or not isinstance(saved.get("result"), dict):
+        return None
+    try:
+        state = torch.load(weights_ckpt, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        LOGGER.warning("Corrupt checkpoint weights %s (%s); rebuilding variant %s", weights_ckpt, exc, variant)
+        return None
+    if not isinstance(state, dict) or not state:
+        LOGGER.warning("Empty checkpoint weights %s; rebuilding variant %s", weights_ckpt, variant)
+        return None
+    return saved["result"]
+
+
+def _save_variant_checkpoint(
+    checkpoint_dir: Path,
+    variant: str,
+    model: nn.Module,
+    run_signature: str | None,
+    result: dict[str, Any],
+) -> None:
+    """Atomically write `.pt` weights first, then commit completion JSON last."""
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    weights_ckpt = checkpoint_dir / f"{variant}.pt"
+    tmp_weights = checkpoint_dir / f".{variant}.pt.tmp"
+    torch.save(model.state_dict(), tmp_weights)
+    os.replace(tmp_weights, weights_ckpt)
+
+    result_ckpt = checkpoint_dir / f"variant_{variant}.json"
+    tmp_result = checkpoint_dir / f".variant_{variant}.json.tmp"
+    tmp_result.write_text(
+        json.dumps({"run_signature": run_signature, "result": result}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_result, result_ckpt)
+
+
 def run_ablation_suite(
     cfg: AblationConfig,
     *,
-    trajectories_path: Path | None = None,
+    trajectories_path: Path | Sequence[Path] | None = None,
+    dataset: AblationDataset | None = None,
+    checkpoint_dir: Path | None = None,
+    resume: bool = False,
+    run_signature: str | None = None,
 ) -> dict[str, Any]:
-    """Run all 4 Wave 2 JEPA variants head-to-head and return the structured report."""
+    """Run JEPA ablation variants head-to-head and return the structured report."""
     device = torch.device(cfg.device)
-    traj_override: tuple[list[AblationTrajectory], dict[str, Any]] | None = None
-    mode = "synthetic"
-    if trajectories_path is not None:
-        traj_override = load_ablation_trajectories(trajectories_path, d_0=cfg.d_0)
-        mode = "trajectories"
+    if dataset is not None:
+        ds = dataset
+        mode = "real_dataset"
+    else:
+        traj_override: tuple[list[AblationTrajectory], dict[str, Any]] | None = None
+        mode = "synthetic"
+        if trajectories_path is not None:
+            traj_override = load_ablation_trajectories(trajectories_path, d_0=cfg.d_0)
+            mode = "trajectories"
 
-    ds = build_synthetic_ablation_dataset(
-        num_characters=cfg.num_characters,
-        num_trajectories=cfg.num_trajectories,
-        d_0=cfg.d_0,
-        seed=cfg.seed,
-        trajectories_override=traj_override,
-    )
+        ds = build_synthetic_ablation_dataset(
+            num_characters=cfg.num_characters,
+            num_trajectories=cfg.num_trajectories,
+            d_0=cfg.d_0,
+            seed=cfg.seed,
+            trajectories_override=traj_override,
+        )
 
+    effective_d0 = int(ds.e0.shape[2])
     variant_results: dict[str, dict[str, Any]] = {}
     for variant in cfg.variants:
-        # Matched seeds & batch ordering across all 4 variants so differences reflect architecture/representation.
+        if resume and checkpoint_dir is not None:
+            cached_res = _try_load_variant_checkpoint(checkpoint_dir, variant, run_signature)
+            if cached_res is not None:
+                LOGGER.info("Resumed completed variant %s from %s", variant, checkpoint_dir)
+                variant_results[variant] = cached_res
+                continue
+
+        # Matched seeds & batch ordering across all variants so differences reflect architecture/representation.
         torch.manual_seed(cfg.seed)
-        model = build_ablation_model(variant, d_0=cfg.d_0).to(device)
+        model = build_ablation_model(variant, d_0=effective_d0).to(device)
         if has_per_id_residual_table(model):
             raise RuntimeError(f"Variant {variant!r} violates zero per-ID residual table guardrail")
 
         train_info = _train_representation(model, ds, cfg, device, seed_offset=0)
         if train_info["representation_update_steps"] == 0:
             reason = train_info["unavailable_reason"]
-            swap_metrics = {
+            swap_metrics: dict[str, Any] = {
                 "status": "unavailable",
                 "unavailable_reason": reason,
                 "target_shift_magnitude": None,
@@ -2310,7 +2522,7 @@ def run_ablation_suite(
                 "swap_transfer_score": None,
                 "n_swaps": 0,
             }
-            leakage_metrics = {
+            leakage_metrics: dict[str, Any] = {
                 "status": "unavailable",
                 "unavailable_reason": reason,
                 "probe_accuracy": None,
@@ -2344,13 +2556,17 @@ def run_ablation_suite(
             "representation_status": train_info["status"],
             "has_per_id_residual_table": False,
         }
-        variant_results[variant] = {
+        v_res = {
             "training": train_info,
             "counterfactual_swap_transfer": swap_metrics,
             "franchise_leakage_invariance": leakage_metrics,
             "dynamics_forecast_lift": dynamics_metrics,
             "budget_report": budget_report,
         }
+        variant_results[variant] = v_res
+
+        if checkpoint_dir is not None:
+            _save_variant_checkpoint(checkpoint_dir, variant, model, run_signature, v_res)
 
     decision = evaluate_ablation_decision(variant_results)
     return {
@@ -2373,24 +2589,75 @@ def _fmt_optional_float(val: float | None, fmt: str) -> str:
 
 
 def render_ablation_summary_md(report: dict[str, Any]) -> str:
-    """Render a concise human-readable Markdown comparison table for the ablation report."""
+    """Render a concise human-readable Markdown comparison table for Wave 2/3 ablation reports."""
     lineage = report["lineage"]
     decision = report["decision"]
+    stats = report.get("dataset_stats")
+    is_real_scaleup = isinstance(stats, dict)
+
+    title = (
+        "# Wave 3 Real Character-Sheet + Trajectory 3-Way JEPA Scale-Up"
+        if is_real_scaleup
+        else "# Wave 2 JEPA Head-to-Head Ablation Summary"
+    )
     lines = [
-        "# Wave 2 JEPA Head-to-Head Ablation Summary",
+        title,
+        "",
+        "## Lineage Receipt",
         "",
         f"- **Mode:** `{report['mode']}`",
         f"- **Build track:** `{lineage['build_track']}`",
-        f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`",
-        f"- **Trajectory sources:** `{', '.join(lineage['trajectory_sources'])}`",
-        f"- **Early stopping:** macro unweighted mean across sources (`best_epoch` per variant)",
-        f"- **Guardrail:** zero unconstrained per-ID residual tables verified for all variants",
+    ]
+    if "embedder" in report:
+        lines.append(f"- **Embedder:** `{report['embedder']}` (`d_0={report['config']['d_0']}`)")
+    lines.append(f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`")
+    if "character_sources" in lineage:
+        lines.append(f"- **Character sources:** `{', '.join(lineage['character_sources'])}`")
+    traj_suffix = (
+        f" (`{lineage['num_trajectory_shards']}` shard(s))"
+        if "num_trajectory_shards" in lineage
+        else ""
+    )
+    lines.append(f"- **Trajectory sources:** `{', '.join(lineage['trajectory_sources'])}`{traj_suffix}")
+    if lineage.get("manifest_sha256"):
+        lines.append(f"- **Manifest SHA-256:** `{lineage['manifest_sha256']}`")
+    if lineage.get("trajectory_sha256"):
+        lines.append(f"- **Trajectories SHA-256:** `{lineage['trajectory_sha256']}`")
+    lines.extend([
+        f"- **Quarantine checked:** `{lineage.get('quarantine_checked', True)}`",
+        f"- **Variants run:** `{', '.join(report['variants'].keys())}`",
+        "- **Early stopping:** macro unweighted mean across sources (`best_epoch` per variant)",
+        "- **Guardrail:** zero unconstrained per-ID residual tables verified for all variants",
+    ])
+
+    if is_real_scaleup:
+        lines.extend([
+            "",
+            "## Real Character Counts (Per Source & Split)",
+            "",
+            "| Source | train | dev (loop-dev) | eval (audit-dev) | Total |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for src, counts in sorted(stats["counts_by_source_split"].items()):
+            lines.append(
+                f"| `{src}` | {counts['train']} | {counts['dev']} | {counts['eval']} | {counts['total']} |"
+            )
+        fr = stats["franchises_by_split"]
+        lines.extend([
+            "",
+            f"- **Total real characters:** `{stats['total_characters']}` "
+            f"(disjoint franchises: train={fr['train']}, dev={fr['dev']}, eval={fr['eval']})",
+            f"- **Total real trajectories:** `{stats['total_trajectories']}` "
+            f"(dev={stats['trajectories_by_split']['dev']}, eval={stats['trajectories_by_split']['eval']})",
+        ])
+
+    lines.extend([
         "",
         "## Held-Out Eval Comparison",
         "",
         "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Set Leak ↓ | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    ])
     for name, res in report["variants"].items():
         b = res["budget_report"]
         sw = res["counterfactual_swap_transfer"]

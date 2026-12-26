@@ -17,14 +17,18 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES
-from writing_assistant.phase2.jepa_ablations import hash_ngram_embed
+from writing_assistant.phase2.jepa_ablations import (
+    hash_ngram_embed,
+    load_ablation_trajectories,
+)
 from writing_assistant.phase2.lineage import DATASET_LINEAGE_REGISTRY, LineageViolationError
 from writing_assistant.phase2.real_sheet_dataset import (
     REAL_CHARACTER_SOURCES,
     TextEmbedder,
+    _fit_train_setting_clusters,
+    _select_record_ids_for_source,
     anonymize_character_sheet,
     build_real_sheet_dataset,
-    load_multi_shard_trajectories,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +78,7 @@ def _build_fixture_corpus(
         "arcane_target": "SENTINEL_ARCANE_GT_ACTION_NEVER_EMBED_994",
         "test_only_text": "SENTINEL_TEST_SPLIT_MUST_NEVER_LOAD_995",
         "excluded_eval_text": "SENTINEL_EXCLUDED_CLEAN_EVAL_996",
+        "excluded_dev_text": "SENTINEL_EXCLUDED_CLEAN_DEV_997",
     }
 
     manifest_rows: list[dict[str, Any]] = []
@@ -113,6 +118,7 @@ def _build_fixture_corpus(
         ("ClockworkEmpire", "train", "fr_tv_train_0", False, "steampunk empire city"),
         ("ClockworkRevolt", "train", "fr_tv_train_1", False, "industrial kingdom palace"),
         ("NeonHarbor", "loop-dev", "fr_tv_dev_0", False, "cyberpunk future megacity"),
+        ("ExcludedDevWork", "loop-dev", "fr_tv_dev_excl", True, sentinels["excluded_dev_text"]),
         ("StarlightFleet", "audit-dev", "fr_tv_eval_0", False, "galaxy spaceship colony"),
         ("ExcludedWork", "audit-dev", "fr_tv_eval_excl", True, sentinels["excluded_eval_text"]),
         ("SecretTestWork", "test", "fr_tv_test_0", False, sentinels["test_only_text"]),
@@ -253,18 +259,24 @@ def _build_fixture_corpus(
             license_tier="C_quarantine",
         )
 
-    manifest_path = root / "phase2_manifest_v1.parquet"
-    pq.write_table(pa.Table.from_pylist(manifest_rows), manifest_path)
-
-    # Two trajectory shard JSONLs (dev + eval, plus a test row that must be ignored)
+    # Two trajectory shard JSONLs (dev + eval), registered in the frozen manifest for C1 reconciliation.
     shard0 = root / "shard_000.jsonl"
     shard1 = root / "shard_001.jsonl"
     for shard_idx, shard_path in enumerate((shard0, shard1)):
         lines = []
         for split, prefix in (("loop-dev", "dev"), ("audit-dev", "ev")):
             for i in range(4):
-                sid = f"wikiplots:s{shard_idx}_{prefix}_{i}"
+                rec_suffix = f"s{shard_idx}_{prefix}_{i}"
+                sid = _rec_id("en/wikiplots", rec_suffix)
                 fid = f"fr_traj_{prefix}_{shard_idx}_{i}"
+                _add_manifest(
+                    "en/wikiplots",
+                    rec_suffix,
+                    f"WikiPlot_{rec_suffix}",
+                    f"Protagonist_{rec_suffix}",
+                    fid,
+                    split,
+                )
                 row = {
                     "story_id": sid,
                     "franchise_component_id": fid,
@@ -283,20 +295,10 @@ def _build_fixture_corpus(
                     },
                 }
                 lines.append(json.dumps(row))
-        # Add a test-split trajectory row that must NEVER be loaded
-        lines.append(
-            json.dumps(
-                {
-                    "story_id": f"wikiplots:s{shard_idx}_test_0",
-                    "franchise_component_id": f"fr_traj_test_{shard_idx}",
-                    "source_id": "wikiplots",
-                    "license_tier": "A_sharealike",
-                    "split": "test",
-                    "beats": [{"summary_only": f"Test beat {b}"} for b in range(4)],
-                }
-            )
-        )
         shard_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    manifest_path = root / "phase2_manifest_v1.parquet"
+    pq.write_table(pa.Table.from_pylist(manifest_rows), manifest_path)
 
     return manifest_path, data_root, [shard0, shard1], sentinels
 
@@ -358,12 +360,14 @@ def test_manifest_split_isolation_and_no_test_or_excluded_eval(tmp_path: Path):
     )
     ds = res.dataset
 
-    # test split and excluded_from_clean_eval=True rows never enter dataset or embeddings
+    # test split and excluded_from_clean_eval=True rows (BOTH loop-dev and audit-dev) never enter dataset or embeddings
     all_embedded_blob = "\n".join(spy.seen_texts)
     assert sentinels["test_only_text"] not in all_embedded_blob
     assert sentinels["excluded_eval_text"] not in all_embedded_blob
+    assert sentinels["excluded_dev_text"] not in all_embedded_blob
     assert "fr_tv_test_0" not in ds.franchise_ids
     assert "fr_lc_test_0" not in ds.franchise_ids
+    assert "fr_tv_dev_excl" not in ds.dev_franchise_ids
     assert "fr_tv_eval_excl" not in ds.eval_franchise_ids
     assert set(ds.splits) == {"train", "dev", "eval"}
     assert all(t.split in ("dev", "eval") for t in ds.trajectories)
@@ -440,8 +444,9 @@ def test_lineage_fail_closed_v5_open_and_quarantine(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(LineageViolationError):
-        load_multi_shard_trajectories(
+        load_ablation_trajectories(
             [q_traj],
+            d_0=32,
             embedder=_RecordingHashEmbedder(d_0=32),
             build_track="v5-research",
         )
@@ -545,3 +550,308 @@ def test_colab_notebook_valid_nbformat_with_drive_resume_and_cu_estimate():
     assert "--resume" in all_src
     assert "run_v5_real_scaleup.py" in all_src
     assert "lrc_2stream" in all_src and "v5_slots_6" in all_src and "flat_512_tclewm" in all_src
+    assert "shard_*/accepted.jsonl" in all_src
+    assert "*accepted*.jsonl" in all_src
+    assert '.glob("*.jsonl")' not in all_src
+
+
+def test_c1_manifest_reconciliation_rejects_stale_test_and_conflicting_trajectories_and_filters_excluded(
+    tmp_path: Path,
+):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "base")
+
+    # 1. Stale trajectory missing from manifest -> ValueError
+    stale_shard = tmp_path / "stale.jsonl"
+    stale_row = {
+        "story_id": _rec_id("en/wikiplots", "never_in_manifest"),
+        "franchise_component_id": "fr_stale_0",
+        "source_id": "wikiplots",
+        "license_tier": "A_sharealike",
+        "split": "loop-dev",
+        "beats": [{"summary_only": f"Stale beat {i}"} for i in range(4)],
+    }
+    stale_shard.write_text(shards[0].read_text(encoding="utf-8") + json.dumps(stale_row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not found in frozen manifest"):
+        build_real_sheet_dataset(
+            manifest_path=manifest_path,
+            data_root=data_root,
+            build_track="v5-open",
+            embedder="hash",
+            d_0=32,
+            trajectories_paths=[stale_shard],
+        )
+
+    # 2. Trajectory whose story_id maps to 'test' in manifest -> ValueError even if shard claims loop-dev
+    test_manifest_sid = _rec_id("en/tvtropes-june2012", "SecretTestWork:0")
+    test_shard = tmp_path / "test_leak.jsonl"
+    test_row = {
+        "story_id": test_manifest_sid,
+        "franchise_component_id": "fr_tv_test_0",
+        "source_id": "wikiplots",
+        "license_tier": "A_sharealike",
+        "split": "loop-dev",
+        "beats": [{"summary_only": f"Leaked test beat {i}"} for i in range(4)],
+    }
+    test_shard.write_text(shards[0].read_text(encoding="utf-8") + json.dumps(test_row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="held-out 'test' split"):
+        build_real_sheet_dataset(
+            manifest_path=manifest_path,
+            data_root=data_root,
+            build_track="v5-open",
+            embedder="hash",
+            d_0=32,
+            trajectories_paths=[test_shard],
+        )
+
+    # 3. Franchise conflict against manifest -> ValueError
+    conflict_shard = tmp_path / "conflict.jsonl"
+    first_row = json.loads(shards[0].read_text(encoding="utf-8").splitlines()[0])
+    first_row["franchise_component_id"] = "fr_wrong_conflict"
+    first_row["trajectory"]["franchise_component_id"] = "fr_wrong_conflict"
+    conflict_shard.write_text(json.dumps(first_row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="franchise_component_id conflict"):
+        build_real_sheet_dataset(
+            manifest_path=manifest_path,
+            data_root=data_root,
+            build_track="v5-open",
+            embedder="hash",
+            d_0=32,
+            trajectories_paths=[conflict_shard, shards[1]],
+        )
+
+    # 4. H3: Trajectory whose manifest entry has excluded_from_clean_eval=True in loop-dev or audit-dev
+    # is filtered out BEFORE embedding.
+    excl_dev_sid = _rec_id("en/tvtropes-june2012", "ExcludedDevWork:0")
+    excl_eval_sid = _rec_id("en/tvtropes-june2012", "ExcludedWork:0")
+    excl_shard = tmp_path / "with_excluded.jsonl"
+    excl_rows = [
+        {
+            "story_id": excl_dev_sid,
+            "franchise_component_id": "fr_tv_dev_excl",
+            "source_id": "wikiplots",
+            "license_tier": "A_sharealike",
+            "split": "loop-dev",
+            "beats": [{"summary_only": f"EXCLUDED_TRAJ_DEV_SENTINEL_{i}"} for i in range(4)],
+        },
+        {
+            "story_id": excl_eval_sid,
+            "franchise_component_id": "fr_tv_eval_excl",
+            "source_id": "wikiplots",
+            "license_tier": "A_sharealike",
+            "split": "audit-dev",
+            "beats": [{"summary_only": f"EXCLUDED_TRAJ_EVAL_SENTINEL_{i}"} for i in range(4)],
+        },
+    ]
+    excl_shard.write_text(
+        shards[0].read_text(encoding="utf-8") + "\n".join(json.dumps(r) for r in excl_rows) + "\n",
+        encoding="utf-8",
+    )
+    spy = _RecordingHashEmbedder(d_0=32)
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder=spy,
+        trajectories_paths=[excl_shard],
+    )
+    loaded_sids = {t.story_id for t in res.dataset.trajectories}
+    assert excl_dev_sid not in loaded_sids
+    assert excl_eval_sid not in loaded_sids
+    blob = "\n".join(spy.seen_texts)
+    assert "EXCLUDED_TRAJ_DEV_SENTINEL" not in blob
+    assert "EXCLUDED_TRAJ_EVAL_SENTINEL" not in blob
+
+
+def test_h4_changed_text_invalidates_embedding_cache_and_resume_checkpoints(tmp_path: Path):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    cli = _load_scaleup_cli()
+
+    common_args = [
+        "--manifest", str(manifest_path),
+        "--data-root", str(data_root),
+        "--trajectories", str(shards[0]), str(shards[1]),
+        "--out", str(out_dir),
+        "--build-track", "v5-open",
+        "--embedder", "hash",
+        "--d0", "32",
+        "--epochs", "1",
+        "--dynamics-epochs", "1",
+        "--batch-size", "4",
+        "--min-eligible-negatives", "5",
+        "--seed", "42",
+        "--device", "cpu",
+        "--cache-dir", str(cache_dir),
+    ]
+    assert cli.main(common_args) == 0
+    rep1 = json.loads((out_dir / "real_scaleup_report.json").read_text(encoding="utf-8"))
+    sig1 = rep1["lineage"]["input_content_sha256"]
+
+    # Stamp a sentinel field into the checkpoint JSON so we can detect whether --resume reused it.
+    ckpt_json = cache_dir / "checkpoints" / "variant_v5_slots_6.json"
+    saved = json.loads(ckpt_json.read_text(encoding="utf-8"))
+    saved["result"]["_resume_sentinel"] = "STALE_CHECKPOINT"
+    ckpt_json.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Mutate character text on disk WITHOUT changing manifest.parquet or source_record_ids.
+    tv_file = data_root / "en/tvtropes-june2012" / "Characters.ClockworkEmpire@action=source"
+    tv_file.write_text(
+        tv_file.read_text(encoding="utf-8").replace("steampunk empire city", "arctic crystal citadel"),
+        encoding="utf-8",
+    )
+
+    assert cli.main([*common_args, "--resume"]) == 0
+    rep2 = json.loads((out_dir / "real_scaleup_report.json").read_text(encoding="utf-8"))
+    assert rep2["lineage"]["input_content_sha256"] != sig1
+    # Stale checkpoint MUST have been invalidated and rebuilt (sentinel gone).
+    assert "_resume_sentinel" not in rep2["variants"]["v5_slots_6"]
+
+
+def test_h5_corrupt_npz_zero_byte_pt_and_truncated_json_trigger_clean_rebuild(tmp_path: Path):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    cli = _load_scaleup_cli()
+
+    common_args = [
+        "--manifest", str(manifest_path),
+        "--data-root", str(data_root),
+        "--trajectories", str(shards[0]), str(shards[1]),
+        "--out", str(out_dir),
+        "--build-track", "v5-open",
+        "--embedder", "hash",
+        "--d0", "32",
+        "--epochs", "1",
+        "--dynamics-epochs", "1",
+        "--batch-size", "4",
+        "--min-eligible-negatives", "5",
+        "--seed", "42",
+        "--device", "cpu",
+        "--cache-dir", str(cache_dir),
+    ]
+    assert cli.main(common_args) == 0
+
+    # Corrupt NPZ cache, zero-byte lrc_2stream.pt, and truncate variant_v5_slots_6.json
+    (cache_dir / "embeddings_cache.npz").write_bytes(b"not-a-valid-npz-archive")
+    lrc_pt = cache_dir / "checkpoints" / "lrc_2stream.pt"
+    lrc_pt.write_bytes(b"")
+    v5_json = cache_dir / "checkpoints" / "variant_v5_slots_6.json"
+    v5_json.write_text("{truncated json", encoding="utf-8")
+
+    # --resume MUST cleanly rebuild the corrupt NPZ and both corrupt variant checkpoints.
+    assert cli.main([*common_args, "--resume"]) == 0
+    assert lrc_pt.stat().st_size > 0
+    state = torch.load(lrc_pt, map_location="cpu", weights_only=False)
+    assert isinstance(state, dict) and len(state) > 0
+    rebuilt_v5 = json.loads(v5_json.read_text(encoding="utf-8"))
+    assert isinstance(rebuilt_v5["result"], dict)
+    with np.load(cache_dir / "embeddings_cache.npz", allow_pickle=False) as cached:
+        assert "e0" in cached and "cache_key" in cached
+
+
+def test_m7_kmeans_fits_strictly_on_train_unaffected_by_negating_dev():
+    rng = np.random.default_rng(7)
+    # Deliberately test len(train) < K (2 train rows, 4 clusters) + 6 dev rows + 4 eval rows
+    n_rows = 12
+    d_0 = 16
+    e0 = rng.normal(size=(n_rows, len(ALL_SLOT_NAMES), d_0)).astype(np.float32)
+    valid = np.ones((n_rows, len(ALL_SLOT_NAMES)), dtype=bool)
+    splits = ["train"] * 2 + ["dev"] * 6 + ["eval"] * 4
+
+    labels_a, centroids_a = _fit_train_setting_clusters(e0, valid, splits, num_clusters=4, seed=42)
+
+    # Negate all dev rows — MUST NOT affect train-only centroids or train/eval labels!
+    e0_dev_neg = e0.copy()
+    e0_dev_neg[2:8] *= -1.0
+    labels_b, centroids_b = _fit_train_setting_clusters(e0_dev_neg, valid, splits, num_clusters=4, seed=42)
+
+    assert np.array_equal(centroids_a, centroids_b)
+    assert np.array_equal(labels_a[:2], labels_b[:2])
+    assert np.array_equal(labels_a[8:], labels_b[8:])
+
+
+def test_blocker1_round_robin_franchises_and_non_empty_arcane_retention(tmp_path: Path):
+    # 1. Round-robin prevents a mega-franchise from swallowing train, while eval keeps 1-NN pairs.
+    rows: list[dict[str, Any]] = []
+    # Mega-franchise with 50 train rows + 10 small franchises with 2 train rows each
+    for i in range(50):
+        rows.append({"source_record_id": f"mega_{i:02d}", "franchise_component_id": "fr_mega", "_mapped_split": "train"})
+    for f in range(10):
+        for c in range(2):
+            rows.append({"source_record_id": f"small_{f}_{c}", "franchise_component_id": f"fr_small_{f:02d}", "_mapped_split": "train"})
+    # Eval: 3 multi-char franchises (2 chars each) + 10 singletons
+    for f in range(3):
+        for c in range(2):
+            rows.append({"source_record_id": f"ev_m_{f}_{c}", "franchise_component_id": f"fr_ev_m_{f}", "_mapped_split": "eval"})
+    for f in range(10):
+        rows.append({"source_record_id": f"ev_s_{f}", "franchise_component_id": f"fr_ev_s_{f}", "_mapped_split": "eval"})
+    # Dev: 4 franchises with 2 chars each
+    for f in range(4):
+        for c in range(2):
+            rows.append({"source_record_id": f"dev_{f}_{c}", "franchise_component_id": f"fr_dev_{f}", "_mapped_split": "dev"})
+
+    keep = _select_record_ids_for_source(rows, max_chars=24)
+    train_kept = [r for r in rows if r["_mapped_split"] == "train" and r["source_record_id"] in keep]
+    train_frs = {r["franchise_component_id"] for r in train_kept}
+    mega_kept = sum(1 for r in train_kept if r["franchise_component_id"] == "fr_mega")
+    assert len(train_frs) >= 6, f"Expected diverse franchises in train, got {train_frs}"
+    assert mega_kept <= 4, f"Mega-franchise swallowed train: {mega_kept}/{len(train_kept)}"
+
+    eval_kept = [r for r in rows if r["_mapped_split"] == "eval" and r["source_record_id"] in keep]
+    eval_fr_counts: dict[str, int] = {}
+    for r in eval_kept:
+        fid = r["franchise_component_id"]
+        eval_fr_counts[fid] = eval_fr_counts.get(fid, 0) + 1
+    assert any(cnt >= 2 for cnt in eval_fr_counts.values()), "Eval must preserve multi-char franchises for 1-NN"
+
+    # 2. en/arcane with 40 empty-evidence dpo rows + 6 valid sft rows under max_chars_per_source=6
+    # MUST skip empty rows BEFORE subsampling so en/arcane retains all 6 valid rows (never 0!).
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "arcane_empty")
+    arc_dpo = data_root / "en/arcane/dpo"
+    arc_dpo.mkdir(parents=True, exist_ok=True)
+    dpo_rows = []
+    extra_manifest_rows = []
+    for i in range(40):
+        dpo_rows.append(
+            {
+                "source": "MegaEmptyNovel",
+                "metadata": {
+                    "novel": "MegaEmptyNovel",
+                    "character": f"EmptyChar_{i}",
+                    "rejected_phase_idx": 1,
+                    "anchor_phase_idx": 1,
+                    "scenario": "",
+                    "question": "",
+                },
+            }
+        )
+        extra_manifest_rows.append(
+            {
+                "source_id": "en/arcane",
+                "source_record_id": _rec_id("en/arcane", f"dpo:part0:{i}"),
+                "character_entity_id": f"char:fr_arc_empty:{i}",
+                "work_id": "en/arcane:MegaEmptyNovel",
+                "franchise_component_id": "fr_arc_empty_mega",
+                "title": "MegaEmptyNovel",
+                "character": f"EmptyChar_{i}",
+                "split": "train",
+                "excluded_from_clean_eval": False,
+                "license_tier": DATASET_LINEAGE_REGISTRY["en/arcane"].license_tier,
+            }
+        )
+    pq.write_table(pa.Table.from_pylist(dpo_rows), arc_dpo / "part0.parquet")
+    existing_rows = pq.read_table(manifest_path).to_pylist()
+    pq.write_table(pa.Table.from_pylist(existing_rows + extra_manifest_rows), manifest_path)
+
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        max_chars_per_source=6,
+        trajectories_paths=shards,
+    )
+    assert "en/arcane" in res.counts_by_source_split
+    assert res.counts_by_source_split["en/arcane"]["total"] == 6

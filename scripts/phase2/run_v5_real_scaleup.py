@@ -17,25 +17,19 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from dataclasses import asdict
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
-import torch
-
 from writing_assistant.phase2.jepa_ablations import (
     AblationConfig,
     VariantName,
-    _evaluate_heldout_representation,
-    _train_and_eval_dynamics,
-    _train_representation,
-    build_ablation_model,
-    evaluate_ablation_decision,
-    has_per_id_residual_table,
+    render_ablation_summary_md,
+    run_ablation_suite,
 )
 from writing_assistant.phase2.real_sheet_dataset import (
     REAL_CHARACTER_SOURCES,
@@ -100,7 +94,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--max-chars-per-source",
         type=int,
         default=None,
-        help="Optional cap on characters per source (stratified across splits, preserving multi-char franchises).",
+        help="Optional cap on characters per source (round-robin per franchise after skipping empty rows).",
     )
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--dynamics-epochs", type=int, default=8)
@@ -131,86 +125,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _fmt_opt(val: float | None, fmt: str) -> str:
-    return "N/A" if val is None else format(val, fmt)
-
-
-def render_real_scaleup_summary_md(report: dict[str, Any]) -> str:
-    """Render Markdown summary with lineage receipt, real char counts, and 3-way table."""
-    lineage = report["lineage"]
-    stats = report["dataset_stats"]
-    decision = report["decision"]
-    lines = [
-        "# Wave 3 Real Character-Sheet + Trajectory 3-Way JEPA Scale-Up",
-        "",
-        "## Lineage Receipt",
-        "",
-        f"- **Build track:** `{lineage['build_track']}`",
-        f"- **Embedder:** `{report['embedder']}` (`d_0={report['config']['d_0']}`)",
-        f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`",
-        f"- **Character sources:** `{', '.join(lineage['character_sources'])}`",
-        f"- **Trajectory sources:** `{', '.join(lineage['trajectory_sources'])}` (`{lineage['num_trajectory_shards']}` shard(s))",
-        f"- **Manifest SHA-256:** `{lineage['manifest_sha256']}`",
-        f"- **Trajectories SHA-256:** `{lineage['trajectory_sha256']}`",
-        f"- **Quarantine checked:** `{lineage['quarantine_checked']}`",
-        f"- **Variants run:** `{', '.join(report['variants'].keys())}` (`v5_slots_11` dropped in Wave 3)",
-        "",
-        "## Real Character Counts (Per Source & Split)",
-        "",
-        "| Source | train | dev (loop-dev) | eval (audit-dev) | Total |",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for src, counts in sorted(stats["counts_by_source_split"].items()):
-        lines.append(
-            f"| `{src}` | {counts['train']} | {counts['dev']} | {counts['eval']} | {counts['total']} |"
-        )
-    fr = stats["franchises_by_split"]
-    lines.extend(
-        [
-            "",
-            f"- **Total real characters:** `{stats['total_characters']}` "
-            f"(disjoint franchises: train={fr['train']}, dev={fr['dev']}, eval={fr['eval']})",
-            f"- **Total real trajectories:** `{stats['total_trajectories']}` "
-            f"(dev={stats['trajectories_by_split']['dev']}, eval={stats['trajectories_by_split']['eval']})",
-            "",
-            "## 3-Way Held-Out Eval Comparison",
-            "",
-            "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Set Leak ↓ | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ]
-    )
-    for name, res in report["variants"].items():
-        b = res["budget_report"]
-        sw = res["counterfactual_swap_transfer"]
-        lk = res["franchise_leakage_invariance"]
-        dy = res["dynamics_forecast_lift"]
-        best_ep_str = "N/A" if b["best_epoch"] is None else f"{b['best_epoch']}/{b['epochs_run']}"
-        lines.append(
-            f"| `{name}` | {b['parameter_count']:,} | {best_ep_str} | "
-            f"{b['epoch_seconds']:.2f}s | {_fmt_opt(sw['wrong_target_control'], '+.3f')} | "
-            f"{_fmt_opt(sw['non_target_preservation'], '.3f')} | {_fmt_opt(sw['swap_transfer_score'], '.3f')} | "
-            f"{_fmt_opt(lk['franchise_leakage_acc'], '.3f')} | {_fmt_opt(lk['setting_leakage_acc'], '.3f')} | "
-            f"{_fmt_opt(dy['energy_score_lift_vs_negatives'], '+.3f')} | "
-            f"{_fmt_opt(dy['cosine_lift_vs_negatives'], '+.3f')} | {_fmt_opt(dy['recall_at_10'], '.3f')} |"
-        )
-    lines.extend(
-        [
-            "",
-            "## Decision",
-            "",
-            f"- **Verdict:** `{decision['verdict']}`",
-            f"- **Recommended variant:** `{decision['recommended_variant']}`",
-            f"- **Recommendation:** {decision['recommendation']}",
-        ]
-    )
-    return "\n".join(lines) + "\n"
-
-
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f".{path.name}.tmp"
     tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    os.replace(tmp, path)
 
 
 def run_real_scaleup(
@@ -236,9 +155,13 @@ def run_real_scaleup(
     cache_dir: Path | None = None,
     resume: bool = False,
 ) -> dict[str, Any]:
-    """Run the 3-way Wave 3 real scale-up and write report + Markdown summary."""
+    """Run the 3-way Wave 3 real scale-up via ``run_ablation_suite`` and write report + summary."""
     cache_path = (cache_dir / "embeddings_cache.npz") if cache_dir is not None else None
-    ckpt_dir = (cache_dir / "checkpoints") if cache_dir is not None else (out_dir / "checkpoints")
+    ckpt_dir = (
+        (cache_dir / "checkpoints")
+        if cache_dir is not None
+        else ((out_dir / "checkpoints") if resume else None)
+    )
 
     real_bundle = build_real_sheet_dataset(
         manifest_path=manifest_path,
@@ -277,8 +200,10 @@ def run_real_scaleup(
         json.dumps(
             {
                 "manifest_sha256": real_bundle.manifest_sha256,
+                "input_content_sha256": real_bundle.input_content_sha256,
                 "trajectory_sha256": ds.trajectory_sha256,
                 "embedder": real_bundle.embedder_spec,
+                "d_0": effective_d0,
                 "build_track": build_track,
                 "max_chars_per_source": max_chars_per_source,
                 "epochs": epochs,
@@ -289,120 +214,33 @@ def run_real_scaleup(
                 "patience": patience,
                 "min_eligible_negatives": min_eligible_negatives,
                 "seed": seed,
+                "variants": list(WAVE3_VARIANTS),
             },
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
 
-    torch_device = torch.device(device)
-    variant_results: dict[str, dict[str, Any]] = {}
+    suite_report = run_ablation_suite(
+        cfg,
+        dataset=ds,
+        checkpoint_dir=ckpt_dir,
+        resume=resume,
+        run_signature=run_sig,
+    )
 
-    for variant in WAVE3_VARIANTS:
-        result_ckpt = ckpt_dir / f"variant_{variant}.json"
-        if resume and result_ckpt.is_file():
-            saved = json.loads(result_ckpt.read_text(encoding="utf-8"))
-            if saved.get("run_signature") == run_sig and isinstance(saved.get("result"), dict):
-                LOGGER.info("Resumed completed variant %s from %s", variant, result_ckpt)
-                variant_results[variant] = saved["result"]
-                continue
-
-        torch.manual_seed(cfg.seed)
-        model = build_ablation_model(variant, d_0=effective_d0).to(torch_device)
-        if has_per_id_residual_table(model):
-            raise RuntimeError(
-                f"Variant {variant!r} violates zero per-ID residual table guardrail"
-            )
-
-        train_info = _train_representation(model, ds, cfg, torch_device, seed_offset=0)
-        if train_info["representation_update_steps"] == 0:
-            reason = train_info["unavailable_reason"]
-            swap_metrics: dict[str, Any] = {
-                "status": "unavailable",
-                "unavailable_reason": reason,
-                "target_shift_magnitude": None,
-                "target_alignment_before": None,
-                "target_alignment_after": None,
-                "target_alignment_gain": None,
-                "wrong_target_alignment_before": None,
-                "wrong_target_alignment_after": None,
-                "wrong_target_alignment_gain": None,
-                "wrong_target_control": None,
-                "non_target_preservation": None,
-                "non_target_leakage": None,
-                "swap_transfer_score": None,
-                "n_swaps": 0,
-            }
-            leakage_metrics: dict[str, Any] = {
-                "status": "unavailable",
-                "unavailable_reason": reason,
-                "probe_accuracy": None,
-                "franchise_leakage_acc": None,
-                "franchise_chance_accuracy": None,
-                "franchise_probe_target": "franchise_id",
-                "franchise_probe_method": "same_franchise_1nn_cosine",
-                "n_eligible_franchise_queries": 0,
-                "source_leakage_acc": None,
-                "source_chance_accuracy": None,
-                "setting_leakage_acc": None,
-                "setting_chance_accuracy": None,
-                "chance_accuracy": None,
-                "excess_over_chance": None,
-                "n_dev_fit": 0,
-                "n_eval": 0,
-            }
-        else:
-            swap_metrics, leakage_metrics = _evaluate_heldout_representation(
-                model, ds, torch_device
-            )
-
-        dynamics_metrics = _train_and_eval_dynamics(
-            model, ds.trajectories, cfg, torch_device, seed_offset=0
-        )
-        p_breakdown = model.parameter_breakdown()
-        budget_report = {
-            **p_breakdown,
-            "epoch_seconds": train_info["epoch_seconds"],
-            "total_train_seconds": train_info["total_train_seconds"],
-            "best_epoch": train_info["best_epoch"],
-            "epochs_run": train_info["epochs_run"],
-            "representation_update_steps": train_info["representation_update_steps"],
-            "representation_status": train_info["status"],
-            "has_per_id_residual_table": False,
-        }
-        v_res = {
-            "training": train_info,
-            "counterfactual_swap_transfer": swap_metrics,
-            "franchise_leakage_invariance": leakage_metrics,
-            "dynamics_forecast_lift": dynamics_metrics,
-            "budget_report": budget_report,
-        }
-        variant_results[variant] = v_res
-
-        if cache_dir is not None or resume:
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            torch.save(model.state_dict(), ckpt_dir / f"{variant}.pt")
-            _atomic_write_text(
-                result_ckpt,
-                json.dumps({"run_signature": run_sig, "result": v_res}, indent=2) + "\n",
-            )
-
-    decision = evaluate_ablation_decision(variant_results)
     traj_dev = sum(1 for t in ds.trajectories if t.split == "dev")
     traj_eval = sum(1 for t in ds.trajectories if t.split == "eval")
 
     report: dict[str, Any] = {
+        **suite_report,
         "mode": "real_scaleup_wave3",
         "embedder": real_bundle.embedder_spec,
-        "config": asdict(cfg),
         "lineage": {
-            "build_track": ds.build_track,
-            "license_tiers": list(ds.license_tiers),
+            **suite_report["lineage"],
             "character_sources": sorted(real_bundle.counts_by_source_split.keys()),
-            "trajectory_sources": list(ds.trajectory_sources),
             "num_trajectory_shards": len(trajectories_paths),
             "manifest_sha256": real_bundle.manifest_sha256,
-            "trajectory_sha256": ds.trajectory_sha256,
-            "quarantine_checked": True,
+            "input_content_sha256": real_bundle.input_content_sha256,
             "lineage_receipt": real_bundle.lineage_receipt,
         },
         "dataset_stats": {
@@ -413,8 +251,6 @@ def run_real_scaleup(
             "total_trajectories": len(ds.trajectories),
             "trajectories_by_split": {"dev": traj_dev, "eval": traj_eval},
         },
-        "variants": variant_results,
-        "decision": decision,
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -422,7 +258,7 @@ def run_real_scaleup(
         out_dir / "real_scaleup_report.json",
         json.dumps(report, indent=2, sort_keys=False) + "\n",
     )
-    summary_md = render_real_scaleup_summary_md(report)
+    summary_md = render_ablation_summary_md(report)
     _atomic_write_text(out_dir / "real_scaleup_summary.md", summary_md)
     return report
 
@@ -452,7 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cache_dir=args.cache_dir,
         resume=args.resume,
     )
-    print(render_real_scaleup_summary_md(report))
+    print(render_ablation_summary_md(report))
     return 0
 
 

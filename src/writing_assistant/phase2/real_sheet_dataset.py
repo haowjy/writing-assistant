@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -46,17 +47,13 @@ from .identity_graph import (
 from .jepa_ablations import (
     SETTINGS,
     AblationDataset,
-    AblationTrajectory,
-    canonicalize_source_id,
     hash_ngram_embed,
-    infer_build_track,
+    load_ablation_trajectories,
 )
 from .lineage import (
     DATASET_LINEAGE_REGISTRY,
-    DOUBAO,
     ArtifactLineage,
     BuildTrack,
-    EligibleLicenseTier,
     LineageViolationError,
     check_transitive_eligibility,
     file_sha256,
@@ -85,15 +82,21 @@ _MANIFEST_SPLIT_MAP: dict[str, Literal["train", "dev", "eval"]] = {
     "audit-dev": "eval",
 }
 
-_TRAJECTORY_SPLIT_MAP: dict[str, Literal["dev", "eval"]] = {
-    "train": "dev",
-    "loop-dev": "dev",
-    "pilot-dev": "dev",
-    "dev": "dev",
-    "audit-dev": "eval",
-    "pilot-eval": "eval",
-    "eval": "eval",
-}
+_REQUIRED_MANIFEST_COLS: tuple[str, ...] = (
+    "source_id",
+    "source_record_id",
+    "franchise_component_id",
+    "split",
+)
+_OPTIONAL_MANIFEST_COLS: tuple[str, ...] = (
+    "license_tier",
+    "extractor_provenance",
+    "excluded_from_clean_eval",
+    "character_entity_id",
+    "work_id",
+    "title",
+    "character",
+)
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+|\n+")
 
@@ -456,24 +459,23 @@ def _route_observed_text_to_core_slots(
     return axes
 
 
-def _extract_bundle_for_source(
+@dataclass
+class _ObservedCharacterPayload:
+    observed_text: str
+    extra_slots: dict[CoreSlotName, list[str]]
+    eval_ref: EvalReference | None
+    phase_cutoff: str | None
+    lang: Literal["en", "ko", "zh", "ja"]
+    culture: Literal["en", "ko", "zh", "ja", "other"]
+    raw_title: str
+    raw_character: str
+
+
+def _extract_observed_payload(
     source_id: str,
     raw_row: dict[str, Any],
-    manifest_row: dict[str, Any],
-    license_tier: SheetTier,
-) -> tuple[CharacterRecordBundle, dict[str, str]] | None:
-    """Build a ``CharacterRecordBundle`` with strict ``EvalReference`` isolation."""
-    title = str(manifest_row.get("title") or raw_row.get("title") or "").strip()
-    display_name = str(
-        manifest_row.get("character") or raw_row.get("character") or ""
-    ).strip() or "Character"
-    work_id = str(manifest_row["work_id"])
-    franchise_id = str(manifest_row["franchise_component_id"])
-    rec_id = str(manifest_row["source_record_id"])
-    char_entity_id = str(
-        manifest_row.get("character_entity_id") or f"character:{rec_id}"
-    )
-
+) -> _ObservedCharacterPayload | None:
+    """Extract observed text & isolated EvalReference; return None if no observed evidence exists."""
     eval_ref: EvalReference | None = None
     phase_cutoff: str | None = None
     extra_slots: dict[CoreSlotName, list[str]] = defaultdict(list)
@@ -577,11 +579,42 @@ def _extract_bundle_for_source(
     if not observed_text.strip() and not any(extra_slots.values()):
         return None
 
+    return _ObservedCharacterPayload(
+        observed_text=observed_text,
+        extra_slots=dict(extra_slots),
+        eval_ref=eval_ref,
+        phase_cutoff=phase_cutoff,
+        lang=lang,
+        culture=culture,
+        raw_title=str(raw_row.get("title") or "").strip(),
+        raw_character=str(raw_row.get("character") or "").strip(),
+    )
+
+
+def _build_bundle_from_payload(
+    source_id: str,
+    payload: _ObservedCharacterPayload,
+    manifest_row: dict[str, Any],
+    license_tier: SheetTier,
+) -> tuple[CharacterRecordBundle, dict[str, str]]:
+    """Build a ``CharacterRecordBundle`` from a verified non-empty observed payload."""
+    title = str(manifest_row.get("title") or payload.raw_title or "").strip()
+    display_name = (
+        str(manifest_row.get("character") or payload.raw_character or "").strip()
+        or "Character"
+    )
+    work_id = str(manifest_row.get("work_id") or f"{source_id}:{title}")
+    franchise_id = str(manifest_row["franchise_component_id"])
+    rec_id = str(manifest_row["source_record_id"])
+    char_entity_id = str(
+        manifest_row.get("character_entity_id") or f"character:{rec_id}"
+    )
+
     axes = _route_observed_text_to_core_slots(
-        observed_text,
+        payload.observed_text,
         source_id=source_id,
         license_tier=license_tier,
-        extra_slots=extra_slots,
+        extra_slots=payload.extra_slots,
     )
 
     sheet = CharacterSheetV5(
@@ -589,14 +622,14 @@ def _extract_bundle_for_source(
         character_entity_id=char_entity_id,
         work_id=work_id,
         franchise_component_id=franchise_id,
-        phase_cutoff=phase_cutoff,
+        phase_cutoff=payload.phase_cutoff,
         display_name=display_name,
-        language=lang,
-        origin_culture=culture,
+        language=payload.lang,
+        origin_culture=payload.culture,
         license_tier=license_tier,
         axes=axes,
     )
-    bundle = CharacterRecordBundle(sheet=sheet, target=None, eval_ref=eval_ref)
+    bundle = CharacterRecordBundle(sheet=sheet, target=None, eval_ref=payload.eval_ref)
 
     alias_map: dict[str, str] = {}
     if title:
@@ -604,6 +637,19 @@ def _extract_bundle_for_source(
     if display_name and display_name != "Character":
         alias_map[display_name] = "Person A"
     return bundle, alias_map
+
+
+def _extract_bundle_for_source(
+    source_id: str,
+    raw_row: dict[str, Any],
+    manifest_row: dict[str, Any],
+    license_tier: SheetTier,
+) -> tuple[CharacterRecordBundle, dict[str, str]] | None:
+    """Build a ``CharacterRecordBundle`` with strict ``EvalReference`` isolation."""
+    payload = _extract_observed_payload(source_id, raw_row)
+    if payload is None:
+        return None
+    return _build_bundle_from_payload(source_id, payload, manifest_row, license_tier)
 
 
 # ---------------------------------------------------------------------------
@@ -620,7 +666,7 @@ def _fit_train_setting_clusters(
     seed: int = 42,
     n_iters: int = 15,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fit K=4 spherical k-means setting centroids strictly on train (fallback dev, NEVER eval)."""
+    """Fit K=4 spherical k-means setting centroids strictly on train ONLY (NEVER dev or eval)."""
     setting_idx = ALL_SLOT_NAMES.index("setting_genre")
     bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
     d_0 = e0.shape[2]
@@ -640,15 +686,14 @@ def _fit_train_setting_clusters(
             world_vecs[i] = v / norm
 
     fit_idx = [i for i, sp in enumerate(splits) if sp == "train"]
-    if len(fit_idx) < num_clusters:
-        fit_idx = [i for i, sp in enumerate(splits) if sp in ("train", "dev")]
     if not fit_idx:
-        raise ValueError("Cannot fit setting clusters with zero train/dev examples")
+        raise ValueError("Cannot fit setting clusters with zero train examples")
 
     fit_vecs = world_vecs[fit_idx]
     rng = np.random.default_rng(seed)
 
-    # Deterministic k-means++ initialization on fit_vecs only.
+    # Deterministic k-means++ initialization strictly on train fit_vecs only.
+    # If len(fit_vecs) < num_clusters, repeat train centroids without ever touching dev/eval.
     centroids = np.zeros((num_clusters, d_0), dtype=np.float32)
     first = int(rng.integers(0, len(fit_vecs)))
     centroids[0] = fit_vecs[first]
@@ -692,192 +737,22 @@ def _fit_train_setting_clusters(
 
 
 # ---------------------------------------------------------------------------
-# Multi-shard trajectory loader with pluggable embedder & canonical lineage
-# ---------------------------------------------------------------------------
-
-
-def _beat_content_hash(text: str) -> str:
-    return hashlib.sha256(" ".join(text.lower().split()).encode("utf-8")).hexdigest()
-
-
-def load_multi_shard_trajectories(
-    paths: Sequence[Path],
-    *,
-    embedder: TextEmbedder,
-    build_track: BuildTrack,
-) -> tuple[list[AblationTrajectory], dict[str, Any]]:
-    """Load one or more trajectory JSONL shards with fail-closed lineage & batched embedding."""
-    if not paths:
-        raise ValueError("At least one trajectory shard path is required")
-
-    raw_records: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    tiers_seen: list[str] = []
-    provenances_seen: list[str | None] = []
-    sources_seen: set[str] = set()
-    sha_hasher = hashlib.sha256()
-
-    for path in sorted(paths, key=lambda p: str(p)):
-        content = path.read_bytes()
-        sha_hasher.update(str(path.name).encode("utf-8"))
-        sha_hasher.update(content)
-        for idx, line in enumerate(content.decode("utf-8").splitlines()):
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            has_nested = isinstance(row.get("trajectory"), dict)
-            traj_obj = row["trajectory"] if has_nested else row
-
-            def _resolve(name: str, *, required: bool = True) -> str | None:
-                env_val = row.get(name)
-                nest_val = traj_obj.get(name) if has_nested else None
-                if (
-                    has_nested
-                    and env_val is not None
-                    and nest_val is not None
-                    and env_val != nest_val
-                ):
-                    raise ValueError(
-                        f"Envelope vs nested trajectory {name} mismatch in {path}:{idx}"
-                    )
-                val = env_val if env_val is not None else nest_val
-                if val is None:
-                    if required:
-                        raise ValueError(
-                            f"Trajectory row {path}:{idx} missing required field {name!r}"
-                        )
-                    return None
-                if not isinstance(val, str) or not val.strip():
-                    raise ValueError(
-                        f"Trajectory row {path}:{idx} has invalid {name!r}: {val!r}"
-                    )
-                return val
-
-            story_id = _resolve("story_id", required=True)
-            assert story_id is not None
-            raw_source = _resolve("source_id", required=False)
-            if raw_source is None:
-                raise LineageViolationError(
-                    f"Trajectory {story_id!r} missing required source_id"
-                )
-            canonical_source = canonicalize_source_id(raw_source)
-            declared_tier = _resolve("license_tier", required=True)
-            row_prov = _resolve("extractor_provenance", required=False)
-
-            # Fail-closed lineage enforcement on EVERY row BEFORE filtering or embedding.
-            lineage_node = _enforce_source_lineage(
-                canonical_source,
-                build_track,
-                declared_tier=declared_tier,
-                extractor_provenance=row_prov,
-            )
-
-            raw_split = _resolve("split", required=True)
-            assert raw_split is not None
-            if raw_split == "test":
-                # NEVER read test split.
-                continue
-            if raw_split not in _TRAJECTORY_SPLIT_MAP:
-                raise ValueError(
-                    f"Unsupported trajectory split {raw_split!r} in {path}:{idx}"
-                )
-            split = _TRAJECTORY_SPLIT_MAP[raw_split]
-
-            beats = traj_obj.get("beats", [])
-            if len(beats) < 3:
-                continue
-
-            if story_id in seen_ids:
-                raise ValueError(f"Duplicate story_id across shards: {story_id!r}")
-            seen_ids.add(story_id)
-
-            franchise_id = _resolve("franchise_component_id", required=True)
-            assert franchise_id is not None
-            beat_texts = [str(b["summary_only"]) for b in beats]
-
-            effective_tier: EligibleLicenseTier = lineage_node.license_tier  # type: ignore[assignment]
-            raw_records.append(
-                {
-                    "story_id": story_id,
-                    "franchise_component_id": franchise_id,
-                    "split": split,
-                    "source_id": canonical_source,
-                    "license_tier": effective_tier,
-                    "beat_texts": beat_texts,
-                    "extractor_provenance": lineage_node.extractor_provenance,
-                }
-            )
-            tiers_seen.append(effective_tier)
-            provenances_seen.append(lineage_node.extractor_provenance)
-            sources_seen.add(canonical_source)
-
-    if not raw_records:
-        raise ValueError(f"No valid non-test trajectories with >=3 beats found in {paths}")
-
-    dev_fr = {r["franchise_component_id"] for r in raw_records if r["split"] == "dev"}
-    eval_fr = {r["franchise_component_id"] for r in raw_records if r["split"] == "eval"}
-    overlap = dev_fr & eval_fr
-    if overlap:
-        raise ValueError(
-            f"Cross-split trajectory franchise_component_id overlap: {sorted(overlap)[:5]}"
-        )
-    if not dev_fr or not eval_fr:
-        raise ValueError(
-            f"Trajectories must contain both dev ({len(dev_fr)}) and eval ({len(eval_fr)}) splits"
-        )
-
-    # Embed all beats in a single batched pass through the pluggable embedder.
-    flat_beats: list[str] = []
-    offsets: list[tuple[int, int]] = []
-    for rec in raw_records:
-        start = len(flat_beats)
-        flat_beats.extend(rec["beat_texts"])
-        offsets.append((start, len(flat_beats)))
-    all_vecs = embedder.embed_batch(flat_beats)
-
-    trajectories: list[AblationTrajectory] = []
-    for rec, (start, end) in zip(raw_records, offsets, strict=True):
-        trajectories.append(
-            AblationTrajectory(
-                story_id=rec["story_id"],
-                franchise_component_id=rec["franchise_component_id"],
-                beat_e0=all_vecs[start:end].astype(np.float32),
-                split=rec["split"],
-                source_id=rec["source_id"],
-                license_tier=rec["license_tier"],
-                beat_hashes=tuple(_beat_content_hash(bt) for bt in rec["beat_texts"]),
-                extractor_provenance=rec["extractor_provenance"],
-            )
-        )
-
-    inferred_track = infer_build_track(tiers_seen, provenances_seen)
-    if build_track == "v5-open" and inferred_track != "v5-open":
-        raise LineageViolationError(
-            f"Trajectory sources require v5-research, incompatible with {build_track}"
-        )
-
-    lineage_meta = {
-        "build_track": build_track,
-        "license_tiers": tuple(sorted(set(tiers_seen))),
-        "trajectory_sources": tuple(sorted(sources_seen)),
-        "trajectory_sha256": sha_hasher.hexdigest(),
-        "num_shards": len(paths),
-        "quarantine_checked": True,
-    }
-    return trajectories, lineage_meta
-
-
-# ---------------------------------------------------------------------------
-# Manifest join + stratified franchise-preserving subsampling + dataset build
+# Manifest join + round-robin franchise-preserving subsampling + dataset build
 # ---------------------------------------------------------------------------
 
 
 def _select_record_ids_for_source(
     rows: list[dict[str, Any]],
     max_chars: int | None,
+    *,
+    per_franchise_pass: int = 2,
 ) -> set[str]:
-    """Select up to ``max_chars`` record IDs while preserving split balance & multi-char franchises."""
+    """Select up to ``max_chars`` record IDs via round-robin per-franchise sampling.
+
+    Preserves split balance across ``train``/``dev``/``eval``, prevents any single
+    mega-franchise from swallowing ``train``, and prefers multi-character franchises
+    on ``eval`` so 1-NN franchise leakage queries remain eligible.
+    """
     if max_chars is None or len(rows) <= max_chars:
         return {str(r["source_record_id"]) for r in rows}
 
@@ -912,25 +787,51 @@ def _select_record_ids_for_source(
             budgets[sp] += add
             leftover -= add
 
+    chunk = max(1, int(per_franchise_pass))
     selected: set[str] = set()
     for sp in non_empty:
         sp_rows = by_split[sp]
-        # Group by franchise_component_id and order larger franchises first so eval 1-NN has pairs.
+        budget = budgets[sp]
+        if budget <= 0:
+            continue
         by_fr: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in sp_rows:
             by_fr[str(r["franchise_component_id"])].append(r)
-        ordered_frs = sorted(
-            by_fr.items(), key=lambda kv: (-len(kv[1]), kv[0])
-        )
+
+        if sp == "eval":
+            # Prefer multi-character franchises first so 1-NN queries remain eligible,
+            # while still round-robining across franchises so no mega-franchise dominates.
+            multi = sorted(
+                (fid for fid, f_rows in by_fr.items() if len(f_rows) >= 2)
+            )
+            single = sorted(
+                (fid for fid, f_rows in by_fr.items() if len(f_rows) < 2)
+            )
+            ordered_fids = [*multi, *single]
+        else:
+            ordered_fids = sorted(by_fr.keys())
+
+        queues: list[list[str]] = [
+            [str(r["source_record_id"]) for r in sorted(by_fr[fid], key=lambda x: str(x["source_record_id"]))]
+            for fid in ordered_fids
+        ]
+        offsets = [0] * len(queues)
         taken = 0
-        budget = budgets[sp]
-        for _fid, f_rows in ordered_frs:
-            for r in sorted(f_rows, key=lambda x: str(x["source_record_id"])):
+        while taken < budget:
+            progressed = False
+            for q_idx, q in enumerate(queues):
+                pos = offsets[q_idx]
+                if pos >= len(q):
+                    continue
+                take = min(chunk, len(q) - pos, budget - taken)
+                for rec_id in q[pos : pos + take]:
+                    selected.add(rec_id)
+                offsets[q_idx] = pos + take
+                taken += take
+                progressed = True
                 if taken >= budget:
                     break
-                selected.add(str(r["source_record_id"]))
-                taken += 1
-            if taken >= budget:
+            if not progressed:
                 break
     return selected
 
@@ -945,6 +846,7 @@ class RealSheetDatasetBundle:
     franchises_by_split: dict[str, int]
     slot_coverage: dict[str, float]
     manifest_sha256: str
+    input_content_sha256: str
     embedder_spec: str
     lineage_receipt: dict[str, Any]
 
@@ -970,8 +872,10 @@ def build_real_sheet_dataset(
     - ``ArtifactLineage`` fail-closed (``C_quarantine`` always rejected; ``v5-open``
       rejects ``B_noncommercial`` and Doubao provenance).
     - Strict split isolation: ``train -> train``, ``loop-dev -> dev``,
-      ``audit-dev -> eval`` (excluding ``excluded_from_clean_eval=True``), and
-      **never** reads ``test``.
+      ``audit-dev -> eval`` (excluding ``excluded_from_clean_eval=True`` from BOTH
+      ``dev`` and ``eval``), and **never** reads ``test``.
+    - Manifest-backed trajectory reconciliation (missing/test/conflicting trajectories
+      rejected fail-closed before embedding; excluded ``loop-dev``/``audit-dev`` filtered).
     - ``EvalReference`` isolation for ``en/lifechoice`` and ``en/arcane``.
     - Anonymization via ``anonymize_character_sheet()`` prior to embedding.
     """
@@ -996,43 +900,63 @@ def build_real_sheet_dataset(
                 f"Manifest build_track={manifest_track!r} is incompatible with {build_track!r}"
             )
 
-    eligible_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    manifest_sources_seen: set[str] = set()
-    for batch in pf.iter_batches(batch_size=8192, use_threads=False):
+    available_cols = set(pf.schema_arrow.names)
+    missing_req = [c for c in _REQUIRED_MANIFEST_COLS if c not in available_cols]
+    if missing_req:
+        raise ValueError(f"Manifest {manifest_path} missing required columns: {missing_req}")
+    projected_cols = [
+        *_REQUIRED_MANIFEST_COLS,
+        *(c for c in _OPTIONAL_MANIFEST_COLS if c in available_cols),
+    ]
+
+    manifest_by_source: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    manifest_traj_lookup: dict[str, tuple[str, str, bool]] | None = (
+        {} if trajectories_paths else None
+    )
+    lineage_cache: dict[tuple[str, str | None, str | None], ArtifactLineage] = {}
+
+    for batch in pf.iter_batches(batch_size=8192, columns=projected_cols, use_threads=False):
         for row in batch.to_pylist():
             src = str(row["source_id"])
-            manifest_sources_seen.add(src)
-            # Fail-closed lineage validation on EVERY manifest row.
-            _enforce_source_lineage(
-                src,
-                build_track,
-                declared_tier=row.get("license_tier"),
-                extractor_provenance=row.get("extractor_provenance"),
-            )
+            declared_tier = row.get("license_tier")
+            ext_prov = row.get("extractor_provenance")
+            lkey = (src, declared_tier, ext_prov)
+            if lkey not in lineage_cache:
+                # Fail-closed lineage validation memoized per unique (source, tier, provenance).
+                lineage_cache[lkey] = _enforce_source_lineage(
+                    src,
+                    build_track,
+                    declared_tier=declared_tier,
+                    extractor_provenance=ext_prov,
+                )
+
+            rec_id = str(row["source_record_id"])
+            raw_split = row.get("split")
+            excluded_clean = bool(row.get("excluded_from_clean_eval"))
+
+            if manifest_traj_lookup is not None:
+                manifest_traj_lookup[rec_id] = (
+                    str(row["franchise_component_id"]),
+                    str(raw_split) if raw_split is not None else "",
+                    excluded_clean,
+                )
+
             if src not in allowed_char_sources:
                 continue
-            raw_split = row.get("split")
             if raw_split == "test" or raw_split is None:
                 # NEVER read test split.
                 continue
             mapped_split = _MANIFEST_SPLIT_MAP.get(str(raw_split))
             if mapped_split is None:
                 continue
-            if mapped_split == "eval" and bool(row.get("excluded_from_clean_eval")):
+            if mapped_split in ("dev", "eval") and excluded_clean:
                 continue
             row["_mapped_split"] = mapped_split
-            eligible_by_source[src].append(row)
+            manifest_by_source[src][rec_id] = row
 
-    selected_by_source: dict[str, dict[str, dict[str, Any]]] = {}
-    for src, rows in eligible_by_source.items():
-        keep_ids = _select_record_ids_for_source(rows, max_chars_per_source)
-        selected_by_source[src] = {
-            str(r["source_record_id"]): r
-            for r in rows
-            if str(r["source_record_id"]) in keep_ids
-        }
-
-    # Join selected manifest rows with real character data on disk.
+    # Join manifest rows with real character data on disk, skipping empty-evidence records
+    # BEFORE applying --max-chars-per-source so sources with empty rows (e.g. en/arcane dpo)
+    # are never silently drained to zero.
     bundles: list[CharacterRecordBundle] = []
     anon_texts_per_row: list[dict[SlotName, str]] = []
     valid_rows: list[list[bool]] = []
@@ -1043,27 +967,43 @@ def build_real_sheet_dataset(
     used_char_sources: set[str] = set()
 
     for src in REAL_CHARACTER_SOURCES:
-        if src not in selected_by_source or not selected_by_source[src]:
+        wanted = manifest_by_source.get(src)
+        if not wanted:
             continue
         src_dir = data_root / src
         if not src_dir.exists():
             LOGGER.warning("Character source directory missing on disk: %s", src_dir)
             continue
-        wanted = selected_by_source[src]
         canonical_tier: SheetTier = DATASET_LINEAGE_REGISTRY[src].license_tier  # type: ignore[assignment]
         reader = _CHARACTER_READERS[src]
-        matched_count = 0
+
+        non_empty_candidates: list[tuple[dict[str, Any], _ObservedCharacterPayload]] = []
+        seen_rec_ids: set[str] = set()
         for raw_row in reader(src_dir):
             rec_id = source_record_id(src, raw_row)
             manifest_row = wanted.get(rec_id)
-            if manifest_row is None:
+            if manifest_row is None or rec_id in seen_rec_ids:
                 continue
-            extracted = _extract_bundle_for_source(
-                src, raw_row, manifest_row, canonical_tier
+            payload = _extract_observed_payload(src, raw_row)
+            if payload is None:
+                continue
+            seen_rec_ids.add(rec_id)
+            non_empty_candidates.append((manifest_row, payload))
+
+        if not non_empty_candidates:
+            continue
+
+        keep_ids = _select_record_ids_for_source(
+            [m for m, _ in non_empty_candidates],
+            max_chars_per_source,
+        )
+
+        for manifest_row, payload in non_empty_candidates:
+            if str(manifest_row["source_record_id"]) not in keep_ids:
+                continue
+            bundle, alias_map = _build_bundle_from_payload(
+                src, payload, manifest_row, canonical_tier
             )
-            if extracted is None:
-                continue
-            bundle, alias_map = extracted
             model_in = anonymize_character_sheet(bundle, alias_map=alias_map)
             texts = stage0_texts(model_in, slot_names=ALL_SLOT_NAMES)
             row_valid = [
@@ -1080,9 +1020,6 @@ def build_real_sheet_dataset(
             row_splits.append(manifest_row["_mapped_split"])
             tiers_seen.add(canonical_tier)
             used_char_sources.add(src)
-            matched_count += 1
-            if matched_count >= len(wanted):
-                break
 
     if not bundles:
         raise ValueError(
@@ -1106,22 +1043,69 @@ def build_real_sheet_dataset(
             f"dev ({len(split_fr['dev'])}), and eval ({len(split_fr['eval'])}) splits"
         )
 
-    # Embed all slots (with optional NPZ cache for Drive-resumable Colab runs).
-    record_ids_sig = hashlib.sha256(
-        "\n".join(b.sheet.source_record_id for b in bundles).encode("utf-8")
+    # Bind cache & checkpoint signatures to SHA-256 of effective anonymized inputs, masks,
+    # splits/franchises, and embedder identity (not just record IDs).
+    content_hasher = hashlib.sha256()
+    for bundle, texts, row_valid, src, fid, sp in zip(
+        bundles,
+        anon_texts_per_row,
+        valid_rows,
+        row_sources,
+        row_franchises,
+        row_splits,
+        strict=True,
+    ):
+        row_payload = json.dumps(
+            {
+                "id": bundle.sheet.source_record_id,
+                "src": src,
+                "fid": fid,
+                "sp": sp,
+                "valid": row_valid,
+                "texts": [
+                    texts[slot] if ok else ""
+                    for slot, ok in zip(ALL_SLOT_NAMES, row_valid, strict=True)
+                ],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        content_hasher.update(row_payload.encode("utf-8"))
+        content_hasher.update(b"\n")
+    input_content_sha256 = content_hasher.hexdigest()
+
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "manifest_sha256": manifest_sha,
+                "input_content_sha256": input_content_sha256,
+                "embedder_spec": text_embedder.spec,
+                "embedder_dim": text_embedder.dim,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
     ).hexdigest()
-    cache_key = f"{manifest_sha}:{record_ids_sig}:{text_embedder.spec}"
 
     e0_arr: np.ndarray | None = None
     if cache_path is not None and cache_path.is_file():
-        cached = np.load(cache_path, allow_pickle=False)
-        if (
-            "cache_key" in cached
-            and str(cached["cache_key"].item()) == cache_key
-            and cached["e0"].shape == (len(bundles), len(ALL_SLOT_NAMES), text_embedder.dim)
-        ):
-            LOGGER.info("Loaded cached character-sheet embeddings from %s", cache_path)
-            e0_arr = cached["e0"].astype(np.float32)
+        try:
+            with np.load(cache_path, allow_pickle=False) as cached:
+                if (
+                    "cache_key" in cached
+                    and "e0" in cached
+                    and str(cached["cache_key"].item()) == cache_key
+                    and cached["e0"].shape
+                    == (len(bundles), len(ALL_SLOT_NAMES), text_embedder.dim)
+                ):
+                    LOGGER.info("Loaded cached character-sheet embeddings from %s", cache_path)
+                    e0_arr = cached["e0"].astype(np.float32)
+        except Exception as exc:
+            LOGGER.warning(
+                "Corrupt or unreadable embeddings cache at %s (%s); rebuilding",
+                cache_path,
+                exc,
+            )
+            e0_arr = None
 
     if e0_arr is None:
         flat_texts: list[str] = []
@@ -1134,13 +1118,13 @@ def build_real_sheet_dataset(
         e0_arr[~valid_arr_tmp] = 0.0
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_cache = cache_path.with_suffix(".tmp.npz")
+            tmp_cache = cache_path.parent / f".{cache_path.name}.tmp.npz"
             np.savez_compressed(
                 tmp_cache,
                 e0=e0_arr,
                 cache_key=np.asarray(cache_key),
             )
-            tmp_cache.replace(cache_path)
+            os.replace(tmp_cache, cache_path)
 
     valid_arr = np.asarray(valid_rows, dtype=bool)
     setting_labels, setting_query_e0 = _fit_train_setting_clusters(
@@ -1148,10 +1132,14 @@ def build_real_sheet_dataset(
     )
     archetype_labels = np.zeros(len(bundles), dtype=np.int64)
 
-    # Load trajectories if provided.
+    # Load trajectories via shared loader with manifest-backed C1/H3 reconciliation.
     if trajectories_paths:
-        trajectories, traj_meta = load_multi_shard_trajectories(
-            trajectories_paths, embedder=text_embedder, build_track=build_track
+        trajectories, traj_meta = load_ablation_trajectories(
+            trajectories_paths,
+            d_0=text_embedder.dim,
+            embedder=text_embedder,
+            build_track=build_track,
+            manifest_lookup=manifest_traj_lookup,
         )
         tiers_seen.update(traj_meta["license_tiers"])
         traj_sources: tuple[str, ...] = traj_meta["trajectory_sources"]
@@ -1216,6 +1204,7 @@ def build_real_sheet_dataset(
         franchises_by_split={sp: len(fids) for sp, fids in split_fr.items()},
         slot_coverage=slot_coverage,
         manifest_sha256=manifest_sha,
+        input_content_sha256=input_content_sha256,
         embedder_spec=text_embedder.spec,
         lineage_receipt=lineage_rec,
     )
