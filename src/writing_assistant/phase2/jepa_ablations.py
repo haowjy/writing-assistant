@@ -1231,14 +1231,19 @@ def compute_slot_provenance(
     valid = np.asarray(valid_mask, dtype=bool)
     vecs = np.asarray(e0, dtype=np.float32)
 
-    norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
-    safe_norms = np.where(norms > 1e-8, norms, 1.0)
-    unit_vecs = np.where(norms > 1e-8, vecs / safe_norms, 0.0)
-    # Pairwise cross-slot cosine similarity per character: [N, 11, 11]
-    sim = np.einsum("nid,njd->nij", unit_vecs, unit_vecs)
     off_diag = ~np.eye(n_slots, dtype=bool)[None, :, :]
-    both_valid = valid[:, :, None] & valid[:, None, :] & off_diag
-    dup_pair = both_valid & (sim >= 0.999)
+    dup_pair = np.zeros((n_chars, n_slots, n_slots), dtype=bool)
+    # Chunked BLAS matmul avoids O(N * 11 * d_0) temporary float32 allocations on large corpora.
+    chunk_size = 2048
+    for start in range(0, n_chars, chunk_size):
+        end = min(n_chars, start + chunk_size)
+        cv = vecs[start:end]
+        norms = np.linalg.norm(cv, axis=-1, keepdims=True)
+        unit = np.divide(cv, np.where(norms > 1e-8, norms, 1.0))
+        unit[norms[..., 0] <= 1e-8] = 0.0
+        sim = unit @ unit.swapaxes(1, 2)
+        both_valid = valid[start:end, :, None] & valid[start:end, None, :] & off_diag
+        dup_pair[start:end] = both_valid & (sim >= 0.999)
 
     norm_texts: list[list[str]] | None = None
     if slot_texts is not None:
@@ -2639,7 +2644,7 @@ def run_ablation_suite(
                 f"Fail-closed provenance guard: character_data_kind={ds.character_data_kind!r} "
                 f"is not 'real'; pass allow_synthetic_smoke=True for synthetic smoke runs."
             )
-        if ds.embedder_spec == "hash" or ds.embedder_spec.startswith("hash"):
+        if ds.embedder_spec == "hash" or ds.embedder_spec.startswith("hash:"):
             raise ValueError(
                 f"Fail-closed provenance guard: embedder_spec={ds.embedder_spec!r} uses "
                 f"hash_ngram_embed; pass allow_synthetic_smoke=True for smoke runs or use "
@@ -2650,11 +2655,6 @@ def run_ablation_suite(
             raise ValueError(
                 f"Fail-closed provenance guard: overall_cross_slot_non_duplicate_pct="
                 f"{non_dup_pct:.2f}% < 95.0% (detected duplicated/collapsed slot vectors)."
-            )
-        if dynamics_conditioning_mode not in ("beat_only", "real_story_context"):
-            raise ValueError(
-                f"Fail-closed provenance guard: invalid dynamics_conditioning_mode="
-                f"{dynamics_conditioning_mode!r}"
             )
 
     effective_d0 = int(ds.e0.shape[2])
@@ -2795,17 +2795,21 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
         "## Input Provenance",
         "",
     ]
-    if allow_smoke or char_kind == "synthetic" or embedder.startswith("hash"):
+    if allow_smoke or char_kind == "synthetic" or embedder == "hash" or embedder.startswith("hash:"):
         lines.extend([
             "> **SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT** "
             "(synthetic characters and/or hash_ngram_embed active).",
             "",
         ])
+    dyn_note = (
+        " (decoupled from character-sheet slots; zero fake `b0/b1` stuffing)"
+        if dyn_mode == "beat_only"
+        else ""
+    )
     lines.extend([
         f"- **Character data:** `{char_kind}`",
         f"- **Embedder:** `{embedder}` (`d_0={d_0}`)",
-        f"- **Dynamics conditioning:** `{dyn_mode}` "
-        "(decoupled from character-sheet slots; zero fake `b0/b1` stuffing)",
+        f"- **Dynamics conditioning:** `{dyn_mode}`{dyn_note}",
     ])
     if isinstance(slot_prov, dict):
         sparse_ext = slot_prov.get("sparse_extended_slots") or []
@@ -2846,8 +2850,6 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
         f"- **Mode:** `{report['mode']}`",
         f"- **Build track:** `{lineage['build_track']}`",
     ])
-    if "embedder" in report:
-        lines.append(f"- **Embedder:** `{report['embedder']}` (`d_0={report['config']['d_0']}`)")
     lines.append(f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`")
     if "character_sources" in lineage:
         lines.append(f"- **Character sources:** `{', '.join(lineage['character_sources'])}`")
