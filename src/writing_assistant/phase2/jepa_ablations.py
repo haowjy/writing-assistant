@@ -75,6 +75,12 @@ WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
     "socioeconomic_background",
     "cultural_tradition_era",
 )
+NON_WORLD_CORE_SLOTS: tuple[SlotName, ...] = tuple(
+    s for s in CORE_SLOT_NAMES if s not in WORLD_SLOT_NAMES
+)
+_WORLD_CORE_SLOTS: tuple[SlotName, ...] = tuple(
+    s for s in CORE_SLOT_NAMES if s in WORLD_SLOT_NAMES
+)
 _ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
 _TRAJECTORY_SPLIT_MAP: dict[str, Literal["dev", "eval"]] = {
     "train": "dev",
@@ -1446,6 +1452,27 @@ def infer_build_track(
     return "v5-open"
 
 
+def _validate_trajectory_embeddings(trajectories: Sequence[AblationTrajectory]) -> None:
+    """Validate that every trajectory's beat_e0 is finite and every beat row has nonzero norm."""
+    for t in trajectories:
+        arr = np.asarray(t.beat_e0, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            raise ValueError(
+                f"Trajectory {t.story_id!r} has invalid beat_e0 shape {tuple(arr.shape)}"
+            )
+        if not np.all(np.isfinite(arr)):
+            n_bad = int((~np.isfinite(arr)).sum())
+            raise ValueError(
+                f"Trajectory {t.story_id!r} beat_e0 contains {n_bad} non-finite (NaN/Inf) entries"
+            )
+        norms = np.linalg.norm(arr, axis=-1)
+        n_zero = int((norms <= 1e-8).sum())
+        if n_zero > 0:
+            raise ValueError(
+                f"Trajectory {t.story_id!r} beat_e0 contains {n_zero} zero/near-zero beat vectors (norm <= 1e-8)"
+            )
+
+
 def load_ablation_trajectories(
     paths: Path | Sequence[Path],
     d_0: int = 64,
@@ -1680,6 +1707,8 @@ def load_ablation_trajectories(
                 extractor_provenance=rec["extractor_provenance"],
             )
         )
+
+    _validate_trajectory_embeddings(trajectories)
 
     inferred_track = infer_build_track(tiers_seen, provenances_seen)
     if build_track is not None:
@@ -1975,13 +2004,35 @@ def _sample_mask(valid_mask: Tensor, generator: torch.Generator) -> Tensor:
     return masked
 
 
-def _deterministic_dev_mask(valid_mask: Tensor) -> Tensor:
+def _deterministic_dev_mask(
+    valid_mask: Tensor,
+    *,
+    active_slot_indices: Sequence[int] | None = None,
+) -> Tensor:
     masked = torch.zeros_like(valid_mask)
     bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
     pol_idx = ALL_SLOT_NAMES.index("decision_policy")
-    masked[:, bg_idx] = valid_mask[:, bg_idx]
-    alt = torch.arange(len(valid_mask), device=valid_mask.device) % 2 == 1
-    masked[alt, pol_idx] = valid_mask[alt, pol_idx]
+    active = (
+        list(active_slot_indices)
+        if active_slot_indices is not None
+        else list(range(valid_mask.size(1)))
+    )
+    active_set = set(active)
+    for b in range(len(valid_mask)):
+        obs = [idx for idx in active if bool(valid_mask[b, idx].item())]
+        if len(obs) < 2:
+            continue
+        if bg_idx in active_set and bool(valid_mask[b, bg_idx].item()):
+            masked[b, bg_idx] = True
+        if (
+            b % 2 == 1
+            and pol_idx in active_set
+            and bool(valid_mask[b, pol_idx].item())
+            and (len(obs) >= 3 or not bool(masked[b, bg_idx].item()))
+        ):
+            masked[b, pol_idx] = True
+        if not any(bool(masked[b, idx].item()) for idx in obs):
+            masked[b, obs[b % len(obs)]] = True
     return masked
 
 
@@ -1999,7 +2050,36 @@ def _train_representation(
     e0_dev = torch.as_tensor(ds.e0[dev_idx], device=device)
     v_dev = torch.as_tensor(ds.valid_mask[dev_idx], device=device)
     dev_sources = [ds.sources[i] for i in dev_idx]
-    dev_mask = _deterministic_dev_mask(v_dev)
+
+    active_slot_indices = (
+        model._slot_indices_in_all
+        if isinstance(model, _SlotJEPAVariantBase)
+        else list(range(len(ALL_SLOT_NAMES)))
+    )
+    dev_mask = _deterministic_dev_mask(v_dev, active_slot_indices=active_slot_indices)
+    valid_dev_target_rows = (
+        dev_mask[:, active_slot_indices] & v_dev[:, active_slot_indices]
+    ).any(dim=1)
+    valid_dev_indices = [
+        i for i in range(len(dev_idx)) if bool(valid_dev_target_rows[i].item())
+    ]
+    has_train_targets = bool((v_tr[:, active_slot_indices].sum(dim=1) >= 2).any().item())
+
+    if not valid_dev_indices or not has_train_targets:
+        model.eval()
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "no_valid_eval_or_dev_targets",
+            "representation_update_steps": 0,
+            "best_epoch": None,
+            "epochs_run": 0,
+            "best_macro_val_loss": None,
+            "best_val_loss_by_source": {},
+            "early_stopping_criterion": "macro_unweighted_mean_across_sources",
+            "epoch_seconds": 0.0,
+            "total_train_seconds": 0.0,
+            "steering_fit": None,
+        }
 
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -2010,6 +2090,7 @@ def _train_representation(
     stopper = MacroEarlyStopper(patience=cfg.patience)
     t_start = time.perf_counter()
     representation_update_steps = 0
+    valid_dev_sources = [dev_sources[i] for i in valid_dev_indices]
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -2025,10 +2106,11 @@ def _train_representation(
             loss = model.representation_step_loss(
                 bx, bm, bv, polar_weight=cfg.polar_weight, ortho_weight=cfg.ortho_weight
             )
-            if not torch.isfinite(loss):
+            if not torch.isfinite(loss) or not loss.requires_grad:
                 LOGGER.warning(
-                    "Skipping non-finite representation loss (%s) at epoch %d",
+                    "Skipping non-finite or non-differentiable representation loss (%s, requires_grad=%s) at epoch %d",
                     loss.item(),
+                    loss.requires_grad,
                     epoch,
                 )
                 optimizer.zero_grad(set_to_none=True)
@@ -2046,7 +2128,13 @@ def _train_representation(
         model.eval()
         with torch.no_grad():
             per_example = model.eval_representation_loss_per_example(e0_dev, dev_mask, v_dev)
-        _, per_source = compute_macro_source_metric(per_example.cpu().numpy(), dev_sources)
+        valid_per_example = per_example[valid_dev_target_rows]
+        if not torch.isfinite(valid_per_example).all():
+            LOGGER.warning("Skipping non-finite dev validation loss at epoch %d", epoch)
+            continue
+        _, per_source = compute_macro_source_metric(
+            valid_per_example.cpu().numpy(), valid_dev_sources
+        )
 
         _, should_stop = stopper.step(
             epoch,
@@ -2058,15 +2146,18 @@ def _train_representation(
             break
 
     total_sec = time.perf_counter() - t_start
-    if representation_update_steps == 0:
+    if representation_update_steps == 0 or not stopper.history:
         model.eval()
+        reason = (
+            f"zero representation update steps "
+            f"(train_rows={len(e0_tr)}, batch_size={cfg.batch_size}, min_batch_size=4)"
+            if representation_update_steps == 0
+            else "no_valid_eval_or_dev_targets"
+        )
         return {
             "status": "unavailable",
-            "unavailable_reason": (
-                f"zero representation update steps "
-                f"(train_rows={len(e0_tr)}, batch_size={cfg.batch_size}, min_batch_size=4)"
-            ),
-            "representation_update_steps": 0,
+            "unavailable_reason": reason,
+            "representation_update_steps": representation_update_steps,
             "best_epoch": None,
             "epochs_run": 0,
             "best_macro_val_loss": None,
@@ -2133,6 +2224,26 @@ def _train_and_eval_dynamics(
     device: torch.device,
     seed_offset: int = 0,
 ) -> dict[str, Any]:
+    try:
+        _validate_trajectory_embeddings(trajectories)
+    except ValueError:
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "nonfinite_dynamics_metrics",
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
+            "energy_score": None,
+            "hard_negative_energy_score": None,
+            "energy_score_lift_vs_negatives": None,
+            "cosine_lift_vs_negatives": None,
+            "cosine_lift_vs_static": None,
+            "recall_at_10": None,
+            "dynamics_update_steps": 0,
+            "eligible_queries": 0,
+            "n_eval_queries": 0,
+            "skipped_queries": 0,
+        }
+
     # Canonicalize trajectory order so training and evaluation are invariant to input shard order.
     dev_trajs = sorted((t for t in trajectories if t.split == "dev"), key=lambda t: t.story_id)
     eval_trajs = sorted((t for t in trajectories if t.split == "eval"), key=lambda t: t.story_id)
@@ -2187,6 +2298,14 @@ def _train_and_eval_dynamics(
                     + 0.01 * tc_loss
                     + 0.0005 * pr_loss
                 )
+                if not torch.isfinite(loss) or not loss.requires_grad:
+                    LOGGER.warning(
+                        "Skipping non-finite or non-differentiable dynamics loss (%s, requires_grad=%s)",
+                        loss.item(),
+                        loss.requires_grad,
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(dyn_params, 2.0)
                 optimizer.step()
@@ -2289,6 +2408,30 @@ def _train_and_eval_dynamics(
     mean_neg_cos = float(np.mean(neg_cosines))
     mean_static_cos = float(np.mean(static_cosines))
     recall_10 = float(np.mean(recalls_at_10))
+    es_lift = mean_neg_es - mean_pos_es
+    cos_lift = mean_pos_cos - mean_neg_cos
+    static_lift = mean_pos_cos - mean_static_cos
+
+    if not all(
+        math.isfinite(v)
+        for v in (mean_pos_es, mean_neg_es, es_lift, cos_lift, static_lift, recall_10)
+    ):
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "nonfinite_dynamics_metrics",
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
+            "energy_score": None,
+            "hard_negative_energy_score": None,
+            "energy_score_lift_vs_negatives": None,
+            "cosine_lift_vs_negatives": None,
+            "cosine_lift_vs_static": None,
+            "recall_at_10": None,
+            "dynamics_update_steps": dynamics_update_steps,
+            "eligible_queries": eligible_queries,
+            "n_eval_queries": eligible_queries,
+            "skipped_queries": skipped_queries,
+        }
 
     return {
         "status": "ok",
@@ -2297,9 +2440,9 @@ def _train_and_eval_dynamics(
         "fake_story_context_stuffing": False,
         "energy_score": mean_pos_es,
         "hard_negative_energy_score": mean_neg_es,
-        "energy_score_lift_vs_negatives": mean_neg_es - mean_pos_es,
-        "cosine_lift_vs_negatives": mean_pos_cos - mean_neg_cos,
-        "cosine_lift_vs_static": mean_pos_cos - mean_static_cos,
+        "energy_score_lift_vs_negatives": es_lift,
+        "cosine_lift_vs_negatives": cos_lift,
+        "cosine_lift_vs_static": static_lift,
         "recall_at_10": recall_10,
         "dynamics_update_steps": dynamics_update_steps,
         "eligible_queries": eligible_queries,
@@ -2329,10 +2472,25 @@ def _evaluate_heldout_representation(
 
     # 1. Genuine franchise-ID 1-NN leakage probe on disjoint held-out eval franchises,
     #    plus separate source_id and setting_genre leakage diagnostics (dev -> eval).
+    #    Determine scorable eval rows purely from observed non-world core input slots so ALL
+    #    variants are compared on the exact same eligible query and candidate pool.
     dev_enc = model.encode(e0_dev, v_dev)
     ev_enc = model.encode(e0_ev, v_ev)
 
     eval_fids = ds.eval_franchise_ids
+    non_world_core_idx = [ALL_SLOT_NAMES.index(s) for s in NON_WORLD_CORE_SLOTS]
+    scorable_eval_mask = v_ev[:, non_world_core_idx].any(dim=-1)
+    scorable_indices = [
+        i for i in range(len(eval_fids)) if bool(scorable_eval_mask[i].item())
+    ]
+    fid_counts = Counter(eval_fids[i] for i in scorable_indices)
+    n_scorable_eval = len(scorable_indices)
+    eligible_idx = (
+        [i for i in scorable_indices if fid_counts[eval_fids[i]] >= 2]
+        if n_scorable_eval >= 2
+        else []
+    )
+
     raw_nw = ev_enc["non_world"].float()
     nw_finite = torch.isfinite(raw_nw).all(dim=-1)
     nw_norms = torch.where(
@@ -2341,50 +2499,56 @@ def _evaluate_heldout_representation(
         torch.zeros(len(raw_nw), device=raw_nw.device, dtype=raw_nw.dtype),
     )
     valid_nw_mask = nw_finite & (nw_norms > 1e-8)
-    valid_nw_indices = [i for i in range(len(eval_fids)) if bool(valid_nw_mask[i].item())]
-    fid_counts = Counter(eval_fids[i] for i in valid_nw_indices)
-    n_valid_eval = len(valid_nw_indices)
-    eligible_idx = (
-        [i for i in valid_nw_indices if fid_counts[eval_fids[i]] >= 2]
-        if n_valid_eval >= 2
-        else []
-    )
-    if eligible_idx:
-        safe_nw = torch.where(valid_nw_mask.unsqueeze(-1), raw_nw, torch.zeros_like(raw_nw))
+
+    if not eligible_idx:
+        franchise_leakage_acc: float | None = None
+        franchise_chance: float | None = None
+        leakage_status = "unavailable"
+        leakage_unavailable_reason: str | None = "zero_eligible_eval_franchise_queries"
+        excess_over_chance: float | None = None
+    elif not bool(valid_nw_mask[scorable_eval_mask].all().item()):
+        franchise_leakage_acc = None
+        franchise_chance = None
+        leakage_status = "unavailable"
+        leakage_unavailable_reason = "degenerate_non_world_representation"
+        excess_over_chance = None
+    else:
+        safe_nw = torch.where(scorable_eval_mask.unsqueeze(-1), raw_nw, torch.zeros_like(raw_nw))
         z_ev = F.normalize(safe_nw, dim=-1)
         sim = z_ev @ z_ev.T
-        sim[:, ~valid_nw_mask] = -float("inf")
+        sim[:, ~scorable_eval_mask] = -float("inf")
         sim.fill_diagonal_(-float("inf"))
         hits = sum(
             1 for i in eligible_idx if eval_fids[int(sim[i].argmax().item())] == eval_fids[i]
         )
-        franchise_leakage_acc: float | None = float(hits / len(eligible_idx))
-        franchise_chance: float | None = float(
-            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_valid_eval - 1) for i in eligible_idx])
+        franchise_leakage_acc = float(hits / len(eligible_idx))
+        franchise_chance = float(
+            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_scorable_eval - 1) for i in eligible_idx])
         )
         leakage_status = "ok"
         leakage_unavailable_reason = None
-        excess_over_chance: float | None = float(max(0.0, franchise_leakage_acc - franchise_chance))
-    else:
-        franchise_leakage_acc = None
-        franchise_chance = None
-        leakage_status = "unavailable"
-        leakage_unavailable_reason = "zero_eligible_eval_franchise_queries"
-        excess_over_chance = None
+        excess_over_chance = float(max(0.0, franchise_leakage_acc - franchise_chance))
 
     unique_sources = sorted(set(ds.sources))
     src_to_id = {src: i for i, src in enumerate(unique_sources)}
     src_dev = torch.tensor([src_to_id[ds.sources[i]] for i in dev_idx], device=device, dtype=torch.long)
     src_ev = torch.tensor([src_to_id[ds.sources[i]] for i in eval_idx], device=device, dtype=torch.long)
 
-    source_leakage_acc = setting_leakage_probe(
-        dev_enc["non_world"], src_dev, ev_enc["non_world"], src_ev
+    probes_finite = bool(
+        torch.isfinite(dev_enc["non_world"]).all().item()
+        and torch.isfinite(ev_enc["non_world"]).all().item()
     )
+    if probes_finite:
+        source_leakage_acc: float | None = float(
+            setting_leakage_probe(dev_enc["non_world"], src_dev, ev_enc["non_world"], src_ev)
+        )
+        setting_leakage_acc: float | None = float(
+            setting_leakage_probe(dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev)
+        )
+    else:
+        source_leakage_acc = None
+        setting_leakage_acc = None
     source_chance = 1.0 / max(1, len(unique_sources))
-
-    setting_leakage_acc = setting_leakage_probe(
-        dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev
-    )
     setting_chance = 1.0 / len(SETTINGS)
 
     leakage_metrics = {
@@ -2396,9 +2560,9 @@ def _evaluate_heldout_representation(
         "franchise_probe_target": "franchise_id",
         "franchise_probe_method": "same_franchise_1nn_cosine",
         "n_eligible_franchise_queries": len(eligible_idx),
-        "source_leakage_acc": float(source_leakage_acc),
+        "source_leakage_acc": source_leakage_acc,
         "source_chance_accuracy": float(source_chance),
-        "setting_leakage_acc": float(setting_leakage_acc),
+        "setting_leakage_acc": setting_leakage_acc,
         "setting_chance_accuracy": float(setting_chance),
         "chance_accuracy": franchise_chance,
         "excess_over_chance": excess_over_chance,
@@ -2406,8 +2570,39 @@ def _evaluate_heldout_representation(
         "n_eval": len(eval_idx),
     }
 
-    # 2. Counterfactual swap transfer on untouched eval with wrong-target control
-    src_settings = ds.setting_labels[eval_idx]
+    # 2. Counterfactual swap transfer on untouched scorable eval rows with wrong-target control.
+    #    Require >= 1 scorable eval row AND >= 1 dev row with an observed world core slot so
+    #    dev_world_centroids is non-zero across all 4 variants.
+    world_core_idx = [ALL_SLOT_NAMES.index(s) for s in _WORLD_CORE_SLOTS]
+    dev_world_mask = v_dev[:, world_core_idx].any(dim=-1)
+    dev_has_world = bool(dev_world_mask.any().item())
+
+    if not scorable_indices or not dev_has_world:
+        swap_reason = (
+            "zero_scorable_eval_rows" if not scorable_indices else "zero_dev_world_observations"
+        )
+        swap_metrics = {
+            "status": "unavailable",
+            "unavailable_reason": swap_reason,
+            "target_shift_magnitude": None,
+            "target_alignment_before": None,
+            "target_alignment_after": None,
+            "target_alignment_gain": None,
+            "wrong_target_alignment_before": None,
+            "wrong_target_alignment_after": None,
+            "wrong_target_alignment_gain": None,
+            "wrong_target_control": None,
+            "non_target_preservation": None,
+            "non_target_leakage": None,
+            "swap_transfer_score": None,
+            "n_swaps": 0,
+        }
+        return swap_metrics, leakage_metrics
+
+    scorable_eval_idx = [eval_idx[i] for i in scorable_indices]
+    e0_ev_s = e0_ev[scorable_eval_mask]
+    v_ev_s = v_ev[scorable_eval_mask]
+    src_settings = ds.setting_labels[scorable_eval_idx]
     tgt_settings = (src_settings + 1) % len(SETTINGS)
     wrong_settings = (src_settings + 2) % len(SETTINGS)
     setting_queries = torch.as_tensor(ds.setting_query_e0, device=device)
@@ -2423,14 +2618,14 @@ def _evaluate_heldout_representation(
         steering_dir = torch.stack(dirs, dim=0).to(device)
 
     swapped = model.swap_axis(
-        e0_ev, tgt_query_e0, valid_mask=v_ev, axis="setting_genre", steering_direction=steering_dir
+        e0_ev_s, tgt_query_e0, valid_mask=v_ev_s, axis="setting_genre", steering_direction=steering_dir
     )
-    # Dev-fitted target-setting centroids (strictly from dev, never eval) measure directional
-    # alignment toward the requested target setting minus alignment toward a wrong target.
+    # Dev-fitted target-setting centroids (strictly from dev rows with observed world slots)
+    # measure directional alignment toward the requested target setting minus alignment toward a wrong target.
     world_dim = dev_enc["world"].size(-1)
     dev_world_centroids = torch.zeros((len(SETTINGS), world_dim), device=device, dtype=dev_enc["world"].dtype)
     for c in range(len(SETTINGS)):
-        c_mask = y_dev == c
+        c_mask = (y_dev == c) & dev_world_mask
         if c_mask.any():
             dev_world_centroids[c] = F.normalize(dev_enc["world"][c_mask].mean(dim=0), dim=-1)
     tgt_centroids = dev_world_centroids[torch.as_tensor(tgt_settings, device=device)]
@@ -2465,6 +2660,47 @@ def _evaluate_heldout_representation(
     )
     non_target_leak = float(max(0.0, 1.0 - non_target_pres))
     controlled_gain = max(0.0, min(target_alignment_gain, wrong_target_control))
+    swap_transfer_score = float(controlled_gain * max(0.0, non_target_pres))
+
+    centroids_nonzero = bool(
+        torch.isfinite(dev_world_centroids).all().item()
+        and dev_world_centroids.norm(dim=-1).max().item() > 1e-8
+    )
+    swap_vals_finite = all(
+        math.isfinite(v)
+        for v in (
+            target_shift,
+            target_align_before,
+            target_align_after,
+            target_alignment_gain,
+            wrong_align_before,
+            wrong_align_after,
+            wrong_target_alignment_gain,
+            wrong_target_control,
+            non_target_pres,
+            non_target_leak,
+            swap_transfer_score,
+        )
+    )
+    if not centroids_nonzero or not swap_vals_finite:
+        swap_metrics = {
+            "status": "unavailable",
+            "unavailable_reason": "degenerate_swap_representation",
+            "target_shift_magnitude": None,
+            "target_alignment_before": None,
+            "target_alignment_after": None,
+            "target_alignment_gain": None,
+            "wrong_target_alignment_before": None,
+            "wrong_target_alignment_after": None,
+            "wrong_target_alignment_gain": None,
+            "wrong_target_control": None,
+            "non_target_preservation": None,
+            "non_target_leakage": None,
+            "swap_transfer_score": None,
+            "n_swaps": 0,
+        }
+        return swap_metrics, leakage_metrics
+
     swap_metrics = {
         "status": "ok",
         "unavailable_reason": None,
@@ -2478,8 +2714,8 @@ def _evaluate_heldout_representation(
         "wrong_target_control": wrong_target_control,
         "non_target_preservation": non_target_pres,
         "non_target_leakage": non_target_leak,
-        "swap_transfer_score": float(controlled_gain * max(0.0, non_target_pres)),
-        "n_swaps": len(eval_idx),
+        "swap_transfer_score": swap_transfer_score,
+        "n_swaps": len(scorable_eval_idx),
     }
     return swap_metrics, leakage_metrics
 
@@ -2640,15 +2876,59 @@ def _compute_effective_run_signature(
     dynamics_conditioning_mode: str,
     caller_run_signature: str | None,
 ) -> str:
-    """Compute a deterministic, non-empty run signature bound to schema, config, and live arrays."""
+    """Compute a deterministic, non-empty run signature bound to schema, config, and ALL effective inputs."""
     arr_hasher = hashlib.blake2b(digest_size=32)
     e0_c = np.ascontiguousarray(ds.e0, dtype=np.float32)
     vm_c = np.ascontiguousarray(ds.valid_mask, dtype=np.bool_)
-    arr_hasher.update(repr(e0_c.shape).encode("utf-8"))
-    arr_hasher.update(e0_c.tobytes())
-    arr_hasher.update(repr(vm_c.shape).encode("utf-8"))
-    arr_hasher.update(vm_c.tobytes())
-    arr_hasher.update(",".join(ds.splits).encode("utf-8"))
+    sl_c = np.ascontiguousarray(ds.setting_labels, dtype=np.int64)
+    sq_c = np.ascontiguousarray(ds.setting_query_e0, dtype=np.float32)
+
+    for tag, arr in (
+        (b"e0", e0_c),
+        (b"valid_mask", vm_c),
+        (b"setting_labels", sl_c),
+        (b"setting_query_e0", sq_c),
+    ):
+        arr_hasher.update(tag)
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(repr(arr.shape).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(arr.tobytes())
+        arr_hasher.update(b"\x00")
+
+    for tag, seq in (
+        (b"splits", ds.splits),
+        (b"sources", ds.sources),
+        (b"franchise_ids", ds.franchise_ids),
+        (b"eval_franchise_ids", ds.eval_franchise_ids),
+    ):
+        arr_hasher.update(tag)
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(json.dumps(list(seq), ensure_ascii=False).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+
+    arr_hasher.update(b"trajectories\x00")
+    for traj in sorted(
+        ds.trajectories,
+        key=lambda t: (t.split, t.story_id, t.franchise_component_id, t.source_id),
+    ):
+        meta_json = json.dumps(
+            [
+                traj.story_id,
+                traj.franchise_component_id,
+                traj.split,
+                traj.source_id,
+                list(traj.beat_hashes),
+            ],
+            ensure_ascii=False,
+        )
+        arr_hasher.update(meta_json.encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        beat_c = np.ascontiguousarray(traj.beat_e0, dtype=np.float32)
+        arr_hasher.update(repr(beat_c.shape).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(beat_c.tobytes())
+        arr_hasher.update(b"\x00")
 
     payload = {
         "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
@@ -2870,6 +3150,7 @@ def run_ablation_suite(
                 f"Fail-closed provenance guard: overall_cross_slot_non_duplicate_pct="
                 f"{non_dup_pct:.2f}% < 95.0% (or non-finite; detected duplicated/collapsed slot vectors)."
             )
+        _validate_trajectory_embeddings(ds.trajectories)
 
     effective_run_signature = (
         _compute_effective_run_signature(
@@ -2911,7 +3192,7 @@ def run_ablation_suite(
             raise RuntimeError(f"Variant {variant!r} violates zero per-ID residual table guardrail")
 
         train_info = _train_representation(model, ds, cfg, device, seed_offset=0)
-        if train_info["representation_update_steps"] == 0:
+        if train_info["status"] != "ok" or train_info["representation_update_steps"] == 0:
             reason = train_info["unavailable_reason"]
             swap_metrics: dict[str, Any] = {
                 "status": "unavailable",

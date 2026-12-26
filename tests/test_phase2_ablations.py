@@ -33,8 +33,10 @@ from writing_assistant.phase2 import (
 from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES
 from writing_assistant.phase2.jepa_ablations import (
     WORLD_SLOT_NAMES,
+    _compute_effective_run_signature,
     _evaluate_heldout_representation,
     _reseed_dynamics_modules,
+    _train_and_eval_dynamics,
     _train_representation,
 )
 from writing_assistant.phase2.lineage import LineageViolationError
@@ -820,3 +822,210 @@ def test_h6_positive_real_embedder_allowlist():
     ds.embedder_spec = "recording-hash:32"
     with pytest.raises(ValueError, match="allowed real semantic embedder"):
         run_ablation_suite(cfg, dataset=ds)
+
+
+def test_h3_changing_eval_franchise_ids_or_metadata_invalidates_resume_signature(tmp_path: Path):
+    import copy
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    base_sig = _compute_effective_run_signature(
+        cfg,
+        ds,
+        allow_synthetic_smoke=True,
+        dynamics_conditioning_mode="beat_only",
+        caller_run_signature=None,
+    )
+
+    # Mutate each effective input independently without changing e0 / valid_mask / splits
+    ds_fid = copy.deepcopy(ds)
+    ds_fid.eval_franchise_ids = [f"alt_{f}" for f in ds_fid.eval_franchise_ids]
+    ds_fid.franchise_ids = [
+        f"alt_{f}" if sp == "eval" else f
+        for f, sp in zip(ds_fid.franchise_ids, ds_fid.splits, strict=True)
+    ]
+    assert _compute_effective_run_signature(
+        cfg, ds_fid, allow_synthetic_smoke=True, dynamics_conditioning_mode="beat_only", caller_run_signature=None
+    ) != base_sig
+
+    ds_src = copy.deepcopy(ds)
+    ds_src.sources[0] = "en/other-source"
+    assert _compute_effective_run_signature(
+        cfg, ds_src, allow_synthetic_smoke=True, dynamics_conditioning_mode="beat_only", caller_run_signature=None
+    ) != base_sig
+
+    ds_lbl = copy.deepcopy(ds)
+    ds_lbl.setting_labels[0] = (ds_lbl.setting_labels[0] + 1) % 4
+    assert _compute_effective_run_signature(
+        cfg, ds_lbl, allow_synthetic_smoke=True, dynamics_conditioning_mode="beat_only", caller_run_signature=None
+    ) != base_sig
+
+    ds_sq = copy.deepcopy(ds)
+    ds_sq.setting_query_e0[0, 0] += 1.0
+    assert _compute_effective_run_signature(
+        cfg, ds_sq, allow_synthetic_smoke=True, dynamics_conditioning_mode="beat_only", caller_run_signature=None
+    ) != base_sig
+
+    ds_traj = copy.deepcopy(ds)
+    ds_traj.trajectories[0].beat_e0[0, 0] += 1.0
+    assert _compute_effective_run_signature(
+        cfg, ds_traj, allow_synthetic_smoke=True, dynamics_conditioning_mode="beat_only", caller_run_signature=None
+    ) != base_sig
+
+    # End-to-end resume: changing eval franchise IDs without touching e0 invalidates cached checkpoint
+    ckpt_dir = tmp_path / "ckpts"
+    run_ablation_suite(cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True)
+    ckpt_json = ckpt_dir / "variant_v5_slots_6.json"
+    saved = json.loads(ckpt_json.read_text(encoding="utf-8"))
+    saved["result"]["_stale_fid_sentinel"] = "OLD_FIDS"
+    ckpt_json.write_text(json.dumps(saved), encoding="utf-8")
+
+    rep2 = run_ablation_suite(
+        cfg, dataset=ds_fid, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True
+    )
+    assert "_stale_fid_sentinel" not in rep2["variants"]["v5_slots_6"]
+
+
+def test_h5_shared_eligibility_world_only_and_psychology_only_sparse_rows():
+    # 1. Mixed world-only eval rows + normal eval rows: ALL 4 variants MUST evaluate on identical
+    #    eligible franchise query counts and swap counts.
+    ds_world_mix = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=12, d_0=32, seed=42)
+    eval_indices = [i for i, sp in enumerate(ds_world_mix.splits) if sp == "eval"]
+    world_core_idx = [
+        ALL_SLOT_NAMES.index("setting_genre"),
+        ALL_SLOT_NAMES.index("socioeconomic_background"),
+    ]
+    # Make first two eval rows world-only (setting_genre + socioeconomic_background only, no non-world core)
+    for row_i in eval_indices[:2]:
+        ds_world_mix.valid_mask[row_i, :] = False
+        ds_world_mix.valid_mask[row_i, world_core_idx] = True
+
+    query_counts: dict[str, int] = {}
+    swap_counts: dict[str, int] = {}
+    for vname in VARIANT_NAMES:
+        torch.manual_seed(42)
+        model = build_ablation_model(vname, d_0=32)
+        sw, lk = _evaluate_heldout_representation(model, ds_world_mix, torch.device("cpu"))
+        query_counts[vname] = lk["n_eligible_franchise_queries"]
+        swap_counts[vname] = sw["n_swaps"]
+    assert len(set(query_counts.values())) == 1, f"Mismatched query counts across variants: {query_counts}"
+    assert len(set(swap_counts.values())) == 1, f"Mismatched swap counts across variants: {swap_counts}"
+    assert swap_counts["v5_slots_6"] == len(eval_indices) - 2
+
+    # 2. Degenerate zero-norm non_world output on a scorable row marks leakage unavailable
+    #    instead of silently shrinking the query count.
+    class _DegenerateNonWorldModel(LRC2StreamVariant):
+        def encode(self, e0, valid_mask=None, *, mask_world=False):
+            out = super().encode(e0, valid_mask, mask_world=mask_world)
+            out["non_world"] = out["non_world"].clone()
+            out["non_world"][-1] = 0.0
+            return out
+
+    deg_model = _DegenerateNonWorldModel(d_0=32)
+    _, deg_lk = _evaluate_heldout_representation(deg_model, ds_world_mix, torch.device("cpu"))
+    assert deg_lk["status"] == "unavailable"
+    assert deg_lk["unavailable_reason"] == "degenerate_non_world_representation"
+    assert deg_lk["franchise_leakage_acc"] is None
+
+    # 3. Dev rows with zero observed world slots -> swap transfer withheld as unavailable
+    ds_no_dev_world = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=12, d_0=32, seed=42)
+    dev_indices = [i for i, sp in enumerate(ds_no_dev_world.splits) if sp == "dev"]
+    for row_i in dev_indices:
+        ds_no_dev_world.valid_mask[row_i, world_core_idx] = False
+    model_v5 = build_ablation_model("v5_slots_6", d_0=32)
+    sw_no_world, _ = _evaluate_heldout_representation(model_v5, ds_no_dev_world, torch.device("cpu"))
+    assert sw_no_world["status"] == "unavailable"
+    assert sw_no_world["unavailable_reason"] == "zero_dev_world_observations"
+    assert sw_no_world["n_swaps"] == 0
+    assert sw_no_world["swap_transfer_score"] is None
+
+    # 4. Psychology-only sparse rows across train/dev/eval: must NEVER crash on loss.backward(),
+    #    must NOT report fake val_loss=0.0, and must NOT produce a fake baseline_preferred verdict.
+    ds_psych = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    psych_idx = ALL_SLOT_NAMES.index("psychology")
+    ds_psych.valid_mask[:] = False
+    ds_psych.valid_mask[:, psych_idx] = True
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+    )
+    report = run_ablation_suite(cfg, dataset=ds_psych, allow_synthetic_smoke=True)
+    for vname in VARIANT_NAMES:
+        tr = report["variants"][vname]["training"]
+        assert tr["status"] == "unavailable"
+        assert tr["unavailable_reason"] == "no_valid_eval_or_dev_targets"
+        assert tr["best_macro_val_loss"] is None
+    assert report["decision"]["verdict"] == "unavailable"
+    assert report["decision"]["recommended_variant"] is None
+
+
+def test_h2_h5_nan_and_zero_beat_embeddings_fail_closed_and_never_return_ok(tmp_path: Path):
+    import numpy as np
+
+    # 1. load_ablation_trajectories rejects zero or NaN beat embeddings
+    traj_path = tmp_path / "traj.jsonl"
+    _write_trajectories_jsonl(traj_path, "A_permissive")
+
+    class _ZeroBeatEmbedder:
+        def embed_batch(self, texts):
+            return np.zeros((len(texts), 16), dtype=np.float32)
+
+    class _NanBeatEmbedder:
+        def embed_batch(self, texts):
+            arr = np.ones((len(texts), 16), dtype=np.float32)
+            arr[0, 0] = np.nan
+            return arr
+
+    with pytest.raises(ValueError, match="zero/near-zero beat vectors"):
+        load_ablation_trajectories(traj_path, d_0=16, embedder=_ZeroBeatEmbedder())
+    with pytest.raises(ValueError, match="non-finite"):
+        load_ablation_trajectories(traj_path, d_0=16, embedder=_NanBeatEmbedder())
+
+    # 2. run_ablation_suite fails closed in real mode (allow_synthetic_smoke=False) on NaN/zero beat_e0
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    for poison_kind in ("nan", "zero"):
+        ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+        ds.character_data_kind = "real"
+        ds.embedder_spec = "hf:BAAI/bge-m3"
+        if poison_kind == "nan":
+            ds.trajectories[0].beat_e0[0, 0] = np.nan
+        else:
+            ds.trajectories[0].beat_e0[0] = 0.0
+
+        with pytest.raises(ValueError, match="beat_e0"):
+            run_ablation_suite(cfg, dataset=ds, allow_synthetic_smoke=False)
+
+        # 3. Even under allow_synthetic_smoke=True / direct dynamics call, NEVER return status="ok" with NaN
+        model = build_ablation_model("v5_slots_6", d_0=32)
+        dy = _train_and_eval_dynamics(model, ds.trajectories, cfg, torch.device("cpu"))
+        assert dy["status"] == "unavailable"
+        assert dy["unavailable_reason"] == "nonfinite_dynamics_metrics"
+        assert dy["energy_score_lift_vs_negatives"] is None
+        assert dy["cosine_lift_vs_negatives"] is None
+        assert dy["recall_at_10"] is None

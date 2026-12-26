@@ -27,7 +27,6 @@ import pyarrow.parquet as pq
 
 from .character_sheet import (
     ALL_SLOT_NAMES,
-    CORE_SLOT_NAMES,
     AxisPayload,
     CharacterRecordBundle,
     CharacterSheetV5,
@@ -45,6 +44,7 @@ from .identity_graph import (
     source_record_id,
 )
 from .jepa_ablations import (
+    NON_WORLD_CORE_SLOTS,
     SETTINGS,
     AblationDataset,
     compute_slot_provenance,
@@ -660,7 +660,7 @@ def _extract_observed_payload(
             context_lines.append(context.strip())
 
         if context_lines:
-            extra_slots["voice"].append(" ".join(context_lines[:4]))
+            extra_slots["voice"].extend(context_lines[:4])
 
         observed_text = "\n".join([*profile_parts, *context_lines[4:6]])
         gold = raw_row.get("gold_response")
@@ -1100,7 +1100,7 @@ def build_real_sheet_dataset(
             max_chars_per_source,
         )
 
-        core_indices = [ALL_SLOT_NAMES.index(s) for s in CORE_SLOT_NAMES]
+        non_world_core_indices = [ALL_SLOT_NAMES.index(s) for s in NON_WORLD_CORE_SLOTS]
         for manifest_row, payload in non_empty_candidates:
             if str(manifest_row["source_record_id"]) not in keep_ids:
                 continue
@@ -1112,9 +1112,10 @@ def build_real_sheet_dataset(
             row_valid = [
                 bundle.sheet.axes[s].status != "unavailable" for s in ALL_SLOT_NAMES
             ]
-            # Require at least one observed core slot so all 4 variants (including v5_slots_6)
-            # evaluate on the exact same set of scorable characters.
-            if not any(row_valid[idx] for idx in core_indices):
+            # Require at least one observed non-world core slot so all 4 variants
+            # (including v5_slots_6) evaluate on the exact same set of scorable characters
+            # with non-empty non-world representations.
+            if not any(row_valid[idx] for idx in non_world_core_indices):
                 continue
 
             bundles.append(bundle)

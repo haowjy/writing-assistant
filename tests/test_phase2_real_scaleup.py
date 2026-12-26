@@ -1268,3 +1268,83 @@ def test_h6_cli_rejects_custom_non_hf_embedder_without_smoke_flag(tmp_path: Path
             embedder="recording-hash:32",
             allow_synthetic_smoke=False,
         )
+
+
+def test_h5_real_dataset_filters_world_only_characters_without_non_world_core_slots(tmp_path: Path):
+    from writing_assistant.phase2.jepa_ablations import NON_WORLD_CORE_SLOTS
+
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    # Add a tvtropes character whose text ONLY matches world core slots (setting_genre & socioeconomic_background).
+    tv_dir = data_root / "en/tvtropes-june2012"
+    world_only_body = (
+        "<body>"
+        "[[folder:WorldOnlyChar]]\n"
+        "A noble merchant raised in a steampunk empire palace.\n"
+        "</body>"
+    )
+    (tv_dir / "Characters.WorldOnlyWork@action=source").write_text(world_only_body, encoding="utf-8")
+    existing = pq.read_table(manifest_path).to_pylist()
+    existing.append(
+        {
+            "source_id": "en/tvtropes-june2012",
+            "source_record_id": _rec_id("en/tvtropes-june2012", "WorldOnlyWork:0"),
+            "character_entity_id": "char:fr_world_only:0",
+            "work_id": "en/tvtropes-june2012:WorldOnlyWork",
+            "franchise_component_id": "fr_world_only_0",
+            "title": "WorldOnlyWork",
+            "character": "WorldOnlyChar",
+            "split": "train",
+            "excluded_from_clean_eval": False,
+            "license_tier": DATASET_LINEAGE_REGISTRY["en/tvtropes-june2012"].license_tier,
+        }
+    )
+    pq.write_table(pa.Table.from_pylist(existing), manifest_path)
+
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards,
+    )
+    non_world_core_indices = [ALL_SLOT_NAMES.index(s) for s in NON_WORLD_CORE_SLOTS]
+    assert all(
+        bool(res.dataset.valid_mask[i, non_world_core_indices].any())
+        for i in range(len(res.bundles))
+    )
+    assert "fr_world_only_0" not in res.dataset.franchise_ids
+
+
+def test_m7_charactereval_deduplicates_unpunctuated_turn_matching_profile_field():
+    from writing_assistant.phase2.real_sheet_dataset import (
+        _extract_observed_payload,
+        _route_observed_text_to_all_slots,
+    )
+
+    raw_row = {
+        "title": "云端书院",
+        "character": "顾明月",
+        "profile": {
+            "性格": "沉稳冷静不惊",
+            "身份": "仙侠门派年轻弟子",
+        },
+        "context": [
+            "沉稳冷静不惊",
+            "我们必须守住最后防线",
+        ],
+    }
+    payload = _extract_observed_payload("zh/charactereval", raw_row)
+    assert payload is not None
+    # Turns must stay separate in extra_slots["voice"] prior to deduplication
+    assert payload.extra_slots["voice"] == ["沉稳冷静不惊", "我们必须守住最后防线"]
+
+    axes = _route_observed_text_to_all_slots(
+        payload.observed_text,
+        source_id="zh/charactereval",
+        license_tier="A_permissive",
+        extra_slots=payload.extra_slots,
+    )
+    assert "沉稳冷静不惊" in axes["psychology"].summary_text
+    assert "沉稳冷静不惊" not in axes["voice"].summary_text
+    assert "我们必须守住最后防线" in axes["voice"].summary_text
