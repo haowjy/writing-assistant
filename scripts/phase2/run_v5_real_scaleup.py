@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Wave 3 Lane 2: 3-way JEPA scale-up on real character sheets + real extracted trajectories.
+"""Wave 3 Lane 2: 4-way JEPA scale-up on real character sheets + decoupled beat-only trajectories.
 
-Runs ONLY the 3 Wave 3 variants (``v5_slots_11`` is dropped):
+Runs all 4 Wave 3 variants head-to-head:
   1. ``lrc_2stream``
   2. ``v5_slots_6``
-  3. ``flat_512_tclewm``
+  3. ``v5_slots_11``
+  4. ``flat_512_tclewm``
 
-Supports deterministic CPU ``hash`` embeddings or batched GPU HuggingFace/SentenceTransformer
-embeddings (``hf:BAAI/bge-m3``, etc.), multi-shard trajectory JSONLs, and Drive-resumable
-embedding caches + per-variant checkpoints.
+Defaults to fail-closed real mode (``--embedder hf:BAAI/bge-m3``; rejects ``hash`` embedder
+unless ``--allow-synthetic-smoke`` is explicitly set), multi-shard trajectory JSONLs, and
+Drive-resumable embedding caches + per-variant checkpoints.
 
 Writes ``real_scaleup_report.json`` and ``real_scaleup_summary.md`` to ``--out``.
 """
@@ -28,11 +29,13 @@ from typing import Any
 from writing_assistant.phase2.jepa_ablations import (
     AblationConfig,
     VariantName,
+    is_real_semantic_embedder,
     render_ablation_summary_md,
     run_ablation_suite,
 )
 from writing_assistant.phase2.real_sheet_dataset import (
     REAL_CHARACTER_SOURCES,
+    SLOT_ROUTING_VERSION,
     build_real_sheet_dataset,
 )
 
@@ -41,6 +44,7 @@ LOGGER = logging.getLogger(__name__)
 WAVE3_VARIANTS: tuple[VariantName, ...] = (
     "lrc_2stream",
     "v5_slots_6",
+    "v5_slots_11",
     "flat_512_tclewm",
 )
 
@@ -81,8 +85,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--embedder",
         type=str,
-        default="hash",
-        help="Stage-0 text embedder: 'hash' (CPU deterministic) or 'hf:<model_id>' (e.g. 'hf:BAAI/bge-m3').",
+        default="hf:BAAI/bge-m3",
+        help="Stage-0 text embedder: 'hf:<model_id>' (default 'hf:BAAI/bge-m3') or 'hash' (requires --allow-synthetic-smoke).",
     )
     parser.add_argument(
         "--d0",
@@ -122,6 +126,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Resume from completed per-variant checkpoints in --cache-dir (or --out/checkpoints).",
     )
+    parser.add_argument(
+        "--allow-synthetic-smoke",
+        action="store_true",
+        help="Allow hash_ngram_embed / synthetic smoke mode (NOT a valid architectural verdict).",
+    )
     return parser.parse_args(argv)
 
 
@@ -139,7 +148,7 @@ def run_real_scaleup(
     trajectories_paths: Sequence[Path],
     out_dir: Path,
     build_track: str = "v5-research",
-    embedder: str = "hash",
+    embedder: str = "hf:BAAI/bge-m3",
     d_0: int = 64,
     max_chars_per_source: int | None = None,
     epochs: int = 6,
@@ -154,8 +163,17 @@ def run_real_scaleup(
     device: str = "cpu",
     cache_dir: Path | None = None,
     resume: bool = False,
+    allow_synthetic_smoke: bool = False,
 ) -> dict[str, Any]:
-    """Run the 3-way Wave 3 real scale-up via ``run_ablation_suite`` and write report + summary."""
+    """Run the 4-way Wave 3 real scale-up via ``run_ablation_suite`` and write report + summary."""
+    embedder_str = embedder.strip()
+    if not allow_synthetic_smoke and not is_real_semantic_embedder(embedder_str):
+        raise ValueError(
+            f"Fail-closed provenance guard: --embedder {embedder!r} is not an allowed real "
+            f"semantic embedder ('hf:<model_id>'); hash_ngram_embed and custom smoke embedders "
+            f"require --allow-synthetic-smoke."
+        )
+
     cache_path = (cache_dir / "embeddings_cache.npz") if cache_dir is not None else None
     ckpt_dir = (
         (cache_dir / "checkpoints")
@@ -199,6 +217,8 @@ def run_real_scaleup(
     run_sig = hashlib.sha256(
         json.dumps(
             {
+                "slot_routing_version": SLOT_ROUTING_VERSION,
+                "dynamics_conditioning_mode": "beat_only",
                 "manifest_sha256": real_bundle.manifest_sha256,
                 "input_content_sha256": real_bundle.input_content_sha256,
                 "trajectory_sha256": ds.trajectory_sha256,
@@ -226,6 +246,7 @@ def run_real_scaleup(
         checkpoint_dir=ckpt_dir,
         resume=resume,
         run_signature=run_sig,
+        allow_synthetic_smoke=allow_synthetic_smoke,
     )
 
     traj_dev = sum(1 for t in ds.trajectories if t.split == "dev")
@@ -247,7 +268,7 @@ def run_real_scaleup(
             "total_characters": len(ds.splits),
             "counts_by_source_split": real_bundle.counts_by_source_split,
             "franchises_by_split": real_bundle.franchises_by_split,
-            "core_slot_coverage": real_bundle.slot_coverage,
+            "slot_coverage": real_bundle.slot_coverage,
             "total_trajectories": len(ds.trajectories),
             "trajectories_by_split": {"dev": traj_dev, "eval": traj_eval},
         },
@@ -287,6 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=args.device,
         cache_dir=args.cache_dir,
         resume=args.resume,
+        allow_synthetic_smoke=args.allow_synthetic_smoke,
     )
     print(render_ablation_summary_md(report))
     return 0

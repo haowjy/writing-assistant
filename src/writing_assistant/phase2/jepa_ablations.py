@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -37,6 +38,7 @@ from torch.nn import functional as F
 from .character_sheet import (
     ALL_SLOT_NAMES,
     CORE_SLOT_NAMES,
+    EXTENDED_SLOT_NAMES,
     AxisPayload,
     CharacterRecordBundle,
     CharacterSheetV5,
@@ -73,6 +75,12 @@ WORLD_SLOT_NAMES: tuple[SlotName, ...] = (
     "socioeconomic_background",
     "cultural_tradition_era",
 )
+NON_WORLD_CORE_SLOTS: tuple[SlotName, ...] = tuple(
+    s for s in CORE_SLOT_NAMES if s not in WORLD_SLOT_NAMES
+)
+_WORLD_CORE_SLOTS: tuple[SlotName, ...] = tuple(
+    s for s in CORE_SLOT_NAMES if s in WORLD_SLOT_NAMES
+)
 _ELIGIBLE_TIERS: frozenset[str] = frozenset(get_args(EligibleLicenseTier))
 _TRAJECTORY_SPLIT_MAP: dict[str, Literal["dev", "eval"]] = {
     "train": "dev",
@@ -88,6 +96,13 @@ _MANIFEST_CANONICAL_SPLITS: frozenset[str] = frozenset({"train", "loop-dev", "au
 _VALID_SPLITS: frozenset[str] = frozenset(_TRAJECTORY_SPLIT_MAP.keys())
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 LOGGER = logging.getLogger(__name__)
+CHECKPOINT_SCHEMA_VERSION = "v3.2"
+
+
+def is_real_semantic_embedder(embedder_spec: str) -> bool:
+    """Return True ONLY for explicit HuggingFace/SentenceTransformer embedder specs ('hf:<model_id>')."""
+    spec = embedder_spec.strip()
+    return spec.startswith("hf:") and bool(spec[3:].strip())
 
 _SOURCE_ID_ALIASES: dict[str, str] = {
     "wikiplots": "en/wikiplots",
@@ -282,40 +297,9 @@ class JEPAAblationModel(nn.Module):
     def encode_beat(self, beat_e0: Tensor) -> Tensor:
         return F.normalize(self.encode_beat_raw(beat_e0), dim=-1)
 
-    @staticmethod
-    def _build_story_context_sheet(opening_e0: Tensor) -> tuple[Tensor, Tensor]:
-        """Build a causal 11-slot context sheet from opening prefix beats [B, >=2, d_0]."""
-        b0 = opening_e0[:, 0]
-        b1 = opening_e0[:, 1] if opening_e0.size(1) >= 2 else b0
-        b_mean = 0.5 * (b0 + b1)
-        slots: list[Tensor] = []
-        for s in ALL_SLOT_NAMES:
-            if s in WORLD_SLOT_NAMES:
-                slots.append(b0)
-            elif s in ("psychology", "decision_policy"):
-                slots.append(b1)
-            else:
-                slots.append(b_mean)
-        ctx_e0 = torch.stack(slots, dim=1)
-        ctx_valid = torch.ones(ctx_e0.shape[:2], device=ctx_e0.device, dtype=torch.bool)
-        return ctx_e0, ctx_valid
-
-    @torch.no_grad()
-    def encode_story_context_rep(self, opening_e0: Tensor) -> Tensor:
-        """Encode causal story opening beats through the frozen representation encoder."""
-        ctx_e0, ctx_valid = self._build_story_context_sheet(opening_e0)
-        return self.encode(ctx_e0, ctx_valid)["full"].detach()
-
-    def encode_story_context_control(self, opening_e0: Tensor) -> Tensor:
-        """Project frozen representation summary of opening beats into dynamics control space."""
-        rep = self.encode_story_context_rep(opening_e0)
-        return self.rep_to_ctrl(rep)  # type: ignore[attr-defined]
-
     def predict_next_beat(
         self, prefix_e0: Tensor, control: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        if control is None and prefix_e0.ndim == 3 and prefix_e0.size(1) >= 2:
-            control = self.encode_story_context_control(prefix_e0[:, :2])
         beats = self.encode_beat(prefix_e0)
         return self.predict_next_beat_from_latents(beats, control=control)
 
@@ -377,16 +361,23 @@ class JEPAAblationModel(nn.Module):
 class _SlotJEPAVariantBase(JEPAAblationModel):
     """Wraps production CharacterSheetJEPAV5 for 11-slot or 6-slot ablations."""
 
-    def __init__(self, d_0: int, slot_names: tuple[SlotName, ...]) -> None:
+    def __init__(
+        self,
+        d_0: int,
+        slot_names: tuple[SlotName, ...],
+        *,
+        axis_hidden: int = 512,
+    ) -> None:
         super().__init__()
         self.slot_names = slot_names
-        self.model = CharacterSheetJEPAV5(d_0=d_0, slot_names=slot_names)
+        self.model = CharacterSheetJEPAV5(
+            d_0=d_0, slot_names=slot_names, axis_hidden=axis_hidden
+        )
         self._slot_indices_in_all = [ALL_SLOT_NAMES.index(s) for s in slot_names]
         self._world_idx, self._non_world_idx = _split_world_non_world_indices(slot_names)
         self._core_idx = [slot_names.index("psychology"), slot_names.index("decision_policy")]
         self._setting_idx = slot_names.index("setting_genre")
         self._bg_idx = slot_names.index("socioeconomic_background")
-        self.rep_to_ctrl = nn.Linear(len(slot_names) * 128, 512)
 
     def _slice_inputs(
         self, e0: Tensor, valid_mask: Tensor | None = None
@@ -400,7 +391,7 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
         return e0, valid_mask
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.model.f_beat, self.model.dynamics, self.rep_to_ctrl)
+        return (self.model.f_beat, self.model.dynamics)
 
     def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
         x, v = self._slice_inputs(e0, valid_mask)
@@ -488,8 +479,16 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
             if int(v[:, i].sum().item()) >= 2
         ]
         p_loss = torch.stack(p_terms).mean() if p_terms else s_loss.new_tensor(0.0)
-        o_loss = orthogonality_penalty(u_all[:, self._core_idx], u_all[:, self._setting_idx])
-        ema_align = (1.0 - (u_all[v] * ema_targets[v]).sum(dim=-1)).mean()
+        o_loss = (
+            orthogonality_penalty(u_all[:, self._core_idx], u_all[:, self._setting_idx])
+            if v.any() and len(u_all) >= 2
+            else s_loss.new_tensor(0.0)
+        )
+        ema_align = (
+            (1.0 - (u_all[v] * ema_targets[v]).sum(dim=-1)).mean()
+            if v.any()
+            else s_loss.new_tensor(0.0)
+        )
         return 0.5 * s_loss + 2.0 * cos_loss + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
 
     @torch.no_grad()
@@ -528,7 +527,10 @@ class V5Slots11Variant(_SlotJEPAVariantBase):
     variant_name: VariantName = "v5_slots_11"
 
     def __init__(self, d_0: int = 64) -> None:
-        super().__init__(d_0=d_0, slot_names=ALL_SLOT_NAMES)
+        # Compact per-slot projection hidden width (256) keeps total parameter budget
+        # within 1.25x of flat_512_tclewm at both d_0=64 and d_0=1024 while keeping
+        # dynamics_params identical across all 4 variants.
+        super().__init__(d_0=d_0, slot_names=ALL_SLOT_NAMES, axis_hidden=256)
 
 
 class V5Slots6Variant(_SlotJEPAVariantBase):
@@ -578,10 +580,9 @@ class LRC2StreamVariant(JEPAAblationModel):
 
         self.f_beat = _Projector(d_0, 512)
         self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
-        self.rep_to_ctrl = nn.Linear(256 + 256 + 128, 512)
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.f_beat, self.dynamics, self.rep_to_ctrl)
+        return (self.f_beat, self.dynamics)
 
     def _stream_inputs(
         self,
@@ -835,7 +836,6 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
 
         self.f_beat = _Projector(d_0, 512)
         self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
-        self.rep_to_ctrl = nn.Linear(512, 512)
 
         # Post-hoc linear steering state (fitted strictly on dev, never eval)
         self._steering_centroids: dict[int, Tensor] = {}
@@ -844,7 +844,7 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
         self.steering_n_dev_samples: int = 0
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.f_beat, self.dynamics, self.rep_to_ctrl)
+        return (self.f_beat, self.dynamics)
 
     def encode_raw(self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False) -> Tensor:
         clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else e0
@@ -1235,6 +1235,197 @@ class AblationDataset:
     build_track: BuildTrack
     trajectory_sources: tuple[str, ...]
     trajectory_sha256: str | None = None
+    character_data_kind: Literal["real", "synthetic"] = "synthetic"
+    embedder_spec: str = "hash"
+    slot_provenance: dict[str, Any] | None = None
+
+
+def compute_slot_provenance(
+    e0: np.ndarray,
+    valid_mask: np.ndarray,
+    slot_texts: Sequence[Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compute per-slot observed coverage, uniqueness, and cross-slot non-duplicate stats across all 11 slots."""
+    if e0.ndim != 3 or e0.shape[1] != len(ALL_SLOT_NAMES):
+        raise ValueError(
+            f"Expected e0 shape [N, {len(ALL_SLOT_NAMES)}, d_0], got {tuple(e0.shape)}"
+        )
+    if valid_mask.shape != e0.shape[:2]:
+        raise ValueError(
+            f"Expected valid_mask shape {e0.shape[:2]}, got {tuple(valid_mask.shape)}"
+        )
+    if slot_texts is not None and len(slot_texts) != e0.shape[0]:
+        raise ValueError(
+            f"Expected slot_texts length {e0.shape[0]}, got {len(slot_texts)}"
+        )
+
+    n_chars = int(e0.shape[0])
+    n_slots = len(ALL_SLOT_NAMES)
+    valid = np.asarray(valid_mask, dtype=bool)
+    vecs = np.asarray(e0, dtype=np.float32)
+
+    off_diag = ~np.eye(n_slots, dtype=bool)[None, :, :]
+    dup_pair = np.zeros((n_chars, n_slots, n_slots), dtype=bool)
+    invalid_observed = np.zeros((n_chars, n_slots), dtype=bool)
+    # Chunked BLAS matmul avoids O(N * 11 * d_0) temporary float32 allocations on large corpora.
+    chunk_size = 2048
+    for start in range(0, n_chars, chunk_size):
+        end = min(n_chars, start + chunk_size)
+        cv = vecs[start:end]
+        cv_valid = valid[start:end]
+        finite_vec = np.all(np.isfinite(cv), axis=-1)
+        safe_cv = np.where(finite_vec[..., None], cv, 0.0)
+        norms = np.linalg.norm(safe_cv, axis=-1, keepdims=True)
+        vec_ok = finite_vec & (norms[..., 0] > 1e-8)
+        invalid_observed[start:end] = cv_valid & (~vec_ok)
+        unit = np.divide(safe_cv, np.where(norms > 1e-8, norms, 1.0))
+        unit[~vec_ok] = 0.0
+        sim = unit @ unit.swapaxes(1, 2)
+        both_valid = cv_valid[:, :, None] & cv_valid[:, None, :] & off_diag
+        both_ok = vec_ok[:, :, None] & vec_ok[:, None, :]
+        dup_pair[start:end] = both_valid & both_ok & (sim >= 0.999)
+
+    invalid_observed_vector_count = int(invalid_observed.sum())
+    empty_observed_text = np.zeros((n_chars, n_slots), dtype=bool)
+    empty_observed_text_count = 0
+
+    norm_texts: list[list[str]] | None = None
+    if slot_texts is not None:
+        norm_texts = []
+        for i in range(n_chars):
+            row_map = slot_texts[i]
+            row_list = [
+                " ".join(str(row_map.get(slot, "")).strip().split())
+                for slot in ALL_SLOT_NAMES
+            ]
+            norm_texts.append(row_list)
+            for j in range(n_slots):
+                if not valid[i, j]:
+                    continue
+                if not row_list[j]:
+                    empty_observed_text[i, j] = True
+                    empty_observed_text_count += 1
+                    continue
+                for k in range(j + 1, n_slots):
+                    if valid[i, k] and row_list[k] and row_list[j] == row_list[k]:
+                        dup_pair[i, j, k] = True
+                        dup_pair[i, k, j] = True
+
+    is_dup = dup_pair.any(axis=2)
+    is_non_dup = valid & (~is_dup) & (~invalid_observed) & (~empty_observed_text)
+
+    core_set = set(CORE_SLOT_NAMES)
+    per_slot: dict[str, dict[str, Any]] = {}
+    for j, slot_name in enumerate(ALL_SLOT_NAMES):
+        obs_idx = np.flatnonzero(valid[:, j])
+        obs_count = int(len(obs_idx))
+        obs_pct = float(100.0 * obs_count / max(1, n_chars))
+        if obs_count == 0:
+            unique_count = 0
+            unique_pct = 0.0
+            non_dup_pct: float | None = None
+        else:
+            if norm_texts is not None:
+                unique_vals = {
+                    norm_texts[int(i)][j]
+                    for i in obs_idx
+                    if norm_texts[int(i)][j]
+                }
+                unique_count = len(unique_vals)
+            else:
+                unique_hashes = {
+                    hashlib.blake2b(
+                        np.round(vecs[int(i), j], 4).tobytes(), digest_size=8
+                    ).digest()
+                    for i in obs_idx
+                    if not invalid_observed[int(i), j]
+                }
+                unique_count = len(unique_hashes)
+            unique_pct = float(100.0 * unique_count / obs_count)
+            non_dup_count_j = int(is_non_dup[:, j].sum())
+            non_dup_pct = float(100.0 * non_dup_count_j / obs_count)
+
+        per_slot[slot_name] = {
+            "group": "core" if slot_name in core_set else "extended",
+            "observed_count": obs_count,
+            "total_chars": n_chars,
+            "observed_pct": obs_pct,
+            "unique_text_count": unique_count,
+            "unique_text_pct": unique_pct,
+            "cross_slot_non_duplicate_pct": non_dup_pct,
+        }
+
+    total_observed = int(valid.sum())
+    total_non_dup = int(is_non_dup.sum())
+    overall_non_dup_pct = (
+        float(100.0 * total_non_dup / total_observed) if total_observed > 0 else 0.0
+    )
+    populated_core = sum(1 for s in CORE_SLOT_NAMES if per_slot[s]["observed_count"] > 0)
+    populated_ext = sum(1 for s in EXTENDED_SLOT_NAMES if per_slot[s]["observed_count"] > 0)
+    sparse_ext = [s for s in EXTENDED_SLOT_NAMES if per_slot[s]["observed_pct"] < 10.0]
+
+    return {
+        "total_chars": n_chars,
+        "overall_cross_slot_non_duplicate_pct": overall_non_dup_pct,
+        "invalid_observed_vector_count": invalid_observed_vector_count,
+        "empty_observed_text_count": empty_observed_text_count,
+        "populated_core_slots": populated_core,
+        "populated_extended_slots": populated_ext,
+        "sparse_extended_slots": sparse_ext,
+        "per_slot": per_slot,
+    }
+
+
+def _merge_slot_provenance(
+    live_vec_prov: dict[str, Any],
+    cached_prov: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Conservatively merge live vector-level provenance with optional cached text provenance."""
+    merged = deepcopy(live_vec_prov)
+    if not isinstance(cached_prov, Mapping):
+        return merged
+
+    live_overall = float(merged["overall_cross_slot_non_duplicate_pct"])
+    cached_overall_raw = cached_prov.get("overall_cross_slot_non_duplicate_pct")
+    if cached_overall_raw is not None:
+        cached_overall = float(cached_overall_raw)
+        if not math.isfinite(live_overall) or not math.isfinite(cached_overall):
+            merged["overall_cross_slot_non_duplicate_pct"] = float("nan")
+        else:
+            merged["overall_cross_slot_non_duplicate_pct"] = min(live_overall, cached_overall)
+
+    cached_invalid = cached_prov.get("invalid_observed_vector_count")
+    if isinstance(cached_invalid, int) and not isinstance(cached_invalid, bool):
+        merged["invalid_observed_vector_count"] = max(
+            int(merged["invalid_observed_vector_count"]), cached_invalid
+        )
+
+    cached_empty = cached_prov.get("empty_observed_text_count")
+    if isinstance(cached_empty, int) and not isinstance(cached_empty, bool):
+        merged["empty_observed_text_count"] = max(
+            int(merged["empty_observed_text_count"]), cached_empty
+        )
+
+    cached_per_slot = cached_prov.get("per_slot")
+    if isinstance(cached_per_slot, Mapping):
+        for slot_name in ALL_SLOT_NAMES:
+            live_entry = merged["per_slot"][slot_name]
+            cached_entry = cached_per_slot.get(slot_name)
+            if not isinstance(cached_entry, Mapping):
+                continue
+            if cached_entry.get("observed_count") == live_entry["observed_count"]:
+                if "unique_text_count" in cached_entry and "unique_text_pct" in cached_entry:
+                    live_entry["unique_text_count"] = int(cached_entry["unique_text_count"])
+                    live_entry["unique_text_pct"] = float(cached_entry["unique_text_pct"])
+            live_nd = live_entry["cross_slot_non_duplicate_pct"]
+            cached_nd = cached_entry.get("cross_slot_non_duplicate_pct")
+            if live_nd is not None and cached_nd is not None:
+                live_nd_f, cached_nd_f = float(live_nd), float(cached_nd)
+                if not math.isfinite(live_nd_f) or not math.isfinite(cached_nd_f):
+                    live_entry["cross_slot_non_duplicate_pct"] = float("nan")
+                else:
+                    live_entry["cross_slot_non_duplicate_pct"] = min(live_nd_f, cached_nd_f)
+    return merged
 
 
 def _normalize_split_name(raw_split: str) -> Literal["dev", "eval"]:
@@ -1259,6 +1450,27 @@ def infer_build_track(
     if "B_noncommercial" in license_tiers or any(p == DOUBAO for p in extractor_provenances):
         return "v5-research"
     return "v5-open"
+
+
+def _validate_trajectory_embeddings(trajectories: Sequence[AblationTrajectory]) -> None:
+    """Validate that every trajectory's beat_e0 is finite and every beat row has nonzero norm."""
+    for t in trajectories:
+        arr = np.asarray(t.beat_e0, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            raise ValueError(
+                f"Trajectory {t.story_id!r} has invalid beat_e0 shape {tuple(arr.shape)}"
+            )
+        if not np.all(np.isfinite(arr)):
+            n_bad = int((~np.isfinite(arr)).sum())
+            raise ValueError(
+                f"Trajectory {t.story_id!r} beat_e0 contains {n_bad} non-finite (NaN/Inf) entries"
+            )
+        norms = np.linalg.norm(arr, axis=-1)
+        n_zero = int((norms <= 1e-8).sum())
+        if n_zero > 0:
+            raise ValueError(
+                f"Trajectory {t.story_id!r} beat_e0 contains {n_zero} zero/near-zero beat vectors (norm <= 1e-8)"
+            )
 
 
 def load_ablation_trajectories(
@@ -1496,6 +1708,8 @@ def load_ablation_trajectories(
             )
         )
 
+    _validate_trajectory_embeddings(trajectories)
+
     inferred_track = infer_build_track(tiers_seen, provenances_seen)
     if build_track is not None:
         if build_track == "v5-open" and inferred_track != "v5-open":
@@ -1553,6 +1767,7 @@ def build_synthetic_ablation_dataset(
 
     e0_rows: list[np.ndarray] = []
     valid_rows: list[list[bool]] = []
+    slot_texts_rows: list[dict[str, str]] = []
     sources: list[str] = []
     franchise_ids: list[str] = []
     setting_labels: list[int] = []
@@ -1645,6 +1860,7 @@ def build_synthetic_ablation_dataset(
 
         e0_rows.append(row_vecs)
         valid_rows.append(row_valid)
+        slot_texts_rows.append({s: texts[s] for s in ALL_SLOT_NAMES})
         sources.append(src_id)
         franchise_ids.append(franchise_id)
         setting_labels.append(s_idx)
@@ -1677,9 +1893,13 @@ def build_synthetic_ablation_dataset(
     dev_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "dev"]
     eval_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "eval"]
 
+    e0_arr = np.stack(e0_rows, axis=0).astype(np.float32)
+    valid_arr = np.asarray(valid_rows, dtype=bool)
+    slot_prov = compute_slot_provenance(e0_arr, valid_arr, slot_texts=slot_texts_rows)
+
     return AblationDataset(
-        e0=np.stack(e0_rows, axis=0).astype(np.float32),
-        valid_mask=np.asarray(valid_rows, dtype=bool),
+        e0=e0_arr,
+        valid_mask=valid_arr,
         sources=sources,
         franchise_ids=franchise_ids,
         train_franchise_ids=train_franchise_ids,
@@ -1694,6 +1914,9 @@ def build_synthetic_ablation_dataset(
         build_track=build_track,
         trajectory_sources=traj_sources,
         trajectory_sha256=traj_sha,
+        character_data_kind="synthetic",
+        embedder_spec=f"hash:{d_0}",
+        slot_provenance=slot_prov,
     )
 
 
@@ -1759,35 +1982,68 @@ class AblationConfig:
     variants: tuple[VariantName, ...] = VARIANT_NAMES
 
 
-def _sample_mask(valid_mask: Tensor, generator: torch.Generator) -> Tensor:
+def _sample_mask(
+    valid_mask: Tensor,
+    generator: torch.Generator,
+    *,
+    active_slot_indices: Sequence[int] | None = None,
+) -> Tensor:
     bsz, n_slots = valid_mask.shape
     bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
+    active = (
+        list(active_slot_indices)
+        if active_slot_indices is not None
+        else list(range(n_slots))
+    )
+    active_set = set(active)
     masked = torch.zeros_like(valid_mask)
     probs = torch.rand((bsz, n_slots), generator=generator, device=valid_mask.device)
     for b in range(bsz):
-        valid_ids = torch.nonzero(valid_mask[b], as_tuple=False).flatten()
+        valid_ids = [idx for idx in active if bool(valid_mask[b, idx].item())]
         if len(valid_ids) < 2:
             continue
-        if probs[b, bg_idx] < 0.6 and valid_mask[b, bg_idx]:
+        if bg_idx in active_set and probs[b, bg_idx] < 0.6 and bool(valid_mask[b, bg_idx].item()):
             masked[b, bg_idx] = True
         else:
             pick = valid_ids[int((probs[b, 0] * len(valid_ids)).item()) % len(valid_ids)]
             masked[b, pick] = True
         if len(valid_ids) >= 4 and probs[b, 1] < 0.35:
-            others = [int(i.item()) for i in valid_ids if not masked[b, i]]
-            if others:
+            others = [idx for idx in valid_ids if not bool(masked[b, idx].item())]
+            if len(others) >= 2:
                 pick2 = others[int((probs[b, 2] * len(others)).item()) % len(others)]
                 masked[b, pick2] = True
     return masked
 
 
-def _deterministic_dev_mask(valid_mask: Tensor) -> Tensor:
+def _deterministic_dev_mask(
+    valid_mask: Tensor,
+    *,
+    active_slot_indices: Sequence[int] | None = None,
+) -> Tensor:
     masked = torch.zeros_like(valid_mask)
     bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
     pol_idx = ALL_SLOT_NAMES.index("decision_policy")
-    masked[:, bg_idx] = valid_mask[:, bg_idx]
-    alt = torch.arange(len(valid_mask), device=valid_mask.device) % 2 == 1
-    masked[alt, pol_idx] = valid_mask[alt, pol_idx]
+    active = (
+        list(active_slot_indices)
+        if active_slot_indices is not None
+        else list(range(valid_mask.size(1)))
+    )
+    active_set = set(active)
+    for b in range(len(valid_mask)):
+        obs = [idx for idx in active if bool(valid_mask[b, idx].item())]
+        if len(obs) < 2:
+            continue
+        if bg_idx in active_set and bool(valid_mask[b, bg_idx].item()):
+            masked[b, bg_idx] = True
+        if (
+            b % 2 == 1
+            and pol_idx in active_set
+            and bool(valid_mask[b, pol_idx].item())
+            and (len(obs) >= 3 or not bool(masked[b, bg_idx].item()))
+        ):
+            masked[b, pol_idx] = True
+        if not any(bool(masked[b, idx].item()) for idx in obs):
+            masked[b, obs[b % len(obs)]] = True
     return masked
 
 
@@ -1805,7 +2061,36 @@ def _train_representation(
     e0_dev = torch.as_tensor(ds.e0[dev_idx], device=device)
     v_dev = torch.as_tensor(ds.valid_mask[dev_idx], device=device)
     dev_sources = [ds.sources[i] for i in dev_idx]
-    dev_mask = _deterministic_dev_mask(v_dev)
+
+    active_slot_indices = (
+        model._slot_indices_in_all
+        if isinstance(model, _SlotJEPAVariantBase)
+        else list(range(len(ALL_SLOT_NAMES)))
+    )
+    dev_mask = _deterministic_dev_mask(v_dev, active_slot_indices=active_slot_indices)
+    valid_dev_target_rows = (
+        dev_mask[:, active_slot_indices] & v_dev[:, active_slot_indices]
+    ).any(dim=1)
+    valid_dev_indices = [
+        i for i in range(len(dev_idx)) if bool(valid_dev_target_rows[i].item())
+    ]
+    has_train_targets = bool((v_tr[:, active_slot_indices].sum(dim=1) >= 2).any().item())
+
+    if not valid_dev_indices or not has_train_targets:
+        model.eval()
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "no_valid_eval_or_dev_targets",
+            "representation_update_steps": 0,
+            "best_epoch": None,
+            "epochs_run": 0,
+            "best_macro_val_loss": None,
+            "best_val_loss_by_source": {},
+            "early_stopping_criterion": "macro_unweighted_mean_across_sources",
+            "epoch_seconds": 0.0,
+            "total_train_seconds": 0.0,
+            "steering_fit": None,
+        }
 
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -1816,6 +2101,7 @@ def _train_representation(
     stopper = MacroEarlyStopper(patience=cfg.patience)
     t_start = time.perf_counter()
     representation_update_steps = 0
+    valid_dev_sources = [dev_sources[i] for i in valid_dev_indices]
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -1826,11 +2112,27 @@ def _train_representation(
             if len(b_ids) < 4:
                 continue
             bx, bv = e0_tr[b_ids], v_tr[b_ids]
-            bm = _sample_mask(bv, gen)
+            bm = _sample_mask(bv, gen, active_slot_indices=active_slot_indices)
+            active_bv = bv[:, active_slot_indices]
+            active_bm = bm[:, active_slot_indices] & active_bv
+            has_supervised_target = bool(
+                (active_bm.any(dim=1) & (active_bv & ~active_bm).any(dim=1)).any().item()
+            )
+            if not has_supervised_target:
+                continue
             optimizer.zero_grad(set_to_none=True)
             loss = model.representation_step_loss(
                 bx, bm, bv, polar_weight=cfg.polar_weight, ortho_weight=cfg.ortho_weight
             )
+            if not torch.isfinite(loss) or not loss.requires_grad:
+                LOGGER.warning(
+                    "Skipping non-finite or non-differentiable representation loss (%s, requires_grad=%s) at epoch %d",
+                    loss.item(),
+                    loss.requires_grad,
+                    epoch,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -1844,7 +2146,13 @@ def _train_representation(
         model.eval()
         with torch.no_grad():
             per_example = model.eval_representation_loss_per_example(e0_dev, dev_mask, v_dev)
-        _, per_source = compute_macro_source_metric(per_example.cpu().numpy(), dev_sources)
+        valid_per_example = per_example[valid_dev_target_rows]
+        if not torch.isfinite(valid_per_example).all():
+            LOGGER.warning("Skipping non-finite dev validation loss at epoch %d", epoch)
+            continue
+        _, per_source = compute_macro_source_metric(
+            valid_per_example.cpu().numpy(), valid_dev_sources
+        )
 
         _, should_stop = stopper.step(
             epoch,
@@ -1856,15 +2164,18 @@ def _train_representation(
             break
 
     total_sec = time.perf_counter() - t_start
-    if representation_update_steps == 0:
+    if representation_update_steps == 0 or not stopper.history:
         model.eval()
+        reason = (
+            f"zero representation update steps "
+            f"(train_rows={len(e0_tr)}, batch_size={cfg.batch_size}, min_batch_size=4)"
+            if representation_update_steps == 0
+            else "no_valid_eval_or_dev_targets"
+        )
         return {
             "status": "unavailable",
-            "unavailable_reason": (
-                f"zero representation update steps "
-                f"(train_rows={len(e0_tr)}, batch_size={cfg.batch_size}, min_batch_size=4)"
-            ),
-            "representation_update_steps": 0,
+            "unavailable_reason": reason,
+            "representation_update_steps": representation_update_steps,
             "best_epoch": None,
             "epochs_run": 0,
             "best_macro_val_loss": None,
@@ -1931,6 +2242,26 @@ def _train_and_eval_dynamics(
     device: torch.device,
     seed_offset: int = 0,
 ) -> dict[str, Any]:
+    try:
+        _validate_trajectory_embeddings(trajectories)
+    except ValueError:
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "nonfinite_dynamics_metrics",
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
+            "energy_score": None,
+            "hard_negative_energy_score": None,
+            "energy_score_lift_vs_negatives": None,
+            "cosine_lift_vs_negatives": None,
+            "cosine_lift_vs_static": None,
+            "recall_at_10": None,
+            "dynamics_update_steps": 0,
+            "eligible_queries": 0,
+            "n_eval_queries": 0,
+            "skipped_queries": 0,
+        }
+
     # Canonicalize trajectory order so training and evaluation are invariant to input shard order.
     dev_trajs = sorted((t for t in trajectories if t.split == "dev"), key=lambda t: t.story_id)
     eval_trajs = sorted((t for t in trajectories if t.split == "eval"), key=lambda t: t.story_id)
@@ -1938,7 +2269,7 @@ def _train_and_eval_dynamics(
     dyn_params = [p for m in dyn_modules for p in m.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(dyn_params, lr=cfg.dynamics_lr, weight_decay=1e-4)
 
-    # Keep representation encoder frozen in eval mode while dynamics head + rep_to_ctrl train.
+    # Keep representation encoder frozen in eval mode while beat-only dynamics head trains.
     model.eval()
     dev_tensors = [torch.as_tensor(t.beat_e0, device=device) for t in dev_trajs]
     torch.manual_seed(cfg.seed + seed_offset + 500)
@@ -1960,9 +2291,6 @@ def _train_and_eval_dynamics(
                 if len(batch) < 2 or batch.size(1) < 3:
                     continue
                 optimizer.zero_grad(set_to_none=True)
-                # Condition dynamics on each variant's frozen representation of the opening beats.
-                frozen_rep = model.encode_story_context_rep(batch[:, :2])
-                ctrl = model.rep_to_ctrl(frozen_rep)  # type: ignore[attr-defined]
                 raw_seq = model.encode_beat_raw(batch)
                 beats = F.normalize(raw_seq, dim=-1)
                 all_cands = beats.reshape(-1, beats.size(-1)).detach()
@@ -1972,7 +2300,7 @@ def _train_and_eval_dynamics(
                 for t in range(1, batch.size(1) - 1):
                     prefix = beats[:, :t + 1]
                     target = beats[:, t + 1]
-                    atoms, weights = model.predict_next_beat_from_latents(prefix, control=ctrl)
+                    atoms, weights = model.predict_next_beat_from_latents(prefix, control=None)
                     e_losses.append(energy_score_loss(atoms, weights, target.detach()))
                     pred_dir = F.normalize((atoms * weights.unsqueeze(-1)).sum(dim=1), dim=-1)
                     logits = pred_dir @ all_cands.T / 0.1
@@ -1988,6 +2316,14 @@ def _train_and_eval_dynamics(
                     + 0.01 * tc_loss
                     + 0.0005 * pr_loss
                 )
+                if not torch.isfinite(loss) or not loss.requires_grad:
+                    LOGGER.warning(
+                        "Skipping non-finite or non-differentiable dynamics loss (%s, requires_grad=%s)",
+                        loss.item(),
+                        loss.requires_grad,
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(dyn_params, 2.0)
                 optimizer.step()
@@ -1997,13 +2333,12 @@ def _train_and_eval_dynamics(
     for m in dyn_modules:
         m.eval()
     with torch.no_grad():
-        encoded: list[tuple[AblationTrajectory, Tensor, Tensor]] = []
+        encoded: list[tuple[AblationTrajectory, Tensor]] = []
         by_source: dict[str, list[tuple[str, int, int, str, Tensor]]] = defaultdict(list)
         for s_idx, traj in enumerate(eval_trajs):
             beat_t = torch.as_tensor(traj.beat_e0, device=device)
             z = model.encode_beat(beat_t)
-            ctrl = model.encode_story_context_control(beat_t[:2].unsqueeze(0))
-            encoded.append((traj, z, ctrl))
+            encoded.append((traj, z))
             for b_idx in range(len(z)):
                 by_source[traj.source_id].append(
                     (traj.beat_hashes[b_idx], s_idx, b_idx, traj.story_id, z[b_idx])
@@ -2019,7 +2354,7 @@ def _train_and_eval_dynamics(
         recalls_at_10: list[float] = []
         skipped_queries = 0
 
-        for s_idx, (traj, z, ctrl) in enumerate(encoded):
+        for s_idx, (traj, z) in enumerate(encoded):
             source_cands = by_source[traj.source_id]
             for t in range(1, len(z) - 1):
                 target_vec = z[t + 1]
@@ -2040,7 +2375,7 @@ def _train_and_eval_dynamics(
 
                 pool = torch.stack([target_vec, *neg_vecs], dim=0)
                 atoms, weights = model.predict_next_beat_from_latents(
-                    z[:t + 1].unsqueeze(0), control=ctrl
+                    z[:t + 1].unsqueeze(0), control=None
                 )
                 # Router-weighted cosine similarity over the full deterministic negative pool
                 sims = (weights[0].unsqueeze(-1) * (atoms[0] @ pool.T)).sum(dim=0)
@@ -2071,6 +2406,8 @@ def _train_and_eval_dynamics(
         return {
             "status": "unavailable",
             "unavailable_reason": "_and_".join(reasons),
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
             "energy_score": None,
             "hard_negative_energy_score": None,
             "energy_score_lift_vs_negatives": None,
@@ -2089,15 +2426,41 @@ def _train_and_eval_dynamics(
     mean_neg_cos = float(np.mean(neg_cosines))
     mean_static_cos = float(np.mean(static_cosines))
     recall_10 = float(np.mean(recalls_at_10))
+    es_lift = mean_neg_es - mean_pos_es
+    cos_lift = mean_pos_cos - mean_neg_cos
+    static_lift = mean_pos_cos - mean_static_cos
+
+    if not all(
+        math.isfinite(v)
+        for v in (mean_pos_es, mean_neg_es, es_lift, cos_lift, static_lift, recall_10)
+    ):
+        return {
+            "status": "unavailable",
+            "unavailable_reason": "nonfinite_dynamics_metrics",
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
+            "energy_score": None,
+            "hard_negative_energy_score": None,
+            "energy_score_lift_vs_negatives": None,
+            "cosine_lift_vs_negatives": None,
+            "cosine_lift_vs_static": None,
+            "recall_at_10": None,
+            "dynamics_update_steps": dynamics_update_steps,
+            "eligible_queries": eligible_queries,
+            "n_eval_queries": eligible_queries,
+            "skipped_queries": skipped_queries,
+        }
 
     return {
         "status": "ok",
         "unavailable_reason": None,
+        "dynamics_conditioning_mode": "beat_only",
+        "fake_story_context_stuffing": False,
         "energy_score": mean_pos_es,
         "hard_negative_energy_score": mean_neg_es,
-        "energy_score_lift_vs_negatives": mean_neg_es - mean_pos_es,
-        "cosine_lift_vs_negatives": mean_pos_cos - mean_neg_cos,
-        "cosine_lift_vs_static": mean_pos_cos - mean_static_cos,
+        "energy_score_lift_vs_negatives": es_lift,
+        "cosine_lift_vs_negatives": cos_lift,
+        "cosine_lift_vs_static": static_lift,
         "recall_at_10": recall_10,
         "dynamics_update_steps": dynamics_update_steps,
         "eligible_queries": eligible_queries,
@@ -2127,47 +2490,83 @@ def _evaluate_heldout_representation(
 
     # 1. Genuine franchise-ID 1-NN leakage probe on disjoint held-out eval franchises,
     #    plus separate source_id and setting_genre leakage diagnostics (dev -> eval).
+    #    Determine scorable eval rows purely from observed non-world core input slots so ALL
+    #    variants are compared on the exact same eligible query and candidate pool.
     dev_enc = model.encode(e0_dev, v_dev)
     ev_enc = model.encode(e0_ev, v_ev)
 
     eval_fids = ds.eval_franchise_ids
-    fid_counts = Counter(eval_fids)
-    n_eval = len(eval_fids)
-    eligible_idx = [i for i, f in enumerate(eval_fids) if fid_counts[f] >= 2] if n_eval >= 2 else []
-    if eligible_idx:
-        z_ev = F.normalize(ev_enc["non_world"].float(), dim=-1)
+    non_world_core_idx = [ALL_SLOT_NAMES.index(s) for s in NON_WORLD_CORE_SLOTS]
+    scorable_eval_mask = v_ev[:, non_world_core_idx].any(dim=-1)
+    scorable_indices = [
+        i for i in range(len(eval_fids)) if bool(scorable_eval_mask[i].item())
+    ]
+    fid_counts = Counter(eval_fids[i] for i in scorable_indices)
+    n_scorable_eval = len(scorable_indices)
+    eligible_idx = (
+        [i for i in scorable_indices if fid_counts[eval_fids[i]] >= 2]
+        if n_scorable_eval >= 2
+        else []
+    )
+
+    raw_nw = ev_enc["non_world"].float()
+    nw_finite = torch.isfinite(raw_nw).all(dim=-1)
+    nw_norms = torch.where(
+        nw_finite,
+        raw_nw.norm(dim=-1),
+        torch.zeros(len(raw_nw), device=raw_nw.device, dtype=raw_nw.dtype),
+    )
+    valid_nw_mask = nw_finite & (nw_norms > 1e-8)
+
+    if not eligible_idx:
+        franchise_leakage_acc: float | None = None
+        franchise_chance: float | None = None
+        leakage_status = "unavailable"
+        leakage_unavailable_reason: str | None = "zero_eligible_eval_franchise_queries"
+        excess_over_chance: float | None = None
+    elif not bool(valid_nw_mask[scorable_eval_mask].all().item()):
+        franchise_leakage_acc = None
+        franchise_chance = None
+        leakage_status = "unavailable"
+        leakage_unavailable_reason = "degenerate_non_world_representation"
+        excess_over_chance = None
+    else:
+        safe_nw = torch.where(scorable_eval_mask.unsqueeze(-1), raw_nw, torch.zeros_like(raw_nw))
+        z_ev = F.normalize(safe_nw, dim=-1)
         sim = z_ev @ z_ev.T
+        sim[:, ~scorable_eval_mask] = -float("inf")
         sim.fill_diagonal_(-float("inf"))
         hits = sum(
             1 for i in eligible_idx if eval_fids[int(sim[i].argmax().item())] == eval_fids[i]
         )
-        franchise_leakage_acc: float | None = float(hits / len(eligible_idx))
-        franchise_chance: float | None = float(
-            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_eval - 1) for i in eligible_idx])
+        franchise_leakage_acc = float(hits / len(eligible_idx))
+        franchise_chance = float(
+            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_scorable_eval - 1) for i in eligible_idx])
         )
         leakage_status = "ok"
         leakage_unavailable_reason = None
-        excess_over_chance: float | None = float(max(0.0, franchise_leakage_acc - franchise_chance))
-    else:
-        franchise_leakage_acc = None
-        franchise_chance = None
-        leakage_status = "unavailable"
-        leakage_unavailable_reason = "zero_eligible_eval_franchise_queries"
-        excess_over_chance = None
+        excess_over_chance = float(max(0.0, franchise_leakage_acc - franchise_chance))
 
     unique_sources = sorted(set(ds.sources))
     src_to_id = {src: i for i, src in enumerate(unique_sources)}
     src_dev = torch.tensor([src_to_id[ds.sources[i]] for i in dev_idx], device=device, dtype=torch.long)
     src_ev = torch.tensor([src_to_id[ds.sources[i]] for i in eval_idx], device=device, dtype=torch.long)
 
-    source_leakage_acc = setting_leakage_probe(
-        dev_enc["non_world"], src_dev, ev_enc["non_world"], src_ev
+    probes_finite = bool(
+        torch.isfinite(dev_enc["non_world"]).all().item()
+        and torch.isfinite(ev_enc["non_world"]).all().item()
     )
+    if probes_finite:
+        source_leakage_acc: float | None = float(
+            setting_leakage_probe(dev_enc["non_world"], src_dev, ev_enc["non_world"], src_ev)
+        )
+        setting_leakage_acc: float | None = float(
+            setting_leakage_probe(dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev)
+        )
+    else:
+        source_leakage_acc = None
+        setting_leakage_acc = None
     source_chance = 1.0 / max(1, len(unique_sources))
-
-    setting_leakage_acc = setting_leakage_probe(
-        dev_enc["non_world"], y_dev, ev_enc["non_world"], y_ev
-    )
     setting_chance = 1.0 / len(SETTINGS)
 
     leakage_metrics = {
@@ -2179,9 +2578,9 @@ def _evaluate_heldout_representation(
         "franchise_probe_target": "franchise_id",
         "franchise_probe_method": "same_franchise_1nn_cosine",
         "n_eligible_franchise_queries": len(eligible_idx),
-        "source_leakage_acc": float(source_leakage_acc),
+        "source_leakage_acc": source_leakage_acc,
         "source_chance_accuracy": float(source_chance),
-        "setting_leakage_acc": float(setting_leakage_acc),
+        "setting_leakage_acc": setting_leakage_acc,
         "setting_chance_accuracy": float(setting_chance),
         "chance_accuracy": franchise_chance,
         "excess_over_chance": excess_over_chance,
@@ -2189,8 +2588,53 @@ def _evaluate_heldout_representation(
         "n_eval": len(eval_idx),
     }
 
-    # 2. Counterfactual swap transfer on untouched eval with wrong-target control
-    src_settings = ds.setting_labels[eval_idx]
+    # 2. Counterfactual swap transfer on untouched scorable eval rows with wrong-target control.
+    #    Derive a shared swap population requiring dev world-core evidence for BOTH the requested
+    #    target setting AND the wrong-target control setting, and validate those exact centroids.
+    world_core_idx = [ALL_SLOT_NAMES.index(s) for s in _WORLD_CORE_SLOTS]
+    dev_world_mask = v_dev[:, world_core_idx].any(dim=-1)
+    dev_supported_input_settings: set[int] = {
+        c for c in range(len(SETTINGS)) if bool(((y_dev == c) & dev_world_mask).any().item())
+    }
+
+    supported_swap_positions: list[int] = []
+    for pos in scorable_indices:
+        src_s = int(ds.setting_labels[eval_idx[pos]])
+        tgt_s = (src_s + 1) % len(SETTINGS)
+        wrong_s = (src_s + 2) % len(SETTINGS)
+        if tgt_s in dev_supported_input_settings and wrong_s in dev_supported_input_settings:
+            supported_swap_positions.append(pos)
+
+    if not scorable_indices or not dev_supported_input_settings or not supported_swap_positions:
+        if not scorable_indices:
+            swap_reason = "zero_scorable_eval_rows"
+        elif not dev_supported_input_settings:
+            swap_reason = "zero_dev_world_observations"
+        else:
+            swap_reason = "no_supported_swap_targets"
+        swap_metrics = {
+            "status": "unavailable",
+            "unavailable_reason": swap_reason,
+            "target_shift_magnitude": None,
+            "target_alignment_before": None,
+            "target_alignment_after": None,
+            "target_alignment_gain": None,
+            "wrong_target_alignment_before": None,
+            "wrong_target_alignment_after": None,
+            "wrong_target_alignment_gain": None,
+            "wrong_target_control": None,
+            "non_target_preservation": None,
+            "non_target_leakage": None,
+            "swap_transfer_score": None,
+            "n_swaps": 0,
+        }
+        return swap_metrics, leakage_metrics
+
+    swap_pos_tensor = torch.tensor(supported_swap_positions, device=device, dtype=torch.long)
+    scorable_eval_idx = [eval_idx[i] for i in supported_swap_positions]
+    e0_ev_s = e0_ev[swap_pos_tensor]
+    v_ev_s = v_ev[swap_pos_tensor]
+    src_settings = ds.setting_labels[scorable_eval_idx]
     tgt_settings = (src_settings + 1) % len(SETTINGS)
     wrong_settings = (src_settings + 2) % len(SETTINGS)
     setting_queries = torch.as_tensor(ds.setting_query_e0, device=device)
@@ -2206,16 +2650,17 @@ def _evaluate_heldout_representation(
         steering_dir = torch.stack(dirs, dim=0).to(device)
 
     swapped = model.swap_axis(
-        e0_ev, tgt_query_e0, valid_mask=v_ev, axis="setting_genre", steering_direction=steering_dir
+        e0_ev_s, tgt_query_e0, valid_mask=v_ev_s, axis="setting_genre", steering_direction=steering_dir
     )
-    # Dev-fitted target-setting centroids (strictly from dev, never eval) measure directional
-    # alignment toward the requested target setting minus alignment toward a wrong target.
+    # Dev-fitted target-setting centroids (strictly from dev rows with observed world slots)
+    # measure directional alignment toward the requested target setting minus alignment toward a wrong target.
     world_dim = dev_enc["world"].size(-1)
     dev_world_centroids = torch.zeros((len(SETTINGS), world_dim), device=device, dtype=dev_enc["world"].dtype)
-    for c in range(len(SETTINGS)):
-        c_mask = y_dev == c
-        if c_mask.any():
-            dev_world_centroids[c] = F.normalize(dev_enc["world"][c_mask].mean(dim=0), dim=-1)
+    for c in dev_supported_input_settings:
+        c_mask = (y_dev == c) & dev_world_mask
+        mean_vec = dev_enc["world"][c_mask].mean(dim=0)
+        if torch.isfinite(mean_vec).all().item() and mean_vec.norm().item() > 1e-8:
+            dev_world_centroids[c] = F.normalize(mean_vec, dim=-1)
     tgt_centroids = dev_world_centroids[torch.as_tensor(tgt_settings, device=device)]
     wrong_centroids = dev_world_centroids[torch.as_tensor(wrong_settings, device=device)]
 
@@ -2248,6 +2693,49 @@ def _evaluate_heldout_representation(
     )
     non_target_leak = float(max(0.0, 1.0 - non_target_pres))
     controlled_gain = max(0.0, min(target_alignment_gain, wrong_target_control))
+    swap_transfer_score = float(controlled_gain * max(0.0, non_target_pres))
+
+    centroids_nonzero = bool(
+        torch.isfinite(tgt_centroids).all().item()
+        and torch.isfinite(wrong_centroids).all().item()
+        and (tgt_centroids.norm(dim=-1) > 1e-8).all().item()
+        and (wrong_centroids.norm(dim=-1) > 1e-8).all().item()
+    )
+    swap_vals_finite = all(
+        math.isfinite(v)
+        for v in (
+            target_shift,
+            target_align_before,
+            target_align_after,
+            target_alignment_gain,
+            wrong_align_before,
+            wrong_align_after,
+            wrong_target_alignment_gain,
+            wrong_target_control,
+            non_target_pres,
+            non_target_leak,
+            swap_transfer_score,
+        )
+    )
+    if not centroids_nonzero or not swap_vals_finite:
+        swap_metrics = {
+            "status": "unavailable",
+            "unavailable_reason": "degenerate_swap_representation",
+            "target_shift_magnitude": None,
+            "target_alignment_before": None,
+            "target_alignment_after": None,
+            "target_alignment_gain": None,
+            "wrong_target_alignment_before": None,
+            "wrong_target_alignment_after": None,
+            "wrong_target_alignment_gain": None,
+            "wrong_target_control": None,
+            "non_target_preservation": None,
+            "non_target_leakage": None,
+            "swap_transfer_score": None,
+            "n_swaps": 0,
+        }
+        return swap_metrics, leakage_metrics
+
     swap_metrics = {
         "status": "ok",
         "unavailable_reason": None,
@@ -2261,8 +2749,8 @@ def _evaluate_heldout_representation(
         "wrong_target_control": wrong_target_control,
         "non_target_preservation": non_target_pres,
         "non_target_leakage": non_target_leak,
-        "swap_transfer_score": float(controlled_gain * max(0.0, non_target_pres)),
-        "n_swaps": len(eval_idx),
+        "swap_transfer_score": swap_transfer_score,
+        "n_swaps": len(scorable_eval_idx),
     }
     return swap_metrics, leakage_metrics
 
@@ -2415,12 +2903,109 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
     }
 
 
+def _compute_effective_run_signature(
+    cfg: AblationConfig,
+    ds: AblationDataset,
+    *,
+    allow_synthetic_smoke: bool,
+    dynamics_conditioning_mode: str,
+    caller_run_signature: str | None,
+) -> str:
+    """Compute a deterministic, non-empty run signature bound to schema, config, and ALL effective inputs."""
+    arr_hasher = hashlib.blake2b(digest_size=32)
+    e0_c = np.ascontiguousarray(ds.e0, dtype=np.float32)
+    vm_c = np.ascontiguousarray(ds.valid_mask, dtype=np.bool_)
+    sl_c = np.ascontiguousarray(ds.setting_labels, dtype=np.int64)
+    sq_c = np.ascontiguousarray(ds.setting_query_e0, dtype=np.float32)
+
+    for tag, arr in (
+        (b"e0", e0_c),
+        (b"valid_mask", vm_c),
+        (b"setting_labels", sl_c),
+        (b"setting_query_e0", sq_c),
+    ):
+        arr_hasher.update(tag)
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(repr(arr.shape).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(arr.tobytes())
+        arr_hasher.update(b"\x00")
+
+    for tag, seq in (
+        (b"splits", ds.splits),
+        (b"sources", ds.sources),
+        (b"franchise_ids", ds.franchise_ids),
+        (b"eval_franchise_ids", ds.eval_franchise_ids),
+    ):
+        arr_hasher.update(tag)
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(json.dumps(list(seq), ensure_ascii=False).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+
+    arr_hasher.update(b"trajectories\x00")
+    for traj in sorted(
+        ds.trajectories,
+        key=lambda t: (t.split, t.story_id, t.franchise_component_id, t.source_id),
+    ):
+        meta_json = json.dumps(
+            [
+                traj.story_id,
+                traj.franchise_component_id,
+                traj.split,
+                traj.source_id,
+                list(traj.beat_hashes),
+            ],
+            ensure_ascii=False,
+        )
+        arr_hasher.update(meta_json.encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        beat_c = np.ascontiguousarray(traj.beat_e0, dtype=np.float32)
+        arr_hasher.update(repr(beat_c.shape).encode("utf-8"))
+        arr_hasher.update(b"\x00")
+        arr_hasher.update(beat_c.tobytes())
+        arr_hasher.update(b"\x00")
+
+    payload = {
+        "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "dynamics_conditioning_mode": dynamics_conditioning_mode,
+        "allow_synthetic_smoke": bool(allow_synthetic_smoke),
+        "config": asdict(cfg),
+        "character_data_kind": ds.character_data_kind,
+        "embedder_spec": ds.embedder_spec,
+        "trajectory_sha256": ds.trajectory_sha256,
+        "dataset_arrays_digest": arr_hasher.hexdigest(),
+        "caller_run_signature": caller_run_signature,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _reseed_dynamics_modules(model: JEPAAblationModel, seed: int) -> None:
+    """Reset beat-only dynamics modules with a dedicated fixed seed so all variants start identical."""
+    cpu_state = torch.random.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        torch.manual_seed(seed)
+        for dyn_mod in model._dynamics_modules():
+            for sub in dyn_mod.modules():
+                reset_fn = getattr(sub, "reset_parameters", None)
+                if callable(reset_fn):
+                    reset_fn()
+    finally:
+        torch.random.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
 def _try_load_variant_checkpoint(
     checkpoint_dir: Path,
     variant: str,
-    run_signature: str | None,
+    run_signature: str,
 ) -> dict[str, Any] | None:
-    """Load a completed variant checkpoint only if BOTH JSON and `.pt` weights verify cleanly."""
+    """Load a completed variant checkpoint only if schema, signature, dynamics mode, JSON, and `.pt` verify."""
+    if not isinstance(run_signature, str) or not run_signature:
+        return None
     result_ckpt = checkpoint_dir / f"variant_{variant}.json"
     weights_ckpt = checkpoint_dir / f"{variant}.pt"
     if not result_ckpt.is_file() or not weights_ckpt.is_file():
@@ -2435,7 +3020,32 @@ def _try_load_variant_checkpoint(
         return None
     if not isinstance(saved, dict):
         return None
-    if saved.get("run_signature") != run_signature or not isinstance(saved.get("result"), dict):
+    if saved.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        LOGGER.warning(
+            "Checkpoint %s has stale/missing schema version %r (expected %r); rebuilding variant %s",
+            result_ckpt,
+            saved.get("checkpoint_schema_version"),
+            CHECKPOINT_SCHEMA_VERSION,
+            variant,
+        )
+        return None
+    saved_sig = saved.get("run_signature")
+    if not isinstance(saved_sig, str) or not saved_sig or saved_sig != run_signature:
+        return None
+    result = saved.get("result")
+    if not isinstance(result, dict):
+        return None
+    dyn = result.get("dynamics_forecast_lift")
+    if (
+        not isinstance(dyn, dict)
+        or dyn.get("dynamics_conditioning_mode") != "beat_only"
+        or dyn.get("fake_story_context_stuffing") is not False
+    ):
+        LOGGER.warning(
+            "Checkpoint %s has incompatible dynamics provenance; rebuilding variant %s",
+            result_ckpt,
+            variant,
+        )
         return None
     expected_sha = saved.get("weights_sha256")
     if not isinstance(expected_sha, str) or not expected_sha:
@@ -2463,14 +3073,14 @@ def _try_load_variant_checkpoint(
     if not isinstance(state, dict) or not state:
         LOGGER.warning("Empty checkpoint weights %s; rebuilding variant %s", weights_ckpt, variant)
         return None
-    return saved["result"]
+    return result
 
 
 def _save_variant_checkpoint(
     checkpoint_dir: Path,
     variant: str,
     model: nn.Module,
-    run_signature: str | None,
+    run_signature: str,
     result: dict[str, Any],
 ) -> None:
     """Remove stale receipt, atomically write `.pt` weights, then commit receipt bound to weights SHA-256."""
@@ -2490,6 +3100,7 @@ def _save_variant_checkpoint(
     tmp_result.write_text(
         json.dumps(
             {
+                "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "run_signature": run_signature,
                 "weights_sha256": weights_sha256,
                 "result": result,
@@ -2510,9 +3121,16 @@ def run_ablation_suite(
     checkpoint_dir: Path | None = None,
     resume: bool = False,
     run_signature: str | None = None,
+    allow_synthetic_smoke: bool = False,
 ) -> dict[str, Any]:
     """Run JEPA ablation variants head-to-head and return the structured report."""
     device = torch.device(cfg.device)
+    if dataset is None and not allow_synthetic_smoke:
+        raise ValueError(
+            "Fail-closed provenance guard: dataset is None (synthetic characters are disallowed "
+            "unless allow_synthetic_smoke=True)."
+        )
+
     if dataset is not None:
         ds = dataset
         mode = "real_dataset"
@@ -2531,11 +3149,72 @@ def run_ablation_suite(
             trajectories_override=traj_override,
         )
 
+    # Always recompute vector-level slot provenance from live arrays and merge conservatively
+    # with any cached text-level provenance (never trust cached ds.slot_provenance alone).
+    live_vec_prov = compute_slot_provenance(ds.e0, ds.valid_mask)
+    slot_prov = _merge_slot_provenance(live_vec_prov, ds.slot_provenance)
+    dynamics_conditioning_mode = "beat_only"
+
+    if not allow_synthetic_smoke:
+        if ds.character_data_kind != "real":
+            raise ValueError(
+                f"Fail-closed provenance guard: character_data_kind={ds.character_data_kind!r} "
+                f"is not 'real'; pass allow_synthetic_smoke=True for synthetic smoke runs."
+            )
+        if not is_real_semantic_embedder(ds.embedder_spec):
+            raise ValueError(
+                f"Fail-closed provenance guard: embedder_spec={ds.embedder_spec!r} is not an "
+                f"allowed real semantic embedder ('hf:<model_id>'); hash_ngram_embed and custom "
+                f"smoke embedders require allow_synthetic_smoke=True."
+            )
+        if int(slot_prov.get("invalid_observed_vector_count", 0)) > 0:
+            raise ValueError(
+                f"Fail-closed provenance guard: invalid_observed_vector_count="
+                f"{slot_prov['invalid_observed_vector_count']} > 0 "
+                f"(detected zero or non-finite observed slot vectors)."
+            )
+        if int(slot_prov.get("empty_observed_text_count", 0)) > 0:
+            raise ValueError(
+                f"Fail-closed provenance guard: empty_observed_text_count="
+                f"{slot_prov['empty_observed_text_count']} > 0 "
+                f"(detected empty observed slot text)."
+            )
+        non_dup_pct = float(slot_prov["overall_cross_slot_non_duplicate_pct"])
+        if not math.isfinite(non_dup_pct) or non_dup_pct < 95.0:
+            raise ValueError(
+                f"Fail-closed provenance guard: overall_cross_slot_non_duplicate_pct="
+                f"{non_dup_pct:.2f}% < 95.0% (or non-finite; detected duplicated/collapsed slot vectors)."
+            )
+        _validate_trajectory_embeddings(ds.trajectories)
+
+    effective_run_signature = (
+        _compute_effective_run_signature(
+            cfg,
+            ds,
+            allow_synthetic_smoke=allow_synthetic_smoke,
+            dynamics_conditioning_mode=dynamics_conditioning_mode,
+            caller_run_signature=run_signature,
+        )
+        if checkpoint_dir is not None
+        else None
+    )
+
     effective_d0 = int(ds.e0.shape[2])
+    input_provenance = {
+        "character_data_kind": ds.character_data_kind,
+        "embedder": ds.embedder_spec,
+        "d_0": effective_d0,
+        "allow_synthetic_smoke": bool(allow_synthetic_smoke),
+        "dynamics_conditioning_mode": dynamics_conditioning_mode,
+        "fake_story_context_stuffing": False,
+        "slot_provenance": slot_prov,
+    }
     variant_results: dict[str, dict[str, Any]] = {}
     for variant in cfg.variants:
-        if resume and checkpoint_dir is not None:
-            cached_res = _try_load_variant_checkpoint(checkpoint_dir, variant, run_signature)
+        if resume and checkpoint_dir is not None and effective_run_signature is not None:
+            cached_res = _try_load_variant_checkpoint(
+                checkpoint_dir, variant, effective_run_signature
+            )
             if cached_res is not None:
                 LOGGER.info("Resumed completed variant %s from %s", variant, checkpoint_dir)
                 variant_results[variant] = cached_res
@@ -2548,7 +3227,7 @@ def run_ablation_suite(
             raise RuntimeError(f"Variant {variant!r} violates zero per-ID residual table guardrail")
 
         train_info = _train_representation(model, ds, cfg, device, seed_offset=0)
-        if train_info["representation_update_steps"] == 0:
+        if train_info["status"] != "ok" or train_info["representation_update_steps"] == 0:
             reason = train_info["unavailable_reason"]
             swap_metrics: dict[str, Any] = {
                 "status": "unavailable",
@@ -2586,6 +3265,9 @@ def run_ablation_suite(
             }
         else:
             swap_metrics, leakage_metrics = _evaluate_heldout_representation(model, ds, device)
+        # Re-seed decoupled beat-only dynamics modules with a dedicated fixed seed so all 4
+        # variants start dynamics training from identical beat-head weights (no encoder RNG drift).
+        _reseed_dynamics_modules(model, cfg.seed + 10_000)
         dynamics_metrics = _train_and_eval_dynamics(
             model, ds.trajectories, cfg, device, seed_offset=0
         )
@@ -2609,12 +3291,15 @@ def run_ablation_suite(
         }
         variant_results[variant] = v_res
 
-        if checkpoint_dir is not None:
-            _save_variant_checkpoint(checkpoint_dir, variant, model, run_signature, v_res)
+        if checkpoint_dir is not None and effective_run_signature is not None:
+            _save_variant_checkpoint(
+                checkpoint_dir, variant, model, effective_run_signature, v_res
+            )
 
     decision = evaluate_ablation_decision(variant_results)
     return {
         "mode": mode,
+        "input_provenance": input_provenance,
         "config": asdict(cfg),
         "lineage": {
             "build_track": ds.build_track,
@@ -2638,22 +3323,82 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
     decision = report["decision"]
     stats = report.get("dataset_stats")
     is_real_scaleup = isinstance(stats, dict)
+    prov = report.get("input_provenance") or {}
+    n_variants = len(report["variants"])
 
     title = (
-        "# Wave 3 Real Character-Sheet + Trajectory 3-Way JEPA Scale-Up"
+        f"# Wave 3 Real Character-Sheet + Trajectory {n_variants}-Way JEPA Scale-Up"
         if is_real_scaleup
         else "# Wave 2 JEPA Head-to-Head Ablation Summary"
     )
+    char_kind = prov.get("character_data_kind", "real" if is_real_scaleup else "synthetic")
+    embedder = str(prov.get("embedder", report.get("embedder", "hash")))
+    d_0 = prov.get("d_0", report["config"]["d_0"])
+    allow_smoke = bool(prov.get("allow_synthetic_smoke", False))
+    dyn_mode = prov.get("dynamics_conditioning_mode", "beat_only")
+    slot_prov = prov.get("slot_provenance")
+
     lines = [
         title,
+        "",
+        "## Input Provenance",
+        "",
+    ]
+    if allow_smoke or char_kind == "synthetic" or not is_real_semantic_embedder(embedder):
+        lines.extend([
+            "> **SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT** "
+            "(synthetic characters and/or non-HF smoke embedder active).",
+            "",
+        ])
+    dyn_note = (
+        " (decoupled from character-sheet slots; zero fake `b0/b1` stuffing)"
+        if dyn_mode == "beat_only"
+        else ""
+    )
+    lines.extend([
+        f"- **Character data:** `{char_kind}`",
+        f"- **Embedder:** `{embedder}` (`d_0={d_0}`)",
+        f"- **Dynamics conditioning:** `{dyn_mode}`{dyn_note}",
+    ])
+    if isinstance(slot_prov, dict):
+        sparse_ext = slot_prov.get("sparse_extended_slots") or []
+        lines.extend([
+            f"- **Cross-slot non-duplicate rate:** "
+            f"`{slot_prov['overall_cross_slot_non_duplicate_pct']:.1f}%` "
+            f"(populated core: `{slot_prov['populated_core_slots']}/6`, "
+            f"extended: `{slot_prov['populated_extended_slots']}/5`)",
+            f"- **Sparse extended slots (<10% coverage):** "
+            f"`{', '.join(sparse_ext) if sparse_ext else 'none'}`",
+        ])
+        per_slot = slot_prov.get("per_slot")
+        if isinstance(per_slot, dict):
+            lines.extend([
+                "",
+                "### Per-Slot Observed Coverage & Uniqueness (All 11 Slots)",
+                "",
+                "| Slot | Group | Observed | Coverage % | Unique % | Cross-Slot Non-Dup % |",
+                "|---|---|---:|---:|---:|---:|",
+            ])
+            for slot_name in ALL_SLOT_NAMES:
+                entry = per_slot.get(slot_name)
+                if not isinstance(entry, dict):
+                    continue
+                obs = f"{entry['observed_count']}/{entry['total_chars']}"
+                cov_str = f"{entry['observed_pct']:.1f}%"
+                uniq_str = f"{entry['unique_text_pct']:.1f}%"
+                non_dup_val = entry.get("cross_slot_non_duplicate_pct")
+                non_dup_str = "N/A" if non_dup_val is None else f"{non_dup_val:.1f}%"
+                lines.append(
+                    f"| `{slot_name}` | `{entry['group']}` | {obs} | {cov_str} | {uniq_str} | {non_dup_str} |"
+                )
+
+    lines.extend([
         "",
         "## Lineage Receipt",
         "",
         f"- **Mode:** `{report['mode']}`",
         f"- **Build track:** `{lineage['build_track']}`",
-    ]
-    if "embedder" in report:
-        lines.append(f"- **Embedder:** `{report['embedder']}` (`d_0={report['config']['d_0']}`)")
+    ])
     lines.append(f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`")
     if "character_sources" in lineage:
         lines.append(f"- **Character sources:** `{', '.join(lineage['character_sources'])}`")
@@ -2697,16 +3442,15 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## Held-Out Eval Comparison",
+        "## Held-Out Character-Sheet Representation Eval",
         "",
-        "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Set Leak ↓ | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Src Leak ↓ | Set Leak ↓ |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for name, res in report["variants"].items():
         b = res["budget_report"]
         sw = res["counterfactual_swap_transfer"]
         lk = res["franchise_leakage_invariance"]
-        dy = res["dynamics_forecast_lift"]
         best_ep_str = "N/A" if b["best_epoch"] is None else f"{b['best_epoch']}/{b['epochs_run']}"
         lines.append(
             f"| `{name}` | {b['parameter_count']:,} | {best_ep_str} "
@@ -2714,11 +3458,26 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
             f"| {_fmt_optional_float(sw['non_target_preservation'], '.3f')} "
             f"| {_fmt_optional_float(sw['swap_transfer_score'], '.3f')} "
             f"| {_fmt_optional_float(lk['franchise_leakage_acc'], '.3f')} "
-            f"| {_fmt_optional_float(lk['setting_leakage_acc'], '.3f')} "
+            f"| {_fmt_optional_float(lk['source_leakage_acc'], '.3f')} "
+            f"| {_fmt_optional_float(lk['setting_leakage_acc'], '.3f')} |"
+        )
+
+    lines.extend([
+        "",
+        "## Decoupled Beat-Only Dynamics Eval (story_context=None)",
+        "",
+        "| Variant | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
+        "|---|---:|---:|---:|",
+    ])
+    for name, res in report["variants"].items():
+        dy = res["dynamics_forecast_lift"]
+        lines.append(
+            f"| `{name}` "
             f"| {_fmt_optional_float(dy['energy_score_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['cosine_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['recall_at_10'], '.3f')} |"
         )
+
     lines.extend([
         "",
         "## Decision Rule Verdict",

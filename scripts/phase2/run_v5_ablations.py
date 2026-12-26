@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Run Wave 2 head-to-head JEPA ablations (11-slot vs 6-slot vs 2-stream LRC vs Flat 512d + TC-LeWM).
+"""Wave 2 synthetic/hash JEPA smoke harness (11-slot vs 6-slot vs 2-stream LRC vs Flat 512d + TC-LeWM).
+
+SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT:
+This harness always runs with synthetic characters and ``hash_ngram_embed``
+(``allow_synthetic_smoke=True``). For real architectural verdicts, use
+``scripts/phase2/run_v5_real_scaleup.py`` with real character sheets and a real embedder
+such as ``hf:BAAI/bge-m3``.
 
 Supports:
 - ``--mode synthetic``: fast deterministic CPU run for CI & sanity verification.
-- ``--trajectories <path/to/accepted.jsonl>``: real extracted trajectories (enforces
-  ``license_tier != "C_quarantine"`` fail-closed and propagates ``v5-research`` vs
-  ``v5-open`` lineage into the report).
+- ``--trajectories <path/to/accepted.jsonl>``: real extracted trajectories paired with
+  synthetic characters (enforces ``license_tier != "C_quarantine"`` fail-closed and
+  propagates ``v5-research`` vs ``v5-open`` lineage into the report).
 
 Writes ``ablation_report.json`` and ``ablation_summary.md`` to ``--out``.
 """
@@ -79,7 +85,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
     )
-    report = run_ablation_suite(cfg, trajectories_path=args.trajectories)
+    print(
+        "[SMOKE TEST ONLY] Running Wave 2 synthetic-character / hash_ngram_embed smoke harness "
+        "(NOT a valid architectural verdict).",
+        file=sys.stderr,
+    )
+    report = run_ablation_suite(
+        cfg,
+        trajectories_path=args.trajectories,
+        allow_synthetic_smoke=True,
+    )
 
     args.out.mkdir(parents=True, exist_ok=True)
     report_path = args.out / "ablation_report.json"
