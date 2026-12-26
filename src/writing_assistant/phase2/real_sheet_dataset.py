@@ -27,11 +27,9 @@ import pyarrow.parquet as pq
 
 from .character_sheet import (
     ALL_SLOT_NAMES,
-    CORE_SLOT_NAMES,
     AxisPayload,
     CharacterRecordBundle,
     CharacterSheetV5,
-    CoreSlotName,
     EvalReference,
     SheetTier,
     SlotName,
@@ -342,7 +340,7 @@ def build_text_embedder(
 
 
 # ---------------------------------------------------------------------------
-# Lineage enforcement, anonymization, and observed-only 6-core slot extraction
+# Lineage enforcement, anonymization, and disjoint 11-slot observed extraction
 # ---------------------------------------------------------------------------
 
 
@@ -537,6 +535,21 @@ def _route_observed_text_to_all_slots(
     return axes
 
 
+_CHARACTEREVAL_KEY_ROUTES: tuple[tuple[SlotName, tuple[str, ...]], ...] = (
+    ("psychology", ("性格", "personality", "心理", "特点")),
+    ("socioeconomic_background", ("身份", "背景", "background", "职业", "经历")),
+    ("voice", ("说话", "语气", "voice", "口头禅", "对话")),
+    ("relationships_bonds", ("关系", "relationship", "人际", "家人", "朋友", "羁绊")),
+    ("capabilities_leverage", ("能力", "skill", "weapon", "武器", "特长", "武功", "实力", "技能")),
+    ("cultural_tradition_era", ("时代", "era", "朝代", "文化", "传统", "年代")),
+    ("narrative_role_arc_stage", ("定位", "role", "角色定位", "剧情", "arc")),
+    ("tone_register", ("风格", "基调", "tone", "氛围")),
+    ("setting_genre", ("世界", "设定", "setting", "genre", "题材")),
+    ("theme", ("主题", "theme", "信念", "理念")),
+    ("decision_policy", ("策略", "行事", "行为", "decision", "policy", "习惯")),
+)
+
+
 @dataclass
 class _ObservedCharacterPayload:
     observed_text: str
@@ -619,28 +632,13 @@ def _extract_observed_payload(
                 if not v_str:
                     continue
                 k_low = str(k).lower()
-                if any(tok in k_low for tok in ("性格", "personality", "心理", "特点")):
-                    extra_slots["psychology"].append(v_str)
-                elif any(tok in k_low for tok in ("身份", "背景", "background", "职业", "经历")):
-                    extra_slots["socioeconomic_background"].append(v_str)
-                elif any(tok in k_low for tok in ("说话", "语气", "voice", "口头禅", "对话")):
-                    extra_slots["voice"].append(v_str)
-                elif any(tok in k_low for tok in ("关系", "relationship", "人际", "家人", "朋友", "羁绊")):
-                    extra_slots["relationships_bonds"].append(v_str)
-                elif any(tok in k_low for tok in ("能力", "skill", "weapon", "武器", "特长", "武功", "实力", "技能")):
-                    extra_slots["capabilities_leverage"].append(v_str)
-                elif any(tok in k_low for tok in ("时代", "era", "朝代", "文化", "传统", "年代")):
-                    extra_slots["cultural_tradition_era"].append(v_str)
-                elif any(tok in k_low for tok in ("定位", "role", "角色定位", "剧情", "arc")):
-                    extra_slots["narrative_role_arc_stage"].append(v_str)
-                elif any(tok in k_low for tok in ("风格", "基调", "tone", "氛围")):
-                    extra_slots["tone_register"].append(v_str)
-                elif any(tok in k_low for tok in ("世界", "设定", "setting", "genre", "题材")):
-                    extra_slots["setting_genre"].append(v_str)
-                elif any(tok in k_low for tok in ("主题", "theme", "信念", "理念")):
-                    extra_slots["theme"].append(v_str)
-                elif any(tok in k_low for tok in ("策略", "行事", "行为", "decision", "policy", "习惯")):
-                    extra_slots["decision_policy"].append(v_str)
+                matched_slot: SlotName | None = None
+                for slot_name, tokens in _CHARACTEREVAL_KEY_ROUTES:
+                    if any(tok in k_low for tok in tokens):
+                        matched_slot = slot_name
+                        break
+                if matched_slot is not None:
+                    extra_slots[matched_slot].append(v_str)
                 else:
                     profile_parts.append(f"{k}: {v_str}")
         elif isinstance(profile, str) and profile.strip():
@@ -733,19 +731,6 @@ def _build_bundle_from_payload(
     if display_name and display_name != "Character":
         alias_map[display_name] = "Person A"
     return bundle, alias_map
-
-
-def _extract_bundle_for_source(
-    source_id: str,
-    raw_row: dict[str, Any],
-    manifest_row: dict[str, Any],
-    license_tier: SheetTier,
-) -> tuple[CharacterRecordBundle, dict[str, str]] | None:
-    """Build a ``CharacterRecordBundle`` with strict ``EvalReference`` isolation."""
-    payload = _extract_observed_payload(source_id, raw_row)
-    if payload is None:
-        return None
-    return _build_bundle_from_payload(source_id, payload, manifest_row, license_tier)
 
 
 # ---------------------------------------------------------------------------

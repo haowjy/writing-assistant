@@ -16,7 +16,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES
+from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES
 from writing_assistant.phase2.jepa_ablations import (
     hash_ngram_embed,
     load_ablation_trajectories,
