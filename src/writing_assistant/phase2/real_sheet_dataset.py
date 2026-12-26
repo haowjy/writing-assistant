@@ -1,11 +1,12 @@
-"""Wave 3 Lane 2: Real character-sheet + trajectory dataset builder for 3-way JEPA scale-up.
+"""Wave 3 Lane 2: Real character-sheet + trajectory dataset builder for 4-way JEPA scale-up.
 
 Joins real character records on disk (``en/tvtropes-june2012``, ``en/lifechoice``,
 ``en/arcane``, ``zh/charactereval``) against a frozen ``phase2_manifest_v1.parquet``
 with strict lineage, split, and ``EvalReference`` isolation, populates
-``CharacterSheetV5``'s 6 core slots (``CORE_SLOT_NAMES``) strictly from observed
-text, anonymizes character/work identifiers, and embeds with either the zero-download
-CPU ``hash_ngram_embed`` or a batched HuggingFace / SentenceTransformer GPU embedder.
+``CharacterSheetV5``'s 11 slots (``ALL_SLOT_NAMES``) via disjoint single-best-slot
+observed-text routing, anonymizes character/work identifiers, and embeds with either
+the zero-download CPU ``hash_ngram_embed`` or a batched HuggingFace / SentenceTransformer
+GPU embedder.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from .identity_graph import (
 from .jepa_ablations import (
     SETTINGS,
     AblationDataset,
+    compute_slot_provenance,
     hash_ngram_embed,
     load_ablation_trajectories,
 )
@@ -100,10 +102,12 @@ _OPTIONAL_MANIFEST_COLS: tuple[str, ...] = (
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+|\n+")
 
-# Keyword cues for routing observed text snippets into CharacterSheetV5's 6 core slots.
-_SLOT_PATTERNS: dict[CoreSlotName, re.Pattern[str]] = {
+SLOT_ROUTING_VERSION = "v2_all11_disjoint"
+
+# Keyword cues for disjoint single-best-slot routing of observed text across all 11 CharacterSheetV5 slots.
+_SLOT_PATTERNS: dict[SlotName, re.Pattern[str]] = {
     "voice": re.compile(
-        r"(?i)\b(?:speak|speaks|spoke|voice|tone|accent|catchphrase|dialogue|speech|"
+        r"(?i)\b(?:speak|speaks|spoke|voice|accent|catchphrase|dialogue|speech|"
         r"sarcas\w+|quietly|shout\w*|whisper\w*|polite\w*|blunt\w*|eloquent\w*|curse\w*|"
         r"slang|verbal|mannerism)\b|说话|语气|口头禅|声音|台词|口吻|言语|毒舌|温和"
     ),
@@ -113,30 +117,60 @@ _SLOT_PATTERNS: dict[CoreSlotName, re.Pattern[str]] = {
         r"risk\w*|sacrific\w*|method\w*|approach\w*)\b|决定|选择|行动|策略|做事|习惯|保护|对抗|果断|谨慎"
     ),
     "socioeconomic_background": re.compile(
-        r"(?i)\b(?:born|raised|family|orphan|noble|aristocrat|peasant|merchant|soldier|"
+        r"(?i)\b(?:born|raised|orphan|noble|aristocrat|peasant|merchant|soldier|"
         r"knight|detective|doctor|student|professor|captain|officer|king|queen|prince|"
-        r"princess|servant|slave|heir|guild|clan|sect|faction|wealth\w*|poor|rank|class|"
-        r"occupation|job|work\w*|status|member|leader)\b|出身|家族|身份|职业|背景|门派|贵族|平民|地位|成长|经历"
+        r"princess|servant|slave|heir|guild|clan|sect|faction|poor|rank|class|"
+        r"occupation|job|work\w*|status|member|leader)\b|出身|身份|职业|背景|门派|贵族|平民|地位|成长|经历"
     ),
     "setting_genre": re.compile(
-        r"(?i)\b(?:world|kingdom|empire|city|village|planet|galaxy|spaceship|magic|"
-        r"wizard|dragon|demon|cyber\w*|future|medieval|victorian|war|era|century|school|"
-        r"academy|realm|universe|sci-fi|fantasy|mystery|horror|noir|thriller|romance|"
-        r"historical|post-apocalyptic|dungeon|court|palace|colony|ship)\b|"
-        r"世界|江湖|王朝|帝国|城市|魔法|修仙|仙侠|武侠|科幻|未来|古代|现代|校园|宫廷|年代|时代"
+        r"(?i)\b(?:world|kingdom|empire|city|village|planet|galaxy|spaceship|steampunk|"
+        r"wizard|dragon|demon|cyber\w*|future|war|school|"
+        r"academy|realm|universe|sci-fi|fantasy|mystery|horror|thriller|romance|"
+        r"post-apocalyptic|dungeon|court|palace|colony|ship)\b|"
+        r"世界|江湖|王朝|帝国|城市|修仙|仙侠|武侠|科幻|未来|校园|宫廷"
     ),
     "theme": re.compile(
         r"(?i)\b(?:theme|motif|symbol\w*|redemption|vengeance|revenge|justice|freedom|"
-        r"duty|honor|honour|betrayal|loyalty|sacrifice|corruption|power|identity|truth|"
-        r"fate|destiny|guilt|forgiveness|love|loss|mortality|ambition|hope|despair)\b|"
-        r"主题|命运|复仇|救赎|正义|自由|责任|背叛|忠诚|牺牲|权力|宿命|信念|执念"
+        r"duty|honor|honour|loyalty|sacrifice|corruption|identity|truth|"
+        r"fate|destiny|forgiveness|loss|mortality|ambition|hope|despair)\b|"
+        r"主题|命运|复仇|救赎|正义|自由|责任|忠诚|牺牲|宿命|信念|执念"
     ),
     "psychology": re.compile(
-        r"(?i)\b(?:fear\w*|desire\w*|want\w*|hate\w*|love\w*|guilt\w*|pride|proud|"
-        r"loyal\w*|cynical|idealistic|anxious|calm|angry|rage|kind|cruel|ruthless|"
+        r"(?i)\b(?:fear\w*|desire\w*|want\w*|hate\w*|guilt\w*|pride|proud|"
+        r"cynical|idealistic|anxious|calm|angry|rage|kind|cruel|ruthless|"
         r"compassion\w*|jealous\w*|lonely|obsess\w*|trauma|personality|temperament|"
         r"emotion\w*|motiv\w*|secretly|deeply|inwardly)\b|"
         r"性格|心理|内心|渴望|害怕|恐惧|善良|冷酷|傲娇|温柔|执着|骄傲|孤独|敏感|感情|情绪"
+    ),
+    "cultural_tradition_era": re.compile(
+        r"(?i)\b(?:era|epoch|period|century|dynasty|tradition\w*|cultur\w*|folklore|"
+        r"religion|religious|ritual\w*|mytholog\w*|victorian|medieval|feudal|ancient|"
+        r"classical|modern|renaissance|historical|custom\w*|heritage)\b|"
+        r"时代|年代|朝代|传统|文化|习俗|礼仪|宗教|神话|时期|古风|民国|古代|近代"
+    ),
+    "relationships_bonds": re.compile(
+        r"(?i)\b(?:friend\w*|ally|allies|rival\w*|enemy|enemies|sibling\w*|brother|"
+        r"sister|family|parent\w*|father|mother|son|daughter|lover|spouse|partner|"
+        r"husband|wife|comrade\w*|companion\w*|bond\w*|apprentice|disciple|devot\w*)\b|"
+        r"关系|朋友|伙伴|挚友|师父|徒弟|恋人|爱人|宿敌|敌人|兄弟|姐妹|父母|家人|家族|羁绊|同伴"
+    ),
+    "capabilities_leverage": re.compile(
+        r"(?i)\b(?:skill\w*|abilit\w*|power\w*|magic\w*|spell\w*|weapon\w*|sword|"
+        r"martial|combat|strength|talent\w*|mastery|alchemy|hacking|leverage|asset\w*|"
+        r"resource\w*|wealth\w*|influence|dossier|intel|blackmail|prowess|expert\w*)\b|"
+        r"能力|技能|武功|实力|武器|兵器|剑法|魔法|法术|天赋|擅长|精通|筹码|手段|资源|权力"
+    ),
+    "tone_register": re.compile(
+        r"(?i)\b(?:tone|comedic|comic|tragic|somber|dark|lighthearted|whimsical|"
+        r"grim|gritty|noir|melodramatic|deadpan|ironic|earnest|bittersweet|tense|"
+        r"eerie|ominous|playful|satiric\w*|register|atmosphere)\b|"
+        r"风格|基调|氛围|幽默|搞笑|悲剧|沉重|轻松|阴郁|暗黑|严肃|讽刺|温情"
+    ),
+    "narrative_role_arc_stage": re.compile(
+        r"(?i)\b(?:protagonist|antagonist|hero\w*|villain\w*|mentor|foil|sidekick|"
+        r"deuteragonist|antihero|catalyst|arc|turning point|climax|origin|backstory|"
+        r"downfall|epilogue|debut|role)\b|"
+        r"主角|反派|配角|导师|宿命对手|成长线|剧情|定位|角色定位|结局|开篇|转折"
     ),
 }
 
@@ -395,46 +429,90 @@ def _split_segments(text: str) -> list[str]:
     return [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(text) if seg.strip()]
 
 
-def _route_observed_text_to_core_slots(
+def _norm_dedup_key(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _route_observed_text_to_all_slots(
     text: str,
     *,
     source_id: str,
     license_tier: SheetTier,
-    extra_slots: dict[CoreSlotName, list[str]] | None = None,
+    extra_slots: dict[SlotName, list[str]] | None = None,
 ) -> dict[SlotName, AxisPayload]:
-    """Populate CharacterSheetV5's 6 core slots strictly from observed text.
+    """Populate CharacterSheetV5's 11 slots strictly from observed text with disjoint routing.
 
-    Slots with matched observed text receive ``status="observed"``; slots with no
-    observed evidence receive ``status="unavailable"`` with empty payload.
+    Every observed sentence/segment is assigned to at most ONE slot (the highest-scoring
+    pattern match across all 11 slots, with deterministic tie-breaking). Identical strings
+    are deduplicated across slots so no sentence is copied into multiple slots on the same
+    character. Slots with no observed evidence receive ``status="unavailable"``.
     """
-    buckets: dict[CoreSlotName, list[str]] = {slot: [] for slot in CORE_SLOT_NAMES}
+    buckets: dict[SlotName, list[str]] = {slot: [] for slot in ALL_SLOT_NAMES}
+    seen_normalized: set[str] = set()
+
     if extra_slots:
-        for slot, items in extra_slots.items():
-            for item in items:
+        for slot in ALL_SLOT_NAMES:
+            for item in extra_slots.get(slot, ()):
                 c = _clean_text(item, max_chars=800)
-                if c:
-                    buckets[slot].append(c)
+                if not c:
+                    continue
+                key = _norm_dedup_key(c)
+                if key in seen_normalized:
+                    continue
+                seen_normalized.add(key)
+                buckets[slot].append(c)
 
     segments = _split_segments(text)
     unmatched: list[str] = []
-    for seg in segments:
-        matched_any = False
-        for slot in CORE_SLOT_NAMES:
-            if _SLOT_PATTERNS[slot].search(seg):
-                buckets[slot].append(seg)
-                matched_any = True
-        if not matched_any:
+    for raw_seg in segments:
+        seg = _clean_text(raw_seg, max_chars=800)
+        if not seg:
+            continue
+        key = _norm_dedup_key(seg)
+        if key in seen_normalized:
+            continue
+
+        best_slot: SlotName | None = None
+        best_score = 0
+        for slot in ALL_SLOT_NAMES:
+            score = len(_SLOT_PATTERNS[slot].findall(seg))
+            if score > best_score:
+                best_score = score
+                best_slot = slot
+            elif score > 0 and score == best_score and best_slot is not None:
+                if len(buckets[slot]) < len(buckets[best_slot]):
+                    best_slot = slot
+
+        if best_slot is not None:
+            seen_normalized.add(key)
+            buckets[best_slot].append(seg)
+        else:
             unmatched.append(seg)
 
-    # Preserve observed general character narrative in psychology when no explicit cue matched.
+    # Preserve observed general character narrative in a single fallback slot when no cue matched.
     if unmatched:
+        target_fallback: SlotName | None = None
+        cap = 0
         if not buckets["psychology"]:
-            buckets["psychology"].extend(unmatched[:4])
+            target_fallback = "psychology"
+            cap = 4
         elif not buckets["socioeconomic_background"]:
-            buckets["socioeconomic_background"].extend(unmatched[:2])
+            target_fallback = "socioeconomic_background"
+            cap = 2
+        if target_fallback is not None:
+            added = 0
+            for seg in unmatched:
+                if added >= cap:
+                    break
+                key = _norm_dedup_key(seg)
+                if key in seen_normalized:
+                    continue
+                seen_normalized.add(key)
+                buckets[target_fallback].append(seg)
+                added += 1
 
     axes: dict[SlotName, AxisPayload] = {}
-    for slot in CORE_SLOT_NAMES:
+    for slot in ALL_SLOT_NAMES:
         joined = _clean_text(" ".join(dict.fromkeys(buckets[slot])), max_chars=1200)
         if joined:
             axes[slot] = AxisPayload(
@@ -462,7 +540,7 @@ def _route_observed_text_to_core_slots(
 @dataclass
 class _ObservedCharacterPayload:
     observed_text: str
-    extra_slots: dict[CoreSlotName, list[str]]
+    extra_slots: dict[SlotName, list[str]]
     eval_ref: EvalReference | None
     phase_cutoff: str | None
     lang: Literal["en", "ko", "zh", "ja"]
@@ -478,7 +556,7 @@ def _extract_observed_payload(
     """Extract observed text & isolated EvalReference; return None if no observed evidence exists."""
     eval_ref: EvalReference | None = None
     phase_cutoff: str | None = None
-    extra_slots: dict[CoreSlotName, list[str]] = defaultdict(list)
+    extra_slots: dict[SlotName, list[str]] = defaultdict(list)
     observed_text = ""
 
     if source_id == "en/tvtropes-june2012":
@@ -513,11 +591,12 @@ def _extract_observed_payload(
         evidence = raw_row.get("evidence") or {}
         scenario = str(evidence.get("scenario") or "").strip()
         question = str(evidence.get("question") or "").strip()
-        observed_text = "\n".join(part for part in (scenario, question) if part)
         if scenario:
             extra_slots["setting_genre"].append(scenario)
         if question:
             extra_slots["decision_policy"].append(question)
+        # Keep observed_text empty so scenario/question are not duplicated into other slots.
+        observed_text = ""
         eval_ref = EvalReference(
             arcane_gt_action=raw_row.get("gt_action"),
             arcane_gt_speech=raw_row.get("gt_speech"),
@@ -539,7 +618,6 @@ def _extract_observed_payload(
                 v_str = str(v).strip()
                 if not v_str:
                     continue
-                profile_parts.append(f"{k}: {v_str}")
                 k_low = str(k).lower()
                 if any(tok in k_low for tok in ("性格", "personality", "心理", "特点")):
                     extra_slots["psychology"].append(v_str)
@@ -547,6 +625,24 @@ def _extract_observed_payload(
                     extra_slots["socioeconomic_background"].append(v_str)
                 elif any(tok in k_low for tok in ("说话", "语气", "voice", "口头禅", "对话")):
                     extra_slots["voice"].append(v_str)
+                elif any(tok in k_low for tok in ("关系", "relationship", "人际", "家人", "朋友", "羁绊")):
+                    extra_slots["relationships_bonds"].append(v_str)
+                elif any(tok in k_low for tok in ("能力", "skill", "weapon", "武器", "特长", "武功", "实力", "技能")):
+                    extra_slots["capabilities_leverage"].append(v_str)
+                elif any(tok in k_low for tok in ("时代", "era", "朝代", "文化", "传统", "年代")):
+                    extra_slots["cultural_tradition_era"].append(v_str)
+                elif any(tok in k_low for tok in ("定位", "role", "角色定位", "剧情", "arc")):
+                    extra_slots["narrative_role_arc_stage"].append(v_str)
+                elif any(tok in k_low for tok in ("风格", "基调", "tone", "氛围")):
+                    extra_slots["tone_register"].append(v_str)
+                elif any(tok in k_low for tok in ("世界", "设定", "setting", "genre", "题材")):
+                    extra_slots["setting_genre"].append(v_str)
+                elif any(tok in k_low for tok in ("主题", "theme", "信念", "理念")):
+                    extra_slots["theme"].append(v_str)
+                elif any(tok in k_low for tok in ("策略", "行事", "行为", "decision", "policy", "习惯")):
+                    extra_slots["decision_policy"].append(v_str)
+                else:
+                    profile_parts.append(f"{k}: {v_str}")
         elif isinstance(profile, str) and profile.strip():
             profile_parts.append(profile.strip())
 
@@ -566,7 +662,7 @@ def _extract_observed_payload(
         if context_lines:
             extra_slots["voice"].append(" ".join(context_lines[:4]))
 
-        observed_text = "\n".join([*profile_parts, *context_lines[:6]])
+        observed_text = "\n".join([*profile_parts, *context_lines[4:6]])
         gold = raw_row.get("gold_response")
         if gold is not None:
             eval_ref = EvalReference(charactereval_gold_response=str(gold))
@@ -610,7 +706,7 @@ def _build_bundle_from_payload(
         manifest_row.get("character_entity_id") or f"character:{rec_id}"
     )
 
-    axes = _route_observed_text_to_core_slots(
+    axes = _route_observed_text_to_all_slots(
         payload.observed_text,
         source_id=source_id,
         license_tier=license_tier,
@@ -1077,6 +1173,7 @@ def build_real_sheet_dataset(
     cache_key = hashlib.sha256(
         json.dumps(
             {
+                "slot_routing_version": SLOT_ROUTING_VERSION,
                 "manifest_sha256": manifest_sha,
                 "input_content_sha256": input_content_sha256,
                 "embedder_spec": text_embedder.spec,
@@ -1161,6 +1258,12 @@ def build_real_sheet_dataset(
     dev_fids = [f for f, sp in zip(row_franchises, row_splits, strict=True) if sp == "dev"]
     eval_fids = [f for f, sp in zip(row_franchises, row_splits, strict=True) if sp == "eval"]
 
+    slot_prov = compute_slot_provenance(
+        e0_arr.astype(np.float32),
+        valid_arr,
+        slot_texts=anon_texts_per_row,
+    )
+
     dataset = AblationDataset(
         e0=e0_arr.astype(np.float32),
         valid_mask=valid_arr,
@@ -1178,6 +1281,9 @@ def build_real_sheet_dataset(
         build_track=build_track,
         trajectory_sources=traj_sources,
         trajectory_sha256=traj_sha,
+        character_data_kind="real",
+        embedder_spec=text_embedder.spec,
+        slot_provenance=slot_prov,
     )
 
     counts_by_source_split: dict[str, dict[str, int]] = {}
@@ -1194,7 +1300,7 @@ def build_real_sheet_dataset(
 
     slot_coverage = {
         slot: float(valid_arr[:, idx].mean())
-        for idx, slot in enumerate(CORE_SLOT_NAMES)
+        for idx, slot in enumerate(ALL_SLOT_NAMES)
     }
 
     return RealSheetDatasetBundle(

@@ -1,4 +1,4 @@
-"""Fast CPU tests for Wave 3 Lane 2 real character-sheet + trajectory 3-way scale-up."""
+"""Fast CPU tests for Wave 3 Lane 2 real character-sheet + trajectory 4-way scale-up."""
 
 from __future__ import annotations
 
@@ -332,10 +332,12 @@ def test_eval_reference_isolation_and_anonymization(tmp_path: Path):
             axis = b.sheet.axes[slot]
             for key in ("lifechoice_choice", "lifechoice_motivations", "lifechoice_answer"):
                 assert sentinels[key] not in axis.summary_text
-        # Extended slots remain unavailable (only 6 core slots populated from observed text)
-        for slot in set(ALL_SLOT_NAMES) - set(CORE_SLOT_NAMES):
-            assert b.sheet.axes[slot].status == "unavailable"
-            assert b.sheet.axes[slot].summary_text == ""
+
+    # Provenance fields populated with 100% disjoint cross-slot vectors/texts
+    assert res.dataset.character_data_kind == "real"
+    assert res.dataset.embedder_spec == spy.spec
+    assert res.dataset.slot_provenance is not None
+    assert res.dataset.slot_provenance["overall_cross_slot_non_duplicate_pct"] == pytest.approx(100.0)
 
     # 2. anonymize_character_sheet strips character display_name and work title
     assert "ElenaVance" not in all_embedded_blob
@@ -452,30 +454,34 @@ def test_lineage_fail_closed_v5_open_and_quarantine(tmp_path: Path):
         )
 
 
-def test_real_scaleup_cli_end_to_end_3_way_only_and_resume(tmp_path: Path):
+def test_real_scaleup_cli_end_to_end_4_way_fail_closed_and_resume(tmp_path: Path):
     manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
     out_dir = tmp_path / "out"
     cache_dir = tmp_path / "cache"
     cli = _load_scaleup_cli()
 
-    rc = cli.main(
-        [
-            "--manifest", str(manifest_path),
-            "--data-root", str(data_root),
-            "--trajectories", str(shards[0]), str(shards[1]),
-            "--out", str(out_dir),
-            "--build-track", "v5-open",
-            "--embedder", "hash",
-            "--d0", "32",
-            "--epochs", "2",
-            "--dynamics-epochs", "2",
-            "--batch-size", "4",
-            "--min-eligible-negatives", "5",
-            "--seed", "42",
-            "--device", "cpu",
-            "--cache-dir", str(cache_dir),
-        ]
-    )
+    base_argv = [
+        "--manifest", str(manifest_path),
+        "--data-root", str(data_root),
+        "--trajectories", str(shards[0]), str(shards[1]),
+        "--out", str(out_dir),
+        "--build-track", "v5-open",
+        "--embedder", "hash",
+        "--d0", "32",
+        "--epochs", "2",
+        "--dynamics-epochs", "2",
+        "--batch-size", "4",
+        "--min-eligible-negatives", "5",
+        "--seed", "42",
+        "--device", "cpu",
+        "--cache-dir", str(cache_dir),
+    ]
+
+    # Fail-closed: --embedder hash without --allow-synthetic-smoke MUST raise ValueError
+    with pytest.raises(ValueError, match="hash_ngram_embed"):
+        cli.main(base_argv)
+
+    rc = cli.main([*base_argv, "--allow-synthetic-smoke"])
     assert rc == 0
 
     report_path = out_dir / "real_scaleup_report.json"
@@ -485,13 +491,22 @@ def test_real_scaleup_cli_end_to_end_3_way_only_and_resume(tmp_path: Path):
     assert (cache_dir / "embeddings_cache.npz").is_file()
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    # Strictly ONLY the 3 Wave 3 variants; v5_slots_11 MUST be absent!
-    assert list(report["variants"].keys()) == [
+    # All 4 Wave 3 variants must run head-to-head
+    expected_variants = [
         "lrc_2stream",
         "v5_slots_6",
+        "v5_slots_11",
         "flat_512_tclewm",
     ]
-    assert "v5_slots_11" not in report["variants"]
+    assert list(report["variants"].keys()) == expected_variants
+
+    prov = report["input_provenance"]
+    assert prov["character_data_kind"] == "real"
+    assert prov["embedder"] == "hash:32"
+    assert prov["allow_synthetic_smoke"] is True
+    assert prov["dynamics_conditioning_mode"] == "beat_only"
+    assert prov["fake_story_context_stuffing"] is False
+    assert prov["slot_provenance"]["overall_cross_slot_non_duplicate_pct"] == pytest.approx(100.0)
 
     assert report["lineage"]["build_track"] == "v5-open"
     assert report["lineage"]["quarantine_checked"] is True
@@ -500,39 +515,30 @@ def test_real_scaleup_cli_end_to_end_3_way_only_and_resume(tmp_path: Path):
     assert report["dataset_stats"]["total_characters"] > 0
     assert report["dataset_stats"]["total_trajectories"] == 16
 
-    for vname in ("lrc_2stream", "v5_slots_6", "flat_512_tclewm"):
+    for vname in expected_variants:
         v = report["variants"][vname]
         assert v["budget_report"]["has_per_id_residual_table"] is False
         assert v["training"]["status"] == "ok"
         assert v["franchise_leakage_invariance"]["status"] == "ok"
         assert v["dynamics_forecast_lift"]["status"] == "ok"
+        assert v["dynamics_forecast_lift"]["dynamics_conditioning_mode"] == "beat_only"
+        assert v["dynamics_forecast_lift"]["fake_story_context_stuffing"] is False
 
     summary_md = summary_path.read_text(encoding="utf-8")
-    for vname in ("lrc_2stream", "v5_slots_6", "flat_512_tclewm"):
+    for vname in expected_variants:
         assert vname in summary_md
-    assert "Lineage Receipt" in summary_md
+    assert "## Input Provenance" in summary_md
+    assert "## Lineage Receipt" in summary_md
+    assert summary_md.index("## Input Provenance") < summary_md.index("## Lineage Receipt")
+    assert "SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT" in summary_md
+    assert "## Held-Out Character-Sheet Representation Eval" in summary_md
+    assert "## Decoupled Beat-Only Dynamics Eval (story_context=None)" in summary_md
+    for slot_name in ALL_SLOT_NAMES:
+        assert f"`{slot_name}`" in summary_md
     assert "Real Character Counts" in summary_md
 
     # Verify --resume reloads cached embeddings & checkpoints cleanly
-    rc_resume = cli.main(
-        [
-            "--manifest", str(manifest_path),
-            "--data-root", str(data_root),
-            "--trajectories", str(shards[0]), str(shards[1]),
-            "--out", str(out_dir),
-            "--build-track", "v5-open",
-            "--embedder", "hash",
-            "--d0", "32",
-            "--epochs", "2",
-            "--dynamics-epochs", "2",
-            "--batch-size", "4",
-            "--min-eligible-negatives", "5",
-            "--seed", "42",
-            "--device", "cpu",
-            "--cache-dir", str(cache_dir),
-            "--resume",
-        ]
-    )
+    rc_resume = cli.main([*base_argv, "--allow-synthetic-smoke", "--resume"])
     assert rc_resume == 0
 
 
@@ -544,15 +550,22 @@ def test_colab_notebook_valid_nbformat_with_drive_resume_and_cu_estimate():
     assert isinstance(nb["cells"], list) and len(nb["cells"]) >= 5
     all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
     assert "2,669" in all_src
-    assert "CU" in all_src
+    assert "6–12 CU" in all_src or "6-12 CU" in all_src
     assert "drive.mount" in all_src
     assert "embeddings_cache.npz" in all_src
     assert "--resume" in all_src
     assert "run_v5_real_scaleup.py" in all_src
-    assert "lrc_2stream" in all_src and "v5_slots_6" in all_src and "flat_512_tclewm" in all_src
+    for vname in ("lrc_2stream", "v5_slots_6", "v5_slots_11", "flat_512_tclewm"):
+        assert vname in all_src
+    assert "character_data_kind" in all_src
+    assert "dynamics_conditioning_mode" in all_src
+    assert "fake_story_context_stuffing" in all_src
     assert "shard_*/accepted.jsonl" in all_src
     assert "*accepted*.jsonl" in all_src
     assert '.glob("*.jsonl")' not in all_src
+    # Cell 4 must run fail-closed real mode (never pass --allow-synthetic-smoke in cmd)
+    cell4_src = "".join(nb["cells"][4].get("source", []))
+    assert "--allow-synthetic-smoke" not in cell4_src
 
 
 def test_c1_manifest_reconciliation_rejects_stale_test_and_conflicting_trajectories_and_filters_excluded(
@@ -683,6 +696,7 @@ def test_h4_changed_text_invalidates_embedding_cache_and_resume_checkpoints(tmp_
         "--seed", "42",
         "--device", "cpu",
         "--cache-dir", str(cache_dir),
+        "--allow-synthetic-smoke",
     ]
     assert cli.main(common_args) == 0
     rep1 = json.loads((out_dir / "real_scaleup_report.json").read_text(encoding="utf-8"))
@@ -729,6 +743,7 @@ def test_h5_corrupt_npz_zero_byte_pt_and_truncated_json_trigger_clean_rebuild(tm
         "--seed", "42",
         "--device", "cpu",
         "--cache-dir", str(cache_dir),
+        "--allow-synthetic-smoke",
     ]
     assert cli.main(common_args) == 0
 
@@ -1015,6 +1030,7 @@ def test_h5_weights_sha256_mismatch_triggers_rebuild(tmp_path: Path):
         "--batch-size", "4",
         "--min-eligible-negatives", "5",
         "--device", "cpu",
+        "--allow-synthetic-smoke",
     ]
 
     # Run 1 (seed 42)
@@ -1048,3 +1064,56 @@ def test_h5_weights_sha256_mismatch_triggers_rebuild(tmp_path: Path):
     rebuilt_saved = json.loads(json1.read_text(encoding="utf-8"))
     assert rebuilt_saved["weights_sha256"] == hashlib.sha256(pt1.read_bytes()).hexdigest()
     assert rebuilt_saved["weights_sha256"] != sha2
+
+
+def test_wave31_disjoint_11_slot_routing_populates_extended_slots_without_duplication(tmp_path: Path):
+    from writing_assistant.phase2.real_sheet_dataset import _route_observed_text_to_all_slots
+
+    rich_bio = (
+        "Born into the medieval dynasty era with strict religious rituals and folklore. "
+        "Her closest friend and sibling rival share an unbreakable bond as comrades. "
+        "She wields master sword combat skills, alchemy talent, and blackmail leverage. "
+        "The story carries a grim, tragic, bittersweet noir atmosphere. "
+        "She serves as the catalyst protagonist entering her climactic turning point arc. "
+        "She speaks quietly with blunt sarcasm. "
+        "She always refuses reckless bargains and decides tactics carefully. "
+        "Deeply anxious and lonely, she fears guilt and trauma. "
+        "Her central theme is redemption, duty, and justice."
+    )
+    axes = _route_observed_text_to_all_slots(
+        rich_bio,
+        source_id="en/tvtropes-june2012",
+        license_tier="A_sharealike",
+    )
+    observed_texts = [
+        axes[slot].summary_text
+        for slot in ALL_SLOT_NAMES
+        if axes[slot].status == "observed"
+    ]
+    # Extended slots are populated from their respective cues
+    for ext_slot in (
+        "cultural_tradition_era",
+        "relationships_bonds",
+        "capabilities_leverage",
+        "tone_register",
+        "narrative_role_arc_stage",
+    ):
+        assert axes[ext_slot].status == "observed", f"Expected {ext_slot} to be observed"
+    # Strictly disjoint: zero duplicate strings across slots
+    assert len(observed_texts) == len(set(observed_texts))
+
+    # Full dataset build yields 100% cross-slot non-duplicate rate across all 11 slots
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards,
+    )
+    prov = res.dataset.slot_provenance
+    assert prov is not None
+    assert prov["overall_cross_slot_non_duplicate_pct"] == pytest.approx(100.0)
+    assert set(prov["per_slot"].keys()) == set(ALL_SLOT_NAMES)
+    assert set(res.slot_coverage.keys()) == set(ALL_SLOT_NAMES)

@@ -20,6 +20,7 @@ _JEPA_ABLATION_EXPORTS: frozenset[str] = frozenset({
     "build_ablation_model",
     "build_synthetic_ablation_dataset",
     "compute_macro_source_metric",
+    "compute_slot_provenance",
     "evaluate_ablation_decision",
     "has_per_id_residual_table",
     "infer_build_track",

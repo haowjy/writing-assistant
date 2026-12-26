@@ -15,11 +15,13 @@ from writing_assistant.phase2 import (
     VARIANT_NAMES,
     AblationConfig,
     Flat512TCLeWMVariant,
+    JEPAAblationModel,
     LRC2StreamVariant,
     MacroEarlyStopper,
     build_ablation_model,
     build_synthetic_ablation_dataset,
     compute_macro_source_metric,
+    compute_slot_provenance,
     evaluate_ablation_decision,
     has_per_id_residual_table,
     load_ablation_trajectories,
@@ -249,7 +251,9 @@ def test_trajectories_rejects_quarantine_and_propagates_lineage(tmp_path: Path):
         min_eligible_negatives=5,
         variants=("v5_slots_6", "flat_512_tclewm"),
     )
-    rep_research = run_ablation_suite(cfg, trajectories_path=research_path)
+    rep_research = run_ablation_suite(
+        cfg, trajectories_path=research_path, allow_synthetic_smoke=True
+    )
     assert rep_research["mode"] == "trajectories"
     assert rep_research["lineage"]["build_track"] == "v5-research"
     assert "B_noncommercial" in rep_research["lineage"]["license_tiers"]
@@ -258,7 +262,9 @@ def test_trajectories_rejects_quarantine_and_propagates_lineage(tmp_path: Path):
     # 3. Tier A only propagates v5-open
     open_path = tmp_path / "open.jsonl"
     _write_trajectories_jsonl(open_path, "A_permissive")
-    rep_open = run_ablation_suite(cfg, trajectories_path=open_path)
+    rep_open = run_ablation_suite(
+        cfg, trajectories_path=open_path, allow_synthetic_smoke=True
+    )
     assert rep_open["lineage"]["build_track"] == "v5-open"
     assert rep_open["lineage"]["license_tiers"] == ["A_permissive", "A_sharealike"]
 
@@ -399,8 +405,8 @@ def test_m8_reversing_trajectory_input_order_gives_identical_energy_score_lift(t
         seed=13,
         variants=("v5_slots_6",),
     )
-    rep_fwd = run_ablation_suite(cfg, trajectories_path=fwd_path)
-    rep_rev = run_ablation_suite(cfg, trajectories_path=rev_path)
+    rep_fwd = run_ablation_suite(cfg, trajectories_path=fwd_path, allow_synthetic_smoke=True)
+    rep_rev = run_ablation_suite(cfg, trajectories_path=rev_path, allow_synthetic_smoke=True)
     dy_fwd = rep_fwd["variants"]["v5_slots_6"]["dynamics_forecast_lift"]
     dy_rev = rep_rev["variants"]["v5_slots_6"]["dynamics_forecast_lift"]
     assert dy_fwd["status"] == "ok" and dy_rev["status"] == "ok"
@@ -423,7 +429,7 @@ def test_m9_zero_eligible_queries_marks_dynamics_unavailable_not_zero():
         seed=42,
         variants=("v5_slots_6", "flat_512_tclewm"),
     )
-    report = run_ablation_suite(cfg)
+    report = run_ablation_suite(cfg, allow_synthetic_smoke=True)
     for vname in cfg.variants:
         dy = report["variants"][vname]["dynamics_forecast_lift"]
         assert dy["status"] == "unavailable"
@@ -462,7 +468,7 @@ def test_m9_zero_representation_update_steps_withholds_verdict_and_warns():
         seed=42,
         variants=("v5_slots_6", "flat_512_tclewm"),
     )
-    report = run_ablation_suite(cfg)
+    report = run_ablation_suite(cfg, allow_synthetic_smoke=True)
     for vname in cfg.variants:
         v = report["variants"][vname]
         assert v["training"]["status"] == "unavailable"
@@ -486,6 +492,79 @@ def test_m9_zero_representation_update_steps_withholds_verdict_and_warns():
     assert "unavailable" in md
 
 
+def test_wave31_no_fake_story_context_stuffing_and_decoupled_beat_only_dynamics():
+    assert not hasattr(JEPAAblationModel, "_build_story_context_sheet")
+    assert not hasattr(JEPAAblationModel, "encode_story_context_rep")
+    assert not hasattr(JEPAAblationModel, "encode_story_context_control")
+    for name in VARIANT_NAMES:
+        model = build_ablation_model(name, d_0=32)
+        assert not hasattr(model, "_build_story_context_sheet")
+        assert not hasattr(model, "rep_to_ctrl")
+        prefix = torch.randn(4, 3, 32)
+        atoms, weights = model.predict_next_beat(prefix)
+        assert atoms.shape == (4, 6, 512)
+        assert weights.shape == (4, 6)
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6", "lrc_2stream"),
+    )
+    report = run_ablation_suite(cfg, allow_synthetic_smoke=True)
+    prov = report["input_provenance"]
+    assert prov["dynamics_conditioning_mode"] == "beat_only"
+    assert prov["fake_story_context_stuffing"] is False
+    for vname in cfg.variants:
+        dy = report["variants"][vname]["dynamics_forecast_lift"]
+        assert dy["dynamics_conditioning_mode"] == "beat_only"
+        assert dy["fake_story_context_stuffing"] is False
+
+
+def test_wave31_fail_closed_provenance_guards_on_synthetic_hash_and_duplicate_slots():
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+
+    # 1. dataset=None fails closed when allow_synthetic_smoke=False (default)
+    with pytest.raises(ValueError, match="dataset is None"):
+        run_ablation_suite(cfg)
+
+    # 2. Synthetic character dataset fails closed when allow_synthetic_smoke=False
+    synth_ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    with pytest.raises(ValueError, match="character_data_kind"):
+        run_ablation_suite(cfg, dataset=synth_ds)
+
+    # 3. Real character dataset with hash embedder fails closed when allow_synthetic_smoke=False
+    synth_ds.character_data_kind = "real"
+    synth_ds.embedder_spec = "hash:32"
+    with pytest.raises(ValueError, match="hash_ngram_embed"):
+        run_ablation_suite(cfg, dataset=synth_ds)
+
+    # 4. Real character dataset + real embedder spec, but duplicated cross-slot vectors -> fails closed
+    dup_e0 = synth_ds.e0.copy()
+    for j in range(1, dup_e0.shape[1]):
+        dup_e0[:, j] = dup_e0[:, 0]
+    synth_ds.e0 = dup_e0
+    synth_ds.valid_mask[:] = True
+    synth_ds.embedder_spec = "hf:BAAI/bge-m3"
+    synth_ds.slot_provenance = compute_slot_provenance(synth_ds.e0, synth_ds.valid_mask)
+    assert synth_ds.slot_provenance["overall_cross_slot_non_duplicate_pct"] < 95.0
+    with pytest.raises(ValueError, match="overall_cross_slot_non_duplicate_pct"):
+        run_ablation_suite(cfg, dataset=synth_ds)
+
+
 def test_h5_zero_eligible_franchise_queries_withholds_verdict_and_warns():
     cfg = AblationConfig(
         d_0=32,
@@ -496,7 +575,7 @@ def test_h5_zero_eligible_franchise_queries_withholds_verdict_and_warns():
         min_eligible_negatives=5,
         seed=42,
     )
-    report = run_ablation_suite(cfg)
+    report = run_ablation_suite(cfg, allow_synthetic_smoke=True)
     for vname in cfg.variants:
         v = report["variants"][vname]
         assert v["training"]["representation_update_steps"] >= 1
@@ -518,3 +597,76 @@ def test_h5_zero_eligible_franchise_queries_withholds_verdict_and_warns():
     md = render_ablation_summary_md(report)
     assert "N/A" in md
     assert "unavailable" in md
+
+
+def test_wave31_no_fake_story_context_stuffing_and_decoupled_beat_only_dynamics():
+    assert not hasattr(JEPAAblationModel, "_build_story_context_sheet")
+    assert not hasattr(JEPAAblationModel, "encode_story_context_rep")
+    assert not hasattr(JEPAAblationModel, "encode_story_context_control")
+    for name in VARIANT_NAMES:
+        model = build_ablation_model(name, d_0=32)
+        assert not hasattr(model, "_build_story_context_sheet")
+        assert not hasattr(model, "rep_to_ctrl")
+        prefix = torch.randn(4, 3, 32)
+        atoms, weights = model.predict_next_beat(prefix)
+        assert atoms.shape == (4, 6, 512)
+        assert weights.shape == (4, 6)
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6", "lrc_2stream"),
+    )
+    report = run_ablation_suite(cfg, allow_synthetic_smoke=True)
+    prov = report["input_provenance"]
+    assert prov["dynamics_conditioning_mode"] == "beat_only"
+    assert prov["fake_story_context_stuffing"] is False
+    for vname in cfg.variants:
+        dy = report["variants"][vname]["dynamics_forecast_lift"]
+        assert dy["dynamics_conditioning_mode"] == "beat_only"
+        assert dy["fake_story_context_stuffing"] is False
+
+
+def test_wave31_fail_closed_provenance_guards_on_synthetic_hash_and_duplicate_slots():
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+
+    # 1. dataset=None fails closed when allow_synthetic_smoke=False (default)
+    with pytest.raises(ValueError, match="dataset is None"):
+        run_ablation_suite(cfg)
+
+    # 2. Synthetic character dataset fails closed when allow_synthetic_smoke=False
+    synth_ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    with pytest.raises(ValueError, match="character_data_kind"):
+        run_ablation_suite(cfg, dataset=synth_ds)
+
+    # 3. Real character dataset with hash embedder fails closed when allow_synthetic_smoke=False
+    synth_ds.character_data_kind = "real"
+    synth_ds.embedder_spec = "hash:32"
+    with pytest.raises(ValueError, match="hash_ngram_embed"):
+        run_ablation_suite(cfg, dataset=synth_ds)
+
+    # 4. Real character dataset + real embedder spec, but duplicated cross-slot vectors -> fails closed
+    dup_e0 = synth_ds.e0.copy()
+    for j in range(1, dup_e0.shape[1]):
+        dup_e0[:, j] = dup_e0[:, 0]
+    synth_ds.e0 = dup_e0
+    synth_ds.valid_mask[:] = True
+    synth_ds.embedder_spec = "hf:BAAI/bge-m3"
+    synth_ds.slot_provenance = compute_slot_provenance(synth_ds.e0, synth_ds.valid_mask)
+    assert synth_ds.slot_provenance["overall_cross_slot_non_duplicate_pct"] < 95.0
+    with pytest.raises(ValueError, match="overall_cross_slot_non_duplicate_pct"):
+        run_ablation_suite(cfg, dataset=synth_ds)

@@ -37,6 +37,7 @@ from torch.nn import functional as F
 from .character_sheet import (
     ALL_SLOT_NAMES,
     CORE_SLOT_NAMES,
+    EXTENDED_SLOT_NAMES,
     AxisPayload,
     CharacterRecordBundle,
     CharacterSheetV5,
@@ -282,40 +283,9 @@ class JEPAAblationModel(nn.Module):
     def encode_beat(self, beat_e0: Tensor) -> Tensor:
         return F.normalize(self.encode_beat_raw(beat_e0), dim=-1)
 
-    @staticmethod
-    def _build_story_context_sheet(opening_e0: Tensor) -> tuple[Tensor, Tensor]:
-        """Build a causal 11-slot context sheet from opening prefix beats [B, >=2, d_0]."""
-        b0 = opening_e0[:, 0]
-        b1 = opening_e0[:, 1] if opening_e0.size(1) >= 2 else b0
-        b_mean = 0.5 * (b0 + b1)
-        slots: list[Tensor] = []
-        for s in ALL_SLOT_NAMES:
-            if s in WORLD_SLOT_NAMES:
-                slots.append(b0)
-            elif s in ("psychology", "decision_policy"):
-                slots.append(b1)
-            else:
-                slots.append(b_mean)
-        ctx_e0 = torch.stack(slots, dim=1)
-        ctx_valid = torch.ones(ctx_e0.shape[:2], device=ctx_e0.device, dtype=torch.bool)
-        return ctx_e0, ctx_valid
-
-    @torch.no_grad()
-    def encode_story_context_rep(self, opening_e0: Tensor) -> Tensor:
-        """Encode causal story opening beats through the frozen representation encoder."""
-        ctx_e0, ctx_valid = self._build_story_context_sheet(opening_e0)
-        return self.encode(ctx_e0, ctx_valid)["full"].detach()
-
-    def encode_story_context_control(self, opening_e0: Tensor) -> Tensor:
-        """Project frozen representation summary of opening beats into dynamics control space."""
-        rep = self.encode_story_context_rep(opening_e0)
-        return self.rep_to_ctrl(rep)  # type: ignore[attr-defined]
-
     def predict_next_beat(
         self, prefix_e0: Tensor, control: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        if control is None and prefix_e0.ndim == 3 and prefix_e0.size(1) >= 2:
-            control = self.encode_story_context_control(prefix_e0[:, :2])
         beats = self.encode_beat(prefix_e0)
         return self.predict_next_beat_from_latents(beats, control=control)
 
@@ -386,7 +356,6 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
         self._core_idx = [slot_names.index("psychology"), slot_names.index("decision_policy")]
         self._setting_idx = slot_names.index("setting_genre")
         self._bg_idx = slot_names.index("socioeconomic_background")
-        self.rep_to_ctrl = nn.Linear(len(slot_names) * 128, 512)
 
     def _slice_inputs(
         self, e0: Tensor, valid_mask: Tensor | None = None
@@ -400,7 +369,7 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
         return e0, valid_mask
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.model.f_beat, self.model.dynamics, self.rep_to_ctrl)
+        return (self.model.f_beat, self.model.dynamics)
 
     def encode(self, e0: Tensor, valid_mask: Tensor | None = None) -> dict[str, Tensor]:
         x, v = self._slice_inputs(e0, valid_mask)
@@ -578,10 +547,9 @@ class LRC2StreamVariant(JEPAAblationModel):
 
         self.f_beat = _Projector(d_0, 512)
         self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
-        self.rep_to_ctrl = nn.Linear(256 + 256 + 128, 512)
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.f_beat, self.dynamics, self.rep_to_ctrl)
+        return (self.f_beat, self.dynamics)
 
     def _stream_inputs(
         self,
@@ -835,7 +803,6 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
 
         self.f_beat = _Projector(d_0, 512)
         self.dynamics = MultimodalBeatPredictor(d_beat=512, num_components=6)
-        self.rep_to_ctrl = nn.Linear(512, 512)
 
         # Post-hoc linear steering state (fitted strictly on dev, never eval)
         self._steering_centroids: dict[int, Tensor] = {}
@@ -844,7 +811,7 @@ class Flat512TCLeWMVariant(JEPAAblationModel):
         self.steering_n_dev_samples: int = 0
 
     def _dynamics_modules(self) -> tuple[nn.Module, ...]:
-        return (self.f_beat, self.dynamics, self.rep_to_ctrl)
+        return (self.f_beat, self.dynamics)
 
     def encode_raw(self, e0: Tensor, valid_mask: Tensor | None = None, *, ema: bool = False) -> Tensor:
         clean = e0.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else e0
@@ -1235,6 +1202,118 @@ class AblationDataset:
     build_track: BuildTrack
     trajectory_sources: tuple[str, ...]
     trajectory_sha256: str | None = None
+    character_data_kind: Literal["real", "synthetic"] = "synthetic"
+    embedder_spec: str = "hash"
+    slot_provenance: dict[str, Any] | None = None
+
+
+def compute_slot_provenance(
+    e0: np.ndarray,
+    valid_mask: np.ndarray,
+    slot_texts: Sequence[Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compute per-slot observed coverage, uniqueness, and cross-slot non-duplicate stats across all 11 slots."""
+    if e0.ndim != 3 or e0.shape[1] != len(ALL_SLOT_NAMES):
+        raise ValueError(
+            f"Expected e0 shape [N, {len(ALL_SLOT_NAMES)}, d_0], got {tuple(e0.shape)}"
+        )
+    if valid_mask.shape != e0.shape[:2]:
+        raise ValueError(
+            f"Expected valid_mask shape {e0.shape[:2]}, got {tuple(valid_mask.shape)}"
+        )
+    if slot_texts is not None and len(slot_texts) != e0.shape[0]:
+        raise ValueError(
+            f"Expected slot_texts length {e0.shape[0]}, got {len(slot_texts)}"
+        )
+
+    n_chars = int(e0.shape[0])
+    n_slots = len(ALL_SLOT_NAMES)
+    valid = np.asarray(valid_mask, dtype=bool)
+    vecs = np.asarray(e0, dtype=np.float32)
+
+    norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
+    safe_norms = np.where(norms > 1e-8, norms, 1.0)
+    unit_vecs = np.where(norms > 1e-8, vecs / safe_norms, 0.0)
+    # Pairwise cross-slot cosine similarity per character: [N, 11, 11]
+    sim = np.einsum("nid,njd->nij", unit_vecs, unit_vecs)
+    off_diag = ~np.eye(n_slots, dtype=bool)[None, :, :]
+    both_valid = valid[:, :, None] & valid[:, None, :] & off_diag
+    dup_pair = both_valid & (sim >= 0.999)
+
+    norm_texts: list[list[str]] | None = None
+    if slot_texts is not None:
+        norm_texts = []
+        for i in range(n_chars):
+            row_map = slot_texts[i]
+            row_list = [
+                " ".join(str(row_map.get(slot, "")).strip().split())
+                for slot in ALL_SLOT_NAMES
+            ]
+            norm_texts.append(row_list)
+            for j in range(n_slots):
+                if not valid[i, j] or not row_list[j]:
+                    continue
+                for k in range(j + 1, n_slots):
+                    if valid[i, k] and row_list[k] and row_list[j] == row_list[k]:
+                        dup_pair[i, j, k] = True
+                        dup_pair[i, k, j] = True
+
+    is_dup = dup_pair.any(axis=2)
+    is_non_dup = valid & (~is_dup)
+
+    core_set = set(CORE_SLOT_NAMES)
+    per_slot: dict[str, dict[str, Any]] = {}
+    for j, slot_name in enumerate(ALL_SLOT_NAMES):
+        obs_idx = np.flatnonzero(valid[:, j])
+        obs_count = int(len(obs_idx))
+        obs_pct = float(100.0 * obs_count / max(1, n_chars))
+        if obs_count == 0:
+            unique_count = 0
+            unique_pct = 0.0
+            non_dup_pct: float | None = None
+        else:
+            if norm_texts is not None:
+                unique_vals = {norm_texts[int(i)][j] for i in obs_idx}
+                unique_count = len(unique_vals)
+            else:
+                unique_hashes = {
+                    hashlib.blake2b(
+                        np.round(vecs[int(i), j], 4).tobytes(), digest_size=8
+                    ).digest()
+                    for i in obs_idx
+                }
+                unique_count = len(unique_hashes)
+            unique_pct = float(100.0 * unique_count / obs_count)
+            non_dup_count_j = int(is_non_dup[:, j].sum())
+            non_dup_pct = float(100.0 * non_dup_count_j / obs_count)
+
+        per_slot[slot_name] = {
+            "group": "core" if slot_name in core_set else "extended",
+            "observed_count": obs_count,
+            "total_chars": n_chars,
+            "observed_pct": obs_pct,
+            "unique_text_count": unique_count,
+            "unique_text_pct": unique_pct,
+            "cross_slot_non_duplicate_pct": non_dup_pct,
+        }
+
+    total_observed = int(valid.sum())
+    total_non_dup = int(is_non_dup.sum())
+    overall_non_dup_pct = (
+        float(100.0 * total_non_dup / total_observed) if total_observed > 0 else 0.0
+    )
+    populated_core = sum(1 for s in CORE_SLOT_NAMES if per_slot[s]["observed_count"] > 0)
+    populated_ext = sum(1 for s in EXTENDED_SLOT_NAMES if per_slot[s]["observed_count"] > 0)
+    sparse_ext = [s for s in EXTENDED_SLOT_NAMES if per_slot[s]["observed_pct"] < 10.0]
+
+    return {
+        "total_chars": n_chars,
+        "overall_cross_slot_non_duplicate_pct": overall_non_dup_pct,
+        "populated_core_slots": populated_core,
+        "populated_extended_slots": populated_ext,
+        "sparse_extended_slots": sparse_ext,
+        "per_slot": per_slot,
+    }
 
 
 def _normalize_split_name(raw_split: str) -> Literal["dev", "eval"]:
@@ -1553,6 +1632,7 @@ def build_synthetic_ablation_dataset(
 
     e0_rows: list[np.ndarray] = []
     valid_rows: list[list[bool]] = []
+    slot_texts_rows: list[dict[str, str]] = []
     sources: list[str] = []
     franchise_ids: list[str] = []
     setting_labels: list[int] = []
@@ -1645,6 +1725,7 @@ def build_synthetic_ablation_dataset(
 
         e0_rows.append(row_vecs)
         valid_rows.append(row_valid)
+        slot_texts_rows.append({s: texts[s] for s in ALL_SLOT_NAMES})
         sources.append(src_id)
         franchise_ids.append(franchise_id)
         setting_labels.append(s_idx)
@@ -1677,9 +1758,13 @@ def build_synthetic_ablation_dataset(
     dev_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "dev"]
     eval_franchise_ids = [f for f, sp in zip(franchise_ids, splits, strict=True) if sp == "eval"]
 
+    e0_arr = np.stack(e0_rows, axis=0).astype(np.float32)
+    valid_arr = np.asarray(valid_rows, dtype=bool)
+    slot_prov = compute_slot_provenance(e0_arr, valid_arr, slot_texts=slot_texts_rows)
+
     return AblationDataset(
-        e0=np.stack(e0_rows, axis=0).astype(np.float32),
-        valid_mask=np.asarray(valid_rows, dtype=bool),
+        e0=e0_arr,
+        valid_mask=valid_arr,
         sources=sources,
         franchise_ids=franchise_ids,
         train_franchise_ids=train_franchise_ids,
@@ -1694,6 +1779,9 @@ def build_synthetic_ablation_dataset(
         build_track=build_track,
         trajectory_sources=traj_sources,
         trajectory_sha256=traj_sha,
+        character_data_kind="synthetic",
+        embedder_spec=f"hash:{d_0}",
+        slot_provenance=slot_prov,
     )
 
 
@@ -1938,7 +2026,7 @@ def _train_and_eval_dynamics(
     dyn_params = [p for m in dyn_modules for p in m.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(dyn_params, lr=cfg.dynamics_lr, weight_decay=1e-4)
 
-    # Keep representation encoder frozen in eval mode while dynamics head + rep_to_ctrl train.
+    # Keep representation encoder frozen in eval mode while beat-only dynamics head trains.
     model.eval()
     dev_tensors = [torch.as_tensor(t.beat_e0, device=device) for t in dev_trajs]
     torch.manual_seed(cfg.seed + seed_offset + 500)
@@ -1960,9 +2048,6 @@ def _train_and_eval_dynamics(
                 if len(batch) < 2 or batch.size(1) < 3:
                     continue
                 optimizer.zero_grad(set_to_none=True)
-                # Condition dynamics on each variant's frozen representation of the opening beats.
-                frozen_rep = model.encode_story_context_rep(batch[:, :2])
-                ctrl = model.rep_to_ctrl(frozen_rep)  # type: ignore[attr-defined]
                 raw_seq = model.encode_beat_raw(batch)
                 beats = F.normalize(raw_seq, dim=-1)
                 all_cands = beats.reshape(-1, beats.size(-1)).detach()
@@ -1972,7 +2057,7 @@ def _train_and_eval_dynamics(
                 for t in range(1, batch.size(1) - 1):
                     prefix = beats[:, :t + 1]
                     target = beats[:, t + 1]
-                    atoms, weights = model.predict_next_beat_from_latents(prefix, control=ctrl)
+                    atoms, weights = model.predict_next_beat_from_latents(prefix, control=None)
                     e_losses.append(energy_score_loss(atoms, weights, target.detach()))
                     pred_dir = F.normalize((atoms * weights.unsqueeze(-1)).sum(dim=1), dim=-1)
                     logits = pred_dir @ all_cands.T / 0.1
@@ -1997,13 +2082,12 @@ def _train_and_eval_dynamics(
     for m in dyn_modules:
         m.eval()
     with torch.no_grad():
-        encoded: list[tuple[AblationTrajectory, Tensor, Tensor]] = []
+        encoded: list[tuple[AblationTrajectory, Tensor]] = []
         by_source: dict[str, list[tuple[str, int, int, str, Tensor]]] = defaultdict(list)
         for s_idx, traj in enumerate(eval_trajs):
             beat_t = torch.as_tensor(traj.beat_e0, device=device)
             z = model.encode_beat(beat_t)
-            ctrl = model.encode_story_context_control(beat_t[:2].unsqueeze(0))
-            encoded.append((traj, z, ctrl))
+            encoded.append((traj, z))
             for b_idx in range(len(z)):
                 by_source[traj.source_id].append(
                     (traj.beat_hashes[b_idx], s_idx, b_idx, traj.story_id, z[b_idx])
@@ -2019,7 +2103,7 @@ def _train_and_eval_dynamics(
         recalls_at_10: list[float] = []
         skipped_queries = 0
 
-        for s_idx, (traj, z, ctrl) in enumerate(encoded):
+        for s_idx, (traj, z) in enumerate(encoded):
             source_cands = by_source[traj.source_id]
             for t in range(1, len(z) - 1):
                 target_vec = z[t + 1]
@@ -2040,7 +2124,7 @@ def _train_and_eval_dynamics(
 
                 pool = torch.stack([target_vec, *neg_vecs], dim=0)
                 atoms, weights = model.predict_next_beat_from_latents(
-                    z[:t + 1].unsqueeze(0), control=ctrl
+                    z[:t + 1].unsqueeze(0), control=None
                 )
                 # Router-weighted cosine similarity over the full deterministic negative pool
                 sims = (weights[0].unsqueeze(-1) * (atoms[0] @ pool.T)).sum(dim=0)
@@ -2071,6 +2155,8 @@ def _train_and_eval_dynamics(
         return {
             "status": "unavailable",
             "unavailable_reason": "_and_".join(reasons),
+            "dynamics_conditioning_mode": "beat_only",
+            "fake_story_context_stuffing": False,
             "energy_score": None,
             "hard_negative_energy_score": None,
             "energy_score_lift_vs_negatives": None,
@@ -2093,6 +2179,8 @@ def _train_and_eval_dynamics(
     return {
         "status": "ok",
         "unavailable_reason": None,
+        "dynamics_conditioning_mode": "beat_only",
+        "fake_story_context_stuffing": False,
         "energy_score": mean_pos_es,
         "hard_negative_energy_score": mean_neg_es,
         "energy_score_lift_vs_negatives": mean_neg_es - mean_pos_es,
@@ -2510,9 +2598,16 @@ def run_ablation_suite(
     checkpoint_dir: Path | None = None,
     resume: bool = False,
     run_signature: str | None = None,
+    allow_synthetic_smoke: bool = False,
 ) -> dict[str, Any]:
     """Run JEPA ablation variants head-to-head and return the structured report."""
     device = torch.device(cfg.device)
+    if dataset is None and not allow_synthetic_smoke:
+        raise ValueError(
+            "Fail-closed provenance guard: dataset is None (synthetic characters are disallowed "
+            "unless allow_synthetic_smoke=True)."
+        )
+
     if dataset is not None:
         ds = dataset
         mode = "real_dataset"
@@ -2531,7 +2626,47 @@ def run_ablation_suite(
             trajectories_override=traj_override,
         )
 
+    slot_prov = (
+        ds.slot_provenance
+        if ds.slot_provenance is not None
+        else compute_slot_provenance(ds.e0, ds.valid_mask)
+    )
+    dynamics_conditioning_mode = "beat_only"
+
+    if not allow_synthetic_smoke:
+        if ds.character_data_kind != "real":
+            raise ValueError(
+                f"Fail-closed provenance guard: character_data_kind={ds.character_data_kind!r} "
+                f"is not 'real'; pass allow_synthetic_smoke=True for synthetic smoke runs."
+            )
+        if ds.embedder_spec == "hash" or ds.embedder_spec.startswith("hash"):
+            raise ValueError(
+                f"Fail-closed provenance guard: embedder_spec={ds.embedder_spec!r} uses "
+                f"hash_ngram_embed; pass allow_synthetic_smoke=True for smoke runs or use "
+                f"a real embedder (e.g. 'hf:BAAI/bge-m3')."
+            )
+        non_dup_pct = float(slot_prov["overall_cross_slot_non_duplicate_pct"])
+        if non_dup_pct < 95.0:
+            raise ValueError(
+                f"Fail-closed provenance guard: overall_cross_slot_non_duplicate_pct="
+                f"{non_dup_pct:.2f}% < 95.0% (detected duplicated/collapsed slot vectors)."
+            )
+        if dynamics_conditioning_mode not in ("beat_only", "real_story_context"):
+            raise ValueError(
+                f"Fail-closed provenance guard: invalid dynamics_conditioning_mode="
+                f"{dynamics_conditioning_mode!r}"
+            )
+
     effective_d0 = int(ds.e0.shape[2])
+    input_provenance = {
+        "character_data_kind": ds.character_data_kind,
+        "embedder": ds.embedder_spec,
+        "d_0": effective_d0,
+        "allow_synthetic_smoke": bool(allow_synthetic_smoke),
+        "dynamics_conditioning_mode": dynamics_conditioning_mode,
+        "fake_story_context_stuffing": False,
+        "slot_provenance": slot_prov,
+    }
     variant_results: dict[str, dict[str, Any]] = {}
     for variant in cfg.variants:
         if resume and checkpoint_dir is not None:
@@ -2615,6 +2750,7 @@ def run_ablation_suite(
     decision = evaluate_ablation_decision(variant_results)
     return {
         "mode": mode,
+        "input_provenance": input_provenance,
         "config": asdict(cfg),
         "lineage": {
             "build_track": ds.build_track,
@@ -2638,20 +2774,78 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
     decision = report["decision"]
     stats = report.get("dataset_stats")
     is_real_scaleup = isinstance(stats, dict)
+    prov = report.get("input_provenance") or {}
+    n_variants = len(report["variants"])
 
     title = (
-        "# Wave 3 Real Character-Sheet + Trajectory 3-Way JEPA Scale-Up"
+        f"# Wave 3 Real Character-Sheet + Trajectory {n_variants}-Way JEPA Scale-Up"
         if is_real_scaleup
         else "# Wave 2 JEPA Head-to-Head Ablation Summary"
     )
+    char_kind = prov.get("character_data_kind", "real" if is_real_scaleup else "synthetic")
+    embedder = str(prov.get("embedder", report.get("embedder", "hash")))
+    d_0 = prov.get("d_0", report["config"]["d_0"])
+    allow_smoke = bool(prov.get("allow_synthetic_smoke", False))
+    dyn_mode = prov.get("dynamics_conditioning_mode", "beat_only")
+    slot_prov = prov.get("slot_provenance")
+
     lines = [
         title,
+        "",
+        "## Input Provenance",
+        "",
+    ]
+    if allow_smoke or char_kind == "synthetic" or embedder.startswith("hash"):
+        lines.extend([
+            "> **SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT** "
+            "(synthetic characters and/or hash_ngram_embed active).",
+            "",
+        ])
+    lines.extend([
+        f"- **Character data:** `{char_kind}`",
+        f"- **Embedder:** `{embedder}` (`d_0={d_0}`)",
+        f"- **Dynamics conditioning:** `{dyn_mode}` "
+        "(decoupled from character-sheet slots; zero fake `b0/b1` stuffing)",
+    ])
+    if isinstance(slot_prov, dict):
+        sparse_ext = slot_prov.get("sparse_extended_slots") or []
+        lines.extend([
+            f"- **Cross-slot non-duplicate rate:** "
+            f"`{slot_prov['overall_cross_slot_non_duplicate_pct']:.1f}%` "
+            f"(populated core: `{slot_prov['populated_core_slots']}/6`, "
+            f"extended: `{slot_prov['populated_extended_slots']}/5`)",
+            f"- **Sparse extended slots (<10% coverage):** "
+            f"`{', '.join(sparse_ext) if sparse_ext else 'none'}`",
+        ])
+        per_slot = slot_prov.get("per_slot")
+        if isinstance(per_slot, dict):
+            lines.extend([
+                "",
+                "### Per-Slot Observed Coverage & Uniqueness (All 11 Slots)",
+                "",
+                "| Slot | Group | Observed | Coverage % | Unique % | Cross-Slot Non-Dup % |",
+                "|---|---|---:|---:|---:|---:|",
+            ])
+            for slot_name in ALL_SLOT_NAMES:
+                entry = per_slot.get(slot_name)
+                if not isinstance(entry, dict):
+                    continue
+                obs = f"{entry['observed_count']}/{entry['total_chars']}"
+                cov_str = f"{entry['observed_pct']:.1f}%"
+                uniq_str = f"{entry['unique_text_pct']:.1f}%"
+                non_dup_val = entry.get("cross_slot_non_duplicate_pct")
+                non_dup_str = "N/A" if non_dup_val is None else f"{non_dup_val:.1f}%"
+                lines.append(
+                    f"| `{slot_name}` | `{entry['group']}` | {obs} | {cov_str} | {uniq_str} | {non_dup_str} |"
+                )
+
+    lines.extend([
         "",
         "## Lineage Receipt",
         "",
         f"- **Mode:** `{report['mode']}`",
         f"- **Build track:** `{lineage['build_track']}`",
-    ]
+    ])
     if "embedder" in report:
         lines.append(f"- **Embedder:** `{report['embedder']}` (`d_0={report['config']['d_0']}`)")
     lines.append(f"- **License tiers:** `{', '.join(lineage['license_tiers'])}`")
@@ -2697,16 +2891,15 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## Held-Out Eval Comparison",
+        "## Held-Out Character-Sheet Representation Eval",
         "",
-        "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Set Leak ↓ | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Variant | Params | Best Ep | Ep Sec | Swap Ctrl | Non-Tgt Pres | Swap Score | Frac Leak ↓ | Src Leak ↓ | Set Leak ↓ |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for name, res in report["variants"].items():
         b = res["budget_report"]
         sw = res["counterfactual_swap_transfer"]
         lk = res["franchise_leakage_invariance"]
-        dy = res["dynamics_forecast_lift"]
         best_ep_str = "N/A" if b["best_epoch"] is None else f"{b['best_epoch']}/{b['epochs_run']}"
         lines.append(
             f"| `{name}` | {b['parameter_count']:,} | {best_ep_str} "
@@ -2714,11 +2907,26 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
             f"| {_fmt_optional_float(sw['non_target_preservation'], '.3f')} "
             f"| {_fmt_optional_float(sw['swap_transfer_score'], '.3f')} "
             f"| {_fmt_optional_float(lk['franchise_leakage_acc'], '.3f')} "
-            f"| {_fmt_optional_float(lk['setting_leakage_acc'], '.3f')} "
+            f"| {_fmt_optional_float(lk['source_leakage_acc'], '.3f')} "
+            f"| {_fmt_optional_float(lk['setting_leakage_acc'], '.3f')} |"
+        )
+
+    lines.extend([
+        "",
+        "## Decoupled Beat-Only Dynamics Eval (story_context=None)",
+        "",
+        "| Variant | Dyn ES Lift ↑ | Dyn Cos Lift ↑ | R@10 |",
+        "|---|---:|---:|---:|",
+    ])
+    for name, res in report["variants"].items():
+        dy = res["dynamics_forecast_lift"]
+        lines.append(
+            f"| `{name}` "
             f"| {_fmt_optional_float(dy['energy_score_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['cosine_lift_vs_negatives'], '+.3f')} "
             f"| {_fmt_optional_float(dy['recall_at_10'], '.3f')} |"
         )
+
     lines.extend([
         "",
         "## Decision Rule Verdict",
