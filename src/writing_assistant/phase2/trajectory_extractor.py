@@ -148,7 +148,9 @@ def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str, bo
     seen = set()
     pilot = []
     for source, (path, reader, _) in SOURCES.items():
-        sample = []
+        clean_sample = []
+        fallback_sample = []
+        fallback_seen = set()
         for row in reader(data_root / path):
             if "alias" in row:
                 continue
@@ -160,15 +162,28 @@ def _collect_shard_000(data_root: Path, entries: Mapping[str, tuple[str, str, bo
             else:
                 component = "preview:" + norm_sha256(row["title"])
                 excluded = False
-            if not component or excluded or component in seen:
+            if not component or component in seen:
                 continue
             text = _source_text(source, row)
             if len(text) < 300:
                 continue
-            seen.add(component)
-            sample.append((component, record, text))
-            if len(sample) == 40:
-                break
+            if not excluded:
+                seen.add(component)
+                clean_sample.append((component, record, text))
+                if len(clean_sample) == 40:
+                    break
+            elif len(fallback_sample) < 40 and component not in fallback_seen:
+                fallback_seen.add(component)
+                fallback_sample.append((component, record, text))
+        sample = list(clean_sample)
+        if len(sample) < 40:
+            for item in fallback_sample:
+                if item[0] in seen:
+                    continue
+                seen.add(item[0])
+                sample.append(item)
+                if len(sample) == 40:
+                    break
         if len(sample) != 40:
             raise ValueError(f"{source}: only {len(sample)} eligible pilot franchises")
         sample.sort(key=lambda item: rank(item[0], "phase2/pilot-v1"))
