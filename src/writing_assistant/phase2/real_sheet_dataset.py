@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 
 from .character_sheet import (
     ALL_SLOT_NAMES,
+    CORE_SLOT_NAMES,
     AxisPayload,
     CharacterRecordBundle,
     CharacterSheetV5,
@@ -98,7 +99,7 @@ _OPTIONAL_MANIFEST_COLS: tuple[str, ...] = (
     "character",
 )
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+|\n+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n+")
 
 SLOT_ROUTING_VERSION = "v2_all11_disjoint"
 
@@ -446,19 +447,20 @@ def _route_observed_text_to_all_slots(
     character. Slots with no observed evidence receive ``status="unavailable"``.
     """
     buckets: dict[SlotName, list[str]] = {slot: [] for slot in ALL_SLOT_NAMES}
-    seen_normalized: set[str] = set()
+    seen_segments: set[str] = set()
 
     if extra_slots:
         for slot in ALL_SLOT_NAMES:
             for item in extra_slots.get(slot, ()):
-                c = _clean_text(item, max_chars=800)
-                if not c:
-                    continue
-                key = _norm_dedup_key(c)
-                if key in seen_normalized:
-                    continue
-                seen_normalized.add(key)
-                buckets[slot].append(c)
+                for raw_seg in _split_segments(item):
+                    c = _clean_text(raw_seg, max_chars=800)
+                    if not c:
+                        continue
+                    key = _norm_dedup_key(c)
+                    if key in seen_segments:
+                        continue
+                    seen_segments.add(key)
+                    buckets[slot].append(c)
 
     segments = _split_segments(text)
     unmatched: list[str] = []
@@ -467,7 +469,7 @@ def _route_observed_text_to_all_slots(
         if not seg:
             continue
         key = _norm_dedup_key(seg)
-        if key in seen_normalized:
+        if key in seen_segments:
             continue
 
         best_slot: SlotName | None = None
@@ -482,7 +484,7 @@ def _route_observed_text_to_all_slots(
                     best_slot = slot
 
         if best_slot is not None:
-            seen_normalized.add(key)
+            seen_segments.add(key)
             buckets[best_slot].append(seg)
         else:
             unmatched.append(seg)
@@ -503,9 +505,9 @@ def _route_observed_text_to_all_slots(
                 if added >= cap:
                     break
                 key = _norm_dedup_key(seg)
-                if key in seen_normalized:
+                if key in seen_segments:
                     continue
-                seen_normalized.add(key)
+                seen_segments.add(key)
                 buckets[target_fallback].append(seg)
                 added += 1
 
@@ -731,6 +733,25 @@ def _build_bundle_from_payload(
     if display_name and display_name != "Character":
         alias_map[display_name] = "Person A"
     return bundle, alias_map
+
+
+def _validate_observed_embeddings(e0: np.ndarray, valid_mask: np.ndarray) -> None:
+    """Validate that e0 contains no non-finite values and all observed slots have nonzero norm."""
+    if e0.ndim != 3 or valid_mask.shape != e0.shape[:2]:
+        raise ValueError(
+            f"Embedding/mask shape mismatch: e0={tuple(e0.shape)}, valid_mask={tuple(valid_mask.shape)}"
+        )
+    if not np.all(np.isfinite(e0)):
+        n_bad = int((~np.isfinite(e0)).sum())
+        raise ValueError(f"Observed embeddings contain {n_bad} non-finite (NaN/Inf) entries")
+    obs_vecs = e0[valid_mask]
+    if len(obs_vecs) > 0:
+        norms = np.linalg.norm(obs_vecs, axis=-1)
+        n_zero = int((norms <= 1e-8).sum())
+        if n_zero > 0:
+            raise ValueError(
+                f"Observed embeddings contain {n_zero} zero/near-zero vectors (norm <= 1e-8)"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1100,7 @@ def build_real_sheet_dataset(
             max_chars_per_source,
         )
 
+        core_indices = [ALL_SLOT_NAMES.index(s) for s in CORE_SLOT_NAMES]
         for manifest_row, payload in non_empty_candidates:
             if str(manifest_row["source_record_id"]) not in keep_ids:
                 continue
@@ -1090,7 +1112,9 @@ def build_real_sheet_dataset(
             row_valid = [
                 bundle.sheet.axes[s].status != "unavailable" for s in ALL_SLOT_NAMES
             ]
-            if not any(row_valid):
+            # Require at least one observed core slot so all 4 variants (including v5_slots_6)
+            # evaluate on the exact same set of scorable characters.
+            if not any(row_valid[idx] for idx in core_indices):
                 continue
 
             bundles.append(bundle)
@@ -1168,6 +1192,7 @@ def build_real_sheet_dataset(
         ).encode("utf-8")
     ).hexdigest()
 
+    valid_arr = np.asarray(valid_rows, dtype=bool)
     e0_arr: np.ndarray | None = None
     if cache_path is not None and cache_path.is_file():
         try:
@@ -1179,11 +1204,13 @@ def build_real_sheet_dataset(
                     and cached["e0"].shape
                     == (len(bundles), len(ALL_SLOT_NAMES), text_embedder.dim)
                 ):
+                    candidate_e0 = cached["e0"].astype(np.float32)
+                    _validate_observed_embeddings(candidate_e0, valid_arr)
                     LOGGER.info("Loaded cached character-sheet embeddings from %s", cache_path)
-                    e0_arr = cached["e0"].astype(np.float32)
+                    e0_arr = candidate_e0
         except Exception as exc:
             LOGGER.warning(
-                "Corrupt or unreadable embeddings cache at %s (%s); rebuilding",
+                "Corrupt or invalid embeddings cache at %s (%s); rebuilding",
                 cache_path,
                 exc,
             )
@@ -1196,8 +1223,8 @@ def build_real_sheet_dataset(
                 flat_texts.append(texts[slot] if ok else "")
         flat_vecs = text_embedder.embed_batch(flat_texts)
         e0_arr = flat_vecs.reshape(len(bundles), len(ALL_SLOT_NAMES), text_embedder.dim)
-        valid_arr_tmp = np.asarray(valid_rows, dtype=bool)
-        e0_arr[~valid_arr_tmp] = 0.0
+        e0_arr[~valid_arr] = 0.0
+        _validate_observed_embeddings(e0_arr, valid_arr)
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_cache = cache_path.parent / f".{cache_path.name}.tmp.npz"
@@ -1208,7 +1235,6 @@ def build_real_sheet_dataset(
             )
             os.replace(tmp_cache, cache_path)
 
-    valid_arr = np.asarray(valid_rows, dtype=bool)
     setting_labels, setting_query_e0 = _fit_train_setting_clusters(
         e0_arr, valid_arr, row_splits, num_clusters=len(SETTINGS), seed=seed
     )

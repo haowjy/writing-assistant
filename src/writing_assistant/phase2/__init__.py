@@ -6,6 +6,7 @@ import importlib
 from typing import Any
 
 _JEPA_ABLATION_EXPORTS: frozenset[str] = frozenset({
+    "CHECKPOINT_SCHEMA_VERSION",
     "VARIANT_NAMES",
     "AblationConfig",
     "AblationDataset",
@@ -24,6 +25,7 @@ _JEPA_ABLATION_EXPORTS: frozenset[str] = frozenset({
     "evaluate_ablation_decision",
     "has_per_id_residual_table",
     "infer_build_track",
+    "is_real_semantic_embedder",
     "load_ablation_trajectories",
     "render_ablation_summary_md",
     "run_ablation_suite",

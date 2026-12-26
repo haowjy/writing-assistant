@@ -12,6 +12,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from writing_assistant.phase2 import (
+    CHECKPOINT_SCHEMA_VERSION,
     VARIANT_NAMES,
     AblationConfig,
     Flat512TCLeWMVariant,
@@ -24,12 +25,18 @@ from writing_assistant.phase2 import (
     compute_slot_provenance,
     evaluate_ablation_decision,
     has_per_id_residual_table,
+    is_real_semantic_embedder,
     load_ablation_trajectories,
     render_ablation_summary_md,
     run_ablation_suite,
 )
-from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES
-from writing_assistant.phase2.jepa_ablations import WORLD_SLOT_NAMES
+from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES
+from writing_assistant.phase2.jepa_ablations import (
+    WORLD_SLOT_NAMES,
+    _evaluate_heldout_representation,
+    _reseed_dynamics_modules,
+    _train_representation,
+)
 from writing_assistant.phase2.lineage import LineageViolationError
 
 
@@ -597,3 +604,219 @@ def test_wave31_fail_closed_provenance_guards_on_synthetic_hash_and_duplicate_sl
     assert synth_ds.slot_provenance["overall_cross_slot_non_duplicate_pct"] < 95.0
     with pytest.raises(ValueError, match="overall_cross_slot_non_duplicate_pct"):
         run_ablation_suite(cfg, dataset=synth_ds)
+
+
+def test_h1_h2_recomputes_live_vector_provenance_and_rejects_zero_nan_inf_or_empty_text():
+    import numpy as np
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=24,
+        num_trajectories=12,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+
+    # H1: Tamper live vectors to be cross-slot duplicates while leaving cached slot_provenance at 100%
+    ds_tampered = build_synthetic_ablation_dataset(num_characters=24, num_trajectories=12, d_0=32, seed=42)
+    ds_tampered.character_data_kind = "real"
+    ds_tampered.embedder_spec = "hf:BAAI/bge-m3"
+    assert ds_tampered.slot_provenance is not None
+    assert ds_tampered.slot_provenance["overall_cross_slot_non_duplicate_pct"] == pytest.approx(100.0)
+    for j in range(1, ds_tampered.e0.shape[1]):
+        ds_tampered.e0[:, j] = ds_tampered.e0[:, 0]
+    ds_tampered.valid_mask[:] = True
+    # Cached provenance still claims 100%, but suite MUST recompute live vector provenance and fail closed.
+    with pytest.raises(ValueError, match="overall_cross_slot_non_duplicate_pct"):
+        run_ablation_suite(cfg, dataset=ds_tampered)
+
+    # H1: Non-finite cached overall_cross_slot_non_duplicate_pct fails closed
+    ds_nan_prov = build_synthetic_ablation_dataset(num_characters=24, num_trajectories=12, d_0=32, seed=42)
+    ds_nan_prov.character_data_kind = "real"
+    ds_nan_prov.embedder_spec = "hf:BAAI/bge-m3"
+    assert ds_nan_prov.slot_provenance is not None
+    ds_nan_prov.slot_provenance["overall_cross_slot_non_duplicate_pct"] = float("nan")
+    with pytest.raises(ValueError, match="overall_cross_slot_non_duplicate_pct"):
+        run_ablation_suite(cfg, dataset=ds_nan_prov)
+
+    # H2: Zero, NaN, and Inf observed vectors are flagged and never counted as distinct/non-duplicate
+    e0 = np.random.default_rng(0).normal(size=(4, len(ALL_SLOT_NAMES), 16)).astype(np.float32)
+    valid = np.ones((4, len(ALL_SLOT_NAMES)), dtype=bool)
+    e0[0, 0] = 0.0
+    e0[1, 1, 0] = np.nan
+    e0[2, 2, 0] = np.inf
+    slot_texts = [{s: f"char_{i}_slot_{s}" for s in ALL_SLOT_NAMES} for i in range(4)]
+    slot_texts[3][ALL_SLOT_NAMES[0]] = "   "  # empty observed text
+
+    prov = compute_slot_provenance(e0, valid, slot_texts=slot_texts)
+    assert prov["invalid_observed_vector_count"] == 3
+    assert prov["empty_observed_text_count"] == 1
+    assert prov["overall_cross_slot_non_duplicate_pct"] < 100.0
+    # Empty text must not be counted as unique
+    assert prov["per_slot"][ALL_SLOT_NAMES[0]]["unique_text_count"] == 3
+
+    # Fail-closed on zero/NaN observed vectors in run_ablation_suite
+    ds_zero = build_synthetic_ablation_dataset(num_characters=24, num_trajectories=12, d_0=32, seed=42)
+    ds_zero.character_data_kind = "real"
+    ds_zero.embedder_spec = "hf:BAAI/bge-m3"
+    ds_zero.e0[0, 0] = 0.0
+    ds_zero.valid_mask[0, 0] = True
+    with pytest.raises(ValueError, match="invalid_observed_vector_count"):
+        run_ablation_suite(cfg, dataset=ds_zero)
+
+
+def test_h3_fail_closed_suite_resume_rejects_unsigned_and_stale_schema_checkpoints(tmp_path: Path):
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    ckpt_dir = tmp_path / "ckpts"
+
+    # Initial run writes schema-versioned, signature-bound checkpoint even when caller passes run_signature=None
+    rep1 = run_ablation_suite(
+        cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True
+    )
+    assert rep1["variants"]["v5_slots_6"]["training"]["status"] == "ok"
+
+    ckpt_json = ckpt_dir / "variant_v5_slots_6.json"
+    saved = json.loads(ckpt_json.read_text(encoding="utf-8"))
+    assert saved["checkpoint_schema_version"] == CHECKPOINT_SCHEMA_VERSION
+    assert isinstance(saved["run_signature"], str) and len(saved["run_signature"]) == 64
+
+    # 1. Legacy unsigned checkpoint (missing checkpoint_schema_version + run_signature=None) MUST NOT match!
+    legacy = dict(saved)
+    legacy.pop("checkpoint_schema_version", None)
+    legacy["run_signature"] = None
+    legacy["result"] = dict(saved["result"])
+    legacy["result"]["_stale_sentinel"] = "LEGACY_UNSIGNED"
+    ckpt_json.write_text(json.dumps(legacy), encoding="utf-8")
+
+    rep2 = run_ablation_suite(
+        cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True
+    )
+    assert "_stale_sentinel" not in rep2["variants"]["v5_slots_6"]
+
+    # 2. Stale checkpoint with fake_story_context_stuffing=True MUST NOT match even with matching signature
+    saved2 = json.loads(ckpt_json.read_text(encoding="utf-8"))
+    saved2["result"]["_stale_sentinel"] = "STALE_DYNAMICS"
+    saved2["result"]["dynamics_forecast_lift"]["fake_story_context_stuffing"] = True
+    ckpt_json.write_text(json.dumps(saved2), encoding="utf-8")
+
+    rep3 = run_ablation_suite(
+        cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True
+    )
+    assert "_stale_sentinel" not in rep3["variants"]["v5_slots_6"]
+
+
+def test_h4_parameter_parity_at_d0_64_and_1024_and_independent_dynamics_seeding():
+    for d_0 in (64, 1024):
+        param_counts: dict[str, int] = {}
+        dyn_counts: set[int] = set()
+        for name in VARIANT_NAMES:
+            model = build_ablation_model(name, d_0=d_0)
+            bd = model.parameter_breakdown()
+            param_counts[name] = bd["parameter_count"]
+            dyn_counts.add(bd["dynamics_params"])
+        ratio = max(param_counts.values()) / min(param_counts.values())
+        assert ratio <= 1.25, f"d_0={d_0} param ratio {ratio:.4f} > 1.25: {param_counts}"
+        assert len(dyn_counts) == 1, f"d_0={d_0} dynamics_params mismatch: {dyn_counts}"
+
+    # Verify independent deterministic seeding makes all 4 variants start with identical beat-head weights
+    ref_state = None
+    for name in VARIANT_NAMES:
+        torch.manual_seed(42)
+        model = build_ablation_model(name, d_0=64)
+        _reseed_dynamics_modules(model, 10_042)
+        dyn_sd = [
+            {k: v.detach().cpu().clone() for k, v in mod.state_dict().items()}
+            for mod in model._dynamics_modules()
+        ]
+        if ref_state is None:
+            ref_state = dyn_sd
+        else:
+            for d1, d2 in zip(ref_state, dyn_sd, strict=True):
+                assert d1.keys() == d2.keys()
+                for k in d1:
+                    assert torch.equal(d1[k], d2[k]), f"Dynamics weight mismatch on {name}.{k}"
+
+
+def test_h5_extended_only_rows_no_nan_loss_and_zero_vector_excluded_from_leakage():
+    # 1. All-core-False batch (extended-only rows) in v5_slots_6 must not produce NaN loss
+    model = build_ablation_model("v5_slots_6", d_0=32)
+    x = torch.randn(6, len(ALL_SLOT_NAMES), 32)
+    valid = torch.zeros(6, len(ALL_SLOT_NAMES), dtype=torch.bool)
+    core_set = set(CORE_SLOT_NAMES)
+    for j, slot in enumerate(ALL_SLOT_NAMES):
+        if slot not in core_set:
+            valid[:, j] = True
+    masked = torch.zeros_like(valid)
+
+    loss = model.representation_step_loss(x, masked, valid)
+    assert torch.isfinite(loss), f"Expected finite loss on empty core mask, got {loss}"
+    eval_losses = model.eval_representation_loss_per_example(x, masked, valid)
+    assert torch.isfinite(eval_losses).all()
+
+    # 2. Non-finite loss in _train_representation must not increment representation_update_steps
+    ds = build_synthetic_ablation_dataset(num_characters=24, num_trajectories=12, d_0=32, seed=42)
+    ds.e0[:] = float("nan")
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=24,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    train_info = _train_representation(model, ds, cfg, torch.device("cpu"), seed_offset=0)
+    assert train_info["representation_update_steps"] == 0
+    assert train_info["status"] == "unavailable"
+
+    # 3. Zero-norm non_world rows (extended-only eval rows in v5_slots_6) excluded from 1-NN leakage probe
+    ds_ext = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=12, d_0=32, seed=42)
+    eval_indices = [i for i, sp in enumerate(ds_ext.splits) if sp == "eval"]
+    for j, slot in enumerate(ALL_SLOT_NAMES):
+        if slot in core_set:
+            ds_ext.valid_mask[eval_indices, j] = False
+    model_clean = build_ablation_model("v5_slots_6", d_0=32)
+    _, leakage = _evaluate_heldout_representation(model_clean, ds_ext, torch.device("cpu"))
+    assert leakage["status"] == "unavailable"
+    assert leakage["n_eligible_franchise_queries"] == 0
+    assert leakage["franchise_leakage_acc"] is None
+
+
+def test_h6_positive_real_embedder_allowlist():
+    assert is_real_semantic_embedder("hf:BAAI/bge-m3") is True
+    assert is_real_semantic_embedder("hf:intfloat/multilingual-e5-large") is True
+    assert is_real_semantic_embedder("hf:") is False
+    assert is_real_semantic_embedder("hf:   ") is False
+    assert is_real_semantic_embedder("hash") is False
+    assert is_real_semantic_embedder("hash:32") is False
+    assert is_real_semantic_embedder("recording-hash:32") is False
+
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=24,
+        num_trajectories=12,
+        epochs=1,
+        dynamics_epochs=1,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    ds = build_synthetic_ablation_dataset(num_characters=24, num_trajectories=12, d_0=32, seed=42)
+    ds.character_data_kind = "real"
+    ds.embedder_spec = "recording-hash:32"
+    with pytest.raises(ValueError, match="allowed real semantic embedder"):
+        run_ablation_suite(cfg, dataset=ds)

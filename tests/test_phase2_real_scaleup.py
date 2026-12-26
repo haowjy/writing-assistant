@@ -566,6 +566,11 @@ def test_colab_notebook_valid_nbformat_with_drive_resume_and_cu_estimate():
     # Cell 4 must run fail-closed real mode (never pass --allow-synthetic-smoke in cmd)
     cell4_src = "".join(nb["cells"][4].get("source", []))
     assert "--allow-synthetic-smoke" not in cell4_src
+    # Cell 5 must assert positive hf: embedder, allow_synthetic_smoke is False, and >=95% non-dup
+    cell5_src = "".join(nb["cells"][5].get("source", []))
+    assert 'startswith("hf:")' in cell5_src
+    assert 'prov["allow_synthetic_smoke"] is False' in cell5_src
+    assert 'overall_cross_slot_non_duplicate_pct' in cell5_src
 
 
 def test_c1_manifest_reconciliation_rejects_stale_test_and_conflicting_trajectories_and_filters_excluded(
@@ -1117,3 +1122,149 @@ def test_wave31_disjoint_11_slot_routing_populates_extended_slots_without_duplic
     assert prov["overall_cross_slot_non_duplicate_pct"] == pytest.approx(100.0)
     assert set(prov["per_slot"].keys()) == set(ALL_SLOT_NAMES)
     assert set(res.slot_coverage.keys()) == set(ALL_SLOT_NAMES)
+
+
+def test_h2_corrupt_zero_or_nan_embedding_cache_rebuilds_and_invalid_fresh_embedder_fails(
+    tmp_path: Path,
+):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    cache_path = tmp_path / "embeddings_cache.npz"
+
+    res1 = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards,
+        cache_path=cache_path,
+    )
+    assert cache_path.is_file()
+
+    # Poison the cached NPZ with a zero observed vector while keeping cache_key identical.
+    with np.load(cache_path, allow_pickle=False) as cached:
+        bad_e0 = cached["e0"].copy()
+        saved_key = cached["cache_key"]
+    first_obs = tuple(int(x) for x in np.argwhere(res1.dataset.valid_mask)[0])
+    bad_e0[first_obs[0], first_obs[1]] = 0.0
+    np.savez_compressed(cache_path, e0=bad_e0, cache_key=saved_key)
+
+    # Loading with poisoned cache MUST detect invalid observed vector and rebuild cleanly.
+    res2 = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards,
+        cache_path=cache_path,
+    )
+    assert float(np.linalg.norm(res2.dataset.e0[first_obs[0], first_obs[1]])) > 1e-8
+
+    # Fresh embedder returning NaN/zero vectors MUST raise ValueError and NEVER write cache.
+    class _ZeroEmbedder(TextEmbedder):
+        spec = "hf:broken-zero"
+        dim = 16
+
+        def embed_batch(self, texts: Sequence[str]) -> np.ndarray:
+            return np.zeros((len(texts), self.dim), dtype=np.float32)
+
+    fresh_cache = tmp_path / "should_not_exist.npz"
+    with pytest.raises(ValueError, match="zero/near-zero"):
+        build_real_sheet_dataset(
+            manifest_path=manifest_path,
+            data_root=data_root,
+            build_track="v5-open",
+            embedder=_ZeroEmbedder(),
+            trajectories_paths=shards,
+            cache_path=fresh_cache,
+        )
+    assert not fresh_cache.exists()
+
+
+def test_h5_real_dataset_filters_extended_only_characters_with_zero_core_slots(tmp_path: Path):
+    from writing_assistant.phase2.character_sheet import CORE_SLOT_NAMES
+
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    # Add a tvtropes character whose text ONLY matches extended slots (relationships_bonds & tone_register).
+    tv_dir = data_root / "en/tvtropes-june2012"
+    ext_only_body = (
+        "<body>"
+        "[[folder:ExtOnlyChar]]\n"
+        "Her closest friend and sibling rival share a bittersweet noir atmosphere.\n"
+        "</body>"
+    )
+    (tv_dir / "Characters.ExtOnlyWork@action=source").write_text(ext_only_body, encoding="utf-8")
+    existing = pq.read_table(manifest_path).to_pylist()
+    existing.append(
+        {
+            "source_id": "en/tvtropes-june2012",
+            "source_record_id": _rec_id("en/tvtropes-june2012", "ExtOnlyWork:0"),
+            "character_entity_id": "char:fr_ext_only:0",
+            "work_id": "en/tvtropes-june2012:ExtOnlyWork",
+            "franchise_component_id": "fr_ext_only_0",
+            "title": "ExtOnlyWork",
+            "character": "ExtOnlyChar",
+            "split": "train",
+            "excluded_from_clean_eval": False,
+            "license_tier": DATASET_LINEAGE_REGISTRY["en/tvtropes-june2012"].license_tier,
+        }
+    )
+    pq.write_table(pa.Table.from_pylist(existing), manifest_path)
+
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards,
+    )
+    core_indices = [ALL_SLOT_NAMES.index(s) for s in CORE_SLOT_NAMES]
+    assert all(bool(res.dataset.valid_mask[i, core_indices].any()) for i in range(len(res.bundles)))
+    assert "fr_ext_only_0" not in res.dataset.franchise_ids
+
+
+def test_m7_sentence_dedup_across_extra_slots_and_cjk_sentence_splitting():
+    from writing_assistant.phase2.real_sheet_dataset import _route_observed_text_to_all_slots
+
+    # 1. Cross-slot sentence overlap between extra_slots and free text is deduplicated at sentence level
+    axes = _route_observed_text_to_all_slots(
+        "She speaks with blunt sarcasm. She wields master sword combat skills.",
+        source_id="en/tvtropes-june2012",
+        license_tier="A_sharealike",
+        extra_slots={
+            "voice": ["She speaks with blunt sarcasm. She whispers warnings quietly."],
+        },
+    )
+    assert "She speaks with blunt sarcasm." in axes["voice"].summary_text
+    assert "She whispers warnings quietly." in axes["voice"].summary_text
+    assert "She speaks with blunt sarcasm." not in axes["capabilities_leverage"].summary_text
+    assert "She wields master sword combat skills." in axes["capabilities_leverage"].summary_text
+
+    # 2. Adjacent Chinese sentences without spaces split cleanly across slots
+    zh_axes = _route_observed_text_to_all_slots(
+        "他性格冷酷敏感。她擅长剑法武功。两人是生死挚友。",
+        source_id="zh/charactereval",
+        license_tier="A_permissive",
+    )
+    assert zh_axes["psychology"].status == "observed"
+    assert zh_axes["capabilities_leverage"].status == "observed"
+    assert zh_axes["relationships_bonds"].status == "observed"
+    assert "剑法" not in zh_axes["psychology"].summary_text
+    assert "挚友" not in zh_axes["capabilities_leverage"].summary_text
+
+
+def test_h6_cli_rejects_custom_non_hf_embedder_without_smoke_flag(tmp_path: Path):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    cli = _load_scaleup_cli()
+    with pytest.raises(ValueError, match="allowed real semantic embedder"):
+        cli.run_real_scaleup(
+            manifest_path=manifest_path,
+            data_root=data_root,
+            trajectories_paths=shards,
+            out_dir=tmp_path / "out",
+            build_track="v5-open",
+            embedder="recording-hash:32",
+            allow_synthetic_smoke=False,
+        )

@@ -29,6 +29,7 @@ from typing import Any
 from writing_assistant.phase2.jepa_ablations import (
     AblationConfig,
     VariantName,
+    is_real_semantic_embedder,
     render_ablation_summary_md,
     run_ablation_suite,
 )
@@ -166,13 +167,11 @@ def run_real_scaleup(
 ) -> dict[str, Any]:
     """Run the 4-way Wave 3 real scale-up via ``run_ablation_suite`` and write report + summary."""
     embedder_str = embedder.strip()
-    if not allow_synthetic_smoke and (
-        embedder_str == "hash" or embedder_str.startswith("hash:")
-    ):
+    if not allow_synthetic_smoke and not is_real_semantic_embedder(embedder_str):
         raise ValueError(
-            f"Fail-closed provenance guard: --embedder {embedder!r} uses hash_ngram_embed; "
-            f"pass --allow-synthetic-smoke for smoke tests or use a real embedder "
-            f"(e.g. 'hf:BAAI/bge-m3')."
+            f"Fail-closed provenance guard: --embedder {embedder!r} is not an allowed real "
+            f"semantic embedder ('hf:<model_id>'); hash_ngram_embed and custom smoke embedders "
+            f"require --allow-synthetic-smoke."
         )
 
     cache_path = (cache_dir / "embeddings_cache.npz") if cache_dir is not None else None

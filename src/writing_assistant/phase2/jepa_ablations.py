@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -89,6 +90,13 @@ _MANIFEST_CANONICAL_SPLITS: frozenset[str] = frozenset({"train", "loop-dev", "au
 _VALID_SPLITS: frozenset[str] = frozenset(_TRAJECTORY_SPLIT_MAP.keys())
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 LOGGER = logging.getLogger(__name__)
+CHECKPOINT_SCHEMA_VERSION = "v3.1"
+
+
+def is_real_semantic_embedder(embedder_spec: str) -> bool:
+    """Return True ONLY for explicit HuggingFace/SentenceTransformer embedder specs ('hf:<model_id>')."""
+    spec = embedder_spec.strip()
+    return spec.startswith("hf:") and bool(spec[3:].strip())
 
 _SOURCE_ID_ALIASES: dict[str, str] = {
     "wikiplots": "en/wikiplots",
@@ -347,10 +355,18 @@ class JEPAAblationModel(nn.Module):
 class _SlotJEPAVariantBase(JEPAAblationModel):
     """Wraps production CharacterSheetJEPAV5 for 11-slot or 6-slot ablations."""
 
-    def __init__(self, d_0: int, slot_names: tuple[SlotName, ...]) -> None:
+    def __init__(
+        self,
+        d_0: int,
+        slot_names: tuple[SlotName, ...],
+        *,
+        axis_hidden: int = 512,
+    ) -> None:
         super().__init__()
         self.slot_names = slot_names
-        self.model = CharacterSheetJEPAV5(d_0=d_0, slot_names=slot_names)
+        self.model = CharacterSheetJEPAV5(
+            d_0=d_0, slot_names=slot_names, axis_hidden=axis_hidden
+        )
         self._slot_indices_in_all = [ALL_SLOT_NAMES.index(s) for s in slot_names]
         self._world_idx, self._non_world_idx = _split_world_non_world_indices(slot_names)
         self._core_idx = [slot_names.index("psychology"), slot_names.index("decision_policy")]
@@ -457,8 +473,16 @@ class _SlotJEPAVariantBase(JEPAAblationModel):
             if int(v[:, i].sum().item()) >= 2
         ]
         p_loss = torch.stack(p_terms).mean() if p_terms else s_loss.new_tensor(0.0)
-        o_loss = orthogonality_penalty(u_all[:, self._core_idx], u_all[:, self._setting_idx])
-        ema_align = (1.0 - (u_all[v] * ema_targets[v]).sum(dim=-1)).mean()
+        o_loss = (
+            orthogonality_penalty(u_all[:, self._core_idx], u_all[:, self._setting_idx])
+            if v.any() and len(u_all) >= 2
+            else s_loss.new_tensor(0.0)
+        )
+        ema_align = (
+            (1.0 - (u_all[v] * ema_targets[v]).sum(dim=-1)).mean()
+            if v.any()
+            else s_loss.new_tensor(0.0)
+        )
         return 0.5 * s_loss + 2.0 * cos_loss + 0.25 * ema_align + polar_weight * p_loss + ortho_weight * o_loss
 
     @torch.no_grad()
@@ -497,7 +521,10 @@ class V5Slots11Variant(_SlotJEPAVariantBase):
     variant_name: VariantName = "v5_slots_11"
 
     def __init__(self, d_0: int = 64) -> None:
-        super().__init__(d_0=d_0, slot_names=ALL_SLOT_NAMES)
+        # Compact per-slot projection hidden width (256) keeps total parameter budget
+        # within 1.25x of flat_512_tclewm at both d_0=64 and d_0=1024 while keeping
+        # dynamics_params identical across all 4 variants.
+        super().__init__(d_0=d_0, slot_names=ALL_SLOT_NAMES, axis_hidden=256)
 
 
 class V5Slots6Variant(_SlotJEPAVariantBase):
@@ -1233,17 +1260,28 @@ def compute_slot_provenance(
 
     off_diag = ~np.eye(n_slots, dtype=bool)[None, :, :]
     dup_pair = np.zeros((n_chars, n_slots, n_slots), dtype=bool)
+    invalid_observed = np.zeros((n_chars, n_slots), dtype=bool)
     # Chunked BLAS matmul avoids O(N * 11 * d_0) temporary float32 allocations on large corpora.
     chunk_size = 2048
     for start in range(0, n_chars, chunk_size):
         end = min(n_chars, start + chunk_size)
         cv = vecs[start:end]
-        norms = np.linalg.norm(cv, axis=-1, keepdims=True)
-        unit = np.divide(cv, np.where(norms > 1e-8, norms, 1.0))
-        unit[norms[..., 0] <= 1e-8] = 0.0
+        cv_valid = valid[start:end]
+        finite_vec = np.all(np.isfinite(cv), axis=-1)
+        safe_cv = np.where(finite_vec[..., None], cv, 0.0)
+        norms = np.linalg.norm(safe_cv, axis=-1, keepdims=True)
+        vec_ok = finite_vec & (norms[..., 0] > 1e-8)
+        invalid_observed[start:end] = cv_valid & (~vec_ok)
+        unit = np.divide(safe_cv, np.where(norms > 1e-8, norms, 1.0))
+        unit[~vec_ok] = 0.0
         sim = unit @ unit.swapaxes(1, 2)
-        both_valid = valid[start:end, :, None] & valid[start:end, None, :] & off_diag
-        dup_pair[start:end] = both_valid & (sim >= 0.999)
+        both_valid = cv_valid[:, :, None] & cv_valid[:, None, :] & off_diag
+        both_ok = vec_ok[:, :, None] & vec_ok[:, None, :]
+        dup_pair[start:end] = both_valid & both_ok & (sim >= 0.999)
+
+    invalid_observed_vector_count = int(invalid_observed.sum())
+    empty_observed_text = np.zeros((n_chars, n_slots), dtype=bool)
+    empty_observed_text_count = 0
 
     norm_texts: list[list[str]] | None = None
     if slot_texts is not None:
@@ -1256,7 +1294,11 @@ def compute_slot_provenance(
             ]
             norm_texts.append(row_list)
             for j in range(n_slots):
-                if not valid[i, j] or not row_list[j]:
+                if not valid[i, j]:
+                    continue
+                if not row_list[j]:
+                    empty_observed_text[i, j] = True
+                    empty_observed_text_count += 1
                     continue
                 for k in range(j + 1, n_slots):
                     if valid[i, k] and row_list[k] and row_list[j] == row_list[k]:
@@ -1264,7 +1306,7 @@ def compute_slot_provenance(
                         dup_pair[i, k, j] = True
 
     is_dup = dup_pair.any(axis=2)
-    is_non_dup = valid & (~is_dup)
+    is_non_dup = valid & (~is_dup) & (~invalid_observed) & (~empty_observed_text)
 
     core_set = set(CORE_SLOT_NAMES)
     per_slot: dict[str, dict[str, Any]] = {}
@@ -1278,7 +1320,11 @@ def compute_slot_provenance(
             non_dup_pct: float | None = None
         else:
             if norm_texts is not None:
-                unique_vals = {norm_texts[int(i)][j] for i in obs_idx}
+                unique_vals = {
+                    norm_texts[int(i)][j]
+                    for i in obs_idx
+                    if norm_texts[int(i)][j]
+                }
                 unique_count = len(unique_vals)
             else:
                 unique_hashes = {
@@ -1286,6 +1332,7 @@ def compute_slot_provenance(
                         np.round(vecs[int(i), j], 4).tobytes(), digest_size=8
                     ).digest()
                     for i in obs_idx
+                    if not invalid_observed[int(i), j]
                 }
                 unique_count = len(unique_hashes)
             unique_pct = float(100.0 * unique_count / obs_count)
@@ -1314,11 +1361,65 @@ def compute_slot_provenance(
     return {
         "total_chars": n_chars,
         "overall_cross_slot_non_duplicate_pct": overall_non_dup_pct,
+        "invalid_observed_vector_count": invalid_observed_vector_count,
+        "empty_observed_text_count": empty_observed_text_count,
         "populated_core_slots": populated_core,
         "populated_extended_slots": populated_ext,
         "sparse_extended_slots": sparse_ext,
         "per_slot": per_slot,
     }
+
+
+def _merge_slot_provenance(
+    live_vec_prov: dict[str, Any],
+    cached_prov: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Conservatively merge live vector-level provenance with optional cached text provenance."""
+    merged = deepcopy(live_vec_prov)
+    if not isinstance(cached_prov, Mapping):
+        return merged
+
+    live_overall = float(merged["overall_cross_slot_non_duplicate_pct"])
+    cached_overall_raw = cached_prov.get("overall_cross_slot_non_duplicate_pct")
+    if cached_overall_raw is not None:
+        cached_overall = float(cached_overall_raw)
+        if not math.isfinite(live_overall) or not math.isfinite(cached_overall):
+            merged["overall_cross_slot_non_duplicate_pct"] = float("nan")
+        else:
+            merged["overall_cross_slot_non_duplicate_pct"] = min(live_overall, cached_overall)
+
+    cached_invalid = cached_prov.get("invalid_observed_vector_count")
+    if isinstance(cached_invalid, int) and not isinstance(cached_invalid, bool):
+        merged["invalid_observed_vector_count"] = max(
+            int(merged["invalid_observed_vector_count"]), cached_invalid
+        )
+
+    cached_empty = cached_prov.get("empty_observed_text_count")
+    if isinstance(cached_empty, int) and not isinstance(cached_empty, bool):
+        merged["empty_observed_text_count"] = max(
+            int(merged["empty_observed_text_count"]), cached_empty
+        )
+
+    cached_per_slot = cached_prov.get("per_slot")
+    if isinstance(cached_per_slot, Mapping):
+        for slot_name in ALL_SLOT_NAMES:
+            live_entry = merged["per_slot"][slot_name]
+            cached_entry = cached_per_slot.get(slot_name)
+            if not isinstance(cached_entry, Mapping):
+                continue
+            if cached_entry.get("observed_count") == live_entry["observed_count"]:
+                if "unique_text_count" in cached_entry and "unique_text_pct" in cached_entry:
+                    live_entry["unique_text_count"] = int(cached_entry["unique_text_count"])
+                    live_entry["unique_text_pct"] = float(cached_entry["unique_text_pct"])
+            live_nd = live_entry["cross_slot_non_duplicate_pct"]
+            cached_nd = cached_entry.get("cross_slot_non_duplicate_pct")
+            if live_nd is not None and cached_nd is not None:
+                live_nd_f, cached_nd_f = float(live_nd), float(cached_nd)
+                if not math.isfinite(live_nd_f) or not math.isfinite(cached_nd_f):
+                    live_entry["cross_slot_non_duplicate_pct"] = float("nan")
+                else:
+                    live_entry["cross_slot_non_duplicate_pct"] = min(live_nd_f, cached_nd_f)
+    return merged
 
 
 def _normalize_split_name(raw_split: str) -> Literal["dev", "eval"]:
@@ -1924,6 +2025,14 @@ def _train_representation(
             loss = model.representation_step_loss(
                 bx, bm, bv, polar_weight=cfg.polar_weight, ortho_weight=cfg.ortho_weight
             )
+            if not torch.isfinite(loss):
+                LOGGER.warning(
+                    "Skipping non-finite representation loss (%s) at epoch %d",
+                    loss.item(),
+                    epoch,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -2224,19 +2333,34 @@ def _evaluate_heldout_representation(
     ev_enc = model.encode(e0_ev, v_ev)
 
     eval_fids = ds.eval_franchise_ids
-    fid_counts = Counter(eval_fids)
-    n_eval = len(eval_fids)
-    eligible_idx = [i for i, f in enumerate(eval_fids) if fid_counts[f] >= 2] if n_eval >= 2 else []
+    raw_nw = ev_enc["non_world"].float()
+    nw_finite = torch.isfinite(raw_nw).all(dim=-1)
+    nw_norms = torch.where(
+        nw_finite,
+        raw_nw.norm(dim=-1),
+        torch.zeros(len(raw_nw), device=raw_nw.device, dtype=raw_nw.dtype),
+    )
+    valid_nw_mask = nw_finite & (nw_norms > 1e-8)
+    valid_nw_indices = [i for i in range(len(eval_fids)) if bool(valid_nw_mask[i].item())]
+    fid_counts = Counter(eval_fids[i] for i in valid_nw_indices)
+    n_valid_eval = len(valid_nw_indices)
+    eligible_idx = (
+        [i for i in valid_nw_indices if fid_counts[eval_fids[i]] >= 2]
+        if n_valid_eval >= 2
+        else []
+    )
     if eligible_idx:
-        z_ev = F.normalize(ev_enc["non_world"].float(), dim=-1)
+        safe_nw = torch.where(valid_nw_mask.unsqueeze(-1), raw_nw, torch.zeros_like(raw_nw))
+        z_ev = F.normalize(safe_nw, dim=-1)
         sim = z_ev @ z_ev.T
+        sim[:, ~valid_nw_mask] = -float("inf")
         sim.fill_diagonal_(-float("inf"))
         hits = sum(
             1 for i in eligible_idx if eval_fids[int(sim[i].argmax().item())] == eval_fids[i]
         )
         franchise_leakage_acc: float | None = float(hits / len(eligible_idx))
         franchise_chance: float | None = float(
-            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_eval - 1) for i in eligible_idx])
+            np.mean([(fid_counts[eval_fids[i]] - 1) / (n_valid_eval - 1) for i in eligible_idx])
         )
         leakage_status = "ok"
         leakage_unavailable_reason = None
@@ -2508,12 +2632,65 @@ def evaluate_ablation_decision(variant_results: dict[str, dict[str, Any]]) -> di
     }
 
 
+def _compute_effective_run_signature(
+    cfg: AblationConfig,
+    ds: AblationDataset,
+    *,
+    allow_synthetic_smoke: bool,
+    dynamics_conditioning_mode: str,
+    caller_run_signature: str | None,
+) -> str:
+    """Compute a deterministic, non-empty run signature bound to schema, config, and live arrays."""
+    arr_hasher = hashlib.blake2b(digest_size=32)
+    e0_c = np.ascontiguousarray(ds.e0, dtype=np.float32)
+    vm_c = np.ascontiguousarray(ds.valid_mask, dtype=np.bool_)
+    arr_hasher.update(repr(e0_c.shape).encode("utf-8"))
+    arr_hasher.update(e0_c.tobytes())
+    arr_hasher.update(repr(vm_c.shape).encode("utf-8"))
+    arr_hasher.update(vm_c.tobytes())
+    arr_hasher.update(",".join(ds.splits).encode("utf-8"))
+
+    payload = {
+        "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "dynamics_conditioning_mode": dynamics_conditioning_mode,
+        "allow_synthetic_smoke": bool(allow_synthetic_smoke),
+        "config": asdict(cfg),
+        "character_data_kind": ds.character_data_kind,
+        "embedder_spec": ds.embedder_spec,
+        "trajectory_sha256": ds.trajectory_sha256,
+        "dataset_arrays_digest": arr_hasher.hexdigest(),
+        "caller_run_signature": caller_run_signature,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _reseed_dynamics_modules(model: JEPAAblationModel, seed: int) -> None:
+    """Reset beat-only dynamics modules with a dedicated fixed seed so all variants start identical."""
+    cpu_state = torch.random.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        torch.manual_seed(seed)
+        for dyn_mod in model._dynamics_modules():
+            for sub in dyn_mod.modules():
+                reset_fn = getattr(sub, "reset_parameters", None)
+                if callable(reset_fn):
+                    reset_fn()
+    finally:
+        torch.random.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
 def _try_load_variant_checkpoint(
     checkpoint_dir: Path,
     variant: str,
-    run_signature: str | None,
+    run_signature: str,
 ) -> dict[str, Any] | None:
-    """Load a completed variant checkpoint only if BOTH JSON and `.pt` weights verify cleanly."""
+    """Load a completed variant checkpoint only if schema, signature, dynamics mode, JSON, and `.pt` verify."""
+    if not isinstance(run_signature, str) or not run_signature:
+        return None
     result_ckpt = checkpoint_dir / f"variant_{variant}.json"
     weights_ckpt = checkpoint_dir / f"{variant}.pt"
     if not result_ckpt.is_file() or not weights_ckpt.is_file():
@@ -2528,7 +2705,32 @@ def _try_load_variant_checkpoint(
         return None
     if not isinstance(saved, dict):
         return None
-    if saved.get("run_signature") != run_signature or not isinstance(saved.get("result"), dict):
+    if saved.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        LOGGER.warning(
+            "Checkpoint %s has stale/missing schema version %r (expected %r); rebuilding variant %s",
+            result_ckpt,
+            saved.get("checkpoint_schema_version"),
+            CHECKPOINT_SCHEMA_VERSION,
+            variant,
+        )
+        return None
+    saved_sig = saved.get("run_signature")
+    if not isinstance(saved_sig, str) or not saved_sig or saved_sig != run_signature:
+        return None
+    result = saved.get("result")
+    if not isinstance(result, dict):
+        return None
+    dyn = result.get("dynamics_forecast_lift")
+    if (
+        not isinstance(dyn, dict)
+        or dyn.get("dynamics_conditioning_mode") != "beat_only"
+        or dyn.get("fake_story_context_stuffing") is not False
+    ):
+        LOGGER.warning(
+            "Checkpoint %s has incompatible dynamics provenance; rebuilding variant %s",
+            result_ckpt,
+            variant,
+        )
         return None
     expected_sha = saved.get("weights_sha256")
     if not isinstance(expected_sha, str) or not expected_sha:
@@ -2556,14 +2758,14 @@ def _try_load_variant_checkpoint(
     if not isinstance(state, dict) or not state:
         LOGGER.warning("Empty checkpoint weights %s; rebuilding variant %s", weights_ckpt, variant)
         return None
-    return saved["result"]
+    return result
 
 
 def _save_variant_checkpoint(
     checkpoint_dir: Path,
     variant: str,
     model: nn.Module,
-    run_signature: str | None,
+    run_signature: str,
     result: dict[str, Any],
 ) -> None:
     """Remove stale receipt, atomically write `.pt` weights, then commit receipt bound to weights SHA-256."""
@@ -2583,6 +2785,7 @@ def _save_variant_checkpoint(
     tmp_result.write_text(
         json.dumps(
             {
+                "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "run_signature": run_signature,
                 "weights_sha256": weights_sha256,
                 "result": result,
@@ -2631,11 +2834,10 @@ def run_ablation_suite(
             trajectories_override=traj_override,
         )
 
-    slot_prov = (
-        ds.slot_provenance
-        if ds.slot_provenance is not None
-        else compute_slot_provenance(ds.e0, ds.valid_mask)
-    )
+    # Always recompute vector-level slot provenance from live arrays and merge conservatively
+    # with any cached text-level provenance (never trust cached ds.slot_provenance alone).
+    live_vec_prov = compute_slot_provenance(ds.e0, ds.valid_mask)
+    slot_prov = _merge_slot_provenance(live_vec_prov, ds.slot_provenance)
     dynamics_conditioning_mode = "beat_only"
 
     if not allow_synthetic_smoke:
@@ -2644,18 +2846,42 @@ def run_ablation_suite(
                 f"Fail-closed provenance guard: character_data_kind={ds.character_data_kind!r} "
                 f"is not 'real'; pass allow_synthetic_smoke=True for synthetic smoke runs."
             )
-        if ds.embedder_spec == "hash" or ds.embedder_spec.startswith("hash:"):
+        if not is_real_semantic_embedder(ds.embedder_spec):
             raise ValueError(
-                f"Fail-closed provenance guard: embedder_spec={ds.embedder_spec!r} uses "
-                f"hash_ngram_embed; pass allow_synthetic_smoke=True for smoke runs or use "
-                f"a real embedder (e.g. 'hf:BAAI/bge-m3')."
+                f"Fail-closed provenance guard: embedder_spec={ds.embedder_spec!r} is not an "
+                f"allowed real semantic embedder ('hf:<model_id>'); hash_ngram_embed and custom "
+                f"smoke embedders require allow_synthetic_smoke=True."
+            )
+        if int(slot_prov.get("invalid_observed_vector_count", 0)) > 0:
+            raise ValueError(
+                f"Fail-closed provenance guard: invalid_observed_vector_count="
+                f"{slot_prov['invalid_observed_vector_count']} > 0 "
+                f"(detected zero or non-finite observed slot vectors)."
+            )
+        if int(slot_prov.get("empty_observed_text_count", 0)) > 0:
+            raise ValueError(
+                f"Fail-closed provenance guard: empty_observed_text_count="
+                f"{slot_prov['empty_observed_text_count']} > 0 "
+                f"(detected empty observed slot text)."
             )
         non_dup_pct = float(slot_prov["overall_cross_slot_non_duplicate_pct"])
-        if non_dup_pct < 95.0:
+        if not math.isfinite(non_dup_pct) or non_dup_pct < 95.0:
             raise ValueError(
                 f"Fail-closed provenance guard: overall_cross_slot_non_duplicate_pct="
-                f"{non_dup_pct:.2f}% < 95.0% (detected duplicated/collapsed slot vectors)."
+                f"{non_dup_pct:.2f}% < 95.0% (or non-finite; detected duplicated/collapsed slot vectors)."
             )
+
+    effective_run_signature = (
+        _compute_effective_run_signature(
+            cfg,
+            ds,
+            allow_synthetic_smoke=allow_synthetic_smoke,
+            dynamics_conditioning_mode=dynamics_conditioning_mode,
+            caller_run_signature=run_signature,
+        )
+        if checkpoint_dir is not None
+        else None
+    )
 
     effective_d0 = int(ds.e0.shape[2])
     input_provenance = {
@@ -2669,8 +2895,10 @@ def run_ablation_suite(
     }
     variant_results: dict[str, dict[str, Any]] = {}
     for variant in cfg.variants:
-        if resume and checkpoint_dir is not None:
-            cached_res = _try_load_variant_checkpoint(checkpoint_dir, variant, run_signature)
+        if resume and checkpoint_dir is not None and effective_run_signature is not None:
+            cached_res = _try_load_variant_checkpoint(
+                checkpoint_dir, variant, effective_run_signature
+            )
             if cached_res is not None:
                 LOGGER.info("Resumed completed variant %s from %s", variant, checkpoint_dir)
                 variant_results[variant] = cached_res
@@ -2721,6 +2949,9 @@ def run_ablation_suite(
             }
         else:
             swap_metrics, leakage_metrics = _evaluate_heldout_representation(model, ds, device)
+        # Re-seed decoupled beat-only dynamics modules with a dedicated fixed seed so all 4
+        # variants start dynamics training from identical beat-head weights (no encoder RNG drift).
+        _reseed_dynamics_modules(model, cfg.seed + 10_000)
         dynamics_metrics = _train_and_eval_dynamics(
             model, ds.trajectories, cfg, device, seed_offset=0
         )
@@ -2744,8 +2975,10 @@ def run_ablation_suite(
         }
         variant_results[variant] = v_res
 
-        if checkpoint_dir is not None:
-            _save_variant_checkpoint(checkpoint_dir, variant, model, run_signature, v_res)
+        if checkpoint_dir is not None and effective_run_signature is not None:
+            _save_variant_checkpoint(
+                checkpoint_dir, variant, model, effective_run_signature, v_res
+            )
 
     decision = evaluate_ablation_decision(variant_results)
     return {
@@ -2795,10 +3028,10 @@ def render_ablation_summary_md(report: dict[str, Any]) -> str:
         "## Input Provenance",
         "",
     ]
-    if allow_smoke or char_kind == "synthetic" or embedder == "hash" or embedder.startswith("hash:"):
+    if allow_smoke or char_kind == "synthetic" or not is_real_semantic_embedder(embedder):
         lines.extend([
             "> **SMOKE TEST ONLY — NOT A VALID ARCHITECTURAL VERDICT** "
-            "(synthetic characters and/or hash_ngram_embed active).",
+            "(synthetic characters and/or non-HF smoke embedder active).",
             "",
         ])
     dyn_note = (

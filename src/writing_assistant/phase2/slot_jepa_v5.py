@@ -12,8 +12,8 @@ from .character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES, SlotName
 
 
 class _Projector(nn.Sequential):
-    def __init__(self, d_0: int, output: int):
-        super().__init__(nn.Linear(d_0, 512), nn.GELU(), nn.Linear(512, output))
+    def __init__(self, d_0: int, output: int, hidden: int = 512):
+        super().__init__(nn.Linear(d_0, hidden), nn.GELU(), nn.Linear(hidden, output))
 
     def raw(self, x: Tensor) -> Tensor:
         return super().forward(x.to(self[0].weight.dtype))
@@ -61,7 +61,12 @@ class CharacterSheetJEPAV5(nn.Module):
 
     schema_version = 2
 
-    def __init__(self, d_0: int = 2560, slot_names: tuple[SlotName, ...] = CORE_SLOT_NAMES):
+    def __init__(
+        self,
+        d_0: int = 2560,
+        slot_names: tuple[SlotName, ...] = CORE_SLOT_NAMES,
+        axis_hidden: int = 512,
+    ):
         super().__init__()
         slot_names = tuple(slot_names)
         if not slot_names or len(set(slot_names)) != len(slot_names) or not set(slot_names).issubset(ALL_SLOT_NAMES):
@@ -73,7 +78,9 @@ class CharacterSheetJEPAV5(nn.Module):
             torch.tensor(list(digest_bytes), dtype=torch.uint8),
             persistent=True,
         )
-        self.f_axis = nn.ModuleDict({k: _Projector(d_0, 128) for k in self.slot_names})
+        self.f_axis = nn.ModuleDict(
+            {k: _Projector(d_0, 128, hidden=axis_hidden) for k in self.slot_names}
+        )
         self.f_axis_ema = deepcopy(self.f_axis).requires_grad_(False)
         self.W_in = nn.ModuleDict({k: nn.Linear(128, 512) for k in self.slot_names})
         self.W_out = nn.ModuleDict({k: nn.Linear(512, 128) for k in self.slot_names})
@@ -109,9 +116,18 @@ class CharacterSheetJEPAV5(nn.Module):
         return self.f_axis[slot](concept_e0)
 
     def predict_slots(self, u: Tensor, masked: Tensor, valid_mask: Tensor) -> Tensor:
+        non_empty = valid_mask.any(dim=1)
+        if not non_empty.any():
+            return u.new_zeros(u.shape)
         inputs = torch.stack([self.W_in[k](u[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
         tokens = torch.where(masked.unsqueeze(-1), self.mask_tokens, inputs) + self.slot_emb
-        hidden = self.predictor(tokens, src_key_padding_mask=~valid_mask)
+        if non_empty.all():
+            hidden = self.predictor(tokens, src_key_padding_mask=~valid_mask)
+        else:
+            hidden = tokens.new_zeros(tokens.shape)
+            hidden[non_empty] = self.predictor(
+                tokens[non_empty], src_key_padding_mask=~valid_mask[non_empty]
+            )
         out = torch.stack([self.W_out[k](hidden[:, i]) for i, k in enumerate(self.slot_names)], dim=1)
         return F.normalize(out, dim=-1).masked_fill(~valid_mask.unsqueeze(-1), 0)
 
