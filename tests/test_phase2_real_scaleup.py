@@ -1,0 +1,547 @@
+"""Fast CPU tests for Wave 3 Lane 2 real character-sheet + trajectory 3-way scale-up."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from writing_assistant.phase2.character_sheet import ALL_SLOT_NAMES, CORE_SLOT_NAMES
+from writing_assistant.phase2.jepa_ablations import hash_ngram_embed
+from writing_assistant.phase2.lineage import DATASET_LINEAGE_REGISTRY, LineageViolationError
+from writing_assistant.phase2.real_sheet_dataset import (
+    REAL_CHARACTER_SOURCES,
+    TextEmbedder,
+    anonymize_character_sheet,
+    build_real_sheet_dataset,
+    load_multi_shard_trajectories,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_scaleup_cli():
+    script_path = REPO_ROOT / "scripts" / "phase2" / "run_v5_real_scaleup.py"
+    spec = importlib.util.spec_from_file_location("run_v5_real_scaleup", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _RecordingHashEmbedder(TextEmbedder):
+    """Spy embedder that records every text string passed to Stage-0 embedding."""
+
+    def __init__(self, d_0: int = 32) -> None:
+        self.spec = f"recording-hash:{d_0}"
+        self.dim = d_0
+        self.seen_texts: list[str] = []
+
+    def embed_batch(self, texts: Sequence[str]) -> np.ndarray:
+        self.seen_texts.extend(texts)
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        return np.stack([hash_ngram_embed(t, self.dim) for t in texts], axis=0).astype(np.float32)
+
+
+def _rec_id(source_id: str, record: str) -> str:
+    return f"{DATASET_LINEAGE_REGISTRY[source_id].artifact_id}:{record}"
+
+
+def _build_fixture_corpus(
+    root: Path,
+    *,
+    include_b_noncommercial: bool = False,
+    include_c_quarantine: bool = False,
+) -> tuple[Path, Path, list[Path], dict[str, str]]:
+    """Create a tiny real-format fixture directory (4 char sources + manifest + 2 traj shards)."""
+    data_root = root / "multilingual-fiction"
+    sentinels = {
+        "lifechoice_choice": "SENTINEL_LC_CHOICE_NEVER_EMBED_991",
+        "lifechoice_motivations": "SENTINEL_LC_MOTIVATION_NEVER_EMBED_992",
+        "lifechoice_answer": "SENTINEL_LC_ANSWER_NEVER_EMBED_993",
+        "arcane_target": "SENTINEL_ARCANE_GT_ACTION_NEVER_EMBED_994",
+        "test_only_text": "SENTINEL_TEST_SPLIT_MUST_NEVER_LOAD_995",
+        "excluded_eval_text": "SENTINEL_EXCLUDED_CLEAN_EVAL_996",
+    }
+
+    manifest_rows: list[dict[str, Any]] = []
+
+    # Helper to add manifest row
+    def _add_manifest(
+        source_id: str,
+        record: str,
+        title: str,
+        character: str,
+        franchise_id: str,
+        split: str,
+        *,
+        excluded: bool = False,
+        license_tier: str | None = None,
+    ) -> None:
+        tier = license_tier or DATASET_LINEAGE_REGISTRY[source_id].license_tier
+        manifest_rows.append(
+            {
+                "source_id": source_id,
+                "source_record_id": _rec_id(source_id, record),
+                "character_entity_id": f"char:{franchise_id}:{character}",
+                "work_id": f"{source_id}:{title}",
+                "franchise_component_id": franchise_id,
+                "title": title,
+                "character": character,
+                "split": split,
+                "excluded_from_clean_eval": excluded,
+                "license_tier": tier,
+            }
+        )
+
+    # 1. en/tvtropes-june2012 (2 chars per franchise across train, loop-dev, audit-dev, plus test & excluded)
+    tv_dir = data_root / "en/tvtropes-june2012"
+    tv_dir.mkdir(parents=True, exist_ok=True)
+    tv_specs = [
+        ("ClockworkEmpire", "train", "fr_tv_train_0", False, "steampunk empire city"),
+        ("ClockworkRevolt", "train", "fr_tv_train_1", False, "industrial kingdom palace"),
+        ("NeonHarbor", "loop-dev", "fr_tv_dev_0", False, "cyberpunk future megacity"),
+        ("StarlightFleet", "audit-dev", "fr_tv_eval_0", False, "galaxy spaceship colony"),
+        ("ExcludedWork", "audit-dev", "fr_tv_eval_excl", True, sentinels["excluded_eval_text"]),
+        ("SecretTestWork", "test", "fr_tv_test_0", False, sentinels["test_only_text"]),
+    ]
+    for title, split, fid, excl, setting_phrase in tv_specs:
+        body = (
+            f"<body>"
+            f"[[folder:Hero_{title}]]\n"
+            f"Hero_{title} is a noble knight born in a {setting_phrase}. "
+            f"She speaks in a blunt voice and always chooses to protect allies out of fierce loyalty and duty. "
+            f"Deeply afraid of betrayal, her theme is redemption and justice. "
+            f"[[spoiler:Secret late twist spoiler.]]\n"
+            f"[[folder:Rival_{title}]]\n"
+            f"Rival_{title} is a cynical merchant from the same {setting_phrase}. "
+            f"He speaks with sarcastic tone and decides tactics carefully for ambition and power.\n"
+            f"</body>"
+        )
+        (tv_dir / f"Characters.{title}@action=source").write_text(body, encoding="utf-8")
+        _add_manifest("en/tvtropes-june2012", f"{title}:0", title, f"Hero_{title}", fid, split, excluded=excl)
+        _add_manifest("en/tvtropes-june2012", f"{title}:1", title, f"Rival_{title}", fid, split, excluded=excl)
+
+    # 2. en/lifechoice (with held_out sentinels that MUST stay isolated in EvalReference)
+    lc_dir = data_root / "en/lifechoice"
+    lc_dir.mkdir(parents=True, exist_ok=True)
+    lc_specs = [
+        ("LanternChronicle", "ElenaVance", "train", "fr_lc_train_0", "Victorian manor mystery"),
+        ("LanternChronicle", "MarcusVance", "train", "fr_lc_train_0", "Victorian manor mystery"),
+        ("SaltSeaVoyage", "CaptainOrin", "train", "fr_lc_train_1", "maritime kingdom ship"),
+        ("SaltSeaVoyage", "QuartermasterLin", "train", "fr_lc_train_1", "maritime kingdom ship"),
+        ("GlassAcademy", "MiraSol", "loop-dev", "fr_lc_dev_0", "magic wizard academy"),
+        ("GlassAcademy", "DorianSol", "loop-dev", "fr_lc_dev_0", "magic wizard academy"),
+        ("IronCitadel", "KaelenFrost", "audit-dev", "fr_lc_eval_0", "medieval dragon kingdom"),
+        ("IronCitadel", "SeraFrost", "audit-dev", "fr_lc_eval_0", "medieval dragon kingdom"),
+        ("HoldoutNovel", "TestHero", "test", "fr_lc_test_0", sentinels["test_only_text"]),
+    ]
+    lc_group = []
+    for idx, (book, char_name, split, fid, setting_phrase) in enumerate(lc_specs):
+        lc_group.append(
+            {
+                "book": book,
+                "character_name": char_name,
+                "input_text": (
+                    f"In {book}, {char_name} grew up as an orphan scholar in a {setting_phrase}. "
+                    f"{char_name} speaks quietly, refuses reckless bargains, and carries heavy guilt over lost honor."
+                ),
+                "Character's Choice": f"{sentinels['lifechoice_choice']}_{idx}",
+                "Multiple Choice Question": {
+                    "Motivations": f"{sentinels['lifechoice_motivations']}_{idx}",
+                    "Correct Answer": f"{sentinels['lifechoice_answer']}_{idx}",
+                },
+            }
+        )
+        _add_manifest("en/lifechoice", f"0:{idx}", book, char_name, fid, split)
+    (lc_dir / "data.json").write_text(json.dumps([lc_group]), encoding="utf-8")
+
+    # 3. en/arcane (parquet under sft/)
+    arc_sft = data_root / "en/arcane/sft"
+    arc_sft.mkdir(parents=True, exist_ok=True)
+    arc_specs = [
+        ("AshenCrown", "LyraAsh", "train", "fr_arc_train_0", "medieval war palace"),
+        ("AshenCrown", "BramAsh", "train", "fr_arc_train_0", "medieval war palace"),
+        ("ObsidianGate", "TaliaGate", "loop-dev", "fr_arc_dev_0", "horror dungeon realm"),
+        ("ObsidianGate", "NolanGate", "loop-dev", "fr_arc_dev_0", "horror dungeon realm"),
+        ("VoidBeacon", "RheaVoid", "audit-dev", "fr_arc_eval_0", "sci-fi planet colony"),
+        ("VoidBeacon", "CyrusVoid", "audit-dev", "fr_arc_eval_0", "sci-fi planet colony"),
+    ]
+    arc_table_rows = []
+    for idx, (novel, char_name, split, fid, setting_phrase) in enumerate(arc_specs):
+        arc_table_rows.append(
+            {
+                "source": novel,
+                "meta_data": {
+                    "novel": novel,
+                    "character": char_name,
+                    "phase_idx": 1,
+                    "anchor_phase_idx": 1,
+                    "scenario": f"{char_name} is a soldier in a {setting_phrase} facing an ambush.",
+                    "question": f"How does {char_name} decide to act when allies are trapped?",
+                    "gt_action": f"{sentinels['arcane_target']}_{idx}",
+                },
+            }
+        )
+        _add_manifest("en/arcane", f"sft:part0:{idx}", novel, char_name, fid, split)
+    pq.write_table(pa.Table.from_pylist(arc_table_rows), arc_sft / "part0.parquet")
+
+    # 4. zh/charactereval
+    ce_dir = data_root / "zh/charactereval"
+    ce_dir.mkdir(parents=True, exist_ok=True)
+    ce_specs = [
+        ("剑影江湖", "林清风", "train", "fr_ce_train_0", "武侠江湖门派"),
+        ("剑影江湖", "沈暮雪", "train", "fr_ce_train_0", "武侠江湖门派"),
+        ("星海长歌", "陆星河", "loop-dev", "fr_ce_dev_0", "科幻未来世界"),
+        ("星海长歌", "苏晚舟", "loop-dev", "fr_ce_dev_0", "科幻未来世界"),
+        ("云端书院", "顾明月", "audit-dev", "fr_ce_eval_0", "仙侠修仙时代"),
+        ("云端书院", "谢长风", "audit-dev", "fr_ce_eval_0", "仙侠修仙时代"),
+    ]
+    profiles = {}
+    test_data = []
+    for idx, (novel, role, split, fid, setting_phrase) in enumerate(ce_specs):
+        profiles[role] = {
+            "性格": f"{role}性格沉稳冷静，内心执着于正义与责任。",
+            "身份": f"出身{setting_phrase}的年轻弟子。",
+        }
+        test_data.append(
+            {
+                "id": f"ce_{idx}",
+                "novel_name": novel,
+                "role": role,
+                "context": [f"{role}冷静说道：我们必须守住最后的防线。"],
+            }
+        )
+        _add_manifest("zh/charactereval", f"ce_{idx}", novel, role, fid, split)
+    (ce_dir / "character_profiles.json").write_text(
+        json.dumps(profiles, ensure_ascii=False), encoding="utf-8"
+    )
+    (ce_dir / "test_data.jsonl").write_text(
+        json.dumps(test_data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    if include_b_noncommercial:
+        _add_manifest(
+            "en/moviesum",
+            "train:0",
+            "SomeMovie",
+            "Lead",
+            "fr_ms_0",
+            "train",
+            license_tier="B_noncommercial",
+        )
+    if include_c_quarantine:
+        _add_manifest(
+            "ja/pixiv-dic-202506",
+            "0",
+            "QuarantineTitle",
+            "QuarantineChar",
+            "fr_q_0",
+            "train",
+            license_tier="C_quarantine",
+        )
+
+    manifest_path = root / "phase2_manifest_v1.parquet"
+    pq.write_table(pa.Table.from_pylist(manifest_rows), manifest_path)
+
+    # Two trajectory shard JSONLs (dev + eval, plus a test row that must be ignored)
+    shard0 = root / "shard_000.jsonl"
+    shard1 = root / "shard_001.jsonl"
+    for shard_idx, shard_path in enumerate((shard0, shard1)):
+        lines = []
+        for split, prefix in (("loop-dev", "dev"), ("audit-dev", "ev")):
+            for i in range(4):
+                sid = f"wikiplots:s{shard_idx}_{prefix}_{i}"
+                fid = f"fr_traj_{prefix}_{shard_idx}_{i}"
+                row = {
+                    "story_id": sid,
+                    "franchise_component_id": fid,
+                    "source_id": "wikiplots",
+                    "license_tier": "A_sharealike",
+                    "split": split,
+                    "trajectory": {
+                        "story_id": sid,
+                        "franchise_component_id": fid,
+                        "source_id": "wikiplots",
+                        "license_tier": "A_sharealike",
+                        "beats": [
+                            {"summary_only": f"Shard {shard_idx} {prefix} story {i} beat {b} advances plot."}
+                            for b in range(5)
+                        ],
+                    },
+                }
+                lines.append(json.dumps(row))
+        # Add a test-split trajectory row that must NEVER be loaded
+        lines.append(
+            json.dumps(
+                {
+                    "story_id": f"wikiplots:s{shard_idx}_test_0",
+                    "franchise_component_id": f"fr_traj_test_{shard_idx}",
+                    "source_id": "wikiplots",
+                    "license_tier": "A_sharealike",
+                    "split": "test",
+                    "beats": [{"summary_only": f"Test beat {b}"} for b in range(4)],
+                }
+            )
+        )
+        shard_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return manifest_path, data_root, [shard0, shard1], sentinels
+
+
+def test_eval_reference_isolation_and_anonymization(tmp_path: Path):
+    manifest_path, data_root, shards, sentinels = _build_fixture_corpus(tmp_path)
+    spy = _RecordingHashEmbedder(d_0=32)
+
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder=spy,
+        trajectories_paths=shards,
+    )
+
+    # 1. LifeChoice choices/motivations/answers & Arcane targets NEVER enter any AxisPayload or embedded text
+    all_embedded_blob = "\n".join(spy.seen_texts)
+    for key in ("lifechoice_choice", "lifechoice_motivations", "lifechoice_answer", "arcane_target"):
+        assert sentinels[key] not in all_embedded_blob, f"Leaked {key} into embedded texts!"
+
+    lc_bundles = [b for b in res.bundles if b.sheet.source_record_id.startswith("en/lifechoice@")]
+    assert lc_bundles, "Expected en/lifechoice bundles"
+    for b in lc_bundles:
+        # EvalReference retains the held-out fields
+        assert b.eval_ref is not None
+        assert b.eval_ref.lifechoice_choice and sentinels["lifechoice_choice"] in b.eval_ref.lifechoice_choice
+        assert b.eval_ref.lifechoice_answer and sentinels["lifechoice_answer"] in b.eval_ref.lifechoice_answer
+        # AxisPayload contains NONE of the held-out strings
+        for slot in ALL_SLOT_NAMES:
+            axis = b.sheet.axes[slot]
+            for key in ("lifechoice_choice", "lifechoice_motivations", "lifechoice_answer"):
+                assert sentinels[key] not in axis.summary_text
+        # Extended slots remain unavailable (only 6 core slots populated from observed text)
+        for slot in set(ALL_SLOT_NAMES) - set(CORE_SLOT_NAMES):
+            assert b.sheet.axes[slot].status == "unavailable"
+            assert b.sheet.axes[slot].summary_text == ""
+
+    # 2. anonymize_character_sheet strips character display_name and work title
+    assert "ElenaVance" not in all_embedded_blob
+    assert "LanternChronicle" not in all_embedded_blob
+    sample_anon = anonymize_character_sheet(
+        lc_bundles[0], alias_map={"LanternChronicle": "Work A", "ElenaVance": "Person A"}
+    )
+    assert "display_name" not in sample_anon
+    assert "work_id" not in sample_anon
+
+
+def test_manifest_split_isolation_and_no_test_or_excluded_eval(tmp_path: Path):
+    manifest_path, data_root, shards, sentinels = _build_fixture_corpus(tmp_path)
+    spy = _RecordingHashEmbedder(d_0=32)
+
+    res = build_real_sheet_dataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        build_track="v5-open",
+        embedder=spy,
+        trajectories_paths=shards,
+    )
+    ds = res.dataset
+
+    # test split and excluded_from_clean_eval=True rows never enter dataset or embeddings
+    all_embedded_blob = "\n".join(spy.seen_texts)
+    assert sentinels["test_only_text"] not in all_embedded_blob
+    assert sentinels["excluded_eval_text"] not in all_embedded_blob
+    assert "fr_tv_test_0" not in ds.franchise_ids
+    assert "fr_lc_test_0" not in ds.franchise_ids
+    assert "fr_tv_eval_excl" not in ds.eval_franchise_ids
+    assert set(ds.splits) == {"train", "dev", "eval"}
+    assert all(t.split in ("dev", "eval") for t in ds.trajectories)
+    assert not any("test" in t.story_id for t in ds.trajectories)
+
+    # Disjoint franchise_component_id across train / dev / eval
+    tr_f = set(ds.train_franchise_ids)
+    dev_f = set(ds.dev_franchise_ids)
+    ev_f = set(ds.eval_franchise_ids)
+    assert tr_f and dev_f and ev_f
+    assert tr_f.isdisjoint(dev_f)
+    assert tr_f.isdisjoint(ev_f)
+    assert dev_f.isdisjoint(ev_f)
+    assert ds.setting_query_e0.shape == (4, 32)
+    assert set(int(x) for x in ds.setting_labels).issubset({0, 1, 2, 3})
+
+
+def test_lineage_fail_closed_v5_open_and_quarantine(tmp_path: Path):
+    # 1. v5-open rejects B_noncommercial in manifest
+    b_dir = tmp_path / "b_noncomm"
+    manifest_b, data_root_b, shards_b, _ = _build_fixture_corpus(
+        b_dir, include_b_noncommercial=True
+    )
+    with pytest.raises(LineageViolationError):
+        build_real_sheet_dataset(
+            manifest_path=manifest_b,
+            data_root=data_root_b,
+            build_track="v5-open",
+            embedder="hash",
+            d_0=32,
+            trajectories_paths=shards_b,
+        )
+    # Same B_noncommercial manifest succeeds on v5-research
+    ok_res = build_real_sheet_dataset(
+        manifest_path=manifest_b,
+        data_root=data_root_b,
+        build_track="v5-research",
+        embedder="hash",
+        d_0=32,
+        trajectories_paths=shards_b,
+    )
+    assert ok_res.dataset.build_track == "v5-research"
+
+    # 2. C_quarantine ALWAYS raises LineageViolationError (both v5-open and v5-research)
+    q_dir = tmp_path / "c_quarantine"
+    manifest_q, data_root_q, shards_q, _ = _build_fixture_corpus(
+        q_dir, include_c_quarantine=True
+    )
+    for track in ("v5-open", "v5-research"):
+        with pytest.raises(LineageViolationError):
+            build_real_sheet_dataset(
+                manifest_path=manifest_q,
+                data_root=data_root_q,
+                build_track=track,  # type: ignore[arg-type]
+                embedder="hash",
+                d_0=32,
+                trajectories_paths=shards_q,
+            )
+
+    # 3. C_quarantine trajectory shard also fails closed
+    q_traj = tmp_path / "quarantine_traj.jsonl"
+    q_traj.write_text(
+        json.dumps(
+            {
+                "story_id": "pixiv:0",
+                "franchise_component_id": "fr_pixiv_0",
+                "source_id": "ja/pixiv-dic-202506",
+                "license_tier": "C_quarantine",
+                "split": "loop-dev",
+                "beats": [{"summary_only": f"Beat {i}"} for i in range(4)],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(LineageViolationError):
+        load_multi_shard_trajectories(
+            [q_traj],
+            embedder=_RecordingHashEmbedder(d_0=32),
+            build_track="v5-research",
+        )
+
+
+def test_real_scaleup_cli_end_to_end_3_way_only_and_resume(tmp_path: Path):
+    manifest_path, data_root, shards, _ = _build_fixture_corpus(tmp_path / "corpus")
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    cli = _load_scaleup_cli()
+
+    rc = cli.main(
+        [
+            "--manifest", str(manifest_path),
+            "--data-root", str(data_root),
+            "--trajectories", str(shards[0]), str(shards[1]),
+            "--out", str(out_dir),
+            "--build-track", "v5-open",
+            "--embedder", "hash",
+            "--d0", "32",
+            "--epochs", "2",
+            "--dynamics-epochs", "2",
+            "--batch-size", "4",
+            "--min-eligible-negatives", "5",
+            "--seed", "42",
+            "--device", "cpu",
+            "--cache-dir", str(cache_dir),
+        ]
+    )
+    assert rc == 0
+
+    report_path = out_dir / "real_scaleup_report.json"
+    summary_path = out_dir / "real_scaleup_summary.md"
+    assert report_path.is_file()
+    assert summary_path.is_file()
+    assert (cache_dir / "embeddings_cache.npz").is_file()
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    # Strictly ONLY the 3 Wave 3 variants; v5_slots_11 MUST be absent!
+    assert list(report["variants"].keys()) == [
+        "lrc_2stream",
+        "v5_slots_6",
+        "flat_512_tclewm",
+    ]
+    assert "v5_slots_11" not in report["variants"]
+
+    assert report["lineage"]["build_track"] == "v5-open"
+    assert report["lineage"]["quarantine_checked"] is True
+    assert report["lineage"]["num_trajectory_shards"] == 2
+    assert set(report["lineage"]["character_sources"]) == set(REAL_CHARACTER_SOURCES)
+    assert report["dataset_stats"]["total_characters"] > 0
+    assert report["dataset_stats"]["total_trajectories"] == 16
+
+    for vname in ("lrc_2stream", "v5_slots_6", "flat_512_tclewm"):
+        v = report["variants"][vname]
+        assert v["budget_report"]["has_per_id_residual_table"] is False
+        assert v["training"]["status"] == "ok"
+        assert v["franchise_leakage_invariance"]["status"] == "ok"
+        assert v["dynamics_forecast_lift"]["status"] == "ok"
+
+    summary_md = summary_path.read_text(encoding="utf-8")
+    for vname in ("lrc_2stream", "v5_slots_6", "flat_512_tclewm"):
+        assert vname in summary_md
+    assert "Lineage Receipt" in summary_md
+    assert "Real Character Counts" in summary_md
+
+    # Verify --resume reloads cached embeddings & checkpoints cleanly
+    rc_resume = cli.main(
+        [
+            "--manifest", str(manifest_path),
+            "--data-root", str(data_root),
+            "--trajectories", str(shards[0]), str(shards[1]),
+            "--out", str(out_dir),
+            "--build-track", "v5-open",
+            "--embedder", "hash",
+            "--d0", "32",
+            "--epochs", "2",
+            "--dynamics-epochs", "2",
+            "--batch-size", "4",
+            "--min-eligible-negatives", "5",
+            "--seed", "42",
+            "--device", "cpu",
+            "--cache-dir", str(cache_dir),
+            "--resume",
+        ]
+    )
+    assert rc_resume == 0
+
+
+def test_colab_notebook_valid_nbformat_with_drive_resume_and_cu_estimate():
+    nb_path = REPO_ROOT / "notebooks" / "phase2_wave3_jepa_scaleup.ipynb"
+    assert nb_path.is_file()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert isinstance(nb["cells"], list) and len(nb["cells"]) >= 5
+    all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert "2,669" in all_src
+    assert "CU" in all_src
+    assert "drive.mount" in all_src
+    assert "embeddings_cache.npz" in all_src
+    assert "--resume" in all_src
+    assert "run_v5_real_scaleup.py" in all_src
+    assert "lrc_2stream" in all_src and "v5_slots_6" in all_src and "flat_512_tclewm" in all_src
