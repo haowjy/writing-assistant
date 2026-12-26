@@ -1081,3 +1081,37 @@ def test_h5_swap_scoring_withholds_when_target_and_control_centroids_missing_in_
         assert sw["swap_transfer_score"] is None
     assert report["decision"]["verdict"] == "unavailable"
     assert report["decision"]["recommended_variant"] is None
+
+
+def test_h3_v31_stale_checkpoint_rebuilds_under_v32_schema(tmp_path: Path):
+    """Pre-fix v3.1 checkpoints must invalidate and rebuild under CHECKPOINT_SCHEMA_VERSION=v3.2."""
+    import json
+
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    ckpt_dir = tmp_path / "ckpts"
+    run_ablation_suite(cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=False, allow_synthetic_smoke=True)
+
+    meta_path = ckpt_dir / "variant_v5_slots_6.json"
+    saved = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert saved["checkpoint_schema_version"] == "v3.2"
+
+    # Downgrade receipt to stale v3.1 and poison cached swap count to prove it rebuilds rather than reuses
+    saved["checkpoint_schema_version"] = "v3.1"
+    saved["result"]["counterfactual_swap_transfer"]["n_swaps"] = 999
+    meta_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    resumed = run_ablation_suite(cfg, dataset=ds, checkpoint_dir=ckpt_dir, resume=True, allow_synthetic_smoke=True)
+    assert resumed["variants"]["v5_slots_6"]["counterfactual_swap_transfer"]["n_swaps"] != 999
+    rebuilt = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert rebuilt["checkpoint_schema_version"] == "v3.2"

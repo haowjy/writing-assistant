@@ -96,7 +96,7 @@ _MANIFEST_CANONICAL_SPLITS: frozenset[str] = frozenset({"train", "loop-dev", "au
 _VALID_SPLITS: frozenset[str] = frozenset(_TRAJECTORY_SPLIT_MAP.keys())
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 LOGGER = logging.getLogger(__name__)
-CHECKPOINT_SCHEMA_VERSION = "v3.1"
+CHECKPOINT_SCHEMA_VERSION = "v3.2"
 
 
 def is_real_semantic_embedder(embedder_spec: str) -> bool:
