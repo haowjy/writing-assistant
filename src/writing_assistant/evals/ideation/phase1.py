@@ -326,6 +326,14 @@ def score_premises(
                     echoed = parsed.get("echoed")
                     echoed_by = parsed.get("echoed_by")
                     if (
+                        echoed is True
+                        and isinstance(echoed_by, list)
+                        and all(type(i) is int for i in echoed_by)
+                    ):
+                        # Some annotators include target_idx alongside echoing peers
+                        # (e.g. "Premises [2], [5], and [0] share...").
+                        echoed_by = list(dict.fromkeys(i for i in echoed_by if i != s_idx))
+                    if (
                         not isinstance(echoed, bool)
                         or not isinstance(echoed_by, list)
                         or echoed != bool(echoed_by)
