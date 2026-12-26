@@ -380,7 +380,7 @@ def test_embedding_alignment(monkeypatch, indices):
 
 @pytest.mark.parametrize("verdict", [
     {}, {"echoed": "false", "echoed_by": []}, {"echoed": True, "echoed_by": [0]},
-    {"echoed": False, "echoed_by": [1]},
+    {"echoed": False, "echoed_by": [0]}, {"echoed": False, "echoed_by": [1]},
 ])
 def test_invalid_echo_not_scored_or_cached(tmp_path, verdict):
     client = MockIdeationClient(json_fn=lambda *_: verdict)
@@ -388,6 +388,35 @@ def test_invalid_echo_not_scored_or_cached(tmp_path, verdict):
         run_phase1_eval(load_phase1_prompts()[:1], generator_client=client,
                         samples_per_prompt=2, arms=["direct"], out_dir=tmp_path)
     assert not load_jsonl_checkpoint(tmp_path / "phase1_sui_generis.jsonl")
+
+
+def test_sui_generis_strips_self_index_when_peers_present(tmp_path):
+    def json_fn(_messages, task_tag):
+        if task_tag.startswith("p1_sg:"):
+            if task_tag.endswith(":s0"):
+                return {"echoed": True, "echoed_by": [0, 1, 1], "reason": "0 and 1 share a twist."}
+            return {"echoed": False, "echoed_by": [], "reason": "Distinct."}
+        return {
+            "calibrated_familiarity": 2,
+            "spark_fidelity": 2,
+            "proportionate_invention": 2,
+            "beat_umphf": 2,
+            "rationale": "ok",
+        }
+
+    client = MockIdeationClient(json_fn=json_fn)
+    report = run_phase1_eval(
+        load_phase1_prompts()[:1],
+        generator_client=client,
+        samples_per_prompt=2,
+        arms=["direct"],
+        out_dir=tmp_path,
+    )
+    assert report["results"]["direct"]["sui_generis"]["unique_rate"] == pytest.approx(0.5)
+    rows = list(load_jsonl_checkpoint(tmp_path / "phase1_sui_generis.jsonl").values())
+    s0 = next(r for r in rows if r["sample_idx"] == 0)
+    assert s0["echoed"] is True
+    assert s0["echoed_by"] == [1]
 
 
 def test_resume_after_complete_object_without_newline(tmp_path):
