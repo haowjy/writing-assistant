@@ -621,9 +621,37 @@ async def test_upgrade_resume_rejects_incompatible_legacy_shard_key(tmp_path):
 
 
 def test_prompt_contains_beat_id_and_span_constraints():
-    assert "causal_parents and foreshadow_setups MUST ONLY reference strictly earlier beat_id values" in ex.PROMPT
+    assert "foreshadow_setups on beat b{k} lists ONLY strictly earlier setup beat_ids (t_page < k)" in ex.PROMPT
+    assert "causal_parents on beat b{k} lists ONLY existing earlier beat_ids in beats" in ex.PROMPT
     assert "0 <= start < end <= input_length" in ex.PROMPT
     assert ex.PROMPT_VERSION == ex.sha256(ex.PROMPT)
+
+
+async def test_retry_hint_and_attempt2_prompt(tmp_path):
+    assert "t_page < k" in ex._retry_hint("Setup must precede payoff")
+    assert "b00..b{k-1}" in ex._retry_hint("Unknown beat reference")
+    assert "0 <= start < end <= input_length" in ex._retry_hint("Missing or invalid evidence span")
+    assert ex._retry_hint("Causal cycle") == "Causal cycle"
+
+    bad = raw()
+    bad["beats"][1]["foreshadow_setups"] = ["b02"]
+    good = raw()
+    seen_systems: list[str] = []
+    answers = iter([json.dumps({"beats": bad["beats"]}), json.dumps({"beats": good["beats"]})])
+
+    def sample(request):
+        payload = json.loads(request.content)
+        seen_systems.append(payload["messages"][0]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": next(answers)}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client, "local_openai")
+        with ex.shard_logs(tmp_path) as records:
+            status = await ex.extract_story(tmp_path, records, STORY, backend)
+    assert status == "accepted"
+    assert len(seen_systems) == 2
+    assert "Correct the previous error:" not in seen_systems[0]
+    assert ex._retry_hint("Setup must precede payoff") in seen_systems[1]
 
 
 def test_build_bulk_shard_disjoint_and_manifest_splits(tmp_path, monkeypatch):
@@ -781,3 +809,131 @@ async def test_cli_bulk_shard_and_input_jsonl_routing(tmp_path, monkeypatch, cap
     ])
     bulk_data = json.loads(capsys.readouterr().out)
     assert bulk_data == {"shard": "shard_001", "stories": 5, "ran": False}
+
+
+async def test_jsonl_lineage_never_downgraded_and_quarantine_fails_upfront(tmp_path):
+    from writing_assistant.phase2.lineage import LineageViolationError
+
+    # Stricter declared tier (B_noncommercial) is NOT downgraded by wikiplots (A_sharealike),
+    # and stricter registry tier (moviesum = B_noncommercial) is NOT downgraded by declared A_permissive.
+    ok_jsonl = tmp_path / "strictest.jsonl"
+    ok_jsonl.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"story_id": "s1", "text": TEXT, "source_id": "wikiplots", "license_tier": "B_noncommercial"},
+                {"story_id": "s2", "text": TEXT, "source_id": "moviesum", "license_tier": "A_permissive"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = ex._load_jsonl_stories(ok_jsonl)
+    assert [s.lineage.license_tier for s in loaded] == ["B_noncommercial", "B_noncommercial"]
+
+    # Quarantined / prohibited rows fail upfront BEFORE any HTTP calls.
+    calls = 0
+
+    def fail_if_called(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    bad_rows = [
+        {"story_id": "q1", "text": TEXT, "source_id": "wikiplots", "license_tier": "C_quarantine"},
+        {"story_id": "q2", "text": TEXT, "source_id": "ja/pixiv-dic-202506", "license_tier": "A_permissive"},
+        {"story_id": "q3", "text": TEXT, "source_id": "pixiv-dic-202506"},
+        {"story_id": "q4", "text": TEXT, "source_id": "en/tvtropes-2023", "license_tier": "A_sharealike"},
+        {"story_id": "q5", "text": TEXT, "source_id": "custom_src", "license_tier": "C_quarantine"},
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as client:
+        backend = ex.Backend(client, "local_openai")
+        for i, row in enumerate(bad_rows):
+            bad_path = tmp_path / f"bad_{i}.jsonl"
+            bad_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            with pytest.raises(LineageViolationError):
+                await ex.extract_jsonl_file(bad_path, tmp_path / f"out_{i}", backend)
+    assert calls == 0
+
+
+async def test_conflicting_story_id_content_fails_preflight(tmp_path):
+    calls = 0
+
+    def fail_if_called(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    story_a = replace(STORY, story_id="conflict_id", franchise_component_id="f1", split="train", text=TEXT)
+    story_b = replace(STORY, story_id="conflict_id", franchise_component_id="f1", split="train", text=TEXT + " Extra.")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as client:
+        backend = ex.Backend(client, "local_openai")
+        (tmp_path / "shard_000_gate_report.json").write_text(
+            json.dumps({"release_shards": True, **backend.identity()})
+        )
+        with pytest.raises(ValueError, match="Conflicting content/key"):
+            await ex.run_shard(tmp_path, 1, [story_a, story_b], backend, concurrency=2)
+    assert calls == 0
+
+
+async def test_shard_plan_mismatch_and_excluded_from_clean_eval(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def wiki_reader(_path):
+        for i in range(55):
+            yield dict(record=i, title=f"w-{i}", plot=TEXT)
+
+    monkeypatch.setattr(ex, "SOURCES", {"wikiplots": ("en/wikiplots", wiki_reader, "plot_summary")})
+    rows = []
+    for i, row in enumerate(wiki_reader(None)):
+        # Mark first 5 rows as excluded_from_clean_eval=True:
+        # i in {0, 1} are loop-dev (must be excluded everywhere),
+        # i in {2, 3, 4} are train (must be excluded from shard_000/pilot-eval, allowed in bulk train).
+        rows.append(
+            dict(
+                source_record_id=ex.graph.source_record_id("en/wikiplots", row),
+                franchise_component_id=f"comp_{i}",
+                split="loop-dev" if i in {0, 1, 50, 51} else "train",
+                excluded_from_clean_eval=i < 5,
+            )
+        )
+    manifest = tmp_path / "manifest.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), manifest)
+
+    pilot = ex.build_shard_000(tmp_path, manifest)
+    pilot_comps = {s.franchise_component_id for s in pilot}
+    assert pilot_comps.isdisjoint({f"comp_{i}" for i in range(5)})
+
+    bulk = ex.build_bulk_shard(1, tmp_path, manifest, per_source=20)
+    bulk_comps = {s.franchise_component_id for s in bulk}
+    assert "comp_0" not in bulk_comps and "comp_1" not in bulk_comps
+    assert {"comp_2", "comp_3", "comp_4"}.issubset(bulk_comps)
+
+    # shard_plan.json freezes manifest_sha256, per_source, and sources across shards
+    calls = 0
+
+    def sample(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"beats": raw()["beats"]})}}]})
+
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sample)) as client:
+        backend = ex.Backend(client, "local_openai")
+        (out_dir / "shard_000_gate_report.json").write_text(
+            json.dumps({"release_shards": True, **backend.identity()})
+        )
+        await ex.run_shard(out_dir, 1, bulk[:2], backend, manifest=manifest, per_source=10)
+        assert calls == 2
+        plan = json.loads((out_dir / "shard_plan.json").read_text())
+        assert plan["per_source"] == 10
+        assert plan["sources"] == ["wikiplots"]
+        assert isinstance(plan["manifest_sha256"], str) and len(plan["manifest_sha256"]) == 64
+
+        with pytest.raises(ValueError, match="Bulk shard plan mismatch"):
+            await ex.run_shard(out_dir, 2, bulk[2:4], backend, manifest=manifest, per_source=5)
+        assert calls == 2
+        assert not (out_dir / "shard_002").exists()
