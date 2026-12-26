@@ -287,6 +287,13 @@ def test_decision_rule_flags_baseline_when_slots_do_not_win():
     assert verdict["winning_slot_variant"] is None
     assert verdict["winning_baseline_if_not_justified"] == "lrc_2stream"
 
+    # When v5_slots_11 is dropped (Wave 3), recommendation lists only evaluated slot variants.
+    wave3_mock = {k: v for k, v in mock_results.items() if k != "v5_slots_11"}
+    verdict_w3 = evaluate_ablation_decision(wave3_mock)
+    assert verdict_w3["slot_model_justified"] is False
+    assert "v5_slots_6" in verdict_w3["recommendation"]
+    assert "v5_slots_11" not in verdict_w3["recommendation"]
+
 
 def test_c3_canonical_lineage_rejects_relabeled_quarantine_even_short_and_unknown_sources(tmp_path: Path):
     # 1. ja/pixiv-dic-202506 relabeled A_permissive with < 3 beats MUST still raise LineageViolationError
