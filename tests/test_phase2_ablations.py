@@ -1029,3 +1029,55 @@ def test_h2_h5_nan_and_zero_beat_embeddings_fail_closed_and_never_return_ok(tmp_
         assert dy["energy_score_lift_vs_negatives"] is None
         assert dy["cosine_lift_vs_negatives"] is None
         assert dy["recall_at_10"] is None
+
+
+def test_h5_active_slot_masking_requires_supervised_targets_and_skips_targetless_batches():
+    """Reproduces p25499 #1: single-slot train rows + 1 full row must only update on supervised batches."""
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    train_idx = [i for i, sp in enumerate(ds.splits) if sp == "train"]
+    psych_idx = ALL_SLOT_NAMES.index("psychology")
+    for i in train_idx[:-1]:
+        ds.valid_mask[i, :] = False
+        ds.valid_mask[i, psych_idx] = True
+        ds.e0[i, :] = 0.0
+        ds.e0[i, psych_idx] = 1.0
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6",),
+    )
+    report = run_ablation_suite(cfg, dataset=ds, allow_synthetic_smoke=True)
+    tr = report["variants"]["v5_slots_6"]["training"]
+    assert tr["representation_update_steps"] <= 1
+
+
+def test_h5_swap_scoring_withholds_when_target_and_control_centroids_missing_in_dev():
+    """Reproduces p25499 #2: all characters with setting_label=0 leaves target/control dev centroids unsupported."""
+    ds = build_synthetic_ablation_dataset(num_characters=48, num_trajectories=16, d_0=32, seed=42)
+    ds.setting_labels[:] = 0
+    cfg = AblationConfig(
+        d_0=32,
+        num_characters=48,
+        num_trajectories=16,
+        epochs=1,
+        dynamics_epochs=1,
+        batch_size=8,
+        min_eligible_negatives=5,
+        seed=42,
+        variants=("v5_slots_6", "lrc_2stream", "flat_512_tclewm"),
+    )
+    report = run_ablation_suite(cfg, dataset=ds, allow_synthetic_smoke=True)
+    for vname in ("v5_slots_6", "lrc_2stream", "flat_512_tclewm"):
+        sw = report["variants"][vname]["counterfactual_swap_transfer"]
+        assert sw["status"] == "unavailable"
+        assert sw["unavailable_reason"] == "no_supported_swap_targets"
+        assert sw["n_swaps"] == 0
+        assert sw["swap_transfer_score"] is None
+    assert report["decision"]["verdict"] == "unavailable"
+    assert report["decision"]["recommended_variant"] is None

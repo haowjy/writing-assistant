@@ -1982,23 +1982,34 @@ class AblationConfig:
     variants: tuple[VariantName, ...] = VARIANT_NAMES
 
 
-def _sample_mask(valid_mask: Tensor, generator: torch.Generator) -> Tensor:
+def _sample_mask(
+    valid_mask: Tensor,
+    generator: torch.Generator,
+    *,
+    active_slot_indices: Sequence[int] | None = None,
+) -> Tensor:
     bsz, n_slots = valid_mask.shape
     bg_idx = ALL_SLOT_NAMES.index("socioeconomic_background")
+    active = (
+        list(active_slot_indices)
+        if active_slot_indices is not None
+        else list(range(n_slots))
+    )
+    active_set = set(active)
     masked = torch.zeros_like(valid_mask)
     probs = torch.rand((bsz, n_slots), generator=generator, device=valid_mask.device)
     for b in range(bsz):
-        valid_ids = torch.nonzero(valid_mask[b], as_tuple=False).flatten()
+        valid_ids = [idx for idx in active if bool(valid_mask[b, idx].item())]
         if len(valid_ids) < 2:
             continue
-        if probs[b, bg_idx] < 0.6 and valid_mask[b, bg_idx]:
+        if bg_idx in active_set and probs[b, bg_idx] < 0.6 and bool(valid_mask[b, bg_idx].item()):
             masked[b, bg_idx] = True
         else:
             pick = valid_ids[int((probs[b, 0] * len(valid_ids)).item()) % len(valid_ids)]
             masked[b, pick] = True
         if len(valid_ids) >= 4 and probs[b, 1] < 0.35:
-            others = [int(i.item()) for i in valid_ids if not masked[b, i]]
-            if others:
+            others = [idx for idx in valid_ids if not bool(masked[b, idx].item())]
+            if len(others) >= 2:
                 pick2 = others[int((probs[b, 2] * len(others)).item()) % len(others)]
                 masked[b, pick2] = True
     return masked
@@ -2101,7 +2112,14 @@ def _train_representation(
             if len(b_ids) < 4:
                 continue
             bx, bv = e0_tr[b_ids], v_tr[b_ids]
-            bm = _sample_mask(bv, gen)
+            bm = _sample_mask(bv, gen, active_slot_indices=active_slot_indices)
+            active_bv = bv[:, active_slot_indices]
+            active_bm = bm[:, active_slot_indices] & active_bv
+            has_supervised_target = bool(
+                (active_bm.any(dim=1) & (active_bv & ~active_bm).any(dim=1)).any().item()
+            )
+            if not has_supervised_target:
+                continue
             optimizer.zero_grad(set_to_none=True)
             loss = model.representation_step_loss(
                 bx, bm, bv, polar_weight=cfg.polar_weight, ortho_weight=cfg.ortho_weight
@@ -2571,16 +2589,29 @@ def _evaluate_heldout_representation(
     }
 
     # 2. Counterfactual swap transfer on untouched scorable eval rows with wrong-target control.
-    #    Require >= 1 scorable eval row AND >= 1 dev row with an observed world core slot so
-    #    dev_world_centroids is non-zero across all 4 variants.
+    #    Derive a shared swap population requiring dev world-core evidence for BOTH the requested
+    #    target setting AND the wrong-target control setting, and validate those exact centroids.
     world_core_idx = [ALL_SLOT_NAMES.index(s) for s in _WORLD_CORE_SLOTS]
     dev_world_mask = v_dev[:, world_core_idx].any(dim=-1)
-    dev_has_world = bool(dev_world_mask.any().item())
+    dev_supported_input_settings: set[int] = {
+        c for c in range(len(SETTINGS)) if bool(((y_dev == c) & dev_world_mask).any().item())
+    }
 
-    if not scorable_indices or not dev_has_world:
-        swap_reason = (
-            "zero_scorable_eval_rows" if not scorable_indices else "zero_dev_world_observations"
-        )
+    supported_swap_positions: list[int] = []
+    for pos in scorable_indices:
+        src_s = int(ds.setting_labels[eval_idx[pos]])
+        tgt_s = (src_s + 1) % len(SETTINGS)
+        wrong_s = (src_s + 2) % len(SETTINGS)
+        if tgt_s in dev_supported_input_settings and wrong_s in dev_supported_input_settings:
+            supported_swap_positions.append(pos)
+
+    if not scorable_indices or not dev_supported_input_settings or not supported_swap_positions:
+        if not scorable_indices:
+            swap_reason = "zero_scorable_eval_rows"
+        elif not dev_supported_input_settings:
+            swap_reason = "zero_dev_world_observations"
+        else:
+            swap_reason = "no_supported_swap_targets"
         swap_metrics = {
             "status": "unavailable",
             "unavailable_reason": swap_reason,
@@ -2599,9 +2630,10 @@ def _evaluate_heldout_representation(
         }
         return swap_metrics, leakage_metrics
 
-    scorable_eval_idx = [eval_idx[i] for i in scorable_indices]
-    e0_ev_s = e0_ev[scorable_eval_mask]
-    v_ev_s = v_ev[scorable_eval_mask]
+    swap_pos_tensor = torch.tensor(supported_swap_positions, device=device, dtype=torch.long)
+    scorable_eval_idx = [eval_idx[i] for i in supported_swap_positions]
+    e0_ev_s = e0_ev[swap_pos_tensor]
+    v_ev_s = v_ev[swap_pos_tensor]
     src_settings = ds.setting_labels[scorable_eval_idx]
     tgt_settings = (src_settings + 1) % len(SETTINGS)
     wrong_settings = (src_settings + 2) % len(SETTINGS)
@@ -2624,10 +2656,11 @@ def _evaluate_heldout_representation(
     # measure directional alignment toward the requested target setting minus alignment toward a wrong target.
     world_dim = dev_enc["world"].size(-1)
     dev_world_centroids = torch.zeros((len(SETTINGS), world_dim), device=device, dtype=dev_enc["world"].dtype)
-    for c in range(len(SETTINGS)):
+    for c in dev_supported_input_settings:
         c_mask = (y_dev == c) & dev_world_mask
-        if c_mask.any():
-            dev_world_centroids[c] = F.normalize(dev_enc["world"][c_mask].mean(dim=0), dim=-1)
+        mean_vec = dev_enc["world"][c_mask].mean(dim=0)
+        if torch.isfinite(mean_vec).all().item() and mean_vec.norm().item() > 1e-8:
+            dev_world_centroids[c] = F.normalize(mean_vec, dim=-1)
     tgt_centroids = dev_world_centroids[torch.as_tensor(tgt_settings, device=device)]
     wrong_centroids = dev_world_centroids[torch.as_tensor(wrong_settings, device=device)]
 
@@ -2663,8 +2696,10 @@ def _evaluate_heldout_representation(
     swap_transfer_score = float(controlled_gain * max(0.0, non_target_pres))
 
     centroids_nonzero = bool(
-        torch.isfinite(dev_world_centroids).all().item()
-        and dev_world_centroids.norm(dim=-1).max().item() > 1e-8
+        torch.isfinite(tgt_centroids).all().item()
+        and torch.isfinite(wrong_centroids).all().item()
+        and (tgt_centroids.norm(dim=-1) > 1e-8).all().item()
+        and (wrong_centroids.norm(dim=-1) > 1e-8).all().item()
     )
     swap_vals_finite = all(
         math.isfinite(v)
